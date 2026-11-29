@@ -212,11 +212,14 @@ two GPIOs of its own.
   up to ~100 ms of probe retries, so it is **not** called by `HAL_Init()`; the
   touch consumer owns that call, the way `svc_audio` owns I2S. A failed call
   leaves RST high, so a retry is just another call.
-- **Out of scope (service layer):** mapping raw panel coordinates onto the
-  display (rotation, mirror, scaling) and publishing touch events on the kernel
-  event bus. The clamp bounds above are the 480x320 landscape frame; a module
-  that reports in 320x480 portrait instead needs them swapped. Unverified on
-  hardware -- see `STATUS.md`.
+- **Out of scope at this layer (service layer instead):** mapping raw panel
+  coordinates onto the display (rotation, mirror, scaling) and publishing touch
+  events on the kernel event bus. Publishing is now implemented by `svc_touch`
+  (50 Hz poll -> `EVENT_TOUCH_INPUT`, synthetic `NONE -> UP` release; see
+  `docs/STATUS.md`); rotation/mirroring is still unapplied. The clamp bounds
+  above are the 480x320 landscape frame; a module that reports in 320x480
+  portrait instead needs them swapped. Unverified on hardware -- see
+  `STATUS.md`.
 
 ### Backlight PWM (GPIO8)
 

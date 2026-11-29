@@ -390,7 +390,7 @@ to begin a 3 s hold. A factory reset is now requested only through
 
 ## Flash layout
 
-See [partitions.csv](partitions.csv). Summary:
+See [partitions.csv](../partitions.csv). Summary:
 
 | Name | Type | Offset | Size |
 |---|---|---|---|

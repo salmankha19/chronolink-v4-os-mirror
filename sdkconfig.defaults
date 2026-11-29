@@ -35,6 +35,20 @@ CONFIG_LWIP_SNTP_MAX_SERVERS=3
 # sdkconfig.single_mcu is deleted before the rebuild.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
+# CPU frequency: pinned at the chip maximum for bring-up (2026-11-29).
+# No frequency scaling is enabled (CONFIG_PM_ENABLE is not set), so this is a
+# fixed 240 MHz / 80 MHz APB from reset to reset -- see ROADMAP.md Phase 9 for
+# the DFS plan, which would keep 240 MHz as the *ceiling* of the window.
+# The two choices are separate Kconfig groups (esp_system and soc/esp32s3) and
+# must agree; the int symbols below them are derived from the choice, never set
+# by hand.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
+# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160 is not set
+# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80 is not set
+# CONFIG_ESP32S3_DEFAULT_CPU_FREQ_160 is not set
+# CONFIG_ESP32S3_DEFAULT_CPU_FREQ_80 is not set
+
 # main_task stack: try_recover_timetable() in svc_timetable.c
 # puts two timetable_state_t (~2480 B) on the stack; the default
 # 3584 B overflows on the .rodata layout change from PR #145.

@@ -18,7 +18,7 @@ it, through their public headers.
 | 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231M), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A) |
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
-| 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_touch`, `svc_audio`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
+| 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
 | 6 | Application | `ui_producer`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). |
 | — | Managed library | `chmorgan/esp-libhelix-mp3` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`. Not a layer and not a `components/` directory: it touches no hardware. Licence: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
 
@@ -40,6 +40,11 @@ component-to-layer mapping is listed in `components/README.md`.
 Components predating the prefix convention (`state_manager`,
 `remote_bridge`) are listed there and may be renamed in a future
 cleanup PR.
+
+**Planned, not present:** `svc_led` (layer 5, night-lamp automation) is
+designed in [night-lamp-design.md](night-lamp-design.md) and does not exist as a
+component. When it lands it takes the layer-5 slot above `hil` and `event_bus`
+only — it never calls the HAL, and it owns no per-frame event publication.
 
 ---
 
@@ -201,6 +206,12 @@ flowchart TB
   need no per-frame erase because each scaled glyph blit paints its full
   rect including background. Rendering on change keeps the 3-slot frame
   queue from filling.
+- **Night lamp (planned, no code):** `svc_led` (layer 5) will own the
+  OFF / MANUAL / AUTO state machine, the Maghrib -> sunrise active window, the
+  lux hysteresis (on below 10 lux, off above 20 lux, 5 s dwell) and the colour
+  fade, in one low-priority task. The WS2812B hardware path already exists
+  (`hal_ws2812b.c` over RMT, `hil_nightlamp_*`); nothing calls it at boot. The
+  agreed design is [night-lamp-design.md](night-lamp-design.md).
 
 Two font formats, two panel families: `FONT_FORMAT_MONO_1BPP`
 (per-pixel draw; `FONT_BUILTIN_8X8`, id 0) is the correct

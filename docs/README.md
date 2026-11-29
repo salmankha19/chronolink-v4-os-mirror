@@ -34,7 +34,8 @@ commits, so a single place stays authoritative.
 | [hal.md](hal.md) | PDL + HAL reference: init order, APIs, status codes, pins, drivers |
 | [hil.md](hil.md) | HIL adapters (`components/hil`) — the API services use |
 | [partitions.md](partitions.md) | Flash layout, explained. Authoritative file is `../partitions.csv` |
-| [hardware.md](hardware.md) | Module variants (bench N16R8 / production N16R2), I2S + MAX98357A wiring, SD_MODE firmware control (GPIO2) |
+| [hardware.md](hardware.md) | Module variants (bench N16R8 / production N16R2), I2S + MAX98357A wiring, SD_MODE firmware control (GPIO2), WS2812B night lamp, FT6336U capacitive touch, LCD backlight |
+| [night-lamp-design.md](night-lamp-design.md) | Agreed design for the WS2812B night lamp automation (OFF / MANUAL / AUTO, Maghrib -> sunrise window, lux hysteresis, colour phases). **No code yet** |
 | [CHRONOLINK_CONSTITUTION.md](CHRONOLINK_CONSTITUTION.md) | Mandatory rules, including documented exceptions |
 | [rules.md](rules.md) | Short rule summary for AI coding agents |
 | [STATUS.md](STATUS.md) | Implemented vs stubbed vs planned; known issues; open decisions; reviewed commit |

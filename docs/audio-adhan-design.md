@@ -26,7 +26,7 @@ component manager, NOT a vendored header. Reason: minimp3's core is
 floating-point (its own README says so; `MINIMP3_FLOAT_OUTPUT` only changes the
 output type), Xtensa has no SSE/NEON so it runs scalar float, Espressif's
 ESP32-S3 speed guide states float is always slower than integer even with the
-S3's single-precision FPU, and this board runs at 160 MHz. minimp3 also puts
+S3's single-precision FPU, and this board is pinned at 240 MHz. minimp3 also puts
 ~16.3 KB of scratch (`mp3dec_scratch_t`) on the CALLER's stack, which forced a
 24 KB task stack; libhelix keeps all of its state in the heap, so the stack is
 now 6 KB. libhelix's own known failure mode — reporting zero output samples in

@@ -144,6 +144,12 @@ build switch well below that threshold and the 100 R series resistor keeps the
 edge clean, but the first strip test must confirm it. Noise or wrong colours at
 the far end of the strip is a level-shift question, not a firmware one.
 
+**Automation (planned, no code):** the lamp's modes, the Maghrib -> sunrise
+window, the lux hysteresis and the colour phases are designed in
+[night-lamp-design.md](night-lamp-design.md). Nothing in this section changes
+because of it: the HAL and the HIL above are the finished hardware path, and the
+new service only decides *when* to call `hil_nightlamp_set_color()`.
+
 ---
 
 ## 5. Capacitive touch (FT6336U)
@@ -179,14 +185,25 @@ the far end of the strip is a level-shift question, not a firmware one.
 6. **No GPIO interrupt is installed.** The I2C bus mutex cannot be taken from
    an ISR, so the consumer polls `HAL_TOUCH_IsInterruptAsserted()` as a level and
    reads the controller from task context, where blocking on the shared bus is
-   allowed. Rotation/mirroring of the coordinates and publication of touch
-   events on the kernel event bus are service-layer work, not driver work.
+   allowed.
+7. `svc_touch` (layer 5) is that consumer: it polls `hil_touch_read()` at 50 Hz
+   (20 ms) on one task and publishes `EVENT_TOUCH_INPUT` (id 7) with a
+   `touch_event_payload_t { x, y, event }` per edge. Because a release arrives
+   as `NONE` rather than `UP` (item 5 above), the service keeps the previous
+   sample and synthesises the UP itself; the full edge table is in
+   `docs/STATUS.md` (`svc_touch`). **Rotation / mirroring onto the display
+   frame is not applied** — the service publishes raw panel coordinates, and
+   that mapping is deferred to the first UI consumer that hit-tests against the
+   panel. INT (GPIO11) is unused: the HIL does not expose the level read, so the
+   service is polled, not interrupt-driven.
 
 **Unverified on hardware:** (a) the coordinate frame the module reports -- the
 clamp assumes 480x320 landscape, a module that reports 320x480 portrait needs
 `HAL_TOUCH_MAX_X/Y` swapped; (b) whether the module fits its own pull-up on INT,
 since the driver only enables the ESP32 internal one (~45 kR), which is fine for
-a short trace and weak for a long one.
+a short trace and weak for a long one; (c) whether a real `UP` event ever
+arrives in practice (`svc_touch` handles both cases); (d) the `MOVE` rate under
+load.
 
 ---
 
