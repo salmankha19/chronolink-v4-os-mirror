@@ -143,3 +143,47 @@ a 5 V supply), above the ESP32-S3's 3.3 V logic high. The parts used on this
 build switch well below that threshold and the 100 R series resistor keeps the
 edge clean, but the first strip test must confirm it. Noise or wrong colours at
 the far end of the strip is a level-shift question, not a firmware one.
+
+---
+
+## 5. Capacitive touch (FT6336U)
+
+| Signal | Pin | Notes |
+|---|---|---|
+| `PDL_PIN_TOUCH_RST` | 3 | active-low reset, push-pull output. GPIO3 is the JTAG-source strapping pin: sampled only at reset, so driving it as an output after boot is safe, but nothing may hold it low through a reset |
+| `PDL_PIN_TOUCH_INT` | 11 | active-low interrupt, open drain on the controller. Plain GPIO, no strapping role |
+| SDA / SCL | 18 / 17 | shared I2C0 with the RTC and the environmental sensors, 400 kHz |
+| Address | - | 0x38 (7-bit, fixed by the part) |
+
+### 5.1 Firmware path (implemented)
+
+1. `HAL_TOUCH_Init()` (`components/chronolink_hal/src/hal_touch_ft6336u.c`)
+   loads the RST output latch **high before** switching the pad to an output --
+   the ESP32-S3 output latch resets to 0, so enabling the driver first would
+   pulse reset for an indeterminate time -- then configures INT as a floating
+   input (its state during reset is unspecified, and a pull-up would only fight
+   an undefined output).
+2. Reset pulse: RST **low for 10 ms**, driven high, then **300 ms** settle
+   before the first I2C access (datasheet: >= 1 ms low, >= 300 ms before
+   access).
+3. INT then becomes an input with the internal pull-up, and `HAL_I2C_Init()` is
+   called with its result propagated -- a bus that never came up is reported as
+   such instead of as "no controller".
+4. Presence is an I2C **ACK** on 0xA8 (vendor ID) and 0xA3 (chip ID), up to
+   three attempts 50 ms apart. The values are logged only: FT6x36 revisions
+   report different IDs and a value check would reject a working panel.
+5. `HAL_TOUCH_Read()` does one 5-byte burst starting at 0x02 (`TD_STATUS` plus
+   touch point 1), takes the event code from `TOUCH1_XH`[7:6] and clamps
+   X/Y to 479/319. The HIL (`components/hil/include/touch_api.h`,
+   `hil_touch_*`) flattens the event to 0..3 and keeps a cached finger-down flag.
+6. **No GPIO interrupt is installed.** The I2C bus mutex cannot be taken from
+   an ISR, so the consumer polls `HAL_TOUCH_IsInterruptAsserted()` as a level and
+   reads the controller from task context, where blocking on the shared bus is
+   allowed. Rotation/mirroring of the coordinates and publication of touch
+   events on the kernel event bus are service-layer work, not driver work.
+
+**Unverified on hardware:** (a) the coordinate frame the module reports -- the
+clamp assumes 480x320 landscape, a module that reports 320x480 portrait needs
+`HAL_TOUCH_MAX_X/Y` swapped; (b) whether the module fits its own pull-up on INT,
+since the driver only enables the ESP32 internal one (~45 kR), which is fine for
+a short trace and weak for a long one.

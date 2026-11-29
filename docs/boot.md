@@ -366,6 +366,13 @@ to begin a 3 s hold. A factory reset is now requested only through
    only after a reset pulse, so the strip is dark through the whole boot
    regardless. A board with no lamp pin gets `HAL_ERR_DEV` from the init,
    never a silent `HAL_OK`.
+10. **The FT6336U touch controller is NOT initialised here.** `HAL_TOUCH_Init()`
+    pulses RST (GPIO3) low for 10 ms, drives it high, waits 300 ms for the part
+    to come out of reset and probes it on I2C0 at 0x38 — ~310 ms that belongs to
+    the touch consumer's own start-up, not to every boot, and a board without a
+    touch panel pays nothing. No GPIO interrupt is installed: the I2C bus mutex
+    cannot be taken from an ISR, so the consumer polls INT (GPIO11) as a level
+    and reads the controller from its task. See [hal.md](hal.md) §4.
 
 ---
 

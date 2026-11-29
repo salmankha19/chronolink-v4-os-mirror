@@ -126,16 +126,22 @@
  *   PDL_PIN_TOUCH_RST  output, active low hardware reset. Driven high (or
  *                      pulsed low then high) by the touch driver at init.
  *   PDL_PIN_TOUCH_INT  input, active low interrupt, open-drain on the
- *                      controller, so the ESP32 side needs its pull-up on
- *                      (internal is sufficient at 100 kHz).
+ *                      controller, so the ESP32 side must supply the pull-up.
+ *                      INT is a slow level signal, unrelated to the 400 kHz
+ *                      I2C timing, so the internal pull-up is adequate.
  *
  * GPIO3 is a strapping pin on the ESP32-S3 (JTAG signal source select,
  * internal pull-up, sampled only at reset). Using it as a reset output is
  * safe because firmware only drives it after reset; nothing may hold it low
  * through a reset. GPIO11 is a plain GPIO with no strapping role.
  *
- * No HAL driver reads these yet; they are defined so the final pin map is
- * complete. */
+ * Both pins are owned by the touch driver (hal_touch_ft6336u.c), which
+ * configures them itself: RST as a push-pull output (high after reset, low
+ * only while Deinit() holds the controller in reset), INT as an input with
+ * the internal pull-up, polled -- no GPIO interrupt is installed because the
+ * ISR could not take the I2C bus mutex. They are deliberately absent from
+ * the PINDBG dump and validate_pdl_pins() for the same reason the lamp pin
+ * is: the driver, not board init, owns their configuration. */
 #define PDL_PIN_TOUCH_RST         3
 #define PDL_PIN_TOUCH_INT        11
 

@@ -95,8 +95,11 @@ is hardware verification only — see "Open verification" in that ledger.
   driver (next bullet): it is owned by the RMT peripheral rather than
   `pdl_board_init()` because `rmt_new_tx_channel()` routes the signal, so it
   stays out of the `PINDBG` dump and `validate_pdl_pins()` by design -- an
-  invalid pin surfaces as that call failing. The two touch pins still have no
-  driver and are absent for the same reason.
+  invalid pin surfaces as that call failing. The two touch pins are owned the
+  same way by the touch driver (`hal_touch_ft6336u.c`), which configures
+  GPIO3 as the reset output and GPIO11 as the polled INT input itself, so they
+  are absent from `PINDBG` / `validate_pdl_pins()` for the same reason: an
+  unusable pad surfaces as `HAL_TOUCH_Init()` failing, not as a boot warning.
 - **HAL:** GPIO, I2C (mutex-guarded), shared SPI (mutex-guarded),
   DS3231M RTC with oscillator-stop detection and ISO-8601 weekday
   computation on write, RTC-absent short-circuit, and hour/date/year
@@ -105,11 +108,23 @@ is hardware verification only — see "Open verification" in that ledger.
   drivers, MAX98357A audio, WS2812B night lamp over RMT (`hal_ws2812b.c`,
   ESP-IDF v5+/v6 RMT API: `rmt_new_tx_channel`, bytes encoder for the GRB bit
   stream, copy encoder for the 300 us latch, 20 MHz resolution, channel
-  mutex; initialised on first use, not by `HAL_Init()`), driver SDK for one
+  mutex; initialised on first use, not by `HAL_Init()`), FT6336U capacitive
+  touch (`hal_touch_ft6336u.c`: I2C0 at 0x38, RST GPIO3 with a 10 ms low /
+  300 ms settle reset, INT GPIO11, one 5-byte burst from `TD_STATUS` 0x02 per
+  sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319,
+  ACK-based presence probe on 0xA8/0xA3 with 3 attempts, every transfer
+  through `HAL_I2C_Read`, polled -- no GPIO ISR because the bus mutex cannot
+  be taken from an ISR; initialised on first use, not by `HAL_Init()`, whose
+  boot path must not absorb the ~310 ms reset; **hardware verification
+  pending:** the coordinate frame -- 480x320 landscape vs 320x480 portrait,
+  which decides whether `HAL_TOUCH_MAX_X/Y` must be swapped -- and whether the
+  module fits its own pull-up on INT), driver SDK for one
   custom display driver.
 - **HIL adapters** for display, RTC, sensors, audio, night lamp (`led_api.h`:
   RGB -> GRB conversion, whole-strip colour, `HIL_NIGHTLAMP_LED_COUNT`
-  default 8), GPIO, I2C, SPI.
+  default 8), touch (`touch_api.h`: FT6336U one-sample read with the event
+  flattened to 0..3, outputs zeroed on failure, cached `hil_touch_pressed`
+  flag), GPIO, I2C, SPI.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
   `event_dispatch_task` created first in `core_os_start()`.
 - **Event bus consumer:** `event_dispatch_task` (`core_os`) drains the

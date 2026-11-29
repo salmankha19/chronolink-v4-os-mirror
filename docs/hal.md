@@ -68,6 +68,11 @@ typedef enum {
    RMT channel sits idle between updates. The strip is dark until the first
    frame: `pdl_board_init()` leaves GPIO1 undriven and a WS2812B latches a
    level only after a reset pulse.
+10. The FT6336U touch controller is **not** initialised here. `HAL_TOUCH_Init()`
+    costs ~310 ms (10 ms reset low + 300 ms settle) plus the presence probe, and
+    that cost belongs to the touch consumer's start-up, not to every boot. Until
+    it runs, GPIO3 is left to the board's pull-up and GPIO11 is an unconfigured
+    input, so the controller simply reports nothing.
 
 Full per-step rationale is in [boot.md](boot.md).
 
@@ -157,6 +162,54 @@ that Wi-Fi can delay.
   shows colour noise at the far end is a level-shift question, not a firmware
   one.
 
+### Capacitive touch FT6336U (GPIO3 / GPIO11, I2C 0x38)
+
+The controller shares I2C0 with the RTC and the environmental sensors and needs
+two GPIOs of its own.
+
+| Item | Value |
+|---|---|
+| API | `hal_touch_ft6336u.h`: `HAL_TOUCH_Init`, `HAL_TOUCH_Deinit`, `HAL_TOUCH_Read`, `HAL_TOUCH_IsInterruptAsserted` |
+| Bus | I2C0 at 400 kHz, 7-bit address 0x38, one 5-byte burst per sample |
+| Reset | `PDL_PIN_TOUCH_RST` = GPIO3, output, active low: low **10 ms** -> high -> **300 ms** settle |
+| Interrupt | `PDL_PIN_TOUCH_INT` = GPIO11, input, active low, open drain. Internal pull-up enabled after the reset pulse |
+| Report | 0x02 `TD_STATUS` (count, low nibble), 0x03 `TOUCH1_XH` (event [7:6], X[11:8]), 0x04 X[7:0], 0x05 `TOUCH1_YH` (touch ID [7:4], Y[11:8]), 0x06 Y[7:0] |
+| Presence | 0xA8 vendor ID, 0xA3 chip ID; up to 3 probes 50 ms apart. Presence is the I2C **ACK**, never the value |
+| Clamp | X <= `HAL_TOUCH_MAX_X` (479), Y <= `HAL_TOUCH_MAX_Y` (319) |
+| Locking | only the I2C bus mutex (200 ms take). No GPIO interrupt is installed |
+
+- Every byte goes through `hal_i2c.h` (`HAL_I2C_Read`). The file includes no
+  `driver/i2c.h`, no `driver/i2c_master.h` and calls no `i2c_*` function, so the
+  single bus owner (`hal_i2c_esp32.c`) keeps the only mutex there is.
+- **Polled, deliberately.** `gpio_install_isr_service()` and
+  `gpio_isr_handler_add()` are not used anywhere in the touch path: an ISR
+  cannot take the I2C mutex, and that mutex is what keeps the RTC and sensor
+  traffic intact. A consumer reads `HAL_TOUCH_IsInterruptAsserted()` (a plain
+  level read, no bus traffic) and then calls `HAL_TOUCH_Read()` from its own
+  task, where blocking on the bus is allowed.
+- The 5-byte report is one `HAL_I2C_Read`, i.e. a register write plus a read
+  under a single mutex hold, so the bytes form one sample -- two separate reads
+  could pair an X from one frame with a Y from the next.
+- A release is normally reported as `HAL_TOUCH_NONE` (count 0), not
+  `HAL_TOUCH_UP`: the controller clears its touch count on the read after the
+  finger leaves. A consumer that needs a release edge tracks `DOWN -> NONE`
+  itself.
+- **`HAL_ERR_BUS` means contention, not absence.** `HAL_I2C_Read` returns it
+  when the 200 ms bus-mutex take fails, on a bus shared with the RTC and three
+  sensors. Callers must surface it (log it, skip the frame); spin-retrying a
+  400 kHz shared bus only makes the contention worse. `HAL_TOUCH_Init()` passes
+  it through unchanged for the same reason -- only an all-NACK outcome is
+  reported as `HAL_ERR_DEV`.
+- `HAL_TOUCH_Init()` blocks for ~310 ms (10 ms reset low + 300 ms settle) plus
+  up to ~100 ms of probe retries, so it is **not** called by `HAL_Init()`; the
+  touch consumer owns that call, the way `svc_audio` owns I2S. A failed call
+  leaves RST high, so a retry is just another call.
+- **Out of scope (service layer):** mapping raw panel coordinates onto the
+  display (rotation, mirror, scaling) and publishing touch events on the kernel
+  event bus. The clamp bounds above are the 480x320 landscape frame; a module
+  that reports in 320x480 portrait instead needs them swapped. Unverified on
+  hardware -- see `STATUS.md`.
+
 I2C frequency: Kconfig default 100 kHz (`CONFIG_PDL_I2C_FREQ_HZ`).
 The I2C driver currently does not honour it - see STATUS.md.
 
@@ -169,7 +222,7 @@ LCD, I2C, audio). `pdl_pins.h` wins for the audio pins.
 Treat `pdl_pins.h` as the reference until this is consolidated.
 
 **I2C device addresses:** DS3231M `0x68`, SHT4x `0x44`, VEML7700 `0x10`,
-BME280 `0x76`.
+BME280 `0x76`, FT6336U touch `0x38`.
 
 ---
 
@@ -209,6 +262,7 @@ the flag controls whether the driver is *registered* at boot.
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
 | Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
 | Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
+| Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO11). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
 | Driver SDK | `chronolink_driver_sdk.h` | Register one custom display driver at runtime |
 
 Both panel families reach text through the font layer; the format
@@ -273,6 +327,7 @@ the HAL Kconfig.)
 | `hal_gfx` | none; clip state and row buffer are global |
 | Sensors, RTC | via the I2C mutex only |
 | Night lamp (`HAL_WS2812B_*`) | channel mutex created in `HAL_WS2812B_Init()`; a frame plus its latch pulse is one critical section, so two tasks cannot interleave frames |
+| Touch (`HAL_TOUCH_*`) | via the I2C bus mutex only. The two GPIOs are configured once in `HAL_TOUCH_Init()` and no interrupt handler exists, so a transfer can only ever run in task context |
 
 ---
 
