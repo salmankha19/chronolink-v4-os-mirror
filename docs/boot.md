@@ -358,6 +358,14 @@ to begin a 3 s hold. A factory reset is now requested only through
      time, and the failure resurfaces as class 3a' at the first adhan.
    - `CONFIG_AUDIO_TEST_ENABLE` (off by default) still drives the HAL
      directly; it is a bench harness, not a boot step.
+9. **The WS2812B night lamp is NOT initialised here either.**
+   `HAL_WS2812B_Init()` claims one RMT TX channel on GPIO1 via the ESP-IDF
+   v5+/v6 RMT API, and it is called by `hil_nightlamp_init()` only when a
+   caller wants a colour — so no enabled RMT channel exists between updates.
+   `pdl_board_init()` leaves GPIO1 undriven and a WS2812B latches a level
+   only after a reset pulse, so the strip is dark through the whole boot
+   regardless. A board with no lamp pin gets `HAL_ERR_DEV` from the init,
+   never a silent `HAL_OK`.
 
 ---
 

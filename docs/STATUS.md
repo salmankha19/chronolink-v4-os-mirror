@@ -91,16 +91,25 @@ is hardware verification only — see "Open verification" in that ledger.
   pre-configuration. The map matches the final V4 PCB: MAX98357A SD_MODE on
   IO2, WS2812B night-lamp DIN on IO1 (via R26, 100 R) and FT6336U touch
   RST/INT on IO3/IO11 (`PDL_PIN_WS2812B_DIN`, `PDL_PIN_TOUCH_RST`,
-  `PDL_PIN_TOUCH_INT`, all defined in `pdl_pins.h`; no lamp or touch driver
-  reads them yet, so they are absent from the `PINDBG` dump and from
-  `validate_pdl_pins()`).
+  `PDL_PIN_TOUCH_INT`, all defined in `pdl_pins.h`). The lamp pin now has a
+  driver (next bullet): it is owned by the RMT peripheral rather than
+  `pdl_board_init()` because `rmt_new_tx_channel()` routes the signal, so it
+  stays out of the `PINDBG` dump and `validate_pdl_pins()` by design -- an
+  invalid pin surfaces as that call failing. The two touch pins still have no
+  driver and are absent for the same reason.
 - **HAL:** GPIO, I2C (mutex-guarded), shared SPI (mutex-guarded),
   DS3231M RTC with oscillator-stop detection and ISO-8601 weekday
   computation on write, RTC-absent short-circuit, and hour/date/year
   validation on set, display router, ST7796S
   backend, `hal_gfx`, sensor registry with SHT4x/BME280/VEML7700
-  drivers, MAX98357A audio, driver SDK for one custom display driver.
-- **HIL adapters** for display, RTC, sensors, audio, GPIO, I2C, SPI.
+  drivers, MAX98357A audio, WS2812B night lamp over RMT (`hal_ws2812b.c`,
+  ESP-IDF v5+/v6 RMT API: `rmt_new_tx_channel`, bytes encoder for the GRB bit
+  stream, copy encoder for the 300 us latch, 20 MHz resolution, channel
+  mutex; initialised on first use, not by `HAL_Init()`), driver SDK for one
+  custom display driver.
+- **HIL adapters** for display, RTC, sensors, audio, night lamp (`led_api.h`:
+  RGB -> GRB conversion, whole-strip colour, `HIL_NIGHTLAMP_LED_COUNT`
+  default 8), GPIO, I2C, SPI.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
   `event_dispatch_task` created first in `core_os_start()`.
 - **Event bus consumer:** `event_dispatch_task` (`core_os`) drains the
