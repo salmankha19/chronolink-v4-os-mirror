@@ -23,7 +23,7 @@ dependency, not by promise of a date.
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
 | Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs. Coordinates are raw panel coordinates; no consumer yet. Hardware verification pending (coordinate frame, real `UP`, `MOVE` rate). |
-| Night lamp | Hardware path only: `hal_ws2812b.c` over RMT and `hil_nightlamp_*` exist, nothing calls them, strip stays dark. Automation designed in [night-lamp-design.md](night-lamp-design.md), not written. |
+| Night lamp | `svc_led` Phase 1 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending; Phase 2 (colour cycle) not written. |
 | CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
 | CI | Two jobs (`PlatformIO build (single_mcu)`, then `ESP-IDF build (esp32s3)`). Artifacts upload only on tag pushes and manual dispatch (`retention-days: 7`), so ordinary push/PR runs leave no artifact storage behind. |
 
@@ -31,11 +31,12 @@ Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `chronolink_hal`, `hil`, `chronolink_driver_sdk`, `state_manager`,
 `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`,
 `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`,
-`svc_http`, `svc_audio`, `svc_touch`, `remote_bridge`,
+`svc_http`, `svc_audio`, `svc_touch`, `svc_led`, `remote_bridge`,
 `display_manager`, `ui_producer`, `font_engine`, `font`, `audio_test`.
 Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
-(adhan playback) is implemented as v1. Phase 5 (OTA pull-based), Phase 8
-(polish) and Phase 10 (night lamp) remain, with Phase 6 (DS3231 INT wake),
+(adhan playback) is implemented as v1, and Phase 10 (night lamp) has its
+Phase 1 shipped (Phase 2 colour cycle remains). Phase 5 (OTA pull-based) and
+Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
 Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
 power management) listed as follow-ups.
 
@@ -314,18 +315,29 @@ changes and can land before `CONFIG_PM_ENABLE` is enabled.
 
 ---
 
-## Phase 10 — Night lamp automation (design agreed, not started)
+## Phase 10 — Night lamp automation (Phase 1 shipped 2026-11-29)
 
 Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 
-- New `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
+**Phase 1 is implemented** in `components/svc_led` and started from
+`app_main()`: OFF/MANUAL/AUTO, one user colour, the MANUAL window
+(20:00–07:00 default), the AUTO window (Maghrib -> sunrise, 18:00–06:00
+fallback), 10 lux on / 20 lux off with 5 s dwell, and the 500 ms fade. What
+remains below is Phase 2 plus hardware verification.
+
+- `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
   **Maghrib -> sunrise** (fallback **18:00–06:00**) and needs lux **< 10** for
   5 s to switch on, lux **> 20** for 5 s to switch off. One low-priority task,
   30 s window tick, 1 Hz lux sampling only inside the window.
-- Phase 1 ships one user colour; Phase 2 adds a slow palette cycle (lerp over
-  ~1 h, one step per 30 s) in the same task.
-- Reuses `EVENT_SENSOR_UPDATE`; the event has no publisher today, so its
-  publisher lands here (see the known issue in `STATUS.md`).
+- Phase 1 ships one user colour (**done**); Phase 2 adds a slow palette cycle
+  (lerp over ~1 h, one step per 30 s) in the same task.
+- Follow-up (Phase 2/3): user-set **brightness 0–100 %**, applied in `svc_led` as
+  an RGB scale and persisted via `svc_config` (design
+  [night-lamp-design.md](night-lamp-design.md) §11).
+- Does **not** reuse `EVENT_SENSOR_UPDATE`: nothing publishes it, so the task
+  samples through the HIL itself. If a sensor service later publishes the event,
+  `svc_led` subscribes and the decision code is unchanged (see the known issue in
+  `STATUS.md`).
 - Full design, load budget, config keys and verification checklist:
   [night-lamp-design.md](night-lamp-design.md).
 - Prerequisite: none in the HAL. `hardware.md` §4 records the one hardware

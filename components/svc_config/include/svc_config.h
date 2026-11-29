@@ -26,12 +26,19 @@
  *     hijri_offset_days, hijri_calc_method
  *       -> svc_config_is_ramadan / svc_config_get_hijri_date, svc_timetable,
  *          svc_http
+ *     led_mode, led_color, led_manual_on_min, led_manual_off_min
+ *       -> svc_led (night-lamp automation, layer 5): OFF/MANUAL/AUTO, the one
+ *          user colour, and the MANUAL window. See docs/night-lamp-design.md.
+ *          led_cycle_enable is stored for Phase 2 of that design and is read
+ *          by nothing yet.
  *
  *   Stored only (no consumer yet -- persisted so the web UI can save
  *   them and a future component can honor them without a schema change):
  *     brightness_mode        -> backlight PWM HAL (separate PR)
  *     auto_brightness        -> backlight PWM + VEML7700 polling (separate PR)
- *     night_lamp_enable      -> full-screen warm fill + low backlight (separate PR)
+ *     night_lamp_enable      -> full-screen warm fill + low backlight (separate
+ *                               PR). This is the LCD night mode and has nothing
+ *                               to do with the WS2812B strip: that is led_mode.
  *
  * The honest-stub rule (Constitution section 12) forbids returning success
  * from a function that does nothing. It does not forbid storing a value that
@@ -87,6 +94,23 @@ typedef enum {
     SVC_CONFIG_ADHAN_SHORT      = 2,   /* ~5-10 s sample only */
     SVC_CONFIG_ADHAN_MODE_COUNT = 3,
 } svc_config_adhan_mode_t;
+
+/* Night lamp (WS2812B strip) mode, honoured by svc_led. This is NOT
+   night_lamp_enable below: that flag is the LCD night mode. */
+typedef enum {
+    SVC_CONFIG_LED_MODE_OFF    = 0,   /* factory default: strip dark          */
+    SVC_CONFIG_LED_MODE_MANUAL = 1,   /* on inside the manual window, lux ignored */
+    SVC_CONFIG_LED_MODE_AUTO   = 2,   /* Maghrib -> sunrise AND lux hysteresis */
+    SVC_CONFIG_LED_MODE_COUNT  = 3,
+} svc_config_led_mode_t;
+
+/* Phase 1 defaults (docs/night-lamp-design.md sections 3, 7.1 and 8). The
+   colour is a dim warm amber on purpose: a WS2812B at full white is far too
+   bright for a bedroom at 02:00, and the strip has no global brightness
+   control, so the colour's own level is the brightness. */
+#define SVC_CONFIG_LED_COLOR_DEFAULT           0x280F00u   /* 40,15,0 warm amber */
+#define SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT   (20u * 60u) /* 20:00 local        */
+#define SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT  (7u * 60u)  /* 07:00 local        */
 
 /* Jamat anchor: how the congregational time is derived from a base time. */
 typedef enum {
@@ -193,6 +217,16 @@ typedef struct {
     // 1 = Umm al-Qura (KSA bitmask table) [DEFAULT]
     // Placed at the end of the struct to preserve existing field offsets.
     uint8_t  hijri_calc_method;
+
+    /* Night lamp (svc_led, Phase 1). Colour is one 0xRRGGBB value: the strip
+       has no global brightness, so the colour's own level IS the brightness.
+       led_cycle_enable belongs to Phase 2 (slow multi-colour cycle) and is
+       persisted now so the schema does not change when that lands. */
+    uint8_t  led_mode;             /* svc_config_led_mode_t, 0 = OFF */
+    uint32_t led_color;            /* 0x000001..0xFFFFFF (black means OFF) */
+    uint8_t  led_cycle_enable;     /* 0/1, Phase 2, read by nothing yet */
+    uint16_t led_manual_on_min;    /* minutes since local midnight, < 1440 */
+    uint16_t led_manual_off_min;   /* minutes since local midnight, < 1440, != on */
 } svc_config_t;
 
 /* --------------------------------------------------------------------------
@@ -318,6 +352,22 @@ esp_err_t svc_config_set_hijri_method(uint8_t method);
 
 esp_err_t svc_config_set_auto_brightness(bool enabled);
 esp_err_t svc_config_set_night_lamp(bool enabled);
+
+/* Night lamp (components/svc_led, Phase 1). Numeric values are validated before
+   any cast, and an out-of-range value is rejected rather than clamped into a
+   different setting.
+
+   svc_config_set_led_mode():  mode must be < SVC_CONFIG_LED_MODE_COUNT.
+   svc_config_set_led_color(): rgb is 0x000001..0xFFFFFF; 0 (black) is rejected
+                               because black is what led_mode OFF means.
+   svc_config_set_led_cycle(): Phase 2 switch, persisted, read by nothing yet.
+   svc_config_set_led_manual_window(): on_min/off_min are minutes since local
+                               midnight, both < 1440, and must differ (equal
+                               values would be an empty or a 24 h window). */
+esp_err_t svc_config_set_led_mode(svc_config_led_mode_t mode);
+esp_err_t svc_config_set_led_color(uint32_t rgb);
+esp_err_t svc_config_set_led_cycle(bool enabled);
+esp_err_t svc_config_set_led_manual_window(uint16_t on_min, uint16_t off_min);
 
 #ifdef __cplusplus
 }

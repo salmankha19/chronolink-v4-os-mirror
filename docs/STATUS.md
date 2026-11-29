@@ -10,9 +10,21 @@ The persisted `sdkconfig.single_mcu` still says 160 until it is deleted and the
 tree rebuilt, which is the documented gotcha, not a contradiction. (b) The touch
 panel is documented end to end (hardware, HAL, HIL, `svc_touch` edge table,
 boot order). (c) The night-lamp automation design is agreed and recorded in
-[night-lamp-design.md](night-lamp-design.md) — **no code**. (d) The ownership and
+[night-lamp-design.md](night-lamp-design.md) — **no code at the time of the
+sweep**; Phase 1 landed the same day, see the `svc_led` paragraph below. (d) The ownership and
 verification matrix below is new, and `svc_http` was missing from the layer
 tables in `Architecture.md` §1 / `components/README.md`; both fixed.
+
+**`svc_led` Phase 1 (2026-11-29).** The WS2812B night lamp is now automated:
+`components/svc_led` implements OFF / MANUAL / AUTO, one user colour, the MANUAL
+window (default 20:00–07:00), the AUTO window (Maghrib -> sunrise, 18:00–06:00
+fallback), lux hysteresis plus 5 s dwell, and a 500 ms fade — one task at
+`tskIDLE_PRIORITY + 1`, 3 KB, core 0. Started from `app_main()` after
+`svc_prayer_engine_service_start()`. `svc_config` grew `led_mode`, `led_color`,
+`led_manual_on_min`, `led_manual_off_min` and `led_cycle_enable` (Phase 2, read
+by nothing). Build: `pio run -e single_mcu` SUCCESS, no warnings. **Strip
+hardware verification is still pending** — see the night-lamp section below.
+Phase 2 (the slow colour cycle) is **not** written.
 
 **This is the authoritative list of what is implemented vs. what is
 not.** Where another doc mentions a gap, this file has the detail.
@@ -773,7 +785,7 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
 | 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal) |
-| 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1) |
+| 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
 | 2 | `chronolink_hal` — touch FT6336U | yes | **pending** — coordinate frame, real `UP`, `MOVE` rate |
@@ -784,7 +796,7 @@ this, and is it proven?"
 | 4 | `event_bus` | yes | verified — dispatch task, 8 subscriber slots, evict-oldest on full |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
-| 5 | `svc_config` | yes | verified — NVS schema, city presets |
+| 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys |
 | 5 | `svc_prayer_engine` | yes | verified — host tests, +/-30 s vs AlAdhan |
 | 5 | `svc_prayer_engine_service` | yes | verified — three-tier snapshot, byte-identical log check |
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
@@ -792,6 +804,7 @@ this, and is it proven?"
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
 | 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below |
+| 5 | `svc_led` | yes | **pending** — logic + task built; strip output unverified, see the night-lamp section below |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
@@ -800,43 +813,50 @@ this, and is it proven?"
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
-| 5 | **`svc_led` (planned)** | **does not exist** | design only — [night-lamp-design.md](night-lamp-design.md) |
 
 "Pending" rows are the hardware bring-up list: each one is a property of the
 panel/module that no amount of code reading can settle.
 
 ---
 
-## Night lamp (design agreed, no code)
+## Night lamp (`svc_led` Phase 1 implemented)
 
-The WS2812B night lamp has a finished hardware path and **no automation**: the
-HAL (`hal_ws2812b.c`, RMT) and the HIL (`led_api.h`) exist and are correct, but
-nothing calls them, so the strip stays dark for the whole uptime.
+`components/svc_led` automates the WS2812B strip. The hardware path below it
+(`hal_ws2812b.c` over RMT, `led_api.h`) is unchanged and correct; the service is
+the first and only caller of `hil_nightlamp_*`.
 
-Agreed design, recorded so the implementation PR does not re-open it --
-[night-lamp-design.md](night-lamp-design.md):
+What ships in Phase 1 ([night-lamp-design.md](night-lamp-design.md)):
 
-- Modes **OFF / MANUAL / AUTO**; OFF is the factory default.
-- AUTO active window = **Maghrib -> sunrise** from the adhan-tier snapshot, with
-  an **18:00–06:00** fallback when no trusted snapshot exists; recomputed on
-  `EVENT_PRAYER_TIMES_UPDATED` and `EVENT_TIME_DATE_CHANGED`, epoch comparison
-  only.
-- Anti-flap: **on below 10 lux, off above 20 lux**, each sustained for **5 s**,
-  with the 10..20 lux band holding the current state.
-- **One low-priority task** (`svc_led`, layer 5) does sampling, decisions and
-  output; 30 s window tick, 1 Hz lux sampling only while the window is open.
-- **Reuses `EVENT_SENSOR_UPDATE`** rather than adding a second I2C poller — see
-  the known issue in "Known issues (code)" below: the event has no publisher
-  yet, so the poller lands with `svc_led`.
-- Phase 1 = one user colour; Phase 2 = slow palette cycle (lerp over ~1 h at one
-  step per 30 s). RMT generates the waveform in hardware, so the LED output
-  costs ≲0.05 % CPU even at 1 step/s.
-- Layer split: `svc_led` owns automation + fade + setters; `svc_config` stores
-  mode/colour; the layer-6 UI writes config (never calls the service).
-- The service publishes **no per-frame events**.
+- Modes **OFF / MANUAL / AUTO**; **OFF is the factory default**, so a freshly
+  flashed board transmits no frame at all.
+- **MANUAL** = on inside the configured window (`led_manual_on_min` /
+  `led_manual_off_min`, default **20:00–07:00** local), lux ignored.
+- **AUTO** window = **Maghrib -> sunrise** from the adhan-tier snapshot
+  (`adhan_sec[PRAYER_MAGHRIB]` equivalent: `maghrib_sec`, and `sunrise_sec`),
+  with an **18:00–06:00** fallback when no trusted snapshot exists; recomputed on
+  `EVENT_PRAYER_TIMES_UPDATED` and `EVENT_TIME_DATE_CHANGED`. Every comparison is
+  on UTC epochs — there is no `(hour, minute)` test anywhere.
+- Anti-flap: **on below 10 lux, off above 20 lux**, each sustained for **5 s** of
+  contiguous samples, with the 10..20 lux band holding the current state. A
+  failed `sensor_get_light()` holds the state too — never "dark".
+- **One low-priority task** (`tskIDLE_PRIORITY + 1`, 3 KB, core 0) does sampling,
+  decisions and output: 1 Hz loop inside an open AUTO window, 30 s otherwise,
+  50 ms during a fade. It samples lux itself; it adds **no second I2C poller**
+  and no `EVENT_SENSOR_UPDATE` publisher (the event still has none — see the
+  known issue below).
+- Output: 10-step / 50 ms fade in both directions, `hil_nightlamp_set_color()` on
+  the way up and `hil_nightlamp_off()` + `hil_nightlamp_deinit()` once black, so
+  an off lamp holds no RMT channel.
+- Config keys: `led_mode`, `led_color` (default `0x280F00` = 40,15,0 warm amber),
+  `led_manual_on_min`, `led_manual_off_min`, `led_cycle_enable`.
+- Setters `svc_led_set_mode()` / `svc_led_set_color()` write through
+  `svc_config` (one source of truth) and wake the task; `svc_led_get_state()`
+  is the read path. The service publishes **no events**.
 
-Not implemented: no `components/svc_led`, no `led_*` config keys, no web UI
-control, and no `EVENT_SENSOR_UPDATE` publisher.
+Not implemented: **Phase 2** (the slow palette cycle — `led_cycle_enable` is
+persisted and read by nothing), any web-UI or panel control (layer-6 work: the UI
+writes `svc_config`, it never calls the service), and strip hardware
+verification.
 
 ---
 
@@ -1064,16 +1084,17 @@ Verify each against hardware or datasheet before fixing.
   headers to `prayer_host_tests` for a `static inline` in a header was
   judged not worth it.
 
-- **`EVENT_SENSOR_UPDATE` (id 2) has no publisher (found 2026-11-29).** The
-  enumerator has existed in `event_bus.h` since the bus was written, and the HIL
-  exposes `sensor_get_light()`, but nothing under `components/` or `main/`
-  publishes the event and nothing calls `sensor_get_light()`: the sensor
-  registry is read only by explicit callers, of which there are none. Harmless
-  today (no subscriber, so no event is expected), but the night-lamp design in
-  [night-lamp-design.md](night-lamp-design.md) §5.1 assumes it, so its publisher
-  must land with `svc_led`. Either the `svc_led` task samples through the HIL at
-  its own tick, or a sensor service publishes the event and `svc_led`
-  subscribes; both keep the single low-priority poller rule.
+- **`EVENT_SENSOR_UPDATE` (id 2) has no publisher (found 2026-11-29, closed by
+  design 2026-11-29).** The enumerator has existed in `event_bus.h` since the bus
+  was written, and the HIL exposes `sensor_get_light()`, but nothing under
+  `components/` or `main/` publishes the event. `svc_led` (Phase 1) resolved this
+  the way [night-lamp-design.md](night-lamp-design.md) §5.1 allows: its single
+  low-priority task calls `sensor_get_light()` itself at 1 Hz inside the AUTO
+  window. So `sensor_get_light()` now has exactly one caller, the event is still
+  unpublished **by design**, and the one-poller rule holds. If a dedicated sensor
+  service appears later, it publishes `EVENT_SENSOR_UPDATE` and `svc_led`
+  subscribes — the decision code already takes a lux value and a timestamp, not
+  an event.
 
 - **`SD_CS` (IO9) floating pin (Removed 2026-11-23):** Schematic
   verification confirmed that R8 (10K pull-up to +3V3) holds the line high

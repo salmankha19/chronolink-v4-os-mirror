@@ -1,13 +1,16 @@
 # Night lamp automation — design
 
-**Status:** design agreed 2026-11-29. **No code exists.** There is no
-`components/svc_led`, nothing subscribes to `EVENT_SENSOR_UPDATE`, and the
-strip is only ever driven by a future caller of the HIL. This document is the
-agreement the implementation PR is written against; it is not a description of
-shipped behaviour.
+**Status:** **Phase 1 implemented** (2026-11-29) in `components/svc_led`. OFF /
+MANUAL / AUTO, one user colour, the MANUAL window, the Maghrib->sunrise window
+with the 18:00-06:00 fallback, lux hysteresis plus dwell, and the 500 ms fade
+are live and built; hardware verification of the strip itself is still pending
+(`docs/STATUS.md`). **Phase 2** (the slow multi-colour cycle) is **not**
+written: `led_cycle_enable` is persisted and read by nothing.
 
-**Authority rule:** the tree wins over this document. If code and doc
-disagree, fix the doc in the same change (`.clinerules`).
+This document remains the agreement the code is written against, with the two
+implementation decisions recorded inline (MANUAL is a window, §3; the default
+colour is `0x280F00`, §8). Where the tree and this document disagree, the tree
+wins and the document is corrected in the same change (`.clinerules`).
 
 **Companion docs:** `docs/hardware.md` §4 (WS2812B wiring and the HAL/HIL that
 already exist), `docs/hil.md` (`led_api.h`), `docs/Architecture.md` §1
@@ -51,12 +54,13 @@ take the same path.
 
 `svc_led` is a **consumer**, never a publisher of frames:
 
-- It subscribes to `EVENT_SENSOR_UPDATE` (lux), `EVENT_PRAYER_TIMES_UPDATED`
-  and `EVENT_TIME_DATE_CHANGED` (window recompute).
-- It publishes **nothing per fade step**. At most one
-  `EVENT_LED_STATE_CHANGED` on a mode or on/off transition, and even that is
-  optional and deferred until a consumer wants it: a 1 Hz fade would otherwise
-  be 86 400 events a day on a 32-slot queue.
+- It subscribes to `EVENT_PRAYER_TIMES_UPDATED` and `EVENT_TIME_DATE_CHANGED`
+  (window recompute) and samples lux itself -- see §5.1, which records why there
+  is no `EVENT_SENSOR_UPDATE` subscription.
+- It publishes **nothing**, not even on a mode or on/off transition: a 1 Hz fade
+  would otherwise be 86 400 events a day on a 32-slot queue, and no consumer
+  needs the lamp state yet. `svc_led_get_state()` is the read path for the
+  layer-6 UI when it lands.
 
 ---
 
@@ -66,9 +70,18 @@ Three modes, stored in config as one enum (`0 = OFF`, `1 = MANUAL`, `2 = AUTO`):
 
 | Mode | Lamp is on when | User controls |
 |---|---|---|
-| **OFF** | never | nothing; the strip is driven black and the RMT channel released |
-| **MANUAL** | always, until the user switches it off | colour; the mode is the on/off switch |
+| **OFF** | never | nothing; the strip is faded to black and the RMT channel released |
+| **MANUAL** | the configured manual window is open (**default 20:00–07:00 local**) | colour and the window; lux is ignored |
 | **AUTO** | the active window is open **and** the lux decision says dark | colour only; window and thresholds are not user-tunable in v1 |
+
+**Implementation decision (2026-11-29).** MANUAL was drafted as "always on until
+the user switches it off". The shipped service gives it a **configured window**
+instead (`led_manual_on_min` / `led_manual_off_min`, default 20:00–07:00), so a
+user can leave the lamp on the schedule they want without the device having to
+decide anything about lux. That keeps MANUAL deterministic on a board with no
+working light sensor, and it makes the mode useful as a fallback when AUTO's
+lux reading is unavailable. A window that never closes is still expressible by
+setting both endpoints minutes apart.
 
 AUTO is the default once a colour has been chosen; **OFF is the factory
 default** — a freshly flashed board must not light up on its own at 02:00.
@@ -133,25 +146,25 @@ on lux sample:
     if (now - s_dwell_since) >= 5 s and s_lamp_on != (candidate == ON): apply(candidate)
 ```
 
-### 5.1 Reuse `EVENT_SENSOR_UPDATE` — no new I2C poller
+### 5.1 Own the sample — no second I2C poller, no event publisher
 
-`svc_led` adds **no second I2C poller** and never touches I2C itself: the sensor
-path stays the HIL sensor registry on the shared 400 kHz bus, and the only reader
-is the one `svc_led` task.
+`svc_led` adds **no second I2C poller** and never touches I2C itself: it calls
+`sensor_get_light()` (HIL -> `HAL_Sensors_Read()` -> the VEML7700 driver) and the
+HAL takes the shared-bus mutex around the transfer. The only reader of the
+VEML7700 above the HAL is the one `svc_led` task.
 
-**Recorded gap (verified in the tree, 2026-11-29):** nothing publishes
-`EVENT_SENSOR_UPDATE` today. The only occurrences of the name under
-`components/` and `main/` are the enum entry in `event_bus.h` (id 2) and the HIL
-function `sensor_get_light()`; no service samples the VEML7700. So "reuse the
-existing event" requires its publisher to land with `svc_led`, and the agreed
-shape is:
+**As implemented (2026-11-29):** nothing publishes `EVENT_SENSOR_UPDATE`, and
+this PR did not add a publisher. The verified gap was: the only occurrences of
+the name under `components/` and `main/` are the enum entry in `event_bus.h`
+(id 2) and the HIL function `sensor_get_light()`. So "reuse the existing event"
+was resolved the way this section already allowed:
 
 - **One low-priority task owns both halves.** The single `svc_led` task samples
-  lux through the HIL at its tick and feeds the decision directly. One task, one
-  I2C read per tick, no event round trip, no second polling stack.
-- If a dedicated sensor service appears first, `svc_led` subscribes to its
-  `EVENT_SENSOR_UPDATE` and §5 applies unchanged — the decision code is identical
-  either way, because it takes a lux value and a timestamp, not an event.
+  lux through the HIL on its own tick and feeds the decision directly. One task,
+  one I2C read per second, no event round trip, no second polling stack.
+- If a dedicated sensor service appears later, `svc_led` subscribes to its
+  `EVENT_SENSOR_UPDATE` and §5 applies unchanged — the decision code takes a lux
+  value and a timestamp, not an event.
 
 Either way the constraint holds: **at most one task polls the VEML7700 and it is
 low priority**, so it can never delay the RTC or the scheduler on the bus.
@@ -179,15 +192,21 @@ requirement on the publisher, not a bug to find later.
 
 How those three cadences coexist in one task, without a second task:
 
-- **Window open** (AUTO, dark window): the loop is `vTaskDelayUntil` at **1 s**.
-  Every tick reads one lux sample; every 30th tick (`s_tick % 30 == 0`) also
-  re-evaluates the window and refreshes the prayer snapshot if it is stale.
-- **Window closed** (or mode is OFF/MANUAL): the loop blocks on its event queue
-  with a **30 s** timeout instead of spinning at 1 Hz. Nothing is sampled, and
-  the 30 s wake is only there to notice the window opening and to re-check a
-  fallback window boundary.
+- **Window open** (AUTO, dark window): the task waits on its event queue with a
+  **1 s** timeout. Every wake reads one lux sample; every 30th pass also
+  re-evaluates the window and refreshes the prayer snapshot. (The wait is a
+  mailbox timeout rather than `vTaskDelayUntil`, so an event never has to wait
+  out the interval.)
+- **Window closed** (or mode is OFF/MANUAL): the queue timeout is **30 s**
+  instead of 1 s, so nothing is sampled and the loop does not spin. The 30 s
+  wake is only there to notice the window opening and to re-check a fallback
+  boundary; when the opening is closer than 30 s the timeout is shortened to the
+  remaining time, so the lamp comes on at Maghrib rather than up to 30 s later.
 - **Any mode change or `EVENT_PRAYER_TIMES_UPDATED` / `EVENT_TIME_DATE_CHANGED`**
   wakes the queue immediately, so the response is not tied to either cadence.
+  A config write from the web UI or the panel publishes no event, so it is
+  picked up by the **1 Hz config re-read** inside the tick: sub-second, and never
+  the 30 s path.
 
 So "30 s window tick" is the *slow* path; the 1 Hz sample rate exists only while
 the lamp is actually deciding, which is a few hours per night.
@@ -207,13 +226,21 @@ and then drops back.
 
 The user picks one colour (a single `0xRRGGBB`, the HIL's native input). The
 lamp is either at that colour or at black. On/off uses a **short fade**
-(hard-coded, e.g. 500 ms from black to the colour, ~10 steps at 50 ms) rather
-than a hard cut, because a WS2812B jump from black to a bright colour is visually
-harsh at night. Nothing beyond the colour is user-configurable in Phase 1.
+(hard-coded: 10 steps x 50 ms, ~500 ms, in **both** directions) rather than a
+hard cut, because a WS2812B jump from black to a bright colour -- or to black --
+is visually harsh at night. Nothing beyond the colour is user-configurable in
+Phase 1.
 
-The colour is applied **only when it changes** (plus one re-apply after the RMT
-channel is claimed, since `hil_nightlamp_init()` does not drive the strip), so a
-static lamp costs zero frames.
+**Default colour: `0x280F00` (40, 15, 0), a dim warm amber.** It replaced the
+drafted `0x3A2A18` for the same reason: the strip has no global brightness
+control, so the colour's own level *is* the brightness, and a bedroom lamp at
+02:00 must be barely lit. `0x000000` is rejected by
+`svc_config_set_led_color()`: black means OFF, which is a mode, not a colour.
+
+The colour is applied **only when it changes** (plus one re-apply from black
+after the RMT channel is claimed, since `hil_nightlamp_init()` does not drive the
+strip), so a static lamp costs zero frames. A colour change while the lamp is
+lit is faded in from the current colour, not jumped to.
 
 ### 7.2 Phase 2 — slow multi-colour cycle
 
@@ -252,23 +279,32 @@ which Phase 2 does not even use.
 
 ---
 
-## 8. Configuration keys (proposed; land with the code)
+## 8. Configuration keys (landed with Phase 1)
 
-Stored in `svc_config`'s NVS namespace, added by the `svc_led` PR:
+Stored in `svc_config`'s NVS namespace (`config`), added by the `svc_led` PR:
 
 | Key | Type | Range | Default |
 |---|---|---|---|
 | `led_mode` | `uint8_t` | 0 OFF, 1 MANUAL, 2 AUTO | **0 (OFF)** |
-| `led_color` | `uint32_t` | `0xRRGGBB` | warm white `0x3A2A18` (low level; the strip is bright) |
-| `led_cycle_enable` | `uint8_t` | 0/1 | 0 (Phase 1 behaviour) |
+| `led_color` | `uint32_t` | `0x000001`..`0xFFFFFF` | warm amber `0x280F00` (40,15,0; the strip is bright) |
+| `led_manual_on_min` | `uint16_t` | 0..1439 minutes since local midnight | **1200 (20:00)** |
+| `led_manual_off_min` | `uint16_t` | 0..1439, different from `on` | **420 (07:00)** |
+| `led_cycle_enable` | `uint8_t` | 0/1 | 0 (Phase 1 behaviour, read by nothing yet) |
 
 Validation follows the `svc_http` rule already in force: numeric fields are
-range-checked **before** any integer cast, and an out-of-range mode is rejected
-rather than clamped into a different mode.
+range-checked **before** any integer cast, and an out-of-range value is rejected
+rather than clamped into a different setting. The same checks run again on load,
+so a hand-edited NVS image cannot produce a mode, a colour or a window the API
+would have refused. `led_color` = 0 is invalid because black is what `led_mode`
+OFF means; equal manual endpoints are invalid because the window would be either
+empty or 24 h.
 
-Out of scope in v1: threshold/dwell overrides in the UI, window override,
-per-LED patterns, brightness as a separate scaler (brightness is the colour's own
-level), gamma/colour correction.
+These keys are **separate** from `night_lamp_enable`, which is the LCD night mode
+(warm fill + low backlight) and has nothing to do with the WS2812B strip.
+
+Deferred out of v1: threshold/dwell overrides in the UI, per-LED patterns, a
+user-set 0–100 % brightness level applied as an RGB scale (Phase 2/3, see §11),
+gamma/colour correction.
 
 ---
 
@@ -279,31 +315,44 @@ level), gamma/colour correction.
 | VEML7700 missing, or `sensor_get_light()` returns `false` | "No decision": hold the current lamp state and log once per N reads. **Never** interpret a failed read as darkness |
 | Prayer snapshot stale / RTC untrusted | Fall back to the 18:00–06:00 window (§4, rule 2); log the transition once |
 | `hil_nightlamp_init()` fails (no RMT channel) | `svc_led` starts, stays dark, logs the error and retries on the next tick that would light the lamp. Non-fatal to every other service, like `svc_touch` |
-| Config read fails / NVS empty | Factory default: OFF, warm white, no cycle |
-| Frame takes longer than the tick | `hil_nightlamp_set_color()` is blocking with a bounded worst case; the next `vTaskDelayUntil` returns immediately and the cadence recovers |
+| Config read fails / NVS empty | Factory default: OFF, warm amber `0x280F00`, defaults for the manual window, no cycle. `svc_led` logs once and keeps its own defaults until a read succeeds |
+| No trusted clock at all (`svc_time_get_epoch()` fails) | No window can be computed, so nothing lights: the lamp stays dark and one warning is logged per transition into that state |
+| Frame takes longer than the tick | `hil_nightlamp_set_color()` is blocking with a bounded worst case (~0.5 ms for 8 LEDs); the next mailbox wait sees the elapsed time and returns immediately, so the cadence recovers |
+| The lux reading is valid but the sensor is wrong (e.g. the ~16x scale issue in `STATUS.md`) | Not detectable here: the thresholds are absolute lux values, so a mis-scaled sensor shifts the effective light level. Recorded as a hardware-verification item, not a code guard |
 | Two writers (web + panel) at the same instant | Last config write wins; the service re-reads on the wake and applies one colour. No partial colour is possible: the HIL takes a whole `0xRRGGBB` and the frame buffer is static |
 
 ---
 
-## 10. Verification checklist (for the implementation PR)
+## 10. Verification checklist
 
-1. **OFF at factory default**: strip dark after boot, no frames transmitted
-   (`HAL_WS2812B_Init()` never called).
-2. **MANUAL**: colour applies within one tick; changing it in the web UI updates
-   the strip without a reboot.
-3. **AUTO with a real snapshot**: on after Maghrib, off after sunrise — verified
-   against the log, not against the wall clock.
-4. **AUTO with the fallback window**: RTC untrusted -> 18:00–06:00 behaviour and
-   exactly one log line per transition.
-5. **Hysteresis**: cover and uncover the sensor by hand; no toggling faster than
-   the 5 s dwell, and no toggle while the reading stays inside 10..20 lux.
-6. **Dwell**: a 2 s shadow must not switch the lamp on.
-7. **02:00 mid-window reboot**: lamp returns at the last colour (Phase 1); the
-   cycle restarts at palette entry 1 (Phase 2).
-8. **CPU**: `vTaskGetRunTimeStats()` (or an idle-hook counter) over 60 s of
-   Phase 2 at 1 step/s stays inside the 0.05 % budget of §7.3.
-9. **Channel release**: the RMT channel is freed when the lamp goes off and the
-   strip stays black after release (latched frame, not a floating data line).
+Phase 1 status as of 2026-11-29: every item below is **code-complete and built**
+(`pio run -e single_mcu`: SUCCESS). The strip items are **pending hardware** --
+no amount of code reading settles them, exactly as with `svc_touch`. Phase 2
+items are marked N/A.
+
+1. **OFF at factory default** (code-complete, pending hardware): strip dark after
+   boot, no frames transmitted -- `hil_nightlamp_init()` is only called from the
+   fade path, and mode OFF never reaches it.
+2. **MANUAL** (code-complete, pending hardware): colour applies within one tick
+   (1 Hz config re-read, and `svc_led_set_mode()`/`svc_led_set_color()` wake the
+   task immediately); a web/panel change updates the strip without a reboot.
+3. **AUTO with a real snapshot** (code-complete, pending hardware): on after
+   Maghrib, off after sunrise -- verified against the log, not the wall clock.
+4. **AUTO with the fallback window** (code-complete, pending hardware): no
+   trusted snapshot -> 18:00-06:00 behaviour, exactly one log line per transition.
+5. **Hysteresis** (code-complete, pending hardware): cover and uncover the sensor
+   by hand; no toggling faster than the 5 s dwell, and no toggle while the reading
+   stays inside 10..20 lux.
+6. **Dwell** (code-complete, pending hardware): a 2 s shadow must not switch the
+   lamp on.
+7. **02:00 mid-window reboot** (code-complete, pending hardware): the mode and the
+   colour are re-read from NVS, so the lamp returns at the last colour (Phase 1);
+   the cycle restarts at palette entry 1 (Phase 2, N/A).
+8. **CPU** (N/A in Phase 1): the budget of §7.3 is a Phase 2 measurement; a static
+   colour transmits zero frames.
+9. **Channel release** (code-complete, pending hardware): the lamp fades to black,
+   `hil_nightlamp_off()` latches it, then the RMT channel is freed -- and the strip
+   stays black after release (latched frame, not a floating data line).
 
 ---
 
@@ -313,8 +362,14 @@ level), gamma/colour correction.
   for the whole strip; per-LED frames need an `led_api.h` change first.
 - **Adhan indication** (flashing at prayer time). Needs a rule for what happens
   when AUTO has already switched the lamp on.
+- **Brightness / dimming level.** A user-set 0–100 % level, applied in `svc_led`
+  as an RGB scale before the frame is sent and persisted in `svc_config` like
+  `led_color`. Deferred to **Phase 2/3**: in Phase 1 brightness is the colour's
+  own level (see below), and a separate scaler changes the §7 colour math, the §8
+  key list and the fade endpoints, so it is a design change, not a knob.
 - **ESP32-side PWM dimming**: a WS2812B has no global brightness, so brightness
-  is the colour level.
+  is the colour level (or, once implemented, the RGB scale above). No PWM
+  peripheral is involved either way.
 - **The LCD backlight** (`hal_backlight.c`). Two different lights, two policies;
   VEML7700 auto-dim of the *panel* is tracked in `STATUS.md` "Planned HAL work".
 - **DFS interaction beyond §7.3**: the RMT driver takes `ESP_PM_CPU_FREQ_MAX`

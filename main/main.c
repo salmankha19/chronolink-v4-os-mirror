@@ -11,13 +11,14 @@
  *   5. svc_time_start()     — RTC + NTP time service (first event-bus subscriber)
  *   6. svc_timetable_init() — Load year timetable from /storage (if present)
  *   7. svc_prayer_engine_service_start() — Prayer times + EVENT_PRAYER_TIMES_UPDATED
- *   8. svc_network_start()  — WiFi station; publishes EVENT_NETWORK_CONNECTED
- *   9. svc_http_start()     — HTTP server (REST + web UI + OTA)
- *  10. svc_audio_start()    — Adhan playback (after svc_http success)
- *  11. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
- *  12. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7)
- *  13. audio_test_init()    — Initialize audio (if enabled)
- *  14. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
+ *   8. svc_led_start()      — Night lamp (OFF/MANUAL/AUTO, lux hysteresis)
+ *   9. svc_network_start()  — WiFi station; publishes EVENT_NETWORK_CONNECTED
+ *  10. svc_http_start()     — HTTP server (REST + web UI + OTA)
+ *  11. svc_audio_start()    — Adhan playback (after svc_http success)
+ *  12. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
+ *  13. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7)
+ *  14. audio_test_init()    — Initialize audio (if enabled)
+ *  15. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
  *      only after all services above are running (#129 R2: was previously
  *      called inside boot_manager_init(), before any service started).
  *
@@ -37,6 +38,7 @@
 #include "svc_timetable.h"
 #include "svc_scheduler.h"
 #include "svc_touch.h"
+#include "svc_led.h"
 #include "svc_http.h"
 #include "svc_audio.h"
 
@@ -110,6 +112,20 @@ void app_main(void)
     if (prayer_err != ESP_OK) {
         ESP_LOGW(TAG, "svc_prayer_engine_service_start failed: %s",
                  esp_err_to_name(prayer_err));
+    }
+
+    /* Night lamp automation (svc_led, layer 5). Started after svc_config,
+       svc_time and svc_prayer_engine_service, because its AUTO window is built
+       from their snapshots (Maghrib -> sunrise, falling back to 18:00-06:00).
+       Non-blocking and non-fatal exactly like svc_touch: it claims no
+       peripheral until the lamp is actually lit, the factory default mode is
+       OFF (so a fresh board transmits no frame at all), and a missing VEML7700
+       or a dead RMT channel only leaves the lamp dark. Not part of the CR #3
+       rollback gate below, which stays on svc_http alone. */
+    esp_err_t led_err = svc_led_start();
+    if (led_err != ESP_OK) {
+        ESP_LOGW(TAG, "svc_led_start failed: %s -- continuing without the night lamp",
+                 esp_err_to_name(led_err));
     }
 
     /* svc_network is non-fatal: no AP reachable still leaves the clock
