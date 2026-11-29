@@ -43,11 +43,15 @@ cleanup PR.
 
 **`svc_led`** (layer 5, night-lamp automation) landed 2026-11-29: OFF / MANUAL /
 AUTO, one user colour, the MANUAL window, the Maghrib->sunrise window with the
-18:00-06:00 fallback, lux hysteresis plus dwell, and a 500 ms fade. It takes the
-layer-5 slot above `hil`, `event_bus`, `svc_config`, `svc_time` and
+18:00-06:00 fallback, lux hysteresis plus dwell, and a 500 ms fade. Phase 2
+followed the same day: the slow palette cycle (four compile-time colours, 1024
+steps per 3600 s loop, one frame every 3516 ms, only while the lamp is lit) and
+the 0-100 % brightness scale, applied as a linear RGB multiplier inside the
+target colour so it reaches every palette entry and both ends of every fade. It
+takes the layer-5 slot above `hil`, `event_bus`, `svc_config`, `svc_time` and
 `svc_prayer_engine_service` only -- it never calls the HAL, it samples lux
-through `sensor_api.h`, and it publishes no events. Phase 2 (the slow colour
-cycle) is not written. See [night-lamp-design.md](night-lamp-design.md).
+through `sensor_api.h`, and it publishes no events. See
+[night-lamp-design.md](night-lamp-design.md).
 
 ---
 
@@ -209,12 +213,13 @@ flowchart TB
   need no per-frame erase because each scaled glyph blit paints its full
   rect including background. Rendering on change keeps the 3-slot frame
   queue from filling.
-- **Night lamp (planned, no code):** `svc_led` (layer 5) will own the
-  OFF / MANUAL / AUTO state machine, the Maghrib -> sunrise active window, the
-  lux hysteresis (on below 10 lux, off above 20 lux, 5 s dwell) and the colour
-  fade, in one low-priority task. The WS2812B hardware path already exists
-  (`hal_ws2812b.c` over RMT, `hil_nightlamp_*`); nothing calls it at boot. The
-  agreed design is [night-lamp-design.md](night-lamp-design.md).
+- **Night lamp (implemented):** `svc_led` (layer 5) owns the OFF / MANUAL /
+  AUTO state machine, the Maghrib -> sunrise active window, the lux hysteresis
+  (on below 10 lux, off above 20 lux, 5 s dwell), the colour fade, the palette
+  cycle and the 0-100 % brightness scale, in one low-priority task. The WS2812B
+  hardware path is `hal_ws2812b.c` over RMT behind `hil_nightlamp_*`; nothing
+  drives it at boot, and `svc_led` is its only caller. The agreed design is
+  [night-lamp-design.md](night-lamp-design.md).
 
 Two font formats, two panel families: `FONT_FORMAT_MONO_1BPP`
 (per-pixel draw; `FONT_BUILTIN_8X8`, id 0) is the correct

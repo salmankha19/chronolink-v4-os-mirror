@@ -33,7 +33,8 @@ static const char *TAG = "svc_config";
 #define NVS_KEY_NIGHT_LAMP     "night_lamp"
 #define NVS_KEY_LED_MODE       "led_mode"     /* uint8, svc_config_led_mode_t */
 #define NVS_KEY_LED_COLOR      "led_color"    /* uint32, 0xRRGGBB */
-#define NVS_KEY_LED_CYCLE      "led_cycle"    /* uint8 0/1, Phase 2 */
+#define NVS_KEY_LED_BRIGHT     "led_bright"   /* uint8, 0..100 percent */
+#define NVS_KEY_LED_CYCLE      "led_cycle"    /* uint8 0/1, palette cycle */
 #define NVS_KEY_LED_MAN_ON     "led_man_on"   /* uint16, minutes since midnight */
 #define NVS_KEY_LED_MAN_OFF    "led_man_off"  /* uint16, minutes since midnight */
 #define NVS_KEY_HIGH_LAT       "high_lat"
@@ -220,9 +221,11 @@ static void set_defaults(svc_config_t *c)
     c->night_lamp_enable = false;
 
     /* Night lamp (svc_led): factory default is OFF so a freshly flashed board
-       does not light up on its own at 02:00 (design section 3). */
+       does not light up on its own at 02:00 (design section 3). Brightness
+       defaults to 100 %, i.e. the configured colour exactly as stored. */
     c->led_mode           = SVC_CONFIG_LED_MODE_OFF;
     c->led_color          = SVC_CONFIG_LED_COLOR_DEFAULT;
+    c->led_brightness     = (uint8_t)SVC_CONFIG_LED_BRIGHTNESS_DEFAULT;
     c->led_cycle_enable   = 0;
     c->led_manual_on_min  = (uint16_t)SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT;
     c->led_manual_off_min = (uint16_t)SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT;
@@ -497,6 +500,16 @@ static void load_from_nvs_unlocked(void)
         } else {
             ESP_LOGW(TAG, "stored led_color 0x%06lx out of range -- using default",
                      (unsigned long)rgb);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_LED_BRIGHT, &v) == ESP_OK) {
+        if (v <= 100u) {
+            s_cache.led_brightness = v;
+        } else {
+            ESP_LOGW(TAG, "stored led_brightness %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_LED_BRIGHTNESS_DEFAULT);
         }
     }
 
@@ -809,11 +822,12 @@ esp_err_t svc_config_set_night_lamp(bool enabled)
 }
 
 /* --------------------------------------------------------------------------
- * Night lamp (components/svc_led, Phase 1)
+ * Night lamp (components/svc_led)
  *
  * Storage + validation only: no policy. svc_led reads these and decides when
- * the strip is lit; the UI writes them, so a panel write and a web write take
- * the same path (docs/night-lamp-design.md section 2).
+ * the strip is lit and how the colour is scaled; the UI writes them, so a panel
+ * write and a web write take the same path (docs/night-lamp-design.md
+ * section 2).
  * -------------------------------------------------------------------------- */
 
 esp_err_t svc_config_set_led_mode(svc_config_led_mode_t mode)
@@ -839,6 +853,21 @@ esp_err_t svc_config_set_led_color(uint32_t rgb)
 
     s_cache.led_color = rgb;
     esp_err_t err = persist_u32(NVS_KEY_LED_COLOR, rgb);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_led_brightness(uint8_t percent)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    /* 0 is legal (a dark lamp) and 100 is a no-op; anything above is a caller
+       bug, not a value to clamp into a different setting. */
+    if (percent > 100u) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_brightness = percent;
+    esp_err_t err = persist_u8(NVS_KEY_LED_BRIGHT, percent);
     lock_give();
     return err;
 }
