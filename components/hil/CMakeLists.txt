@@ -15,6 +15,7 @@ idf_component_register(
         "src/audio_api.c"
         "src/rtc_api.c"
         "src/led_api.c"
+        "src/touch_api.c"
     INCLUDE_DIRS "include"
     REQUIRES
         driver
