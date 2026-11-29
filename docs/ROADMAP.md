@@ -11,7 +11,7 @@ dependency, not by promise of a date.
 
 ---
 
-## Current state (2026-10-30)
+## Current state (2026-11-29)
 
 | Area | State |
 |---|---|
@@ -22,18 +22,29 @@ dependency, not by promise of a date.
 | `ui_producer` | 250 ms poll task on core 0; builds a single-string `dm_frame_t` (one `draw_text_scaled` for the clock, plus an optional 3-command red banner when RTC is untrusted) only when the rendered string changes. First frame adds a one-time clear. |
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
+| Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs. Coordinates are raw panel coordinates; no consumer yet. Hardware verification pending (coordinate frame, real `UP`, `MOVE` rate). |
+| Night lamp | Hardware path only: `hal_ws2812b.c` over RMT and `hil_nightlamp_*` exist, nothing calls them, strip stays dark. Automation designed in [night-lamp-design.md](night-lamp-design.md), not written. |
+| CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
 | CI | Two jobs (`PlatformIO build (single_mcu)`, then `ESP-IDF build (esp32s3)`). Artifacts upload only on tag pushes and manual dispatch (`retention-days: 7`), so ordinary push/PR runs leave no artifact storage behind. |
 
 Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `chronolink_hal`, `hil`, `chronolink_driver_sdk`, `state_manager`,
 `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`,
 `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`,
-`svc_http`, `remote_bridge`, `display_manager`, `ui_producer`,
-`font_engine`, `font`, `audio_test`. Phase 2 (prayer engine + scheduler)
-and Phase 4 are complete; Phase 3 (adhan playback), Phase 5 (OTA
-pull-based) and Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
+`svc_http`, `svc_audio`, `svc_touch`, `remote_bridge`,
+`display_manager`, `ui_producer`, `font_engine`, `font`, `audio_test`.
+Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
+(adhan playback) is implemented as v1. Phase 5 (OTA pull-based), Phase 8
+(polish) and Phase 10 (night lamp) remain, with Phase 6 (DS3231 INT wake),
 Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
 power management) listed as follow-ups.
+
+**CPU frequency (2026-11-29).** `sdkconfig.defaults` pins the CPU at
+**240 MHz** (`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y`,
+`CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y`) for bring-up, with
+`CONFIG_PM_ENABLE` off, so the clock is fixed at 240 MHz / 80 MHz APB. That is
+a deliberate bring-up setting, not a power decision: Phase 9 keeps 240 MHz as
+the *ceiling* of the DFS window.
 
 ---
 
@@ -216,13 +227,12 @@ Not scheduled; listed for completeness.
 Goal: stop spending power and heat when nothing in the system needs the CPU at
 full speed.
 
-**Today the CPU is pinned at one frequency.** The persisted
-`sdkconfig.single_mcu` has `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160`
-(`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240` is not set) and `CONFIG_PM_ENABLE` is not
-set, so the CPU never changes frequency and APB sits at 80 MHz from reset to
-reset. If a later bring-up step raises the ceiling to 240 MHz, that changes only
-the top of the window described here; it does not remove the need for this
-phase.
+**Today the CPU is pinned at 240 MHz.** `sdkconfig.defaults` sets
+`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y` and
+`CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y` (since 2026-11-29, for bring-up) and
+`CONFIG_PM_ENABLE` is not set, so the CPU never changes frequency: it runs at
+240 MHz with APB at 80 MHz from reset to reset. Phase 9 does not lower that
+ceiling; it puts a floor under it.
 
 **Step 1 -- enable the governor.**
 
@@ -234,10 +244,10 @@ phase.
   `esp_pm_configure()` with `.max_freq_mhz`, `.min_freq_mhz` and
   `.light_sleep_enable`. `rtc_clk_cpu_freq_mhz_to_config()`
   (`esp_hw_support/port/esp32s3/rtc_clk.c`) accepts 40 (CPU on XTAL), 80, 160
-  and 240 (PLL), so the first cut is **80 .. 160**: the floor keeps the PLL up
-  and APB at 80 MHz, and the ceiling matches today's fixed frequency. A floor of
-  40 is a later step -- it halves APB, which is what the prerequisite below is
-  about.
+  and 240 (PLL), so the first cut is **80 .. 240**: the floor keeps the PLL up
+  and APB at 80 MHz, and the ceiling matches today's fixed 240 MHz, so the
+  first DFS image can only ever be slower than the current one, never faster
+  than bring-up has proven.
 - `light_sleep_enable = false` on purpose. DFS and light sleep are two separate
   decisions: tickless idle with `CONFIG_FREERTOS_HZ=100` and a 1 Hz scheduler
   poll changes tick and timer behaviour tree-wide and needs its own change.
@@ -289,7 +299,7 @@ programmed once at init then produces the wrong timing at run time. Before
 
 - `esp_pm_configure()` returns `ESP_OK` at boot and `esp_pm_dump_locks(stdout)`
   lists the expected holders.
-- Idle current at the floor versus 160 MHz measured and recorded in a new
+- Idle current at the floor versus 240 MHz measured and recorded in a new
   "Power" section of `docs/hardware.md` (that section does not exist yet; it is
   added with this phase, not before).
 - WS2812B colours identical at every frequency step (no colour shift, no latch
@@ -301,6 +311,25 @@ programmed once at init then produces the wrong timing at run time. Before
 
 Prerequisites: none to start. The re-clocking edits above are ordinary HAL
 changes and can land before `CONFIG_PM_ENABLE` is enabled.
+
+---
+
+## Phase 10 — Night lamp automation (design agreed, not started)
+
+Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
+
+- New `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
+  **Maghrib -> sunrise** (fallback **18:00–06:00**) and needs lux **< 10** for
+  5 s to switch on, lux **> 20** for 5 s to switch off. One low-priority task,
+  30 s window tick, 1 Hz lux sampling only inside the window.
+- Phase 1 ships one user colour; Phase 2 adds a slow palette cycle (lerp over
+  ~1 h, one step per 30 s) in the same task.
+- Reuses `EVENT_SENSOR_UPDATE`; the event has no publisher today, so its
+  publisher lands here (see the known issue in `STATUS.md`).
+- Full design, load budget, config keys and verification checklist:
+  [night-lamp-design.md](night-lamp-design.md).
+- Prerequisite: none in the HAL. `hardware.md` §4 records the one hardware
+  unknown (WS2812B `VIH` against 3.3 V logic) that the first strip test settles.
 
 ---
 

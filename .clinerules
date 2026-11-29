@@ -174,6 +174,14 @@ Recent merged work (kept here so you do not re-litigate it):
   default; upload/OTA streaming bounded on stalled clients; upload checks
   `fwrite`. Config cast fix closes the `uint8_t`/`uint16_t` truncation
   bypass (257→1, 65546→10).
+- PR 177: `svc_touch` (layer 5) — 50 Hz poll of the FT6336U through
+  `hil_touch_read()`, synthetic `NONE -> UP` release, publishes
+  `EVENT_TOUCH_INPUT` (7). Raw panel coordinates; rotation deferred to the
+  first hit-testing consumer. Hardware verification pending.
+- Docs sweep 2026-11-29: CPU pinned at **240 MHz** in `sdkconfig.defaults`
+  (bring-up; `CONFIG_PM_ENABLE` still off), night-lamp automation design
+  agreed in `docs/night-lamp-design.md` (no code), ownership/verification
+  matrix added to `docs/STATUS.md`.
 
 Prayer times domain model: `docs/prayer-times-model.md`. Read it before
 any change touching `svc_prayer_engine`, `svc_prayer_engine_service`,

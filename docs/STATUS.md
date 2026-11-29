@@ -2,6 +2,18 @@
 
 Snapshot reviewed 2026-11-22 at commit `HEAD` (recent PRs: #157 bounded retry slow path; #158 slow-path threshold 24; #159 unified WPA2-PSK provisioning AP plus a 16-char API token and reason `205` in the auth-class set; #160 RTC write-verify compares UTC epoch seconds; #161 test harness restores the board's pre-run location/method. Merged on 2026-11-22 after those: `feat/setup-ap-timeout-parity` and `feat/city-presets-quick-setup` — see "Completed 2026-11-22 (follow-up review closed)" below. Earlier: `hijri_offset_days` algorithmic Kuwaiti-tabular offset #146; `hijri_calc_method` Umm al-Qura KSA bitmask with confirmed 1447/1448 AH windows #147). Update this file in the same change that alters any item below.
 
+**Docs sweep 2026-11-29 (no feature code).** (a) The CPU is pinned at **240 MHz**
+in `sdkconfig.defaults` for bring-up (`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y`,
+`CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y`; the 160/80 choices are explicitly
+disabled), with `CONFIG_PM_ENABLE` still off — see "Planned power management".
+The persisted `sdkconfig.single_mcu` still says 160 until it is deleted and the
+tree rebuilt, which is the documented gotcha, not a contradiction. (b) The touch
+panel is documented end to end (hardware, HAL, HIL, `svc_touch` edge table,
+boot order). (c) The night-lamp automation design is agreed and recorded in
+[night-lamp-design.md](night-lamp-design.md) — **no code**. (d) The ownership and
+verification matrix below is new, and `svc_http` was missing from the layer
+tables in `Architecture.md` §1 / `components/README.md`; both fixed.
+
 **This is the authoritative list of what is implemented vs. what is
 not.** Where another doc mentions a gap, this file has the detail.
 
@@ -41,7 +53,7 @@ is hardware verification only — see "Open verification" in that ledger.
   `app_main()` calls `esp_ota_mark_app_valid_cancel_rollback()` at the
   end, after every service (`svc_config`, `svc_time`, `svc_timetable`,
   `svc_prayer_engine`, `svc_network`, `svc_http`, `svc_audio`,
-  `svc_scheduler`) has
+  `svc_scheduler`, `svc_touch`, plus the Kconfig-gated `audio_test`) has
   started. (#129 R2 moved this call from `boot_manager_init()`, where it
   ran before any service was up.) An image that crashes or resets before
   that point is reverted to the previous slot on the next reset.
@@ -746,6 +758,88 @@ rate under load.
 
 ---
 
+## Ownership and verification matrix
+
+One row per component at this commit. **Built** = compiled into the
+`single_mcu` image (and started from `app_main()` / `core_os_init()` where it
+has a start function). **Hardware** = what has actually been exercised on the
+board, not what the code intends. This table is the fast answer to "who owns
+this, and is it proven?"
+
+| Layer | Component / driver | Built | Hardware verification |
+|---|---|---|---|
+| 0 | `partitions.csv` (root) | yes (build input) | OTA slot selection exercised by an upload |
+| 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE/backlight driven at board init |
+| 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
+| 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
+| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal) |
+| 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1) |
+| 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
+| 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
+| 2 | `chronolink_hal` — touch FT6336U | yes | **pending** — coordinate frame, real `UP`, `MOVE` rate |
+| 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — 5 kHz whine, curve below 10 % |
+| 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
+| 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
+| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, 16 ms frame pump |
+| 4 | `event_bus` | yes | verified — dispatch task, 8 subscriber slots, evict-oldest on full |
+| 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
+| 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
+| 5 | `svc_config` | yes | verified — NVS schema, city presets |
+| 5 | `svc_prayer_engine` | yes | verified — host tests, +/-30 s vs AlAdhan |
+| 5 | `svc_prayer_engine_service` | yes | verified — three-tier snapshot, byte-identical log check |
+| 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
+| 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
+| 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
+| 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
+| 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below |
+| 5 | `state_manager` | yes | reducer queue only; no device I/O |
+| 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
+| 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
+| 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending) |
+| — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
+| — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
+| — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
+| 5 | **`svc_led` (planned)** | **does not exist** | design only — [night-lamp-design.md](night-lamp-design.md) |
+
+"Pending" rows are the hardware bring-up list: each one is a property of the
+panel/module that no amount of code reading can settle.
+
+---
+
+## Night lamp (design agreed, no code)
+
+The WS2812B night lamp has a finished hardware path and **no automation**: the
+HAL (`hal_ws2812b.c`, RMT) and the HIL (`led_api.h`) exist and are correct, but
+nothing calls them, so the strip stays dark for the whole uptime.
+
+Agreed design, recorded so the implementation PR does not re-open it --
+[night-lamp-design.md](night-lamp-design.md):
+
+- Modes **OFF / MANUAL / AUTO**; OFF is the factory default.
+- AUTO active window = **Maghrib -> sunrise** from the adhan-tier snapshot, with
+  an **18:00–06:00** fallback when no trusted snapshot exists; recomputed on
+  `EVENT_PRAYER_TIMES_UPDATED` and `EVENT_TIME_DATE_CHANGED`, epoch comparison
+  only.
+- Anti-flap: **on below 10 lux, off above 20 lux**, each sustained for **5 s**,
+  with the 10..20 lux band holding the current state.
+- **One low-priority task** (`svc_led`, layer 5) does sampling, decisions and
+  output; 30 s window tick, 1 Hz lux sampling only while the window is open.
+- **Reuses `EVENT_SENSOR_UPDATE`** rather than adding a second I2C poller — see
+  the known issue in "Known issues (code)" below: the event has no publisher
+  yet, so the poller lands with `svc_led`.
+- Phase 1 = one user colour; Phase 2 = slow palette cycle (lerp over ~1 h at one
+  step per 30 s). RMT generates the waveform in hardware, so the LED output
+  costs ≲0.05 % CPU even at 1 step/s.
+- Layer split: `svc_led` owns automation + fade + setters; `svc_config` stores
+  mode/colour; the layer-6 UI writes config (never calls the service).
+- The service publishes **no per-frame events**.
+
+Not implemented: no `components/svc_led`, no `led_*` config keys, no web UI
+control, and no `EVENT_SENSOR_UPDATE` publisher.
+
+---
+
 ## Stubbed or placeholder (must not be relied on)
 
 | Item | State |
@@ -969,6 +1063,17 @@ Verify each against hardware or datasheet before fixing.
   latent-bug hardening. Build-verified only -- adding FreeRTOS stub
   headers to `prayer_host_tests` for a `static inline` in a header was
   judged not worth it.
+
+- **`EVENT_SENSOR_UPDATE` (id 2) has no publisher (found 2026-11-29).** The
+  enumerator has existed in `event_bus.h` since the bus was written, and the HIL
+  exposes `sensor_get_light()`, but nothing under `components/` or `main/`
+  publishes the event and nothing calls `sensor_get_light()`: the sensor
+  registry is read only by explicit callers, of which there are none. Harmless
+  today (no subscriber, so no event is expected), but the night-lamp design in
+  [night-lamp-design.md](night-lamp-design.md) §5.1 assumes it, so its publisher
+  must land with `svc_led`. Either the `svc_led` task samples through the HIL at
+  its own tick, or a sensor service publishes the event and `svc_led`
+  subscribes; both keep the single low-priority poller rule.
 
 - **`SD_CS` (IO9) floating pin (Removed 2026-11-23):** Schematic
   verification confirmed that R8 (10K pull-up to +3V3) holds the line high
@@ -1214,13 +1319,15 @@ announced Ramadan start can be matched from the browser.
 
 ## Planned power management (not started)
 
-- **Dynamic Frequency Scaling (DFS).** The CPU runs at one fixed frequency
-  today (`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160` in the persisted
-  `sdkconfig.single_mcu`; the 240 MHz option is off) and `CONFIG_PM_ENABLE` is
-  not set, so no image scales frequency at all and APB stays at 80 MHz. The
-  plan -- enabling `CONFIG_PM_ENABLE`, calling `esp_pm_configure()` with a
-  min/max window (80..160 MHz first), and a new `svc_power` component that owns
-  the PM locks (max frequency for audio decode/playback and full-panel UI
+- **Dynamic Frequency Scaling (DFS).** The CPU is **pinned at 240 MHz**
+  (`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y` and
+  `CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y` in `sdkconfig.defaults`, since
+  2026-11-29 for bring-up) and `CONFIG_PM_ENABLE` is not set, so no image
+  scales frequency at all: the CPU runs at 240 MHz and APB at 80 MHz from reset
+  to reset. The plan -- enabling `CONFIG_PM_ENABLE`, calling
+  `esp_pm_configure()` with a min/max window (**80..240 MHz** first, so the
+  ceiling matches today's fixed frequency), and a new `svc_power` component that
+  owns the PM locks (max frequency for audio decode/playback and full-panel UI
   redraws, released when idle) -- is recorded in [ROADMAP.md](ROADMAP.md),
   Phase 9 ("Power Management - Dynamic Frequency Scaling (Planned)").
   **Prerequisite recorded there:** the timing-sensitive
