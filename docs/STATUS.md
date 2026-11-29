@@ -1133,3 +1133,27 @@ announced Ramadan start can be matched from the browser.
 - Reset-reason and heap info.
 - Move to the new I2C driver with bus recovery.
 - Host-side tests with an I2C mock.
+
+---
+
+## Planned power management (not started)
+
+- **Dynamic Frequency Scaling (DFS).** The CPU runs at one fixed frequency
+  today (`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160` in the persisted
+  `sdkconfig.single_mcu`; the 240 MHz option is off) and `CONFIG_PM_ENABLE` is
+  not set, so no image scales frequency at all and APB stays at 80 MHz. The
+  plan -- enabling `CONFIG_PM_ENABLE`, calling `esp_pm_configure()` with a
+  min/max window (80..160 MHz first), and a new `svc_power` component that owns
+  the PM locks (max frequency for audio decode/playback and full-panel UI
+  redraws, released when idle) -- is recorded in [ROADMAP.md](ROADMAP.md),
+  Phase 9 ("Power Management - Dynamic Frequency Scaling (Planned)").
+  **Prerequisite recorded there:** the timing-sensitive
+  peripherals must be re-clocked onto frequency-invariant sources before DFS is
+  enabled -- WS2812B RMT from `RMT_CLK_SRC_DEFAULT` (APB) to
+  `RMT_CLK_SRC_XTAL`, and the I2S source pinned explicitly (already
+  `PLL_F160M`, so it is safe, but it must not drift back to APB). The LEDC
+  backlight PWM is APB-derived today (`LEDC_AUTO_CLK`), which only shifts its
+  frequency with APB. No code exists: no `components/svc_power`, no
+  `esp_pm_*` call anywhere in the tree.
+- **Light sleep / tickless idle** is a separate decision layered on top of DFS,
+  not implied by it (`CONFIG_FREERTOS_HZ=100`, 1 Hz `svc_scheduler` poll).

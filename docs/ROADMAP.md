@@ -31,8 +31,9 @@ Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `svc_http`, `remote_bridge`, `display_manager`, `ui_producer`,
 `font_engine`, `font`, `audio_test`. Phase 2 (prayer engine + scheduler)
 and Phase 4 are complete; Phase 3 (adhan playback), Phase 5 (OTA
-pull-based) and Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake)
-and Phase 7 (per-prayer DST offset) listed as follow-ups.
+pull-based) and Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
+Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
+power management) listed as follow-ups.
 
 ---
 
@@ -207,6 +208,99 @@ Not scheduled; listed for completeness.
   deletion (scheduler PR 5.6) -- both were the same dead tree.
 - CI hardening: bump `actions/*` to v5, pin `ubuntu-24.04`.
 - ✅ Test harness v1 (mock NTP + scenario runner + reference scenario, 2026-10-31)
+
+---
+
+## Phase 9 — Power Management - Dynamic Frequency Scaling (Planned)
+
+Goal: stop spending power and heat when nothing in the system needs the CPU at
+full speed.
+
+**Today the CPU is pinned at one frequency.** The persisted
+`sdkconfig.single_mcu` has `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160`
+(`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240` is not set) and `CONFIG_PM_ENABLE` is not
+set, so the CPU never changes frequency and APB sits at 80 MHz from reset to
+reset. If a later bring-up step raises the ceiling to 240 MHz, that changes only
+the top of the window described here; it does not remove the need for this
+phase.
+
+**Step 1 -- enable the governor.**
+
+- `CONFIG_PM_ENABLE=y`, from a real Kconfig entry (`sdkconfig.defaults`), never
+  a `-DCONFIG_PM_ENABLE` build flag (`.clinerules`). Build gotcha:
+  `sdkconfig.defaults` has no effect until `sdkconfig.single_mcu` (and ideally
+  `.pio/build/single_mcu`) is deleted.
+- Configure the window once, after the scheduler is running:
+  `esp_pm_configure()` with `.max_freq_mhz`, `.min_freq_mhz` and
+  `.light_sleep_enable`. `rtc_clk_cpu_freq_mhz_to_config()`
+  (`esp_hw_support/port/esp32s3/rtc_clk.c`) accepts 40 (CPU on XTAL), 80, 160
+  and 240 (PLL), so the first cut is **80 .. 160**: the floor keeps the PLL up
+  and APB at 80 MHz, and the ceiling matches today's fixed frequency. A floor of
+  40 is a later step -- it halves APB, which is what the prerequisite below is
+  about.
+- `light_sleep_enable = false` on purpose. DFS and light sleep are two separate
+  decisions: tickless idle with `CONFIG_FREERTOS_HZ=100` and a 1 Hz scheduler
+  poll changes tick and timer behaviour tree-wide and needs its own change.
+
+**Step 2 -- `svc_power` owns the PM locks.** A new layer-5 service (it does not
+exist yet; there is no `components/svc_power`) that decides when the CPU may be
+slow:
+
+- Hold `ESP_PM_CPU_FREQ_MAX` while a job needs full speed: adhan decode + I2S
+  playback, full-panel UI redraws, OTA flash writes, timetable regeneration.
+  (WS2812B updates need no lock from us -- the RMT driver already takes
+  `ESP_PM_CPU_FREQ_MAX` for a non-DMA transfer, `rmt_common.c`.)
+- Release it when idle so the governor falls back to `min_freq_mhz`.
+- Locks are reference-counted handles, not a global flag: two concurrent
+  consumers (audio and a redraw) must not release each other's lock.
+- `svc_power` is the only place that calls `esp_pm_lock_*`. Services ask it by
+  reason enum, so the policy can change without touching call sites.
+
+**Crucial prerequisite -- re-clock the timing-sensitive peripherals.** A
+peripheral clocked from APB changes frequency with the CPU, and a divider
+programmed once at init then produces the wrong timing at run time. Before
+`CONFIG_PM_ENABLE` ships in an image:
+
+- **WS2812B (RMT).** `hal_ws2812b.c` uses `RMT_CLK_SRC_DEFAULT` (APB) with
+  `HAL_WS2812B_RESOLUTION_HZ` = 20 MHz, i.e. a divider of exactly 4 at 80 MHz
+  APB. Move it to `RMT_CLK_SRC_XTAL`: 40 MHz XTAL / 20 MHz = 2, still an exact
+  divider, and XTAL is not scaled by DFS. (The S3 RMT has no PLL clock source,
+  so XTAL is the only frequency-invariant choice.) This is needed even though
+  the RMT driver takes `ESP_PM_CPU_FREQ_MAX` around a transfer: the divider is
+  derived from the APB frequency *at init*, so an init at the floor followed by
+  a transfer at the ceiling would stretch T0H/T1H by 2x.
+- **I2S audio.** Already safe on this part: `I2S_STD_CLK_DEFAULT_CONFIG()` sets
+  `I2S_CLK_SRC_DEFAULT`, which is `SOC_MOD_CLK_PLL_F160M` for the ESP32-S3
+  (`soc/esp32s3/include/soc/clk_tree_defs.h`), and DFS does not touch the PLL.
+  Pin `clk_cfg.clk_src` explicitly anyway so a future IDF macro change cannot
+  move it onto APB. Cost to record: `i2s_channel_enable()` takes
+  `ESP_PM_APB_FREQ_MAX` for as long as the channel is enabled, so APB is pinned
+  during playback -- correct, but DFS saves nothing while audio runs.
+- **LEDC backlight.** `HAL_Backlight_Init()` passes `LEDC_AUTO_CLK`, the S3 probe
+  order is APB, then XTAL, then RC_FAST, so the backlight PWM is APB-derived
+  today and `esp_driver_ledc` takes no PM lock. A scaled APB halves the PWM
+  frequency (5 kHz to 2.5 kHz at 40 MHz APB). Harmless for a backlight; if it
+  ever matters (whine, visible flicker), pin `LEDC_USE_XTAL_CLK` in
+  `hal_backlight.c`.
+- **I2C.** APB-sourced, but the driver takes `ESP_PM_APB_FREQ_MAX` per transfer,
+  so SCL timing stays exact. No action.
+
+**Exit criteria.**
+
+- `esp_pm_configure()` returns `ESP_OK` at boot and `esp_pm_dump_locks(stdout)`
+  lists the expected holders.
+- Idle current at the floor versus 160 MHz measured and recorded in a new
+  "Power" section of `docs/hardware.md` (that section does not exist yet; it is
+  added with this phase, not before).
+- WS2812B colours identical at every frequency step (no colour shift, no latch
+  glitch); adhan playback without underruns; backlight steps still monotonic;
+  timekeeping unaffected -- `svc_scheduler` matches on epoch, so a frequency
+  change cannot double-fire or skip a prayer.
+- Both CI jobs build with `CONFIG_PM_ENABLE=y` (the ESP-IDF job reads the same
+  `sdkconfig.defaults`).
+
+Prerequisites: none to start. The re-clocking edits above are ordinary HAL
+changes and can land before `CONFIG_PM_ENABLE` is enabled.
 
 ---
 
