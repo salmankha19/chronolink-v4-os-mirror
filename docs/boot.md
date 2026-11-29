@@ -59,9 +59,11 @@ Target: ESP32-S3 module on the ChronoLink V4 PCB, 16 MB flash.
    `svc_http`, then start `svc_audio` (only when `svc_http_start()`
    returned `ESP_OK`, and before the scheduler so the first prayer event
    already has a subscriber; non-fatal), then `svc_scheduler_init()` /
-   `svc_scheduler_start()`, then the optional audio test, then
-   `esp_ota_mark_app_valid_cancel_rollback()`, then idle. From then on
-   `svc_time` ticks its snapshot once a second (RTC when present,
+   `svc_scheduler_start()`, then `svc_touch_init()` / `svc_touch_start()`
+   (non-fatal; `init()` blocks ~310 ms for the FT6336U reset, and a panel
+   that never ACKs just means no touch input), then the optional audio
+   test, then `esp_ota_mark_app_valid_cancel_rollback()`, then idle. From
+   then on `svc_time` ticks its snapshot once a second (RTC when present,
    otherwise the libc clock once NTP has synced), so the time it serves
    keeps advancing.
 
@@ -260,7 +262,8 @@ The mechanism:
 2. `app_main()` calls
    `esp_ota_mark_app_valid_cancel_rollback()` after every service has
    started: `svc_config`, `svc_time`, `svc_timetable`,
-   `svc_prayer_engine`, `svc_network`, `svc_http`, `svc_scheduler`.
+   `svc_prayer_engine`, `svc_network`, `svc_http`, `svc_scheduler`,
+   `svc_touch`.
    This transitions the image to **valid** and cancels the rollback
    timer. (#129 R2 moved this call from `boot_manager_init()`, where
    it ran before any service was up, so crashes in service init were

@@ -18,7 +18,7 @@ it, through their public headers.
 | 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231M), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A) |
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
-| 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_audio`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
+| 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_touch`, `svc_audio`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
 | 6 | Application | `ui_producer`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). |
 | — | Managed library | `chmorgan/esp-libhelix-mp3` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`. Not a layer and not a `components/` directory: it touches no hardware. Licence: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
 
@@ -72,6 +72,7 @@ flowchart TB
         TT[svc_timetable]
         PES[svc_prayer_engine_service]
         SCH[svc_scheduler]
+        TCH[svc_touch]
         AUD[svc_audio]
         RB[remote_bridge]
     end
@@ -104,6 +105,8 @@ flowchart TB
     SCH --> PES
     SCH --> TIME
     SCH --> EB
+    TCH --> HILC
+    TCH --> EB
     AUD --> HILC
     AUD --> CFG
     AUD --> EB
@@ -152,6 +155,20 @@ flowchart TB
   publishes `EVENT_PRAYER_TIME_REACHED` once per prayer per day. Matching
   is by epoch only, never by `(hour, minute)`, so DST fall-back and NTP
   steps cannot double-fire. Details in `STATUS.md` (`svc_scheduler`).
+- `svc_touch_init()` / `svc_touch_start()` run last, after the scheduler and
+  before the image is marked valid. `init()` calls `hil_touch_init()`, which
+  blocks ~310 ms for the FT6336U reset (10 ms low + 300 ms settle + probes);
+  `start()` creates one task (`touch`, 4 KB stack, `tskIDLE_PRIORITY + 2`,
+  core 0) that polls `hil_touch_read()` every 20 ms (50 Hz) and publishes
+  `EVENT_TOUCH_INPUT` (7) carrying a `touch_event_payload_t`. The FT6336U
+  reports a release as `HIL_TOUCH_EVENT_NONE`, not `_UP`, so the service keeps
+  the previous sample and synthesises the UP on the DOWN/MOVE -> NONE
+  transition; it also never emits a second DOWN while the finger stays down,
+  and a failed I2C read (the HIL returns `false`) leaves the state untouched
+  instead of manufacturing a release. Coordinates are raw panel coordinates --
+  rotation onto the display frame is not applied yet. Non-fatal: a controller
+  that does not ACK means no touch input and the clock is unaffected. Details
+  in `STATUS.md` (`svc_touch`).
 - `svc_audio_start()` runs on `svc_http_start()`'s success path and
   **before** the scheduler, so the first prayer event already has a
   subscriber. One task (`svc_audio`, 6 KB stack,
