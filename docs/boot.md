@@ -373,6 +373,15 @@ to begin a 3 s hold. A factory reset is now requested only through
     touch panel pays nothing. No GPIO interrupt is installed: the I2C bus mutex
     cannot be taken from an ISR, so the consumer polls INT (GPIO11) as a level
     and reads the controller from its task. See [hal.md](hal.md) §4.
+11. **The LCD backlight is NOT configured here.** `HAL_Backlight_Init()`
+    configures LEDC channel 0 / timer 0 (`LEDC_LOW_SPEED_MODE`, 5 kHz, 10-bit,
+    `LEDC_AUTO_CLK`) and routes GPIO8 onto that signal — a panel-owner task,
+    not a boot step, and it costs no delay either way. Until it runs, GPIO8 is
+    the plain output `pdl_board_init()` drove high, so the boot screen is lit;
+    the first `HAL_Backlight_Init()` takes the pad over and leaves the channel
+    at duty 0, so the panel goes dark until the caller sets a level. On the
+    ESP32-S3 only `LEDC_LOW_SPEED_MODE` exists — there is no high-speed mode to
+    select. See [hal.md](hal.md) §4.
 
 ---
 

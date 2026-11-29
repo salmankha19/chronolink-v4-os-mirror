@@ -69,8 +69,10 @@ bool display_draw_text(int x, int y, const char *text)
 bool display_set_brightness(uint8_t level)
 {
     (void)level;
-    /* See display_api.h: chronolink_hal has no brightness/backlight-PWM
-       API today. Not faked here. */
+    /* See display_api.h: the display router has no brightness path. Dimming
+       lives in backlight_api.c (hil_backlight_set) and is deliberately not
+       forwarded from here -- a display call that silently changed the
+       backlight would surprise a caller that also dims via backlight_api.h. */
     return false;
 }
 

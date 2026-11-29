@@ -100,6 +100,9 @@ is hardware verification only — see "Open verification" in that ledger.
   GPIO3 as the reset output and GPIO11 as the polled INT input itself, so they
   are absent from `PINDBG` / `validate_pdl_pins()` for the same reason: an
   unusable pad surfaces as `HAL_TOUCH_Init()` failing, not as a boot warning.
+  The backlight pin (GPIO8) is the exception: `pdl_board_init()` still
+  configures it and drives it high so the boot screen is lit, and
+  `HAL_Backlight_Init()` later hands the pad to LEDC channel 0 at duty 0.
 - **HAL:** GPIO, I2C (mutex-guarded), shared SPI (mutex-guarded),
   DS3231M RTC with oscillator-stop detection and ISO-8601 weekday
   computation on write, RTC-absent short-circuit, and hour/date/year
@@ -118,13 +121,23 @@ is hardware verification only — see "Open verification" in that ledger.
   boot path must not absorb the ~310 ms reset; **hardware verification
   pending:** the coordinate frame -- 480x320 landscape vs 320x480 portrait,
   which decides whether `HAL_TOUCH_MAX_X/Y` must be swapped -- and whether the
-  module fits its own pull-up on INT), driver SDK for one
+  module fits its own pull-up on INT), LCD backlight PWM
+  (`hal_backlight.c`: LEDC channel 0 / timer 0 in `LEDC_LOW_SPEED_MODE` -- the
+  only mode the ESP32-S3 has -- 5 kHz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no
+  output inversion, interrupt left at `LEDC_INTR_DISABLE` because IDF 6
+  deprecates the `intr_type` field; percent 0..100 clamped and mapped to duty
+  0..1023 via `ledc_set_duty()` + `ledc_update_duty()`; init is idempotent and
+  leaves the panel dark until a level is set; no Deinit, the channel is held for
+  the uptime; **hardware verification pending:** audible whine at 5 kHz and the
+  dimming curve below ~10 %), driver SDK for one
   custom display driver.
 - **HIL adapters** for display, RTC, sensors, audio, night lamp (`led_api.h`:
   RGB -> GRB conversion, whole-strip colour, `HIL_NIGHTLAMP_LED_COUNT`
   default 8), touch (`touch_api.h`: FT6336U one-sample read with the event
   flattened to 0..3, outputs zeroed on failure, cached `hil_touch_pressed`
-  flag), GPIO, I2C, SPI.
+  flag), backlight (`backlight_api.h`: LCD backlight PWM on GPIO8, percent
+  0..100 with the clamp left in the HAL, no cached or persisted level, no
+  fade), GPIO, I2C, SPI.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
   `event_dispatch_task` created first in `core_os_start()`.
 - **Event bus consumer:** `event_dispatch_task` (`core_os`) drains the
@@ -690,7 +703,11 @@ Verify each against hardware or datasheet before fixing.
    `HAL_Init()` treats that as non-fatal: the clock boots, `HAL_RTC_Init()`
    and `HAL_Sensors_Init()` are skipped, and time comes from NTP.
 4. **Backlight** is switched on in `pdl_board_init`, before the panel
-   is initialised.
+   is initialised: GPIO8 is a plain output driven high, so the boot screen is
+   lit with no backlight driver involved. `HAL_Backlight_Init()` later routes
+   the pad to LEDC channel 0 and starts at duty 0, so the panel goes dark until
+   a brightness is set -- a consumer that calls it must set a level
+   immediately afterwards.
 5. **ST7796S backend** bypasses the `HAL_SPI` mutex and manages DC
    itself.
 6. **Sensors:** failed probe is permanent; `HAL_Sensors_Init` always
@@ -1107,7 +1124,8 @@ announced Ramadan start can be matched from the browser.
 - Runtime device presence API.
 - Finer status codes.
 - SPI device-handle API with DC handling; move the ST7796S onto it.
-- Backlight PWM and ambient-light auto-dim.
+- Ambient-light auto-dim (VEML7700) and brightness persistence. The backlight
+  PWM itself is implemented (`hal_backlight.c`, LEDC 5 kHz / 10-bit on GPIO8).
 - Button / input HAL (for future input beyond the web UI).
 - RTC extras (weekday, temperature).
 - Audio stop / mute / streaming.

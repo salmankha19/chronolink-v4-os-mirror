@@ -187,3 +187,49 @@ clamp assumes 480x320 landscape, a module that reports 320x480 portrait needs
 `HAL_TOUCH_MAX_X/Y` swapped; (b) whether the module fits its own pull-up on INT,
 since the driver only enables the ESP32 internal one (~45 kR), which is fine for
 a short trace and weak for a long one.
+
+---
+
+## 6. LCD backlight (PWM)
+
+| Signal | Pin | Notes |
+|---|---|---|
+| `PDL_PIN_DISPLAY_BL` | 8 | gates the ST7796S module's LED string. Active high: driven high = lit. Plain GPIO, no strapping role |
+| PWM | - | LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE`, **5 kHz**, **10-bit** (duty 0..1023), `LEDC_AUTO_CLK` |
+
+The ST7796S has no brightness register -- a panel cannot dim its own backlight
+-- so brightness is the duty cycle on BL. 5 kHz keeps the switching out of the
+audible range and leaves resolution headroom (13 bits would fit at 5 kHz from
+the 80 MHz APB clock); 10 bits gives 1024 steps, which is already finer than
+the panel's own contrast curve.
+
+### 6.1 Firmware path (implemented)
+
+1. `pdl_board_init()` configures GPIO8 as a plain push-pull output and drives it
+   **high**, before the panel is initialised, so the boot screen is visible with
+   no backlight driver involved. See `STATUS.md` for that ordering.
+2. `HAL_Backlight_Init()` (`components/chronolink_hal/src/hal_backlight.c`)
+   configures LEDC timer 0 (5 kHz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`) and
+   channel 0 (timer 0, GPIO8, duty 0, hpoint 0, no output inversion, interrupt
+   left at `LEDC_INTR_DISABLE`). The channel configuration is what routes the
+   pad from plain GPIO onto the LEDC signal, so the pin stops being a static
+   high: **the panel goes dark** at duty 0 until a level is set.
+3. `HAL_Backlight_SetBrightness(percent)` clamps to 0..100, maps to duty
+   0..1023 rounded to nearest, and calls `ledc_set_duty()` followed by
+   `ledc_update_duty()`. `HAL_Backlight_Off()` is the 0 % wrapper.
+4. The HIL (`components/hil/include/backlight_api.h`, `hil_backlight_init` /
+   `_set` / `_off`) only turns `hal_status_t` into `bool`. It caches no level,
+   persists nothing and applies no policy: fades, an NVS brightness value and
+   VEML7700 auto-dim are service-layer work.
+5. **`LEDC_LOW_SPEED_MODE` is the only mode on this chip.**
+   `SOC_LEDC_SUPPORT_HS_MODE` is not defined for the ESP32-S3, so
+   `LEDC_HIGH_SPEED_MODE` is not a member of `ledc_mode_t` and naming it would
+   not compile. Every LEDC call passes the low-speed mode explicitly.
+
+**Unverified on hardware:** (a) whether 5 kHz produces an audible whine from
+this panel's boost converter -- 20 kHz at 10 bits also fits the APB clock if it
+does; (b) the dimming curve below ~10 %, which is non-linear on most panels and
+may need a lookup table rather than a straight duty ratio; (c) that the module
+carries no backlight driver of its own with an enable threshold, which would
+clip the bottom of the duty range.
+
