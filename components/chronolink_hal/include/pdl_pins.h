@@ -17,7 +17,7 @@
      5  SPI MOSI                       48  I2S WS / LRCLK
      6  SPI MISO
      7  TFT ST7796S CS
-     8  TFT ST7796S backlight
+     8  TFT ST7796S backlight (LEDC PWM)
      9  SD card CS
     10  TFT ST7796S DC
     11  FT6336U touch INT

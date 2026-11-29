@@ -25,11 +25,13 @@ bool display_fill(uint32_t color);
    and hal_gfx_color_t. */
 bool display_draw_text(int x, int y, const char *text);
 
-/* NOT IMPLEMENTED: chronolink_hal's hal_display.h has no
-   HAL_Display_SetBrightness (or equivalent PWM-on-backlight-pin)
-   function today. Returns false always. Wiring this up would mean
-   adding real backlight PWM control to chronolink_hal first --
-   that's HDL work, not something this adapter can fake. */
+/* NOT IMPLEMENTED, and it will stay that way: the display router has no
+   brightness path (no HAL_Display_SetBrightness, and the ST7796S backend
+   declines HAL_CAP_BRIGHTNESS). Backlight dimming is a separate HAL module,
+   hal_backlight.h, reached through backlight_api.h
+   (hil_backlight_init / hil_backlight_set / hil_backlight_off). This
+   function returns false always and does not forward, so that a caller
+   cannot think a level took effect. */
 bool display_set_brightness(uint8_t level);
 
 uint16_t display_get_width(void);

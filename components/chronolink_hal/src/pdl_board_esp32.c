@@ -410,7 +410,15 @@ static esp_err_t pdl_board_config_pins(void)
     }
 #endif
 
-    /* Backlight */
+    /* Backlight
+     *
+     * Plain GPIO here, deliberately: driving GPIO8 high before the panel is
+     * initialised is what makes the boot screen visible with no backlight
+     * driver in the picture. HAL_Backlight_Init() later routes this pad onto
+     * LEDC channel 0 (5 kHz, 10-bit) and starts at duty 0, i.e. it takes the
+     * pin over and leaves it dark until a level is set. Until that call runs,
+     * this level is the whole brightness control.
+     */
 #ifdef PDL_PIN_DISPLAY_BL
     memset(&io_conf, 0, sizeof(io_conf));
     {

@@ -15,6 +15,7 @@ set(CHRONOLINK_HAL_SRCS
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_sensor_sht4x.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_sensor_veml7700.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_touch_ft6336u.c"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hal_backlight.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_audio_max98357a.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_ws2812b.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/pdl_board_esp32.c"
@@ -49,6 +50,7 @@ idf_component_register(
         esp_driver_spi
         esp_driver_i2s
         esp_driver_rmt
+        esp_driver_ledc
         esp_timer
         esp_system
         freertos
@@ -84,4 +86,5 @@ target_include_directories(${COMPONENT_LIB} PRIVATE
     "${IDF_PATH}/components/esp_driver_gpio/include"
     "${IDF_PATH}/components/esp_driver_spi/include"
     "${IDF_PATH}/components/esp_driver_rmt/include"
+    "${IDF_PATH}/components/esp_driver_ledc/include"
 )
