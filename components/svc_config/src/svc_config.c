@@ -31,6 +31,11 @@ static const char *TAG = "svc_config";
 #define NVS_KEY_BRIGHT_MODE    "bright_mode"
 #define NVS_KEY_AUTO_BRIGHT    "auto_bright"
 #define NVS_KEY_NIGHT_LAMP     "night_lamp"
+#define NVS_KEY_LED_MODE       "led_mode"     /* uint8, svc_config_led_mode_t */
+#define NVS_KEY_LED_COLOR      "led_color"    /* uint32, 0xRRGGBB */
+#define NVS_KEY_LED_CYCLE      "led_cycle"    /* uint8 0/1, Phase 2 */
+#define NVS_KEY_LED_MAN_ON     "led_man_on"   /* uint16, minutes since midnight */
+#define NVS_KEY_LED_MAN_OFF    "led_man_off"  /* uint16, minutes since midnight */
 #define NVS_KEY_HIGH_LAT       "high_lat"
 #define NVS_KEY_ZAWAL_BUF      "zawal_buf"
 /* Seasonal jamat model (5.1a). Per-prayer, per-season anchors/offsets,
@@ -213,6 +218,14 @@ static void set_defaults(svc_config_t *c)
     c->zawal_buffer_min  = 10;
     c->auto_brightness   = false;
     c->night_lamp_enable = false;
+
+    /* Night lamp (svc_led): factory default is OFF so a freshly flashed board
+       does not light up on its own at 02:00 (design section 3). */
+    c->led_mode           = SVC_CONFIG_LED_MODE_OFF;
+    c->led_color          = SVC_CONFIG_LED_COLOR_DEFAULT;
+    c->led_cycle_enable   = 0;
+    c->led_manual_on_min  = (uint16_t)SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT;
+    c->led_manual_off_min = (uint16_t)SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT;
 
     c->season.summer_start_month = 3;
     c->season.summer_start_day   = 25;
@@ -465,6 +478,44 @@ static void load_from_nvs_unlocked(void)
         s_cache.night_lamp_enable = (v != 0);
     }
 
+    /* Night lamp (svc_led). Each key is validated on load exactly as the setter
+       validates it, so a hand-edited NVS image cannot put the lamp into a mode
+       or a window the API would have rejected. */
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_LED_MODE, &v) == ESP_OK) {
+        if (v < SVC_CONFIG_LED_MODE_COUNT) {
+            s_cache.led_mode = v;
+        } else {
+            ESP_LOGW(TAG, "stored led_mode %u out of range -- using OFF", v);
+        }
+    }
+
+    uint32_t rgb = 0;
+    if (nvs_get_u32(s_nvs, NVS_KEY_LED_COLOR, &rgb) == ESP_OK) {
+        if (rgb > 0u && rgb <= 0x00FFFFFFu) {
+            s_cache.led_color = rgb;
+        } else {
+            ESP_LOGW(TAG, "stored led_color 0x%06lx out of range -- using default",
+                     (unsigned long)rgb);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_LED_CYCLE, &v) == ESP_OK) {
+        s_cache.led_cycle_enable = (v != 0) ? 1u : 0u;
+    }
+
+    uint16_t led_on = 0, led_off = 0;
+    esp_err_t led_on_err  = nvs_get_u16(s_nvs, NVS_KEY_LED_MAN_ON, &led_on);
+    esp_err_t led_off_err = nvs_get_u16(s_nvs, NVS_KEY_LED_MAN_OFF, &led_off);
+    if (led_on_err == ESP_OK && led_off_err == ESP_OK
+        && led_on < 1440u && led_off < 1440u && led_on != led_off) {
+        s_cache.led_manual_on_min  = led_on;
+        s_cache.led_manual_off_min = led_off;
+    } else if (led_on_err == ESP_OK || led_off_err == ESP_OK) {
+        ESP_LOGW(TAG, "stored led manual window invalid -- using defaults");
+    }
+
     // Hijri offset
     int8_t h_off = 0;
     if (nvs_get_i8(s_nvs, NVS_KEY_HIJRI_OFFSET, &h_off) == ESP_OK) {
@@ -631,6 +682,15 @@ static esp_err_t persist_u16(const char *key, uint16_t v)
     return err;
 }
 
+/* uint32_t NVS persistence (the night-lamp colour is a 0xRRGGBB value). */
+static esp_err_t persist_u32(const char *key, uint32_t v)
+{
+    if (!s_nvs_open) return ESP_ERR_NVS_NOT_INITIALIZED;
+    esp_err_t err = nvs_set_u32(s_nvs, key, v);
+    if (err == ESP_OK) err = nvs_commit(s_nvs);
+    return err;
+}
+
 esp_err_t svc_config_set_method(svc_config_method_t m)
 {
     if (!s_lock) return ESP_ERR_INVALID_STATE;
@@ -746,6 +806,72 @@ esp_err_t svc_config_set_night_lamp(bool enabled)
     esp_err_t err = persist_u8(NVS_KEY_NIGHT_LAMP, enabled ? 1 : 0);
     lock_give();
     return err;
+}
+
+/* --------------------------------------------------------------------------
+ * Night lamp (components/svc_led, Phase 1)
+ *
+ * Storage + validation only: no policy. svc_led reads these and decides when
+ * the strip is lit; the UI writes them, so a panel write and a web write take
+ * the same path (docs/night-lamp-design.md section 2).
+ * -------------------------------------------------------------------------- */
+
+esp_err_t svc_config_set_led_mode(svc_config_led_mode_t mode)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if ((unsigned)mode >= (unsigned)SVC_CONFIG_LED_MODE_COUNT) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_mode = (uint8_t)mode;
+    esp_err_t err = persist_u8(NVS_KEY_LED_MODE, (uint8_t)mode);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_led_color(uint32_t rgb)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    /* Black is not a colour: it means OFF, which is led_mode. */
+    if (rgb == 0u || rgb > 0x00FFFFFFu) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_color = rgb;
+    esp_err_t err = persist_u32(NVS_KEY_LED_COLOR, rgb);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_led_cycle(bool enabled)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_cycle_enable = enabled ? 1u : 0u;
+    esp_err_t err = persist_u8(NVS_KEY_LED_CYCLE, enabled ? 1 : 0);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_led_manual_window(uint16_t on_min, uint16_t off_min)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    /* Equal values would mean an empty window or a 24 h one: reject rather than
+       guess which the caller meant. */
+    if (on_min >= 1440u || off_min >= 1440u || on_min == off_min) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_manual_on_min  = on_min;
+    s_cache.led_manual_off_min = off_min;
+
+    esp_err_t on_err  = persist_u16(NVS_KEY_LED_MAN_ON, on_min);
+    esp_err_t off_err = persist_u16(NVS_KEY_LED_MAN_OFF, off_min);
+    lock_give();
+
+    return (on_err != ESP_OK) ? on_err : off_err;
 }
 
 esp_err_t svc_config_set_high_lat_rule(uint8_t rule)
