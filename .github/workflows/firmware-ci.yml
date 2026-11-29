@@ -1,0 +1,73 @@
+# ============================================================
+# ChronoLink V4 -- firmware CI (replaces the old ci.yml)
+# ============================================================
+# Minute budget: this repository runs on the GitHub free tier
+# (2,000 min/month). One cached single-env PlatformIO build is
+# the whole firmware job. Deliberately absent:
+#
+#   * no matrix -- the old ci.yml built single_mcu AND
+#     single_mcu_test on every run (2x minutes for one image
+#     that only differs by a -D macro);
+#   * no esp-idf-build job -- the old ci.yml ran idf.py build
+#     (timeout 90 min) *after* the PlatformIO build of the same
+#     sources. Same compiler, same sources: pure duplicate;
+#   * no artifact upload at all (tag or manual) -- release images
+#     are cut from the local tree (see FLASH.md).
+#
+# Kept because it is free: the /debug/ntp guard greps the ELF that
+# the build step just produced (~1 s, no extra runner minutes).
+#
+# The two caches are what make this cheap:
+#   ~/.platformio  toolchains + framework (~1.1 GB, rarely changes)
+#   .pio + managed_components   compiled objects (keyed on source)
+#
+# Path filter means a docs-only, assets-only or test-only PR
+# costs zero firmware minutes.
+# ============================================================
+name: firmware-ci
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['components/**','main/**','sdkconfig.defaults','platformio.ini','partitions.csv','.github/workflows/*']
+  # No push trigger on purpose: a squash-merge of an already-green PR would
+  # rebuild the identical tree and double-bill the minute budget. A manual
+  # run (Actions -> firmware-ci -> Run workflow) covers the post-merge case.
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini','sdkconfig.defaults') }}
+          restore-keys: pio-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .pio
+            managed_components
+          key: build-${{ runner.os }}-${{ hashFiles('platformio.ini','sdkconfig.defaults','components/**','main/**','**/idf_component.yml') }}
+          restore-keys: build-${{ runner.os }}-
+      - run: pip install platformio==6.2.0
+      - run: pio run -e single_mcu
+
+      # PR 4.7 invariant: the /debug/ntp route is compiled only under
+      # CHRONOLINK_TEST_HOOKS, so a production image must not contain the
+      # string. Greps the ELF the step above already built: ~1 s, and it is
+      # the only check that the #if guard actually removed the handler.
+      - name: Production image must not expose /debug/ntp
+        run: |
+          if strings .pio/build/single_mcu/firmware.elf | grep -q "debug/ntp"; then
+            echo "::error::debug/ntp present in production image"; exit 1;
+          fi
