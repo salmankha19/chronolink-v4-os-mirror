@@ -25,7 +25,7 @@ dependency, not by promise of a date.
 | Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs. Coordinates are raw panel coordinates; no consumer yet. Hardware verification pending (coordinate frame, real `UP`, `MOVE` rate). |
 | Night lamp | `svc_led` Phase 1 + Phase 2 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade, a 4-colour palette cycle (1024 steps per 3600 s loop, one frame every 3516 ms) and a 0–100 % linear brightness scale. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending. |
 | CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
-| CI | Two jobs (`PlatformIO build (single_mcu)`, then `ESP-IDF build (esp32s3)`). Artifacts upload only on tag pushes and manual dispatch (`retention-days: 7`), so ordinary push/PR runs leave no artifact storage behind. |
+| CI | Two workflows, minutes-budgeted (free tier: 2,000 min/month). `firmware-ci` is **PR-only** (plus `workflow_dispatch`) and builds **only** `single_mcu`, path-filtered to `components/**`, `main/**`, `sdkconfig.defaults`, `platformio.ini`, `partitions.csv` and `.github/workflows/*`, with `~/.platformio` plus `.pio`/`managed_components` caches, a pinned `platformio==6.2.0`, a 20 min timeout and a zero-cost `strings`/`grep` guard that the production image contains no `/debug/ntp`. `host-tests` runs the g++ prayer/scheduler/jamat suite (seconds) only when its source trees change. The old `esp-idf-build` job (duplicate `idf.py` build of the same sources) and the two-env matrix are gone, so a PR costs one cached build instead of three; nothing uploads artifacts (release images are cut locally, see `FLASH.md`). |
 
 Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `chronolink_hal`, `hil`, `chronolink_driver_sdk`, `state_manager`,
@@ -219,7 +219,10 @@ Not scheduled; listed for completeness.
   empty, which is why `src/CMakeLists.txt` was never processed. It did
   not need a separate change from the earlier `src/svc/svc_scheduler.c`
   deletion (scheduler PR 5.6) -- both were the same dead tree.
-- CI hardening: bump `actions/*` to v5, pin `ubuntu-24.04`.
+- CI hardening: `actions/checkout` is still `@v4` (bump to `@v5`), pin
+  `ubuntu-24.04`, and re-add a **tag-only** firmware artifact upload if CI
+  release binaries are wanted again (the 2026-11-29 minutes consolidation
+  dropped it together with the duplicate `idf.py` job).
 - ✅ Test harness v1 (mock NTP + scenario runner + reference scenario, 2026-10-31)
 
 ---
@@ -308,8 +311,9 @@ programmed once at init then produces the wrong timing at run time. Before
   glitch); adhan playback without underruns; backlight steps still monotonic;
   timekeeping unaffected -- `svc_scheduler` matches on epoch, so a frequency
   change cannot double-fire or skip a prayer.
-- Both CI jobs build with `CONFIG_PM_ENABLE=y` (the ESP-IDF job reads the same
-  `sdkconfig.defaults`).
+- The single `firmware-ci` job builds with `CONFIG_PM_ENABLE=y` (it reads
+  `sdkconfig.defaults`; the persisted `sdkconfig.single_mcu` is regenerated in
+  CI, so the defaults actually take effect there).
 
 Prerequisites: none to start. The re-clocking edits above are ordinary HAL
 changes and can land before `CONFIG_PM_ENABLE` is enabled.

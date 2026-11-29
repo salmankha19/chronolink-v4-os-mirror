@@ -1,0 +1,55 @@
+# ============================================================
+# ChronoLink V4 -- host-side prayer tests (seconds, no toolchain)
+# ============================================================
+# These are plain g++/gcc builds of the *pure* logic in
+# components/svc_prayer_engine (golden vs PyEphem, C wrapper,
+# Moonsighting vs adhan-js), components/svc_scheduler
+# (scheduler_logic.c) and components/svc_prayer_engine_service
+# (jamat_calculator.c, merge_logic.c), plus svc_config's
+# hijri_calendar.c. Nothing here downloads ESP-IDF, so the whole
+# workflow is a few seconds of runner time -- which is why it is
+# kept while the idf.py build job was dropped.
+#
+# The path filter mirrors exactly what prayer_host_tests/Makefile
+# compiles (COMP / SCHED / JAMAT / svc_config), so an unrelated
+# PR costs zero minutes here.
+# ============================================================
+name: host-tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'prayer_host_tests/**'
+      - 'components/svc_prayer_engine/**'
+      - 'components/svc_prayer_engine_service/**'
+      - 'components/svc_scheduler/**'
+      - 'components/svc_config/**'
+      - '.github/workflows/host-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'prayer_host_tests/**'
+      - 'components/svc_prayer_engine/**'
+      - 'components/svc_prayer_engine_service/**'
+      - 'components/svc_scheduler/**'
+      - 'components/svc_config/**'
+      - '.github/workflows/host-tests.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: host-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prayer-host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Golden (vs PyEphem) + wrapper + scheduler + jamat + hijri
+        run: make -C prayer_host_tests test
+
+      - name: Year-long high-latitude invariants (40..59.9 N, all methods)
+        run: make -C prayer_host_tests test-highlat
