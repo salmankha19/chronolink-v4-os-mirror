@@ -88,7 +88,12 @@ is hardware verification only — see "Open verification" in that ledger.
   socket timeouts (upload ~10 s, OTA ~30 s) instead of looping forever;
   upload also checks `fwrite` and rejects short writes.
 - **PDL:** pin map, capability flags, pin validation and
-  pre-configuration.
+  pre-configuration. The map matches the final V4 PCB: MAX98357A SD_MODE on
+  IO2, WS2812B night-lamp DIN on IO1 (via R26, 100 R) and FT6336U touch
+  RST/INT on IO3/IO11 (`PDL_PIN_WS2812B_DIN`, `PDL_PIN_TOUCH_RST`,
+  `PDL_PIN_TOUCH_INT`, all defined in `pdl_pins.h`; no lamp or touch driver
+  reads them yet, so they are absent from the `PINDBG` dump and from
+  `validate_pdl_pins()`).
 - **HAL:** GPIO, I2C (mutex-guarded), shared SPI (mutex-guarded),
   DS3231M RTC with oscillator-stop detection and ISO-8601 weekday
   computation on write, RTC-absent short-circuit, and hour/date/year
@@ -265,7 +270,7 @@ is hardware verification only — see "Open verification" in that ledger.
   I2S channel and no Play-vs-Deinit race. `HAL_Init()` no longer calls
   `HAL_Audio_Init()`; `MAX98357A I2S ready` now appears at the first
   adhan (PR changed `chronolink_hal/src/hal_init.c`, `docs/boot.md`).
-  **Amplifier lifecycle:** SD_MODE is GPIO1 (`PDL_PIN_AUDIO_SD_MODE`),
+  **Amplifier lifecycle:** SD_MODE is GPIO2 (`PDL_PIN_AUDIO_SD_MODE`),
   R21 is DNP and R15 pulls the net low. `pdl_board_init()` drives the
   pin low, so the amplifier is in shutdown (0.6 uA) from the first
   instruction and a boot cannot click. `audio_amp_set_enabled(true)`
@@ -687,7 +692,7 @@ Verify each against hardware or datasheet before fixing.
     Kconfig entries. Leave the entries in place for now (removing them
     changes the menuconfig menu tree and would need a migration note);
     either delete them or wire them into the HAL in a future PR.
-    BOARD_AUDIO_SD_MODE has been corrected to `1` (it defaulted to `-1`,
+    BOARD_AUDIO_SD_MODE has been corrected to `2` (it defaulted to `-1`,
     contradicting the pin map) and its help text now says it is a
     legacy duplicate; the other three still carry their PCB values.
 
@@ -878,9 +883,10 @@ Additional issues:
 4. **Degradation policy:** which devices are mandatory vs optional?
 5. **Schematic check of pins:** the retired `pinout.csv` showed likely
    errors (UART0 on IO36/37, JTAG TMS/TDO swapped, backlight mismatch).
-   It did list SD_MODE on IO1, which is now confirmed correct (R15
-   fitted, R21 DNP, GPIO1 drives SD_MODE), so that entry was not an
-   error after all. Regenerate from the schematic.
+   It listed SD_MODE on IO1, which matched the pre-final revision (R15
+   fitted, R21 DNP) but is superseded by the final PCB: SD_MODE is IO2
+   there and IO1 drives the WS2812B night lamp. Regenerate from the
+   final schematic; `pdl_pins.h` is the reference.
 
 ---
 

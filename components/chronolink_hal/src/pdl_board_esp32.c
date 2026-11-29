@@ -429,7 +429,7 @@ static esp_err_t pdl_board_config_pins(void)
     }
 #endif
 
-    /* Amplifier SD_MODE (MAX98357A pin 4, GPIO1).
+    /* Amplifier SD_MODE (MAX98357A pin 4, GPIO2).
      *
      * Driven LOW during board init, before any audio code can run, so the
      * amplifier is in hardware shutdown (0.6 uA, high-Z outputs) from the

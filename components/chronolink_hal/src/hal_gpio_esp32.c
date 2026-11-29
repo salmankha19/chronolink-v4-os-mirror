@@ -8,13 +8,15 @@ void HAL_GPIO_Init(void)
 {
     /* No board-independent GPIO init is needed: pdl_board_init() has
      * already configured every pin the board actually uses (I2C, SPI,
-     * display control, optional LED). This hook exists so HAL_Init()
+     * display control, audio SD_MODE). This hook exists so HAL_Init()
      * has a stable call site if a future chip or board needs it.
      *
      * An earlier version configured GPIO 2 as an output here as an
-     * example. It was dead code -- PDL_PIN_LED_STATUS is -1 on this
-     * board, so nothing read or drove GPIO 2 -- and it was removed to
-     * avoid confusing readers about whether GPIO 2 had a real role. */
+     * example. That is now pdl_board_init()'s job: GPIO2 is the
+     * MAX98357A SD_MODE line (PDL_PIN_AUDIO_SD_MODE) and must be driven
+     * low before any audio code runs. GPIO1 is the WS2812B night-lamp
+     * data line (PDL_PIN_WS2812B_DIN); GPIO3/GPIO11 are the FT6336U
+     * touch reset/interrupt. This board has no status LED. */
 }
 
 void HAL_GPIO_Write(uint32_t pin, gpio_level_t level)

@@ -29,7 +29,8 @@ bool audio_play_mp3(const char *filepath);
 
 bool audio_set_volume(uint8_t percent_0_100);
 
-/* Amplifier power (MAX98357A SD_MODE, GPIO1). true = out of shutdown, false =
+/* Amplifier power (MAX98357A SD_MODE, PDL_PIN_AUDIO_SD_MODE = GPIO2 on the
+ * final PCB). true = out of shutdown, false =
  * shutdown (0.6 uA, high-Z). Blocks for the HAL's >= 10 ms tON guard on the
  * enable transition, so call it on a task, before audio_init().
  *
