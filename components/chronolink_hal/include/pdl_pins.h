@@ -113,9 +113,9 @@
  * until the lamp driver takes over, and a WS2812B only latches a colour
  * after a valid reset pulse (>50 us low), so the strip stays dark.
  *
- * No driver reads this pin yet: the lamp service will emit the GRB bit
- * stream (RMT is the intended peripheral, 1.25 us +/- 150 ns per bit).
- * Defined here so the pin map is complete before that lands.
+ * hal_ws2812b.c drives this pin from one RMT TX channel (bytes encoder for
+ * the GRB bit stream, copy encoder for the >= 300 us latch pulse); the HIL
+ * side is hil_nightlamp_* in led_api.h. Nothing else may write GPIO1.
  * GPIO1 is not a strapping pin. */
 #define PDL_PIN_WS2812B_DIN       1
 

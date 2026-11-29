@@ -101,3 +101,45 @@ that is zero.
 See `partitions.md` / `partitions.csv` (root). Audio on the device is a single
 `/storage/adhan.mp3` on the FATFS `storage` partition; there is no SPIFFS and no
 LittleFS anywhere in this project.
+
+---
+
+## 4. Night lamp (WS2812B)
+
+DIN is `PDL_PIN_WS2812B_DIN` (GPIO1) through **R26, 100 R**, in series at the
+ESP32 end of the data line -- the resistor damps the reflection at the first
+LED so the pulse train stays clean.
+
+### 4.1 Firmware path (implemented)
+
+1. `HAL_WS2812B_Init()` (`components/chronolink_hal/src/hal_ws2812b.c`)
+   allocates one RMT TX channel on GPIO1 with the ESP-IDF v5+/v6 RMT API
+   (`rmt_new_tx_channel`), a `rmt_bytes_encoder` for the GRB bit stream and a
+   `rmt_copy_encoder` carrying the latch pulse. It is **not** called from
+   `HAL_Init()`: the channel exists only while the lamp is in use, the same
+   resource discipline `svc_audio` applies to I2S.
+2. Bit timing comes from the WS2812B datasheet and is generated from tick
+   counts, not from `rmt_item32_t` constants. Resolution is 20 MHz (50 ns per
+   tick, divider 4 from APB), so every datasheet value is exact:
+   `'0'` = 400 ns high / 850 ns low, `'1'` = 800 ns high / 450 ns low, MSB
+   first. At 10 MHz the 850 ns low would round to 800 or 900 ns.
+3. `HAL_WS2812B_SetPixels(grb, len)` queues the frame and a 300 us low latch
+   symbol, then blocks in `rmt_tx_wait_all_done()` until both are out. The two
+   transactions share the channel mutex, so two tasks cannot interleave two
+   frames into one bit stream (a WS2812B shifts one continuous stream; the
+   second frame would land on the wrong LEDs).
+4. The HIL (`components/hil/include/led_api.h`, `hil_nightlamp_*`) converts
+   `0xRRGGBB` to **G,R,B** and broadcasts one colour to all
+   `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8; override with
+   `-DHIL_NIGHTLAMP_LED_COUNT=n`). The frame buffer is static, because
+   `rmt_transmit()` rejects payloads outside internal RAM.
+5. The strip stays dark until the first valid frame: `pdl_board_init()` drives
+   only GPIO2 (SD_MODE) and leaves GPIO1 as an undriven input, and a WS2812B
+   latches a level only after a reset pulse. The 300 us latch after every frame
+   is what commits the colour.
+
+**Unverified on hardware:** WS2812B `VIH` is specified around 0.7·VDD (3.5 V at
+a 5 V supply), above the ESP32-S3's 3.3 V logic high. The parts used on this
+build switch well below that threshold and the 100 R series resistor keeps the
+edge clean, but the first strip test must confirm it. Noise or wrong colours at
+the far end of the strip is a level-shift question, not a firmware one.

@@ -62,6 +62,12 @@ typedef enum {
    `HAL_Audio_AmpSetEnabled()` releases it per playback. See
    [boot.md](boot.md) "HAL_Init() order" and
    [audio-adhan-design.md](audio-adhan-design.md) §4.1, §5-I2.
+9. The WS2812B night lamp is **not** initialised here either.
+   `hil_nightlamp_init()` (HIL) -> `HAL_WS2812B_Init()` claims the single RMT
+   TX channel on GPIO1 only when a caller asks for a colour, so no enabled
+   RMT channel sits idle between updates. The strip is dark until the first
+   frame: `pdl_board_init()` leaves GPIO1 undriven and a WS2812B latches a
+   level only after a reset pulse.
 
 Full per-step rationale is in [boot.md](boot.md).
 
@@ -116,6 +122,41 @@ the WS2812B night-lamp data line on this board, not SD_MODE.
   `HAL_ERR_DEV` from the setter rather than a silent `HAL_OK`: the strap would
   decide the state, not the request.
 
+### Night lamp WS2812B (GPIO1)
+
+`PDL_PIN_WS2812B_DIN` = GPIO1, in series with **R26 (100 R)** at the ESP32 end.
+The strip needs a 800 kHz pulse train it can latch bit by bit, so it is driven
+by the **RMT TX peripheral**, not by GPIO bit-banging and not by a timer ISR
+that Wi-Fi can delay.
+
+| Item | Value |
+|---|---|
+| API | `hal_ws2812b.h`: `HAL_WS2812B_Init`, `HAL_WS2812B_Deinit`, `HAL_WS2812B_SetPixels` |
+| ESP-IDF API | v5+/v6 RMT: `rmt_new_tx_channel`, `rmt_transmit`, `rmt_bytes_encoder_config_t`, `rmt_tx_wait_all_done`. The legacy `rmt_write_items` API does not exist in IDF 6 |
+| Clock | `RMT_CLK_SRC_DEFAULT` (APB, 80 MHz), `resolution_hz` = 20 MHz -> 50 ns per tick, divider exactly 4 |
+| Bit timing | `'0'` = 400 ns high / 850 ns low (8 + 17 ticks), `'1'` = 800 ns high / 450 ns low (16 + 9 ticks), MSB first |
+| Latch | copy encoder, one symbol: 300 us low (`duration0` = 6000 ticks), queued behind the frame |
+| Channel | `mem_block_symbols` 48 (one full block), `trans_queue_depth` 4, no DMA, `init_level` 0, `eot_level` 0 |
+| Locking | channel mutex, `HAL_WS2812B_LOCK_TIMEOUT_MS` = 500 ms; a frame and its latch are one critical section |
+
+- `HAL_WS2812B_SetPixels(grb, len)` takes raw **GRB** bytes (3 per LED) and
+  blocks until the frame and the latch pulse have been clocked out, so the
+  caller may reuse the buffer. The buffer must live in internal RAM --
+  `rmt_transmit()` rejects payloads outside it.
+- `HAL_WS2812B_Init()` is idempotent and is **not** called by `HAL_Init()`: the
+  channel exists only while the lamp is in use, the same discipline
+  `svc_audio` applies to I2S.
+- The HIL (`led_api.h`, `hil_nightlamp_*`) converts `0xRRGGBB` to GRB and
+  broadcasts one colour to `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8).
+- A board with no lamp pin (`PDL_PIN_WS2812B_DIN < 0`) gets `HAL_ERR_DEV` from
+  Init rather than a silent `HAL_OK`.
+- **Unverified on hardware:** WS2812B `VIH` is ~0.7·VDD (3.5 V at a 5 V
+  supply), above the ESP32-S3's 3.3 V logic high. The parts used on this build
+  switch well below that, and the 100 R series resistor plus a short run keeps
+  the edge clean, but the first strip test has to confirm it. A strip that
+  shows colour noise at the far end is a level-shift question, not a firmware
+  one.
+
 I2C frequency: Kconfig default 100 kHz (`CONFIG_PDL_I2C_FREQ_HZ`).
 The I2C driver currently does not honour it - see STATUS.md.
 
@@ -167,6 +208,7 @@ the flag controls whether the driver is *registered* at boot.
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
 | Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
+| Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
 | Driver SDK | `chronolink_driver_sdk.h` | Register one custom display driver at runtime |
 
 Both panel families reach text through the font layer; the format
@@ -230,6 +272,7 @@ the HAL Kconfig.)
 | ST7796S backend | **not** on the `HAL_SPI` mutex: it adds its own device to the bus and toggles DC itself |
 | `hal_gfx` | none; clip state and row buffer are global |
 | Sensors, RTC | via the I2C mutex only |
+| Night lamp (`HAL_WS2812B_*`) | channel mutex created in `HAL_WS2812B_Init()`; a frame plus its latch pulse is one critical section, so two tasks cannot interleave frames |
 
 ---
 
