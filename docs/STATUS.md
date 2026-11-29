@@ -138,6 +138,13 @@ is hardware verification only — see "Open verification" in that ledger.
   flag), backlight (`backlight_api.h`: LCD backlight PWM on GPIO8, percent
   0..100 with the clamp left in the HAL, no cached or persisted level, no
   fade), GPIO, I2C, SPI.
+- **Touch input service (`svc_touch`, layer 5):** one task (`touch`, 4 KB
+  stack, `tskIDLE_PRIORITY + 2`, core 0) polls `hil_touch_read()` every 20 ms
+  (50 Hz) and publishes `EVENT_TOUCH_INPUT` (7) with a
+  `touch_event_payload_t { x, y, event }` per edge. Because the FT6336U
+  reports a release as `HIL_TOUCH_EVENT_NONE` rather than `_UP`, the service
+  tracks the previous sample and synthesises the UP itself -- see the
+  `svc_touch` section below for the full edge table.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
   `event_dispatch_task` created first in `core_os_start()`.
 - **Event bus consumer:** `event_dispatch_task` (`core_os`) drains the
@@ -667,6 +674,75 @@ escape hatch: `docs/boot.md`.
   `is_ap_mode()`, which is only sound because **every** provisioning AP is
   WPA2-PSK. Never revert an AP to `WIFI_AUTH_OPEN` without reverting the
   exemption in the same change.
+
+---
+
+## `svc_touch` (implemented, hardware verification pending)
+
+Code: `components/svc_touch` (public header `svc_touch.h`, source
+`svc_touch.c`); event id `EVENT_TOUCH_INPUT = 7` in `event_bus.h`, payload
+`touch_event_payload_t` in `svc_touch.h`. Consumes the HIL only
+(`touch_api.h`): no HAL header, no ESP-IDF driver header, no I2C call.
+
+Shape: `svc_touch_init()` calls `hil_touch_init()` once (blocks ~310 ms for
+the FT6336U reset -- 10 ms low + 300 ms settle -- plus up to three probes)
+and returns `ESP_ERR_NOT_FOUND` when the controller never ACKs.
+`svc_touch_start()` creates one task (`touch`, 4 KB stack,
+`tskIDLE_PRIORITY + 2`, core 0) that polls every 20 ms with
+`vTaskDelayUntil()`. `main.c` calls both last, after `svc_scheduler_start()`
+and before the OTA mark-valid. A missing panel is non-fatal: one warning, no
+task, the clock is unaffected. No mailbox and no subscription -- the service
+only publishes.
+
+**Edge detection (the part that matters).** The controller clears TD_STATUS
+on the read after the finger leaves, so `hil_touch_read()` reports
+`HIL_TOUCH_EVENT_NONE` (0) for a lift, not `HIL_TOUCH_EVENT_UP`. A naive
+forwarder therefore never emits a release and every tap looks like a press
+that never ends. The task keeps `s_last_state`, `s_last_x`, `s_last_y` and
+applies:
+
+| Sample | Condition | Published |
+|---|---|---|
+| `DOWN` | previous state `NONE` | `DOWN` at the sample coordinates |
+| `DOWN` | previous state `DOWN` / `MOVE` | nothing -- the controller repeats the code while the finger rests |
+| `MOVE` | previous state `DOWN` / `MOVE`, x or y changed | `MOVE` |
+| `MOVE` | previous state `NONE` (press sample missed) | `DOWN`, so a consumer never sees a drag without a press |
+| `MOVE` | coordinates unchanged | nothing |
+| `UP` (rare) | previous state not `NONE` | `UP` at the sample coordinates, then the state is normalised to `NONE` |
+| `NONE` | previous state `DOWN` / `MOVE` | synthetic `UP` at `s_last_x` / `s_last_y` (the HIL zeroes x/y on a `NONE` report) |
+| `NONE` | previous state `NONE` | nothing |
+
+Normalising a genuine `UP` to `NONE` is what keeps the pair matched: without
+it the `NONE` report that follows would emit a second `UP`.
+
+A **failed** `hil_touch_read()` (`false`: bus-mutex timeout or no ACK) is not
+a sample. Neither the state nor the last coordinates are touched, so a bus
+hiccup cannot manufacture a release or a re-press. Failures are counted and
+logged once per 100 (~2 s), with a recovery line when reads come back.
+
+Known limitations (design decisions, not bugs):
+
+- **Coordinates are raw panel coordinates** (0..479 x 0..319). Rotation /
+  mirroring onto the display frame is not applied yet; it belongs to this
+  service and lands with the first consumer that hit-tests against the panel.
+  `docs/hal.md` "Capacitive touch FT6336U" still records the frame itself as
+  unverified on hardware (480x320 landscape vs 320x480 portrait).
+- **No gestures.** Tap / click / long-press classification is consumer-side;
+  the service publishes edges only.
+- **Publish policy.** `event_bus_publish()` never blocks: on a full 32-slot
+  kernel queue it evicts the oldest entry. A moving finger can emit up to
+  50 `MOVE` events/s, so a stalled consumer could in principle cost the bus
+  other events. Nothing consumes `EVENT_TOUCH_INPUT` yet; the first consumer
+  must drain at 50 Hz or faster, otherwise MOVE throttling belongs here.
+- **Polled, not interrupt-driven.** `HAL_TOUCH_IsInterruptAsserted()` exists
+  but the HIL does not expose it, so INT (GPIO11) is unused for now. At 50 Hz
+  the cost is one 5-byte burst per 20 ms and the latency is at most 20 ms.
+- **No calibration / no persisted state** -- none is needed for a capacitive
+  panel, and nothing here survives a reboot.
+
+Hardware verification pending: the coordinate frame, whether a real `UP`
+event ever arrives in practice (the table handles both cases), and the `MOVE`
+rate under load.
 
 ---
 

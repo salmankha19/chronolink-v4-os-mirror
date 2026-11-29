@@ -15,8 +15,9 @@
  *   9. svc_http_start()     — HTTP server (REST + web UI + OTA)
  *  10. svc_audio_start()    — Adhan playback (after svc_http success)
  *  11. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
- *  12. audio_test_init()    — Initialize audio (if enabled)
- *  13. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
+ *  12. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7)
+ *  13. audio_test_init()    — Initialize audio (if enabled)
+ *  14. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
  *      only after all services above are running (#129 R2: was previously
  *      called inside boot_manager_init(), before any service started).
  *
@@ -35,6 +36,7 @@
 #include "svc_prayer_engine_service.h"
 #include "svc_timetable.h"
 #include "svc_scheduler.h"
+#include "svc_touch.h"
 #include "svc_http.h"
 #include "svc_audio.h"
 
@@ -153,6 +155,25 @@ void app_main(void)
     sched_err = svc_scheduler_start();
     if (sched_err != ESP_OK) {
         ESP_LOGW(TAG, "svc_scheduler_start failed: %s", esp_err_to_name(sched_err));
+    }
+
+    /* Touch input (svc_touch, layer 5). Started last because it is a pure
+       producer: nothing consumes EVENT_TOUCH_INPUT yet, and svc_touch_init()
+       blocks ~310 ms for the FT6336U reset, so it must not sit between the
+       event bus coming up and the services that need it. Non-fatal in both
+       directions -- a controller that does not ACK means no touch input, and
+       the clock is unaffected; that is why it is not part of the CR #3 gate
+       below (which stays on svc_http alone). */
+    esp_err_t touch_err = svc_touch_init();
+    if (touch_err != ESP_OK) {
+        ESP_LOGW(TAG, "svc_touch_init failed: %s -- continuing without touch",
+                 esp_err_to_name(touch_err));
+    } else {
+        touch_err = svc_touch_start();
+        if (touch_err != ESP_OK) {
+            ESP_LOGW(TAG, "svc_touch_start failed: %s -- continuing without touch",
+                     esp_err_to_name(touch_err));
+        }
     }
 
     ESP_LOGI(TAG, "ChronoLink initialized successfully");

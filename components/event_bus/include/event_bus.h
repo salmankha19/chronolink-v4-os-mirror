@@ -23,6 +23,13 @@ typedef enum {
        that cache times keyed on date/offset should recompute. */
     EVENT_TIME_DATE_CHANGED  = 6,
 
+    /* Published by svc_touch on every touch edge: DOWN, MOVE (only when the
+       coordinate changed) and the UP it synthesises from the controller's
+       NONE report -- the FT6336U never reports a lift as UP. Payload:
+       touch_event_payload_t, owned by components/svc_touch/include/
+       svc_touch.h. The kernel only carries it; 7..31 are otherwise free. */
+    EVENT_TOUCH_INPUT        = 7,
+
     /* Boot lifecycle events -- formerly EVENT_BOOT_* in boot_events.h,
        which collided with EVENT_STATE_CHANGE (4) and EVENT_UI_REQUEST (5).
        Names kept; values moved to the 32..63 range. */
