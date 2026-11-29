@@ -10,7 +10,10 @@ Hardware verification of the strip itself is still pending (`docs/STATUS.md`).
 
 What is missing is user-facing, not behavioural: the layer-6 UI that writes
 mode/colour/brightness/cycle, a user-editable palette and cycle period, gamma
-correction, and per-LED effects (§11).
+correction, and per-LED effects (§11). **Slice 1 of that UI landed on
+2026-11-29** (§3.1): a whole-screen tap on the clock face cycles the lamp mode
+and a fixed-width badge reports mode + on/off. Slice 2 (positioned buttons and
+the rotation they need) is still open.
 
 This document remains the agreement the code is written against, with the two
 implementation decisions recorded inline (MANUAL is a window, §3; the default
@@ -53,9 +56,17 @@ strip, so releasing the RMT channel does not change what is lit.
 Layer numbering note, so nobody has to guess: `docs/Architecture.md` §1 lists
 `svc_config` under **layer 5 (Services)**, not layer 6. The split that matters
 is the direction, not the number — `svc_config` stores, `svc_led` acts, layer 6
-presents. The UI never calls `svc_led`'s setters directly; it writes config and
-`svc_led` picks the change up on its own read, so a web write and a panel write
-take the same path.
+presents.
+
+**Corrected 2026-11-29 (was: "the UI never calls `svc_led`'s setters").** The
+shipped setters are the config path: `svc_led_set_mode()` / `_set_color()` /
+`_set_brightness()` / `_set_cycle_enable()` each write through `svc_config` and
+then wake the task (see `svc_led.h`). Calling one of them from layer 6 and
+writing `svc_config` directly therefore land in the same place — there is still
+one source of truth, and a web write and a panel write still converge. The
+panel's Slice 1 control uses `svc_led_set_mode()`; the web form may write either
+api. What must never happen is a second copy of the state in the UI: layer 6
+reads `svc_led_get_state()`, never a cached mode of its own.
 
 `svc_led` is a **consumer**, never a publisher of frames:
 
@@ -90,6 +101,40 @@ setting both endpoints minutes apart.
 
 AUTO is the default once a colour has been chosen; **OFF is the factory
 default** — a freshly flashed board must not light up on its own at 02:00.
+
+### 3.1 Layer-6 control — Slice 1 (implemented 2026-11-29)
+
+The panel is the only control surface that exists today, and it is deliberately
+minimal: **one tap anywhere on the clock face cycles the mode**, and a badge at
+the top of the face shows the mode and whether the lamp is lit.
+
+| Piece | As implemented |
+|---|---|
+| Input | `ui_producer` creates an 8-deep queue, registers it with `event_bus_subscribe(q, EVENT_TOUCH_INPUT)` in `ui_producer_start()`, and drains it non-blocking once per 250 ms poll |
+| Accepted edge | `HIL_TOUCH_EVENT_DOWN` only. `svc_touch` emits exactly one DOWN per press, so a held finger still cycles once, and the response is immediate instead of waiting for the synthetic UP |
+| Debounce | 300 ms minimum between accepted taps (`UI_TAP_DEBOUNCE_MS`). Two taps inside that window are one gesture; it also absorbs the DOWN/UP/DOWN contact bounce |
+| Action | `svc_led_get_state()` → `svc_led_set_mode((mode + 1) % SVC_LED_MODE_COUNT)`; an out-of-range mode read from a corrupt NVS image is treated as OFF before the modulo |
+| Order | **OFF → MANUAL → AUTO → OFF**, because the stored enum is `OFF = 0, MANUAL = 1, AUTO = 2` (`svc_config.h`). A tap from the factory default lands on MANUAL, which is still dark outside the 20:00–07:00 window — the badge is what tells the user the mode did change. A different order (OFF → AUTO → MANUAL) would need a lookup table, not the modulo |
+| Feedback | `"LAMP <MODE> <ON\|OFF>"`, padded to **16 columns**, drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1, h = 18) at `y = 16`, centred. The padded string is folded into the draw key, so a mode change **or** a `commanded_on` flip (AUTO switching the lamp on at Maghrib) forces a redraw |
+| Guard rails | Taps are ignored while the provisioning AP screen owns the panel (the drain sits after that branch), and the queue is flushed with `xQueueReset()` when the clock face returns, so provisioning taps are never replayed |
+
+Why fixed width: the scaled-glyph path paints its whole rect including the
+background, so a shorter string over a longer one would leave the tail of the old
+text visible. 16 columns covers the longest label (`LAMP MANUAL OFF`, 15 chars)
+and sits above the clock, clear of the bottom red banner. The badge is a command
+in the existing clock frame — same producer, same task, no second producer.
+
+Known limit of Slice 1: the badge is part of the clock frame, so it appears with
+the first frame that has a **valid** time snapshot. Before that the panel shows
+the splash, and a tap still changes the mode (it is persisted, so nothing is
+lost) — it just has no on-screen confirmation yet.
+
+**Slice 2 (planned, not in the tree):** positioned controls — a row of labelled
+buttons for mode / colour / brightness / cycle, hit-tested against the panel.
+Rotation belongs there too: `svc_touch` publishes **raw panel coordinates**
+(0..`HIL_TOUCH_MAX_X` = 479 by 0..`HIL_TOUCH_MAX_Y` = 319) and nothing maps them
+onto the 320x480 portrait display frame, so a button rect cannot be honest until
+that mapping exists.
 
 ---
 
@@ -457,6 +502,12 @@ with `svc_touch`.
     on and the lamp lit, the colour advances one step every ~3.5 s and closes the
     4-colour loop in ~1 h; no visible stepping and no frame burst after a stall
     (log the step index, not the wall clock, to check the phase).
+12. **Panel control, Slice 1** (code-complete, pending hardware — needs both the
+    touch panel and the strip): one tap cycles OFF -> MANUAL -> AUTO -> OFF and
+    the badge changes with it; two taps 100 ms apart change the mode once (300 ms
+    debounce); a tap while the provisioning screen is up does nothing; the badge
+    follows `commanded_on` without a tap when AUTO switches the lamp at Maghrib;
+    no ghost of a longer label remains after `LAMP MANUAL OFF` -> `LAMP AUTO ON`.
 
 ---
 
@@ -473,10 +524,13 @@ with `svc_touch`.
 - **Gamma / colour correction.** Brightness is a linear per-channel scale, so a
   50 % step does not look like half the light to the eye and a dim palette entry
   can band. Recorded as a cosmetic limitation, not a bug.
-- **The layer-6 UI** (panel screen + web form) that picks mode, colour,
-  brightness and the cycle switch. `svc_led_set_mode/_set_color/_set_brightness/
-  _set_cycle_enable` and `svc_led_get_state()` exist and are unused; today the
-  keys can only be written through `svc_config` directly.
+- **The rest of the layer-6 UI** (panel settings screen + web form) that picks
+  colour, brightness and the cycle switch. **Slice 1 is in the tree** (§3.1): a
+  whole-screen tap cycles the mode through `svc_led_set_mode()` and a badge shows
+  mode + `commanded_on`. `svc_led_set_color/_set_brightness/_set_cycle_enable`
+  are still unused, and the keys can otherwise only be written through
+  `svc_config` directly. Slice 2 (positioned buttons, rotation) is described in
+  §3.1.
 - **ESP32-side PWM dimming**: a WS2812B has no global brightness register, so
   brightness is the RGB scale above. No PWM peripheral is involved either way.
 - **The LCD backlight** (`hal_backlight.c`). Two different lights, two policies;

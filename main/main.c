@@ -16,7 +16,8 @@
  *  10. svc_http_start()     — HTTP server (REST + web UI + OTA)
  *  11. svc_audio_start()    — Adhan playback (after svc_http success)
  *  12. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
- *  13. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7)
+ *  13. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7),
+ *      consumed by `ui_producer`'s tap handler (registered at step 4)
  *  14. audio_test_init()    — Initialize audio (if enabled)
  *  15. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
  *      only after all services above are running (#129 R2: was previously
@@ -173,10 +174,12 @@ void app_main(void)
         ESP_LOGW(TAG, "svc_scheduler_start failed: %s", esp_err_to_name(sched_err));
     }
 
-    /* Touch input (svc_touch, layer 5). Started last because it is a pure
-       producer: nothing consumes EVENT_TOUCH_INPUT yet, and svc_touch_init()
+    /* Touch input (svc_touch, layer 5). Started last because svc_touch_init()
        blocks ~310 ms for the FT6336U reset, so it must not sit between the
-       event bus coming up and the services that need it. Non-fatal in both
+       event bus coming up and the services that need it. Its only consumer is
+       ui_producer's tap handler, which registers its EVENT_TOUCH_INPUT
+       subscription in ui_producer_start() at step 4 -- long before this point,
+       so no event of the first presses can be missed. Non-fatal in both
        directions -- a controller that does not ACK means no touch input, and
        the clock is unaffected; that is why it is not part of the CR #3 gate
        below (which stays on svc_http alone). */

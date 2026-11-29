@@ -86,6 +86,7 @@ flowchart TB
         SCH[svc_scheduler]
         TCH[svc_touch]
         AUD[svc_audio]
+        LED[svc_led]
         RB[remote_bridge]
     end
     subgraph KERN["Kernel (4)"]
@@ -122,6 +123,11 @@ flowchart TB
     AUD --> HILC
     AUD --> CFG
     AUD --> EB
+    LED --> HILC
+    LED --> CFG
+    LED --> EB
+    UIP --> EB
+    UIP --> LED
     TIME --> EB
     HILC --> HALC
     HILC --> FE
@@ -146,8 +152,8 @@ flowchart TB
   boot-stage events published around this call are not evicted from the
   32-slot queue. Subscriber fan-out (queue-forward) exists as of PR 5b-1:
   `event_bus_dispatch()` forwards matching events to registered
-  subscriber queues. `svc_time` registers the first subscriber
-  (`EVENT_NETWORK_CONNECTED`, PR 5b-2).
+  subscriber queues (16 slots since 2026-11-29; 10 rules are live). `svc_time`
+  registers the first subscriber (`EVENT_NETWORK_CONNECTED`, PR 5b-2).
 - `svc_time_start()` subscribes to `EVENT_NETWORK_CONNECTED` and runs NTP
   on its own worker task; a failed sync is retried by an `esp_timer`
   backoff (1 min -> 5 min -> 15 min -> 1 h). Only UTC is ever written to
@@ -204,15 +210,28 @@ flowchart TB
   (system / network) and a `core1_task` (UI / clock). `core1_task`
   calls `display_manager_process_frame()` about every 16 ms.
 - `ui_producer` runs one task on core 0 (`ui_prod`, `tskIDLE_PRIORITY + 2`,
-  3072 B stack) that wakes every 250 ms, reads `svc_time_get_snapshot()`,
+  4096 B stack) that wakes every 250 ms, reads `svc_time_get_snapshot()`,
   and submits a clock frame through `display_manager_submit_frame()` only
   when the formatted local string changes. Each frame carries one
-  `DM_CMD_DRAW_TEXT_SCALED` command for the clock string, plus (when the
-  RTC is untrusted) a fill_rect and two scaled-text commands for the red
-  warning banner. The first frame adds a full-screen clear; later frames
-  need no per-frame erase because each scaled glyph blit paints its full
-  rect including background. Rendering on change keeps the 3-slot frame
-  queue from filling.
+  `DM_CMD_DRAW_TEXT_SCALED` command for the clock string, one for the lamp
+  badge, one or two for the date lines, plus (when the RTC is untrusted) a
+  fill_rect and two scaled-text commands for the red warning banner. The
+  first frame adds a full-screen clear; later frames need no per-frame erase
+  because each scaled glyph blit paints its full rect including background.
+  Rendering on change keeps the 3-slot frame queue from filling.
+- **`ui_producer` is also the first consumer of touch (Slice 1, 2026-11-29).**
+  `ui_producer_start()` creates an 8-deep queue, registers it with
+  `event_bus_subscribe(q, EVENT_TOUCH_INPUT)` before the task exists, and the
+  loop drains it non-blocking after the provisioning-AP branch: only
+  `HIL_TOUCH_EVENT_DOWN` counts as a tap, taps closer than 300 ms are dropped,
+  and an accepted tap calls `svc_led_get_state()` then
+  `svc_led_set_mode((mode + 1) % SVC_LED_MODE_COUNT)` — OFF -> MANUAL -> AUTO ->
+  OFF. The same poll re-reads `svc_led_get_state()` and folds a 16-column
+  `"LAMP <MODE> <ON|OFF>"` badge into the draw key, so the tap and svc_led's own
+  decisions (AUTO switching the lamp at Maghrib) both reach the panel through
+  the existing render-on-change path. Still one task, one producer, no HAL call:
+  application -> service only. Slice 2 (positioned buttons, rotation of the raw
+  panel coordinates) is not implemented; see `night-lamp-design.md` §3.1.
 - **Night lamp (implemented):** `svc_led` (layer 5) owns the OFF / MANUAL /
   AUTO state machine, the Maghrib -> sunrise active window, the lux hysteresis
   (on below 10 lux, off above 20 lux, 5 s dwell), the colour fade, the palette
@@ -474,7 +493,10 @@ driver before `start()` runs again; without that the retry would die on
   is why the length can be changed without a migration step.
 - `ui_producer.c` -- one provisioning screen (SSID + passphrase), keyed on
   `svc_network_is_ap_mode()` alone. There is no second predicate any more,
-  because both entry paths share one identity.
+  because both entry paths share one identity. The same file owns the Slice-1
+  touch control: one tap on the clock face cycles the lamp mode, and the badge at
+  the top of the face reports mode + on/off (`Architecture.md` §4 above,
+  `night-lamp-design.md` §3.1).
 
 **Security invariants (must survive refactoring).** Copied verbatim from
 [sessions/cr2-wifi-lockout-design.md](sessions/cr2-wifi-lockout-design.md)
