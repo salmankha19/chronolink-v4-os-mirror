@@ -7,9 +7,11 @@ the open → init → first-decode ordering, and the HIL (not HAL) call path.
 Anything still marked *pending build* is a measurement, not a decision.
 
 **Rev 5 — amplifier power control, three-resource discipline.** The hardware
-question of rev 4 is answered: **R15 (10 kR) is fitted, R21 is DNP, and
-ESP32-S3 IO1 drives the MAX98357A SD_MODE pin directly**. The firmware now
-controls the amplifier: `pdl_board_init()` holds GPIO1 low for a silent boot,
+question of rev 4 is answered: **R15 (10 kR) is fitted, R21 is DNP, and a
+dedicated ESP32-S3 GPIO drives the MAX98357A SD_MODE pin directly** (IO1 on the
+pre-final revision, **IO2 on the final PCB** — IO1 is the WS2812B night lamp
+there). The firmware now controls the amplifier: `pdl_board_init()` holds that
+GPIO low for a silent boot,
 `HAL_Audio_AmpSetEnabled()` (HIL `audio_amp_set_enabled()`) releases shutdown
 per playback with the >= 10 ms tON guard, and `svc_audio` releases it on every
 exit path — so a playback owns **three** resources (decoder, amplifier, I2S),
@@ -391,10 +393,11 @@ queue **it owns** (length 4); it never drains the kernel queue (M2).
    classes 2a' / 1b. Nothing I2S-related has happened, so a failure here needs
    no deinit.
 4. **`audio_amp_set_enabled(true)` (rev 5)** — amplifier out of shutdown. SD_MODE
-   is GPIO1 (R21 DNP, R15 10 kR pull-down), so this is a real resource, not a
-   formality. The HAL call blocks for the >= 10 ms tON guard, which is why it
-   must happen **before** any clock exists. Class **3a'** on failure: no I2S
-   channel is open, so there is nothing to deinit; the decoder is freed.
+   is GPIO2 on the final PCB (R21 DNP, R15 10 kR pull-down), so this is a real
+   resource, not a formality. The HAL call blocks for the >= 10 ms tON guard,
+   which is why it must happen **before** any clock exists. Class **3a'** on
+   failure: no I2S channel is open, so there is nothing to deinit; the decoder
+   is freed.
 5. `audio_init()` — the **first** call that touches I2S. Class 3a on failure:
    **no deinit**; the amplifier and the decoder are released, in that order.
 6. First decode and the `samprate == 44100` check: classes 2a / 2a''. From this
@@ -480,8 +483,9 @@ idle:
 That is why 3a (init failed) frees the decoder **and** shuts the amplifier down
 while skipping the deinit, why 3a' (amp enable failed) frees the decoder only,
 and why a decoder-allocation failure frees nothing and never turns the amplifier
-on. The amplifier is its own resource because SD_MODE is GPIO1 (R21 DNP, R15
-10 kR pull-down): leaving it enabled burns 340-400 uA standby instead of 0.6 uA,
+on. The amplifier is its own resource because SD_MODE is GPIO2 (final PCB;
+R21 DNP, R15 10 kR pull-down): leaving it enabled burns 340-400 uA standby
+instead of 0.6 uA,
 and a live output stage would mask an I2S fault behind silence that "looks
 fine". The HAL keeps the matching `s_amp_enabled` flag and its `Deinit()`
 releases the amplifier iff it enabled it, so the invariant survives a caller
@@ -563,7 +567,7 @@ architect amendment also cites 100 K pull-downs **R24/R25 on I2S_BCLK /
 I2S_LRCK** — those designators do not appear anywhere in this repository, so
 treat them as **unverified** until checked against the schematic. What the tree
 documents (`components/chronolink_hal/include/pdl_pins.h`) is **R15 (10 kR)**
-pulling SD_MODE low when GPIO1 is not driven, which is why shutdown is the
+pulling SD_MODE low when GPIO2 is not driven, which is why shutdown is the
 power-on default. SD_MODE gating — deferred to the jamat-alert PR in rev 4 — is
 implemented in rev 5.
 
@@ -588,18 +592,25 @@ production BOM is **N16R2**. PSRAM stays disabled in `sdkconfig.defaults`, so
 one image runs on both — see `docs/hardware.md`.
 
 **(e) SD_MODE strap — RESOLVED in rev 5: the amplifier is under firmware
-control.** AMEND-4 was right: **R15 (10 kR) is fitted, R21 is DNP, and ESP32-S3
-IO1 drives the MAX98357A SD_MODE pin directly.** The rev-4 tree (JP2 1-2 bridged,
-R21 0R to +3V3, `PDL_PIN_AUDIO_SD_MODE = -1`) described an earlier board revision
-and has been corrected in every pin source in the same change: `pdl_pins.h` (now
-`1`), `pdl_board_esp32.c` (GPIO1 configured as an output and driven LOW in
-`pdl_board_init()`), `hal_audio_max98357a.c`, `hal_audio.h`, `audio_api.h`,
-`audio_test.*`, `main/Kconfig.projbuild`, `docs/hal.md`, `docs/hardware.md` and
-`docs/STATUS.md`.
+control.** AMEND-4 was right: **R15 (10 kR) is fitted, R21 is DNP, and an
+ESP32-S3 GPIO drives the MAX98357A SD_MODE pin directly.** The rev-4 tree (JP2
+1-2 bridged, R21 0R to +3V3, `PDL_PIN_AUDIO_SD_MODE = -1`) described an earlier
+board revision and has been corrected in every pin source in the same change:
+`pdl_pins.h` (now `2`), `pdl_board_esp32.c` (GPIO2 configured as an output and
+driven LOW in `pdl_board_init()`), `hal_audio_max98357a.c`, `hal_audio.h`,
+`audio_api.h`, `audio_test.*`, `main/Kconfig.projbuild`, `docs/hal.md`,
+`docs/hardware.md` and `docs/STATUS.md`.
+
+**Pin number superseded by the final PCB.** Rev 5 recorded SD_MODE on IO1.
+The final V4 PCB moved it to **IO2**; IO1 now drives the WS2812B night lamp
+(`PDL_PIN_WS2812B_DIN`, series R26 100 R), and IO3/IO11 are the FT6336U touch
+reset/interrupt (`PDL_PIN_TOUCH_RST` / `PDL_PIN_TOUCH_INT`). The electrical
+story — R15 pull-down, R21 DNP, firmware gating, >= 10 ms tON guard — is
+unchanged; only the GPIO number moved, and `pdl_pins.h` is the reference.
 
 Consequences, now implemented rather than planned:
 
-- `pdl_board_init()` drives GPIO1 LOW, so the amplifier is in shutdown (0.6 uA,
+- `pdl_board_init()` drives GPIO2 LOW, so the amplifier is in shutdown (0.6 uA,
   high-Z outputs) from the first firmware instruction: a boot cannot click, and
   a silent boot no longer depends on R15 alone.
 - `HAL_Audio_AmpSetEnabled()` is the only writer of the pin after board init.
@@ -644,14 +655,14 @@ Build:
 - [ ] `HAL_Init()` logs no `MAX98357A I2S ready` at boot; the line appears at the first adhan.
 
 Hardware:
-- [ ] **SD_MODE (GPIO1) level checked FIRST (§7.1 e):** with the device idle
-      after boot, GPIO1 reads **low** (amplifier in shutdown, 0.6 uA). During a
-      playback it must read **high**: the log shows `SD_MODE GPIO1 high --
+- [ ] **SD_MODE (GPIO2) level checked FIRST (§7.1 e):** with the device idle
+      after boot, GPIO2 reads **low** (amplifier in shutdown, 0.6 uA). During a
+      playback it must read **high**: the log shows `SD_MODE GPIO2 high --
       amplifier enabled (waited 10 ms for tON)` before `MAX98357A I2S ready`.
-- [ ] **Amplifier back in shutdown afterwards:** the log shows `SD_MODE GPIO1
-      low -- amplifier in shutdown` and GPIO1 is 0 V once the playback ends.
+- [ ] **Amplifier back in shutdown afterwards:** the log shows `SD_MODE GPIO2
+      low -- amplifier in shutdown` and GPIO2 is 0 V once the playback ends.
 - [ ] **tON guard honoured:** the first PCM reaches the amplifier no sooner than
-      ~10 ms after GPIO1 goes high (scope SD_MODE + BCLK; the enable call
+      ~10 ms after GPIO2 goes high (scope SD_MODE + BCLK; the enable call
       blocks for the guard, so no clock edge can fall inside it).
 - [ ] **No boot click:** power-cycle with the volume up — no pop at reset, with
       or without the SD card inserted.
@@ -677,7 +688,7 @@ publishes a synthetic `EVENT_PRAYER_TIME_REACHED` with
 `kind = PRAYER_KIND_ADHAN` (unauthenticated on purpose, closed LAN, absent from
 the production image). Nothing else can fire that event on demand: svc_scheduler
 gates it to once per prayer per day.
-- [ ] **Init-failure:** stub `HAL_Audio_Init()` → `HAL_ERR_DEV`; confirm `EVENT_AUDIO_ERROR` (stage=HAL_INIT, partial=0), **no deinit**, the amplifier shut down again (`SD_MODE GPIO1 low` in the log), service idle.
+- [ ] **Init-failure:** stub `HAL_Audio_Init()` → `HAL_ERR_DEV`; confirm `EVENT_AUDIO_ERROR` (stage=HAL_INIT, partial=0), **no deinit**, the amplifier shut down again (`SD_MODE GPIO2 low` in the log), service idle.
 - [ ] **Amp-failure (3a'):** stub `HAL_Audio_AmpSetEnabled()` → `HAL_ERR_DEV`; confirm `EVENT_AUDIO_ERROR` (stage=HAL_INIT, partial=0), no I2S channel created, decoder freed, service idle.
 - [ ] **File-corrupt:** replace `adhan.mp3` with a text file; confirm `EVENT_AUDIO_ERROR` (stage=DECODE, partial=0), no crash, no I2S left initialised.
 - [ ] **File-absent (class 1):** remove `adhan.mp3`; confirm a WARN in the log and **no event at all** (`EVENT_AUDIO_ERROR` count unchanged), no I2S init.
@@ -689,7 +700,8 @@ gates it to once per prayer per day.
 vendored), and the gated `GET /debug/audio` hook is added in `svc_http.c`. Rev 5
 adds: `hal_audio.h` + `hal_audio_max98357a.c` (amp setter, tON guard,
 `amp_release`), `audio_api.h` + `audio_api.c` (HIL pass-through), `pdl_pins.h`
-(pin `-1` -> `1`), `pdl_board_esp32.c` (GPIO1 output, driven LOW at board init,
+(pin `-1` -> `1`, `2` on the final PCB), `pdl_board_esp32.c` (GPIO2 output,
+driven LOW at board init,
 pin validated and dumped), `main/Kconfig.projbuild` (legacy duplicate corrected)
 and the matching docs.
 3. `svc_config.h`'s `adhan_volume` header comment rewritten from "future HW only" to "software PCM scaling in `svc_audio`; 0=muted, 100=unity"; getter/setter semantics (0..100, clamped) unchanged (H4).
@@ -710,10 +722,11 @@ and the matching docs.
   operator re-saves the asset without the image. A follow-up may parse the
   `ID3` header at open and `fseek()` past it before decoding starts.
 - ~~**R15/R21 SD_MODE discrepancy (§7.1 e).**~~ **Closed in rev 5:** AMEND-4 was
-  correct (R15 fitted, R21 DNP, IO1 drives SD_MODE). `PDL_PIN_AUDIO_SD_MODE` is
-  `1`, the board init drives GPIO1 low, and the HAL drives it per playback with
-  the `>= 10 ms` release-to-clock guard. Every pin source and doc was corrected
-  in the same change; nothing outstanding.
+  correct (R15 fitted, R21 DNP, a GPIO drives SD_MODE). `PDL_PIN_AUDIO_SD_MODE`
+  is `2` on the final PCB (`1` on the pre-final revision), the board init drives
+  GPIO2 low, and the HAL drives it per playback with the `>= 10 ms`
+  release-to-clock guard. Every pin source and doc was corrected; nothing
+  outstanding.
 - `audio_stop()` HIL wrapper + adhan↔jamat pre-emption (jamat-alert PR).
 - Fill §7 from the first flash: decoder heap delta, decode-buffer size, stack
   high-water, per-frame decode mean/max, free heap at playback start. Trim the
@@ -722,9 +735,10 @@ and the matching docs.
   Apache-2.0, the decoder sources it wraps are RPSL 1.0 / RCSL 1.0
   (RealNetworks). Recorded in §3.3 and in `idf_component.yml`; needs a human
   decision.
-- ~~SD_MODE gating for the jamat-alert PR~~ **Done in rev 5:** `PDL_PIN_AUDIO_SD_MODE`
-  is `1`, board init holds GPIO1 low, `HAL_Audio_AmpSetEnabled()` gates playback
-  with the >= 10 ms tON guard, and `svc_audio` owns the third resource pair.
+- ~~SD_MODE gating for the jamat-alert PR~~ **Done in rev 5:**
+  `PDL_PIN_AUDIO_SD_MODE` is `2` (GPIO2 on the final PCB), board init holds the
+  pin low, `HAL_Audio_AmpSetEnabled()` gates playback with the >= 10 ms tON
+  guard, and `svc_audio` owns the third resource pair.
   Remaining idea: expose the amplifier state on the future `GET /api/audio`
   health surface so a stuck-high SD_MODE is visible without a meter.
 - Unverified hardware claim: R24/R25 100 K pull-downs on I2S_BCLK/I2S_LRCK are

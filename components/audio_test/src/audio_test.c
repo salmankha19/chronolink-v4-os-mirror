@@ -112,7 +112,8 @@ esp_err_t audio_test_init(void) {
 #if CONFIG_AUDIO_TEST_SIMULATION
     ESP_LOGI(TAG, "AUDIO TEST - SIMULATION MODE");
     ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "GPIO1 -> MAX98357A SD_MODE (R21 DNP, R15 10kR pull-down)");
+    ESP_LOGI(TAG, "GPIO%d -> MAX98357A SD_MODE (R21 DNP, R15 10kR pull-down)",
+             PDL_PIN_AUDIO_SD_MODE);
     ESP_LOGI(TAG, "  -> driven LOW at board init: amplifier in shutdown, 0.6 uA");
     ESP_LOGI(TAG, "  -> HAL_Audio_Init() enables it (>= 10 ms tON) for playback");
     ESP_LOGI(TAG, "");

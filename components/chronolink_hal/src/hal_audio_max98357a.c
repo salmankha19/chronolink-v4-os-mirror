@@ -3,7 +3,7 @@
  *
  * ChronoLink V4 OS — MAX98357A I2S Class-D Amp
  *
- * No I2C/SPI control. I2S TX plus the SD_MODE power gate (GPIO1).
+ * No I2C/SPI control. I2S TX plus the SD_MODE power gate (GPIO2).
  *
  * Copyright (c) 2026 ChronoLink Project
  */
@@ -27,7 +27,8 @@ static const char *TAG = "HAL_AUDIO";
 
 /* I2S and SD_MODE pins come from pdl_pins.h (included via board_pins.h
    at the top of this file). PDL_PIN_I2S_BCLK=47, PDL_PIN_I2S_WS=48,
-   PDL_PIN_I2S_DOUT=21, PDL_PIN_AUDIO_SD_MODE=1 (GPIO1) on this PCB.
+   PDL_PIN_I2S_DOUT=21, PDL_PIN_AUDIO_SD_MODE=2 (GPIO2) on the final PCB.
+   GPIO1 is the WS2812B night-lamp data line there, not SD_MODE.
 
    An earlier #ifndef fallback block lived here with values 26/25/27,
    routed through CONFIG_BOARD_AUDIO_*. It was unreachable: board_pins.h

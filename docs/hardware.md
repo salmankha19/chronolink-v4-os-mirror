@@ -34,7 +34,13 @@ I2S pins (authoritative source: `pdl_pins.h`):
 | `PDL_PIN_I2S_BCLK` | 47 | bit clock |
 | `PDL_PIN_I2S_WS` | 48 | LRCLK / word select |
 | `PDL_PIN_I2S_DOUT` | 21 | data into the amplifier |
-| `PDL_PIN_AUDIO_SD_MODE` | **1** | GPIO1, firmware-controlled: high = running, low = shutdown (0.6 uA) |
+| `PDL_PIN_AUDIO_SD_MODE` | **2** | GPIO2, firmware-controlled: high = running, low = shutdown (0.6 uA) |
+
+GPIO1 is **not** SD_MODE on this board: it drives the WS2812B night lamp
+through R26 (100 R) as `PDL_PIN_WS2812B_DIN`, and GPIO3/GPIO11 are the FT6336U
+touch reset/interrupt (`PDL_PIN_TOUCH_RST` / `PDL_PIN_TOUCH_INT`). The final
+PCB moved SD_MODE from the pre-final revision's GPIO1 to GPIO2. Full pin map:
+`docs/hal.md` §4.
 
 The channel is configured 16-bit, **mono**, 44.1 kHz, Philips standard
 (`I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(..., I2S_SLOT_MODE_MONO)`), which sets
@@ -43,7 +49,7 @@ Requirement was "left or both", so this is compliant.
 
 **SD_MODE strap.** **R21 is DNP and R15 (10 kR) pulls SD_MODE low**, so the
 amplifier is in hardware shutdown (0.6 uA, high-Z outputs) whenever firmware is
-not driving the pin. Firmware drives it: `pdl_board_init()` sets GPIO1 as an
+not driving the pin. Firmware drives it: `pdl_board_init()` sets GPIO2 as an
 output and drives it **low** (silent boot), and `HAL_Audio_AmpSetEnabled()`
 drives it high per playback. SD_MODE high selects the amplifier's (L+R)/2 mode;
 with a left-slot-only stream that costs about 6 dB, which is why `svc_audio`
@@ -53,9 +59,9 @@ applies a 0.70 (-3.1 dB) software ceiling instead of digital full scale
 ### 2.1 Firmware SD_MODE control (implemented)
 
 1. `components/chronolink_hal/include/pdl_pins.h` defines
-   `PDL_PIN_AUDIO_SD_MODE 1`. **This is the only pin source**;
+   `PDL_PIN_AUDIO_SD_MODE 2`. **This is the only pin source**;
    `docs/hal.md` §4, `pdl_board_esp32.c`'s pin dump and this section follow it.
-2. `pdl_board_init()` (`pdl_board_esp32.c`) configures GPIO1 as an output and
+2. `pdl_board_init()` (`pdl_board_esp32.c`) configures GPIO2 as an output and
    drives it low before anything else touches audio. It also validates the pin
    as output-capable and includes it in the `PINDBG` dump. A `gpio_config()`
    failure here is logged and **not** fatal: the clock still has to keep time,

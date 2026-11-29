@@ -12,12 +12,12 @@
    hardcoded literals duplicating the pin map; that is why this header
    carries no pin numbers of its own.
 
-   SD_MODE is GPIO1 and IS under firmware control: R21 is DNP and R15
+   SD_MODE is GPIO2 and IS under firmware control: R21 is DNP and R15
    (10 kR) pulls it low, so the amplifier is in shutdown until
    HAL_Audio_AmpSetEnabled(true) drives the pin high (with the >= 10 ms
    tON guard) and pdl_board_init() holds it low for a silent boot. The
-   earlier "AUDIO_SD_MODE_PIN=1 contradicted pdl_pins.h's -1" note is
-   obsolete: pdl_pins.h now says 1, and the hardware agrees. */
+   final PCB moved SD_MODE from GPIO1 to GPIO2; GPIO1 now drives the
+   WS2812B night lamp (R26, 100 R). pdl_pins.h is the reference. */
 
 #ifdef __cplusplus
 extern "C" {

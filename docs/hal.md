@@ -58,7 +58,7 @@ typedef enum {
    `HAL_Audio_Init`) brings I2S up on its own task at the first adhan and
    `audio_deinit` takes it down afterwards, so no idle I2S channel exists
    between playbacks. The amplifier is the same story: `pdl_board_init()`
-   leaves SD_MODE (GPIO1) driven low — shutdown, 0.6 uA — and
+   leaves SD_MODE (GPIO2) driven low — shutdown, 0.6 uA — and
    `HAL_Audio_AmpSetEnabled()` releases it per playback. See
    [boot.md](boot.md) "HAL_Init() order" and
    [audio-adhan-design.md](audio-adhan-design.md) §4.1, §5-I2.
@@ -84,7 +84,10 @@ Full per-step rationale is in [boot.md](boot.md).
 | Audio MAX98357A (I2S) | BCLK | 47 |
 | | WS / LRCLK | 48 |
 | | DOUT | 21 |
-| | SD_MODE | 1 (GPIO1, firmware-controlled: high = running, low = shutdown) |
+| | SD_MODE | 2 (GPIO2, firmware-controlled: high = running, low = shutdown) |
+| Night lamp WS2812B | DIN | 1 (via R26, 100 R) |
+| Touch FT6336U (I2C) | RST | 3 |
+| | INT | 11 |
 | BOOT / safe-mode button | | 0 (active low, dev only) |
 | Status LED | | none (-1) |
 | RTC INT | | not wired (-1) |
@@ -92,10 +95,11 @@ Full per-step rationale is in [boot.md](boot.md).
 ### Audio SD_MODE (MAX98357A pin 4)
 
 **R21 is DNP and R15 (10 kR) pulls SD_MODE low**, so the amplifier is in
-hardware shutdown (0.6 uA, high-Z outputs) until firmware drives GPIO1 high.
-The pin is under firmware control and `PDL_PIN_AUDIO_SD_MODE` is `1`.
+hardware shutdown (0.6 uA, high-Z outputs) until firmware drives GPIO2 high.
+The pin is under firmware control and `PDL_PIN_AUDIO_SD_MODE` is `2`. GPIO1 is
+the WS2812B night-lamp data line on this board, not SD_MODE.
 
-- `pdl_board_init()` (`pdl_board_esp32.c`) configures GPIO1 as an output and
+- `pdl_board_init()` (`pdl_board_esp32.c`) configures GPIO2 as an output and
   drives it **low** during board init: the amplifier is in shutdown from the
   first firmware instruction, so a boot cannot click. It also validates the pin
   as output-capable and prints it in the `PINDBG` dump.
@@ -162,7 +166,7 @@ the flag controls whether the driver is *registered* at boot.
 | Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
-| Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO1): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
+| Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
 | Driver SDK | `chronolink_driver_sdk.h` | Register one custom display driver at runtime |
 
 Both panel families reach text through the font layer; the format

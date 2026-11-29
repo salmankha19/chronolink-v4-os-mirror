@@ -25,9 +25,9 @@
  *   amplifier audio_amp_set_enabled(true)  -> ...(false)           step 5
  *   I2S       audio_init()                 -> audio_deinit()       step 6
  *
- * The amplifier is a resource in its own right. SD_MODE is GPIO1 (R21 DNP,
- * R15 10 kR pull-down), so an amplifier left on after a playback burns the
- * 340-400 uA standby current instead of 0.6 uA. It is enabled BEFORE
+ * The amplifier is a resource in its own right. SD_MODE is GPIO2 on the final
+ * PCB (R21 DNP, R15 10 kR pull-down), so an amplifier left on after a playback
+ * burns the 340-400 uA standby current instead of 0.6 uA. It is enabled BEFORE
  * audio_init() because Init is what starts BCLK/LRCLK, and the HAL blocks
  * inside the enable call for the >= 10 ms tON guard -- so no clock edge can
  * land inside the amplifier's wake-up (MAX98357A tON is 7-7.5 ms). It is
@@ -796,7 +796,7 @@ static void play_adhan(const prayer_time_event_t *req)
        -- the decoder is already acquired and must be released, but no I2S
        channel exists, so there is nothing to deinit. */
     if (!audio_amp_set_enabled(true)) {
-        /* On this board SD_MODE is GPIO1 with only a pull-down behind it, so
+        /* On this board SD_MODE is GPIO2 with only a pull-down behind it, so
            an amplifier that cannot be enabled means a silent adhan. Report it
            instead of playing into a shutdown output stage. */
         ESP_LOGE(TAG, "amplifier enable failed -- adhan skipped, I2S stays down");
