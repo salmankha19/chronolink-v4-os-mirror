@@ -28,8 +28,25 @@ both ends of every fade. `svc_config` grew `led_mode`, `led_color`,
 `led_brightness`, `led_manual_on_min`, `led_manual_off_min` and
 `led_cycle_enable`. Build: `pio run -e single_mcu` SUCCESS, no warnings. **Strip
 hardware verification is still pending** — see the night-lamp section below.
-Still missing: the layer-6 UI, a user-editable palette/period, gamma, per-LED
-effects.
+Still missing: the rest of the layer-6 UI, a user-editable palette/period, gamma,
+per-LED effects.
+
+**Layer-6 touch control, Slice 1 (2026-11-29).** `ui_producer` is now the first
+consumer of `EVENT_TOUCH_INPUT`: `ui_producer_start()` creates an 8-deep queue
+and registers it with `event_bus_subscribe()` (before the task exists, and long
+before `svc_touch_start()`), the loop drains it non-blocking once per 250 ms poll
+**after** the provisioning-AP branch, and only `HIL_TOUCH_EVENT_DOWN` counts as a
+tap. An accepted tap (>= 300 ms apart) reads `svc_led_get_state()` and calls
+`svc_led_set_mode((mode + 1) % SVC_LED_MODE_COUNT)` — **OFF -> MANUAL -> AUTO ->
+OFF**, the enum's own order. Every poll also re-reads `svc_led_get_state()` and
+folds a **fixed-width, 16-column** `"LAMP <MODE> <ON|OFF>"` badge into the clock
+draw key, drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1, h=18) at the top of the
+face, clear of the bottom red banner. Still one producer, one task (stack raised
+3072 -> 4096 B for the frame + drain locals), no HAL call. The queue is flushed
+with `xQueueReset()` when the clock face returns from the AP screen, so
+provisioning taps are never replayed. Slice 2 (positioned buttons, and the
+rotation of `svc_touch`'s raw panel coordinates onto the display frame that they
+need) is **not** implemented — see `night-lamp-design.md` §3.1.
 
 **This is the authoritative list of what is implemented vs. what is
 not.** Where another doc mentions a gap, this file has the detail.
@@ -173,7 +190,11 @@ is hardware verification only — see "Open verification" in that ledger.
   `touch_event_payload_t { x, y, event }` per edge. Because the FT6336U
   reports a release as `HIL_TOUCH_EVENT_NONE` rather than `_UP`, the service
   tracks the previous sample and synthesises the UP itself -- see the
-  `svc_touch` section below for the full edge table.
+  `svc_touch` section below for the full edge table. Its **first consumer is
+  `ui_producer`** (layer 6, Slice 1 of the night-lamp UI): one tap on the clock
+  face cycles OFF -> MANUAL -> AUTO -> OFF and a 16-column badge reports the mode
+  and whether the lamp is lit. See the Slice-1 paragraph at the top of this
+  file and `night-lamp-design.md` section 3.1.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
   `event_dispatch_task` created first in `core_os_start()`.
 - **Event bus consumer:** `event_dispatch_task` (`core_os`) drains the
@@ -182,7 +203,11 @@ is hardware verification only — see "Open verification" in that ledger.
   `event_bus_dispatch()`. `event_bus_subscribe(q, type)` registers a
   queue to receive copies of selected events; `event_bus_dispatch()`
   forwards matching events non-blocking, up to
-  `EVENT_BUS_MAX_SUBSCRIBERS` (8) entries. `svc_time` is the first
+  `EVENT_BUS_MAX_SUBSCRIBERS` (**16** since 2026-11-29; it was 8, and the
+  tree already registered 9 rules, so one was being rejected with "table
+  full" at boot). The ten rules registered today: `ui_producer`
+  (`EVENT_TOUCH_INPUT`), `svc_time` 2, `svc_prayer_engine_service` 2,
+  `svc_led` 2, `svc_audio` 1, `svc_scheduler` 2. `svc_time` was the first
   subscriber (PR 5b-2): it registers for `EVENT_NETWORK_CONNECTED`.
 - **Services:** `svc_network` (WiFi station), `state_manager`, `svc_config` (NVS-backed installation config: location, method, madhab, iqamah offsets, adhan mode, display preferences, high-latitude rule, adhan offsets, zawal buffer — storage + accessors only, no calculation or hardware). **PR 5.1a additions:** seasonal jamat config (`jamat[5]` with per-prayer winter/summer anchor+offset and shared rounding, plus a `season` struct with fixed summer/winter transition dates) and named presets (originally `SVC_CONFIG_PRESET_UK` / `_PAKISTAN`, replaced on 2026-11-22 by nine city presets — see the Quick Setup bullet below). Legacy `iqamah_offset_min[]` retained as deprecated mirror of `jamat[i].winter.offset_min` for backward compatibility (removal in 5.1c; `refactor(config): drop iqamah mirror`). **PR #146/#147 additions:** `hijri_offset_days` (`int8_t`, -3 to +3) and `hijri_calc_method` (`uint8_t`, 0=Kuwaiti, 1=Umm al-Qura) replace the old `ramadan_windows[]` table. Uses an algorithmic Gregorian-to-Hijri conversion (with a 158-year KSA bitmask) to compute `is_ramadan`.
 - **Quick Setup city presets (2026-11-22):** `SVC_CONFIG_PRESET_*` is now a
@@ -282,9 +307,10 @@ is hardware verification only — see "Open verification" in that ledger.
   12:00 adhans. **Event subscriber state:** since `svc_audio` v1 (2026-11-25)
   `EVENT_PRAYER_TIME_REACHED` has exactly one subscriber, `svc_audio`, which
   handles the adhan tier (`kind == PRAYER_KIND_ADHAN`) and logs + drops every
-  other kind. `ui_producer` still does not subscribe: display state comes from
-  `svc_time` and the prayer snapshot, not from this event. The payload already
-  carries everything a consumer needs (`prayer_id`, `kind`,
+  other kind. `ui_producer` still subscribes to nothing here: display state
+  comes from `svc_time` and the prayer snapshot, not from this event (its one
+  subscription is `EVENT_TOUCH_INPUT`, for the Slice-1 tap control). The payload
+  already carries everything a consumer needs (`prayer_id`, `kind`,
   `scheduled_epoch`).
   Decision logic is pure C (`scheduler_logic.c`: no ESP-IDF, no
   FreeRTOS, no heap) and host-tested in
@@ -760,9 +786,13 @@ Known limitations (design decisions, not bugs):
   the service publishes edges only.
 - **Publish policy.** `event_bus_publish()` never blocks: on a full 32-slot
   kernel queue it evicts the oldest entry. A moving finger can emit up to
-  50 `MOVE` events/s, so a stalled consumer could in principle cost the bus
-  other events. Nothing consumes `EVENT_TOUCH_INPUT` yet; the first consumer
-  must drain at 50 Hz or faster, otherwise MOVE throttling belongs here.
+  50 `MOVE` events/s. Its only consumer today is `ui_producer`, which registers
+  an **8-deep** queue for `EVENT_TOUCH_INPUT` and drains it once per 250 ms poll;
+  `event_bus_dispatch()` drops the **newest** copy rather than blocking when that
+  queue is full, so a long drag can cost the UI a tap that arrives while the
+  queue is still full (bounded by one poll, 250 ms) but never the bus or this
+  task's 20 ms deadline. If a consumer ever needs every MOVE sample, throttling
+  belongs here, in this service, not in the consumer.
 - **Polled, not interrupt-driven.** `HAL_TOUCH_IsInterruptAsserted()` exists
   but the HIL does not expose it, so INT (GPIO11) is unused for now. At 50 Hz
   the cost is one 5-byte burst per 20 ms and the latency is at most 20 ms.
@@ -798,7 +828,7 @@ this, and is it proven?"
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
 | 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, 16 ms frame pump |
-| 4 | `event_bus` | yes | verified — dispatch task, 8 subscriber slots, evict-oldest on full |
+| 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
 | 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys |
@@ -813,7 +843,7 @@ this, and is it proven?"
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
-| 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens |
+| 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 tap control + lamp badge: **pending** (needs the touch panel and the strip) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
@@ -879,9 +909,16 @@ What Phase 2 adds:
   reports mode, brightness, cycle phase/palette colour and the window. The
   service publishes **no events**.
 
-Not implemented: any web-UI or panel control (layer-6 work: the UI writes
-`svc_config`, it never calls the service), a user-editable palette or cycle
-period, gamma correction, per-LED effects, and strip hardware verification.
+**Panel control, Slice 1 (implemented 2026-11-29).** `ui_producer` consumes
+`EVENT_TOUCH_INPUT` and cycles the mode on a tap, with a fixed-width badge on the
+clock face as the only feedback; the bridge is `svc_led_get_state()` +
+`svc_led_set_mode()`, both of which write/read through `svc_config`. Details and
+the guard rails (300 ms debounce, ignored during provisioning, 16-column label)
+are in `night-lamp-design.md` §3.1.
+
+Not implemented: a web-UI control, positioned panel buttons (Slice 2), rotation
+of the raw touch coordinates, a user-editable palette or cycle period, gamma
+correction, per-LED effects, and strip hardware verification.
 
 ---
 

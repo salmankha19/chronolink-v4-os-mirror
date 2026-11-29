@@ -10,8 +10,21 @@ static QueueHandle_t g_event_queue = NULL;
  *
  * Each entry is one (queue, type) rule, added by event_bus_subscribe() and
  * served by event_bus_dispatch(). Fixed size, no allocation. Registration is
- * expected during init only: it is not synchronised against dispatch. */
-#define EVENT_BUS_MAX_SUBSCRIBERS 8
+ * expected during init only: it is not synchronised against dispatch.
+ *
+ * Raised 8 -> 16 on 2026-11-29, when ui_producer became the first touch
+ * consumer. The tree already registered NINE rules before that (svc_time 2,
+ * svc_prayer_engine_service 2, svc_led 2, svc_audio 1, svc_scheduler 2), so the
+ * ninth was already being rejected with "table full" at boot -- a silent loss of
+ * one of svc_scheduler's re-arm subscriptions. The tap subscription makes it
+ * ten, ordered first because ui_producer_start() is called first in main.c,
+ * which would otherwise have displaced two more. 16 keeps the ten live rules
+ * plus six spare, at ~16 B per entry (~128 B of static RAM for the extra eight).
+ *
+ * Order still matters: when this table is full the events of the rejected rule
+ * are simply not delivered, and nothing retries. Check the boot log for
+ * "table full" whenever a new subscription is added. */
+#define EVENT_BUS_MAX_SUBSCRIBERS 16
 
 static struct {
     QueueHandle_t q;

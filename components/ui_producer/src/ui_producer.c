@@ -20,10 +20,13 @@
  *     frame per second reaches the 3-slot queue and it cannot fill.
  *   - Clear the screen on the first frame only. A full-screen DM_CMD_CLEAR
  *     costs ~15-20 ms of DMA and lazily allocates the driver's 8 kB fill
- *     buffer, so it happens once. Each frame contains one DM_CMD_DRAW_TEXT_SCALED
- *     command (the clock string), plus an optional red banner (fill + 2 text
- *     commands) when the RTC is untrusted. No per-frame erase: each scaled
- *     glyph blit paints its full rect including background.
+ *     buffer, so it happens once. Each frame contains the clock string and the
+ *     lamp badge (one DM_CMD_DRAW_TEXT_SCALED each), the two date lines, plus
+ *     an optional red banner (fill + 2 text commands) when the RTC is
+ *     untrusted. No per-frame erase: each scaled glyph blit paints its full
+ *     rect including background, which is also why the badge is padded to a
+ *     fixed column count. Maximum is 1 clear + 2 + 2 + 3 = 8 commands against
+ *     DM_MAX_CMDS_PER_FRAME 16.
  *
  * The submit runs in this task, never in an esp_timer callback or the kernel
  * dispatcher: display_manager_submit_frame() can block for ~10 ms worst case
@@ -38,14 +41,32 @@
  * the draw key of whatever is on the panel -- "AP_<ssid>_<passphrase>" or the
  * clock key -- so a mode change, a passphrase rotation, or a time/date change
  * always forces a re-render.
+ *
+ * Touch (Slice 1 of the night-lamp UI, see docs/night-lamp-design.md). The face
+ * carries one interactive control: a whole-screen tap cycles the WS2812B lamp
+ * mode OFF -> MANUAL -> AUTO -> OFF through svc_led_set_mode(), and a 16-column
+ * badge at the top of the face shows the mode plus whether the lamp is
+ * commanded on. Touch arrives as EVENT_TOUCH_INPUT on an 8-deep subscriber
+ * queue that ui_producer_start() creates and registers; the loop drains it
+ * non-blocking once per poll, after the AP branch, so a tap is ignored while
+ * the provisioning screen owns the panel and the queue is flushed when that
+ * screen goes away. Only HIL_TOUCH_EVENT_DOWN is a tap (the service already
+ * collapses a held finger into one DOWN), and taps closer than 300 ms are
+ * dropped. This is still one producer and one task: the badge is just another
+ * command in the same frame, and the call is application -> service, never the
+ * HAL.
  */
 #include "ui_producer.h"
 #include "display_manager.h"
 #include "svc_time.h"
 #include "svc_network.h"
 #include "svc_prayer_engine_service.h"
+#include "svc_led.h"
+#include "svc_touch.h"   /* touch_event_payload_t + the HIL_TOUCH_EVENT_* codes */
+#include "event_bus.h"   /* EVENT_TOUCH_INPUT, event_bus_subscribe() */
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include <stdio.h>
 #include <string.h>
@@ -63,14 +84,190 @@ static const char *TAG = "ui_producer";
 
 #define UI_POLL_PERIOD_MS 250
 
+/* Lamp badge (Slice 1 touch feedback). Fixed column count on purpose: the
+   scaled-glyph blit paints its whole rect including background, so a shorter
+   string drawn over a longer one would leave the tail of the old one visible.
+   16 columns covers the longest label, "LAMP MANUAL OFF" (15 chars), so the
+   pad is always a pad and never a truncation; at h=18 a column is ~12 px, i.e.
+   192 px of 320 -- centred, and clear of the red banner (H-70 .. H-10). */
+#define UI_LAMP_LABEL_W 16
+#define UI_LAMP_LABEL_Y 16   /* top of the face; the clock starts at y ~197 */
+
+/* Touch input. 8 slots is ~2 s of MOVE traffic: the loop drains every 250 ms,
+   and event_bus_dispatch() drops a copy rather than blocking when a subscriber
+   queue is full, so the depth only has to survive one poll. */
+#define UI_TOUCH_QUEUE_DEPTH 8
+
+/* Minimum spacing between two accepted taps. A finger that taps twice inside
+   300 ms is one gesture, not two mode changes; it also hides the contact
+   bounce the controller reports as a DOWN/UP/DOWN burst. */
+#define UI_TAP_DEBOUNCE_MS 300
+
 /* hal_gfx_color_t is RGB565, so pack the channels instead of passing a 24-bit
    literal (0xFFFFFF would be truncated to 0xFFFF). */
 #define UI_COLOR_BLACK HAL_GFX_ColorFromRGB(0x00, 0x00, 0x00)
 #define UI_COLOR_WHITE HAL_GFX_ColorFromRGB(0xFF, 0xFF, 0xFF)
 
-static TaskHandle_t s_producer_task = NULL;
-static char s_last_text[128] = {0};   /* matches draw_key[128]; see 5e */
+/* The payload is memcpy'd out of evt.data, so it must fit; event_init_payload()
+   would otherwise truncate the edge silently. 6 bytes today, data[] is 32. */
+_Static_assert(sizeof(touch_event_payload_t) <= sizeof(((event_t *)0)->data),
+               "touch_event_payload_t exceeds event_t.data size");
 
+static TaskHandle_t s_producer_task = NULL;
+static char s_last_text[160] = {0};   /* draw_key[160]; see the clock path */
+
+/* Touch subscription. Created and registered by ui_producer_start() before the
+   task exists; only the producer task reads it afterwards. */
+static QueueHandle_t s_touch_q = NULL;
+
+/* Tap debounce, owned by the producer task. s_have_last_tap exists because
+   tick 0 is a legal timestamp (right after boot): without the flag the first
+   tap would be compared against an uninitialised baseline. */
+static TickType_t s_last_tap_tick = 0;
+static bool       s_have_last_tap = false;
+
+/* Padded badge text, owned by the producer task. It is both drawn and folded
+   into the draw key, so the rect can never shrink without a redraw. */
+static char s_lamp_label[UI_LAMP_LABEL_W + 1] = {0};
+static bool s_lamp_known = false;
+
+
+
+/* --------------------------------------------------------------------------
+ * Lamp badge text + tap handling
+ * -------------------------------------------------------------------------- */
+
+static const char *lamp_mode_name(uint8_t mode)
+{
+    switch (mode) {
+    case SVC_LED_MODE_OFF:    return "OFF";
+    case SVC_LED_MODE_MANUAL: return "MANUAL";
+    case SVC_LED_MODE_AUTO:   return "AUTO";
+    default:                  return "?";
+    }
+}
+
+/* Write `raw` into the badge as exactly UI_LAMP_LABEL_W columns: padded with
+   spaces, or cut if it were ever longer than the field. Explicit rather than
+   snprintf("%-*s") so the width is a property of this function, not of the
+   format string, and so a longer label can never produce a wider rect. */
+static void set_lamp_label(const char *raw)
+{
+    size_t len = strlen(raw);
+
+    if (len > (size_t)UI_LAMP_LABEL_W) {
+        len = (size_t)UI_LAMP_LABEL_W;
+    }
+    memcpy(s_lamp_label, raw, len);
+    for (size_t i = len; i < (size_t)UI_LAMP_LABEL_W; i++) {
+        s_lamp_label[i] = ' ';
+    }
+    s_lamp_label[UI_LAMP_LABEL_W] = '\0';
+}
+
+/* Re-read the lamp state and rebuild the padded badge.
+
+   Called on every poll, not only when a tap happens: svc_led decides on its own
+   tick (window, lux dwell, brightness), so the badge can change with no event
+   to tell us. svc_led_start() runs *after* this task in main.c and fails closed
+   with ESP_ERR_INVALID_STATE until then, so the first polls get a placeholder;
+   after one successful read a failed read (snapshot lock timeout) holds the
+   last badge instead of flapping the panel between two states. */
+static void refresh_lamp_label(void)
+{
+    svc_led_state_t led;
+
+    if (svc_led_get_state(&led) == ESP_OK) {
+        /* Longest form is "LAMP MANUAL OFF" (15 of the 16 columns). */
+        char raw[24];
+        snprintf(raw, sizeof raw, "LAMP %s %s",
+                 lamp_mode_name(led.mode), led.commanded_on ? "ON" : "OFF");
+        set_lamp_label(raw);
+        s_lamp_known = true;
+        return;
+    }
+
+    if (!s_lamp_known) {
+        set_lamp_label("LAMP --");
+    }
+}
+
+/* Drain the touch queue without blocking and turn press edges into mode changes.
+
+   Slice 1 is a whole-screen control: every tap advances the mode, whatever the
+   coordinates. Slice 2 replaces this with positioned buttons (docs/STATUS.md,
+   docs/night-lamp-design.md), which is why the coordinates are logged now --
+   they are raw panel coordinates, and nothing hit-tests against that frame yet.
+
+   Only HIL_TOUCH_EVENT_DOWN is accepted. svc_touch emits exactly one DOWN per
+   press (the controller repeats DOWN while a finger rests) and pairs it with a
+   synthetic UP, so acting on DOWN makes the response immediate instead of
+   waiting for the lift while a held finger still cycles only once. The UP that
+   follows is drained and ignored: acting on it would double-count the tap, and
+   a drag (DOWN, MOVE, MOVE, UP) must still be one mode change, not four. */
+static void poll_touch_taps(void)
+{
+    if (!s_touch_q) {
+        return;   /* the queue could not be allocated at start */
+    }
+
+    event_t evt;
+    touch_event_payload_t touch;
+
+    while (xQueueReceive(s_touch_q, &evt, 0) == pdTRUE) {
+        if (evt.type != EVENT_TOUCH_INPUT) {
+            continue;   /* one subscription, one type: defensive only */
+        }
+        /* memcpy, not a cast: evt.data is a uint8_t[] and the payload holds
+           uint16_t members, so its natural offset inside the struct is not
+           something this file should assume. The compiler folds this to two
+           loads anyway. */
+        memcpy(&touch, evt.data, sizeof touch);
+
+        if (touch.event != HIL_TOUCH_EVENT_DOWN) {
+            continue;
+        }
+
+        TickType_t now = xTaskGetTickCount();
+        if (s_have_last_tap &&
+            (now - s_last_tap_tick) < pdMS_TO_TICKS(UI_TAP_DEBOUNCE_MS)) {
+            ESP_LOGD(TAG, "tap at (%u,%u) ignored: within %d ms debounce",
+                     (unsigned)touch.x, (unsigned)touch.y, UI_TAP_DEBOUNCE_MS);
+            continue;
+        }
+        s_last_tap_tick = now;
+        s_have_last_tap = true;
+
+        svc_led_state_t led;
+        if (svc_led_get_state(&led) != ESP_OK) {
+            /* svc_led is not up yet (main.c starts it after this task) or its
+               snapshot lock timed out. There is no mode to advance: drop the
+               tap rather than guess, and never assume OFF. */
+            ESP_LOGD(TAG, "tap dropped: lamp state unavailable");
+            continue;
+        }
+
+        /* A mode outside the enum can only come from a corrupted NVS image
+           (svc_config validates on load as well); treat it as OFF instead of
+           letting the modulo land anywhere. */
+        unsigned cur = ((unsigned)led.mode < (unsigned)SVC_LED_MODE_COUNT)
+                       ? (unsigned)led.mode
+                       : (unsigned)SVC_LED_MODE_OFF;
+        svc_led_mode_t next =
+            (svc_led_mode_t)((cur + 1u) % (unsigned)SVC_LED_MODE_COUNT);
+
+        esp_err_t err = svc_led_set_mode(next);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "tap at (%u,%u): set_mode(%u) failed: %s",
+                     (unsigned)touch.x, (unsigned)touch.y,
+                     (unsigned)next, esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "tap at (%u,%u): lamp mode %u -> %u",
+                     (unsigned)touch.x, (unsigned)touch.y,
+                     cur, (unsigned)next);
+        }
+    }
+}
 
 /* --------------------------------------------------------------------------
  * Producer task (core 0)
@@ -170,7 +367,21 @@ static void ui_producer_task(void *arg)
         if (strncmp(s_last_text, "AP_", 3) == 0) {
             s_last_text[0] = '\0';
             first_frame = true;
+            /* Taps made at the provisioning screen are not commands to the
+               clock face: drop whatever queued while the AP screen owned the
+               panel (at most UI_TOUCH_QUEUE_DEPTH stale presses) instead of
+               replaying them here and cycling the lamp on the way out.
+               xQueueReset() never blocks. */
+            if (s_touch_q) {
+                xQueueReset(s_touch_q);
+            }
         }
+
+        /* Touch (Slice 1): one tap cycles the lamp mode. Drained after the AP
+           handling so a tap never acts while provisioning is on screen, and so
+           the flush above always wins on the transition poll. Non-blocking: no
+           event means the queue is empty and the poll continues immediately. */
+        poll_touch_taps();
 
         svc_time_snapshot_t snap;
         if (svc_time_get_snapshot(&snap) != ESP_OK || !snap.valid) {
@@ -232,14 +443,19 @@ static void ui_producer_task(void *arg)
             }
         }
 
-        /* Unique hash including dates and banner state forces redraws on
-           transitions (midnight, RTC trust change, banner show/hide).
-           128 bytes covers the type-level worst case: buf[48] +
-           greg_date[24] + hijri_date[32] + separators + %d + NUL = 106,
-           plus headroom for future growth. */
-        char draw_key[128];
-        snprintf(draw_key, sizeof(draw_key), "%s|%s|%s|%d",
-                 buf, greg_date, hijri_date, (int)show_banner);
+        /* Lamp badge text: refreshed every poll because svc_led changes state on
+           its own tick with no event to announce it. */
+        refresh_lamp_label();
+
+        /* Unique hash including dates, banner state and the lamp badge forces
+           redraws on transitions (midnight, RTC trust change, banner
+           show/hide, a tap, svc_led switching the lamp on or off).
+           160 bytes covers the type-level worst case: buf[48] +
+           greg_date[24] + hijri_date[32] + s_lamp_label[17] + separators +
+           %d + NUL = 126, with headroom for future growth. */
+        char draw_key[160];
+        snprintf(draw_key, sizeof(draw_key), "%s|%s|%s|%d|%s",
+                 buf, greg_date, hijri_date, (int)show_banner, s_lamp_label);
 
         if (strcmp(draw_key, s_last_text) == 0) {
             continue;
@@ -282,6 +498,25 @@ static void ui_producer_task(void *arg)
 
         dm_cmd_draw_text_scaled(&frame.cmds[n++], x0, y0,
                                 /* font_id */ 1, target_h, buf);
+
+        /* Lamp badge: fixed 16 columns at h=18, centred at the top of the face
+           (UI_LAMP_LABEL_Y). That strip is the only one no other element uses
+           -- the date lines start below the clock, and the red banner owns the
+           bottom 60 px at H-70, so the badge stays visible in every state,
+           including untrusted-time. Same 2:3 glyph aspect as the clock and the
+           dates; the string is padded to full width, so the rect never shrinks
+           and no residue is left behind. */
+        {
+            const uint16_t lamp_h  = 18;
+            const int16_t  lamp_gw = (int16_t)(lamp_h * 2 / 3);   /* 12 px */
+            int16_t lamp_x = (int16_t)((W - (int)(UI_LAMP_LABEL_W * lamp_gw)) / 2);
+
+            if (lamp_x < 0) {
+                lamp_x = 0;
+            }
+            dm_cmd_draw_text_scaled(&frame.cmds[n++], lamp_x, UI_LAMP_LABEL_Y,
+                                    /* font_id */ 1, lamp_h, s_lamp_label);
+        }
 
         /* Two lines below the clock: Gregorian, then Hijri. Both at h=22,
            centred. 14 px/glyph at h=22 matches the 2:3 aspect used for
@@ -346,12 +581,34 @@ void ui_producer_start(void)
     if (!font_engine_register(&FONT_UI_SANS)) {
         ESP_LOGD(TAG, "scalable font register skipped (already registered or invalid)");
     }
-    if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 3072, NULL,
+
+    /* Touch subscription. Created and registered here, before the task exists,
+       for two reasons: only the task drains it afterwards (one writer, no
+       lock), and event_bus_subscribe() is documented as init-time only -- it is
+       not safe against event_bus_dispatch(). svc_touch_start() runs much later
+       in main.c, so no EVENT_TOUCH_INPUT can be in flight for the queue to be
+       registered against; a failed queue leaves the clock running without touch
+       control, exactly as if the panel were absent. */
+    s_touch_q = xQueueCreate(UI_TOUCH_QUEUE_DEPTH, sizeof(event_t));
+    if (!s_touch_q) {
+        ESP_LOGE(TAG, "touch queue allocation failed -- no tap control");
+    } else if (!event_bus_subscribe(s_touch_q, EVENT_TOUCH_INPUT)) {
+        ESP_LOGE(TAG, "event_bus_subscribe(EVENT_TOUCH_INPUT) failed -- no tap control");
+        vQueueDelete(s_touch_q);
+        s_touch_q = NULL;
+    }
+
+    /* 4096 B, not the original 3072: the task holds a whole dm_frame_t (~700 B)
+       plus the draw key and the label/date strings, and it now also drains an
+       event_t and a svc_led_state_t snapshot. Nothing measures the high-water
+       mark, and an overflow here reboots the clock, so the margin is deliberate. */
+    if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 4096, NULL,
                                 tskIDLE_PRIORITY + 2, &s_producer_task, 0) != pdPASS) {
         ESP_LOGE(TAG, "failed to create producer task");
         s_producer_task = NULL;
         return;
     }
 
-    ESP_LOGI(TAG, "UI producer started (poll %d ms)", UI_POLL_PERIOD_MS);
+    ESP_LOGI(TAG, "UI producer started (poll %d ms, touch %s)",
+             UI_POLL_PERIOD_MS, s_touch_q ? "subscribed" : "unavailable");
 }

@@ -88,6 +88,19 @@ The human's terminal is PowerShell on Windows.
 
 - Changing `platformio.ini` `build_flags` invalidates every `.o`. Expect
   a full rebuild (4–8 minutes on this machine).
+- **Changing a component's `CMakeLists.txt` (e.g. adding to `REQUIRES`) does
+  NOT trigger a CMake reconfigure.** PlatformIO's
+  `is_cmake_reconfigure_required()` (`~/.platformio/platforms/espressif32/
+  builder/frameworks/espidf.py`) only compares the mtime of the **root**
+  `CMakeLists.txt`, `main/CMakeLists.txt`, `sdkconfig`, `sdkconfig.defaults`,
+  `dependencies.lock`, `build/config/` and the framework directory against
+  `build.ninja`. Touching `platformio.ini` does nothing. The symptom is a
+  compile failure for a header that was just added (`fatal error: svc_x.h: No
+  such file or directory`) even though `REQUIRES` looks right, because PIO
+  compiles project sources with the include set CMake last generated. Fix:
+  bump the root `CMakeLists.txt` mtime (content unchanged) and rebuild —
+  `(Get-Item CMakeLists.txt).LastWriteTime = Get-Date`. Deleting `.pio/build/`
+  also works but costs a full rebuild.
 - Changing `sdkconfig.defaults` does NOT take effect immediately: the
   persisted `sdkconfig.single_mcu` wins. The human must delete
   `sdkconfig.single_mcu` (and ideally `.pio/build/single_mcu`) before

@@ -194,8 +194,11 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    `docs/STATUS.md` (`svc_touch`). **Rotation / mirroring onto the display
    frame is not applied** — the service publishes raw panel coordinates, and
    that mapping is deferred to the first UI consumer that hit-tests against the
-   panel. INT (GPIO11) is unused: the HIL does not expose the level read, so the
-   service is polled, not interrupt-driven.
+   panel. The first consumer is `ui_producer` (Slice 1, `night-lamp-design.md`
+   §3.1), which is a whole-screen tap and therefore still does not hit-test, so
+   the mapping is still owed to Slice 2's positioned buttons. INT (GPIO11) is
+   unused: the HIL does not expose the level read, so the service is polled, not
+   interrupt-driven.
 
 **Unverified on hardware:** (a) the coordinate frame the module reports -- the
 clamp assumes 480x320 landscape, a module that reports 320x480 portrait needs
