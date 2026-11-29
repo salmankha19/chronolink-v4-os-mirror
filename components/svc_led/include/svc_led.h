@@ -3,10 +3,11 @@
  *
  * ChronoLink V4 OS -- night-lamp automation (service, layer 5)
  *
- * Phase 1 of docs/night-lamp-design.md: ONE user colour, three modes, one
- * low-priority task. The multi-colour cycle (section 7.2) is Phase 2 and is
- * not implemented here -- `led_cycle_enable` is persisted by svc_config and
- * deliberately ignored by this service.
+ * Phase 1 of docs/night-lamp-design.md: three modes, one user colour, one
+ * low-priority task. Phase 2 adds the two things that make it an ambient lamp:
+ * a slow compile-time palette cycle (`led_cycle_enable`) and a 0..100 %
+ * brightness scale (`led_brightness`) applied to the colour, to every palette
+ * entry and therefore to both ends of every fade.
  *
  * Hardware access goes through the HIL only: `led_api.h` for the strip and
  * `sensor_api.h` for lux (`sensor_get_light()` -> HAL_Sensors_Read() -> the
@@ -54,15 +55,32 @@ typedef svc_config_led_mode_t svc_led_mode_t;
 #define SVC_LED_MODE_AUTO       SVC_CONFIG_LED_MODE_AUTO
 #define SVC_LED_MODE_COUNT      SVC_CONFIG_LED_MODE_COUNT
 
+/* Phase 2 cycle geometry, exposed because it is part of the observable state
+   (`cycle_step` above) and the layer-6 UI will want to draw a phase bar. The
+   palette itself is compile-time for now: editing it is Phase 3 work. */
+#define SVC_LED_PALETTE_COUNT   4      /* colours in the built-in night palette */
+#define SVC_LED_CYCLE_SEG_STEPS 256    /* interpolation steps per palette segment */
+#define SVC_LED_CYCLE_STEPS     (SVC_LED_PALETTE_COUNT * SVC_LED_CYCLE_SEG_STEPS)
+
 /* One consistent view of the lamp. `commanded_on` is the decision ("the lamp
    should be lit"), which leads the physical strip by at most one 500 ms fade.
    `latched_rgb` is the colour the service last wrote to the strip, so a caller
-   can tell a finished fade from one in flight. */
+   can tell a finished fade from one in flight.
+
+   `color` is the configured single colour and `cycle_color` the palette entry
+   the cycle is currently on; `latched_rgb` is whichever of those the mode chose,
+   after the brightness scale. With the cycle enabled and the lamp lit,
+   `latched_rgb` tracks the cycle, not `color`. */
 typedef struct {
     uint8_t  mode;                /* svc_led_mode_t as applied by the task */
     bool     commanded_on;         /* decision: lamp should be lit */
-    uint32_t color;                /* configured colour, 0xRRGGBB */
+    uint32_t color;                /* configured colour, 0xRRGGBB, unscaled */
     uint32_t latched_rgb;          /* last colour written, 0xRRGGBB (0 = black) */
+    uint8_t  brightness;           /* applied 0..100 % scale */
+    bool     cycle_enable;         /* led_cycle_enable as read from config */
+    bool     cycle_active;         /* the palette is driving the lamp right now */
+    uint16_t cycle_step;           /* 0..SVC_LED_CYCLE_STEPS-1 (phase of the loop) */
+    uint32_t cycle_color;          /* palette colour at that step, unscaled */
     bool     window_open;          /* active window is open right now */
     bool     window_fallback;      /* AUTO is using 18:00-06:00, not Maghrib->sunrise */
     bool     window_valid;         /* a window could be computed at all */
@@ -100,15 +118,40 @@ esp_err_t svc_led_start(void);
 esp_err_t svc_led_set_mode(svc_led_mode_t mode);
 
 /*
- * Persist a new colour via svc_config. The colour is not scaled or gamma
- * corrected: brightness is the colour's own level. While the lamp is lit the
- * change is faded in from the current colour.
+ * Persist a new colour via svc_config. The colour is not gamma corrected; the
+ * separate brightness scale (`svc_led_set_brightness`) is applied on top of it,
+ * so the stored value stays the reference look. While the lamp is lit the
+ * change is faded in from the current colour. Ignored while the palette cycle
+ * is enabled (the cycle, not this colour, drives the strip).
  *
  * Returns ESP_ERR_INVALID_ARG if any component exceeds 255 (there is no
  * wrapping cast), ESP_ERR_INVALID_STATE if svc_config has not started, or the
  * NVS error if the write failed (the colour still applies in RAM).
  */
 esp_err_t svc_led_set_color(uint8_t r, uint8_t g, uint8_t b);
+
+/*
+ * Persist the brightness scale: a linear per-channel multiply, 0..100 %,
+ * applied to the colour (or the current palette entry) and therefore to both
+ * ends of every fade before hil_nightlamp_set_color() is called. 100 % is a
+ * no-op, 0 % is a dark strip (not a mode -- OFF is the mode).
+ *
+ * Returns ESP_ERR_INVALID_ARG for percent > 100, ESP_ERR_INVALID_STATE if
+ * svc_config has not started, or the NVS error if the write failed (the level
+ * still applies in RAM). The task is woken, so a change is sub-second.
+ */
+esp_err_t svc_led_set_brightness(uint8_t percent);
+
+/*
+ * Persist the palette-cycle switch. When enabled the lamp steps through the
+ * built-in palette (one step per period/(palette x 256) seconds, ~3.5 s for the
+ * default 1 h loop) instead of showing the single colour; position is not
+ * persisted and restarts at the first entry on every ON.
+ *
+ * Returns ESP_ERR_INVALID_STATE if svc_config has not started, or the NVS error
+ * if the write failed (the switch still applies in RAM).
+ */
+esp_err_t svc_led_set_cycle_enable(bool enabled);
 
 /*
  * Copy the current state. Returns ESP_ERR_INVALID_ARG if out is NULL,

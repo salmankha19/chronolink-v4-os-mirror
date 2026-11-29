@@ -1,7 +1,8 @@
 # components/svc_led/CMakeLists.txt
 #
-# Layer 5 (service). Night-lamp automation: OFF / MANUAL / AUTO, one colour,
-# one low-priority task.
+# Layer 5 (service). Night-lamp automation: OFF / MANUAL / AUTO, the user
+# colour, the slow palette cycle and the 0-100 % brightness scale, in one
+# low-priority task.
 #
 # Consumes the HIL (`led_api.h` for the WS2812B strip, `sensor_api.h` for lux),
 # the kernel event bus, and the prayer/time/config services. It includes no HAL

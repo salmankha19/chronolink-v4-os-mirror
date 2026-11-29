@@ -8,10 +8,12 @@
  *
  *   fade in progress        50 ms   (10 steps ~ 500 ms, section 7.1)
  *   AUTO window open         1 s    (exactly one lux sample per tick)
+ *   palette cycle step     3516 ms  (3600 s / (4 x 256), section 7.2)
  *   anything else           30 s    (the "window tick")
  *
- * plus an early wake at the window opening, and an immediate wake on
- * EVENT_PRAYER_TIMES_UPDATED / EVENT_TIME_DATE_CHANGED.
+ * and the caller takes the smallest bound that applies, so a palette step is
+ * never slept through. Plus an early wake at the window opening, and an
+ * immediate wake on EVENT_PRAYER_TIMES_UPDATED / EVENT_TIME_DATE_CHANGED.
  *
  * Every comparison is either a monotonic uint32 millisecond delta (wrap-safe)
  * or a UTC epoch. There is no (hour, minute) comparison anywhere -- the rule
@@ -66,6 +68,30 @@ static const char *TAG = "svc_led";
 
 #define LED_SECS_PER_DAY        86400
 
+/* Phase 2 (design section 7.2): a closed loop over a small compile-time
+   palette. The entries are deliberately dim -- the strip has no global
+   brightness register, so these values are the reference look and
+   `led_brightness` only scales on top of them. The list is closed: the last
+   entry lerps back to the first, so the loop has no visible seam. Editing the
+   palette is Phase 3 (UI) work, not a config key. */
+static const uint32_t s_palette[SVC_LED_PALETTE_COUNT] = {
+    0x2A1200u,   /* 42, 18,  0  warm amber */
+    0x2A0800u,   /* 42,  8,  0  deep ember */
+    0x22050Au,   /* 34,  5, 10  muted rose */
+    0x0E0A22u,   /* 14, 10, 34  dim indigo */
+};
+
+#define LED_CYCLE_SEG_STEPS   ((uint16_t)SVC_LED_CYCLE_SEG_STEPS)    /* 256  */
+#define LED_CYCLE_STEPS       ((uint32_t)SVC_LED_CYCLE_STEPS)        /* 1024 */
+#define LED_CYCLE_PERIOD_MS   (3600u * 1000u)   /* one full palette loop = 1 h */
+/* Step interval = period / (palette x 256), rounded to the nearest ms:
+   3 600 000 / 1 024 = 3 515.625 ms -> 3 516 ms, so one loop takes
+   1 024 x 3.516 s = 3 600.4 s (0.01 % long, which the nearest-ms rounding
+   cannot avoid; the phase is re-anchored, never accumulated, so it cannot
+   drift further). */
+#define LED_CYCLE_STEP_MS \
+    ((LED_CYCLE_PERIOD_MS + (LED_CYCLE_STEPS / 2u)) / LED_CYCLE_STEPS)
+
 /* Dwell candidate. NONE means "no pending transition": the current state holds. */
 enum {
     LED_CAND_NONE = 0,
@@ -90,6 +116,13 @@ static uint8_t  s_mode           = SVC_LED_MODE_OFF;
 static uint32_t s_color          = SVC_CONFIG_LED_COLOR_DEFAULT;
 static uint16_t s_manual_on_min  = (uint16_t)SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT;
 static uint16_t s_manual_off_min = (uint16_t)SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT;
+static uint8_t  s_brightness     = (uint8_t)SVC_CONFIG_LED_BRIGHTNESS_DEFAULT;
+
+/* Phase 2 cycle state. The phase is an index, not a wall-clock value, and it is
+   never persisted: an ON always restarts at palette entry 1 (section 7.2). */
+static bool     s_cycle_enabled  = false;
+static uint16_t s_cycle_step     = 0;
+static uint32_t s_cycle_next_ms  = 0;   /* monotonic ms when the next step is due */
 
 static bool     s_clock_ok        = false;
 static bool     s_window_valid    = false;
@@ -148,18 +181,121 @@ static uint8_t rgb_g(uint32_t c) { return (uint8_t)((c >> 8) & 0xFFu); }
 static uint8_t rgb_b(uint32_t c) { return (uint8_t)(c & 0xFFu); }
 
 /* Integer per-channel lerp in 8-bit space: matches the HIL's 8-bit GRB input.
-   No gamma table in v1 (recorded cosmetic limitation, design section 7.2). */
-static uint32_t lerp_rgb(uint32_t from, uint32_t to, uint8_t step, uint8_t steps)
+   `steps` is 10 for a fade and 256 for a palette segment, so both are uint16.
+   No gamma table (recorded cosmetic limitation, design section 7.2). */
+static uint32_t lerp_rgb(uint32_t from, uint32_t to, uint16_t step, uint16_t steps)
 {
     int32_t r0 = (int32_t)rgb_r(from), g0 = (int32_t)rgb_g(from), b0 = (int32_t)rgb_b(from);
     int32_t r1 = (int32_t)rgb_r(to),   g1 = (int32_t)rgb_g(to),   b1 = (int32_t)rgb_b(to);
     int32_t n  = (int32_t)steps;
+
+    if (n < 1) {
+        n = 1;
+    }
 
     int32_t r = r0 + ((r1 - r0) * (int32_t)step) / n;
     int32_t g = g0 + ((g1 - g0) * (int32_t)step) / n;
     int32_t b = b0 + ((b1 - b0) * (int32_t)step) / n;
 
     return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Brightness: a linear per-channel scale (design sections 7.1 / 11). 100 %
+   returns the input untouched, so led_color and the palette values are the
+   reference look. Rounding per channel keeps a 1 % step visible instead of
+   truncating it away. Gamma is deliberately absent -- a deferred cosmetic
+   item, not an oversight. */
+static uint32_t scale_rgb(uint32_t c, uint8_t percent)
+{
+    if (percent >= 100u) {
+        return c;
+    }
+
+    uint32_t r = ((uint32_t)rgb_r(c) * percent + 50u) / 100u;
+    uint32_t g = ((uint32_t)rgb_g(c) * percent + 50u) / 100u;
+    uint32_t b = ((uint32_t)rgb_b(c) * percent + 50u) / 100u;
+
+    return (r << 16) | (g << 8) | b;
+}
+
+static uint32_t chan_diff(uint32_t x, uint32_t y)
+{
+    return (x > y) ? (x - y) : (y - x);
+}
+
+/* True when two colours differ by at most 2 in every channel. A change that
+   small needs no fade: it is written as one frame. That is every palette step
+   (256 steps per segment means at most one 8-bit LSB per step), and it is what
+   keeps the cycle at one frame per step instead of ten (section 7.3). A real
+   colour or brightness change is always larger and still fades. */
+static bool color_close(uint32_t a, uint32_t b)
+{
+    return (chan_diff(rgb_r(a), rgb_r(b)) <= 2u)
+        && (chan_diff(rgb_g(a), rgb_g(b)) <= 2u)
+        && (chan_diff(rgb_b(a), rgb_b(b)) <= 2u);
+}
+
+/* Palette colour at a phase index: segment = step / 256, offset = step % 256,
+   lerped towards the next entry. The last entry lerps back to the first, so the
+   loop closes. */
+static uint32_t palette_step_color(uint16_t step)
+{
+    uint16_t idx  = (uint16_t)((uint32_t)step % LED_CYCLE_STEPS);
+    uint16_t seg  = (uint16_t)((uint32_t)idx / LED_CYCLE_SEG_STEPS);
+    uint16_t off  = (uint16_t)((uint32_t)idx % LED_CYCLE_SEG_STEPS);
+    uint32_t from = s_palette[seg];
+    uint32_t to   = s_palette[((uint32_t)seg + 1u) % SVC_LED_PALETTE_COUNT];
+
+    return lerp_rgb(from, to, off, LED_CYCLE_SEG_STEPS);
+}
+
+/* Restart the palette phase at its first entry. Used when the lamp turns on and
+   when the cycle is switched on mid-evening: the position is deliberately not
+   persisted, so a reboot -- or a manual switch-on -- starts at the palette's
+   first colour instead of resuming mid-hue. */
+static void cycle_restart(uint32_t mono)
+{
+    s_cycle_step    = 0;
+    s_cycle_next_ms = mono + (uint32_t)LED_CYCLE_STEP_MS;
+}
+
+/* Advance the palette phase if a step is due. O(1): the number of steps that
+   came due is divided out, never walked, so neither the 30 s sleep nor a
+   stalled task can spin this loop. Returns true when the phase moved. */
+static bool cycle_advance(uint32_t mono)
+{
+    uint32_t late;
+    uint32_t due;
+
+    if (!s_cycle_enabled || !s_cmd_on) {
+        return false;                    /* cycling only while the lamp is lit */
+    }
+    if ((int32_t)(mono - s_cycle_next_ms) < 0) {
+        return false;                    /* not due yet (wrap-safe compare) */
+    }
+
+    late = mono - s_cycle_next_ms;
+    if (late > (uint32_t)LED_CYCLE_PERIOD_MS) {
+        /* More than a whole loop behind: resync instead of counting an unknown
+           number of phases (this also keeps due * step inside uint32). */
+        cycle_restart(mono);
+        return true;
+    }
+
+    due = 1u + (late / (uint32_t)LED_CYCLE_STEP_MS);
+    s_cycle_step    = (uint16_t)(((uint32_t)s_cycle_step + due) % LED_CYCLE_STEPS);
+    s_cycle_next_ms += due * (uint32_t)LED_CYCLE_STEP_MS;
+    return true;
+}
+
+/* The colour the lit lamp should show: the palette phase when the cycle is on,
+   otherwise the configured colour -- either way after the brightness scale, so
+   both ends of every fade are already scaled. */
+static uint32_t active_color(void)
+{
+    uint32_t c = s_cycle_enabled ? palette_step_color(s_cycle_step) : s_color;
+
+    return scale_rgb(c, s_brightness);
 }
 
 /* Log the 18:00-06:00 fallback engagement and its release exactly once each
@@ -359,7 +495,7 @@ static void refresh_window(void)
 /* Re-read the config snapshot (design section 2: the UI writes config, this
    service reads it). Changes that affect the window set s_window_dirty so the
    caller recomputes it in the same tick instead of waiting for the 30 s tick. */
-static void reload_config(void)
+static void reload_config(uint32_t mono)
 {
     svc_config_t cfg;
     esp_err_t err = svc_config_get(&cfg);
@@ -396,11 +532,38 @@ static void reload_config(void)
         s_color = colour;
     }
 
+    uint8_t brightness = cfg.led_brightness;
+    if (brightness > 100u) {
+        /* svc_config validates on load as well; this is the service refusing to
+           trust a range it does not own. */
+        ESP_LOGW(TAG, "config led_brightness %u out of range -- using 100",
+                 (unsigned)brightness);
+        brightness = 100u;
+    }
+    if (brightness != s_brightness) {
+        ESP_LOGI(TAG, "brightness %u%% -> %u%%",
+                 (unsigned)s_brightness, (unsigned)brightness);
+        s_brightness = brightness;
+    }
+
+    bool cycle = (cfg.led_cycle_enable != 0u);
+    if (cycle != s_cycle_enabled) {
+        ESP_LOGI(TAG, "colour cycle %s", cycle ? "on" : "off");
+        s_cycle_enabled = cycle;
+        if (cycle) {
+            /* Switched on mid-evening: start at the first palette entry rather
+               than wherever the phase happened to be. */
+            cycle_restart(mono);
+        }
+    }
+
     if (cfg.led_manual_on_min != s_manual_on_min
         || cfg.led_manual_off_min != s_manual_off_min) {
-        ESP_LOGI(TAG, "manual window %02u:%02u -> %02u:%02u",
+        ESP_LOGI(TAG, "manual window %02u:%02u-%02u:%02u -> %02u:%02u-%02u:%02u",
                  (unsigned)(s_manual_on_min / 60u), (unsigned)(s_manual_on_min % 60u),
-                 (unsigned)(cfg.led_manual_on_min / 60u), (unsigned)(cfg.led_manual_on_min % 60u));
+                 (unsigned)(s_manual_off_min / 60u), (unsigned)(s_manual_off_min % 60u),
+                 (unsigned)(cfg.led_manual_on_min / 60u), (unsigned)(cfg.led_manual_on_min % 60u),
+                 (unsigned)(cfg.led_manual_off_min / 60u), (unsigned)(cfg.led_manual_off_min % 60u));
         s_manual_on_min  = cfg.led_manual_on_min;
         s_manual_off_min = cfg.led_manual_off_min;
         s_window_dirty   = true;
@@ -498,10 +661,18 @@ static bool compute_want(uint32_t mono)
     return (candidate == LED_CAND_ON);
 }
 
-/* Turn a decision into a target colour and log the transition once. */
-static void apply_decision(bool want)
+/* Turn a decision into a target colour and log the transition once. The target
+   is already brightness-scaled (active_color()), so the fade below interpolates
+   between two scaled colours and the strip never sees an unscaled value. */
+static void apply_decision(bool want, uint32_t mono)
 {
-    uint32_t target = want ? s_color : 0u;
+    if (want && !s_cmd_on) {
+        /* Turning on: the palette restarts at its first entry (the phase is not
+           persisted, design section 7.2). Harmless when the cycle is off. */
+        cycle_restart(mono);
+    }
+
+    uint32_t target = want ? active_color() : 0u;
 
     if (want != s_cmd_on) {
         s_cmd_on = want;
@@ -560,7 +731,11 @@ static void release_channel_if_dark(void)
  * Both directions are a 10-step fade from whatever is latched, so the strip
  * never jumps from black to full brightness at night, and never cuts to black
  * mid-window either. After a fade to black the channel is released, so an OFF
- * lamp holds no RMT resource. */
+ * lamp holds no RMT resource.
+ *
+ * A change of at most 2 LSB per channel is written as a single frame instead
+ * (color_close()): that is every palette step, and it keeps the cycle at one
+ * frame per step rather than ten (design section 7.3). */
 static void output_step(uint32_t mono)
 {
     if (s_target_rgb == s_applied_rgb) {
@@ -571,6 +746,17 @@ static void output_step(uint32_t mono)
 
     if (!ensure_channel()) {
         return;                          /* retry next tick */
+    }
+
+    if (!s_fading && color_close(s_applied_rgb, s_target_rgb)) {
+        if (!hil_nightlamp_set_color(rgb_r(s_target_rgb), rgb_g(s_target_rgb),
+                                     rgb_b(s_target_rgb))) {
+            ESP_LOGW(TAG, "hil_nightlamp_set_color failed -- retrying the same step");
+            return;
+        }
+        s_applied_rgb = s_target_rgb;
+        release_channel_if_dark();
+        return;
     }
 
     if (s_fading && s_fade_target != s_target_rgb) {
@@ -593,7 +779,8 @@ static void output_step(uint32_t mono)
     uint8_t  step = (uint8_t)(s_fade_step + 1u);
     uint32_t next = (step >= (uint8_t)LED_FADE_STEPS)
                   ? s_fade_target
-                  : lerp_rgb(s_fade_from, s_fade_target, step, (uint8_t)LED_FADE_STEPS);
+                  : lerp_rgb(s_fade_from, s_fade_target, (uint16_t)step,
+                             (uint16_t)LED_FADE_STEPS);
 
     if (!hil_nightlamp_set_color(rgb_r(next), rgb_g(next), rgb_b(next))) {
         ESP_LOGW(TAG, "hil_nightlamp_set_color failed -- retrying the same step");
@@ -623,6 +810,11 @@ static void publish_state(void)
     s_pub.commanded_on       = s_cmd_on;
     s_pub.color              = s_color;
     s_pub.latched_rgb        = s_applied_rgb;
+    s_pub.brightness         = s_brightness;
+    s_pub.cycle_enable       = s_cycle_enabled;
+    s_pub.cycle_active       = (s_cycle_enabled && s_cmd_on);
+    s_pub.cycle_step         = s_cycle_step;
+    s_pub.cycle_color        = palette_step_color(s_cycle_step);
     s_pub.window_open        = s_window_open;
     s_pub.window_fallback    = s_window_fallback;
     s_pub.window_valid       = s_window_valid;
@@ -638,15 +830,28 @@ static void publish_state(void)
 /* How long the task may sleep before it must look again. */
 static uint32_t next_wait_ms(void)
 {
+    uint32_t mono = now_ms();
     uint32_t wait;
 
     if (s_fading) {
-        uint32_t elapsed = now_ms() - s_last_fade_ms;
+        uint32_t elapsed = mono - s_last_fade_ms;
         return (elapsed >= LED_FADE_STEP_MS) ? 1u : (LED_FADE_STEP_MS - elapsed);
     }
 
     wait = (s_mode == SVC_LED_MODE_AUTO && s_window_open) ? LED_SAMPLE_MS
                                                          : LED_WINDOW_TICK_MS;
+
+    /* Cycling: wake for the palette step instead of sleeping through it. In an
+       open AUTO window the 1 s lux cadence is already shorter, so this only
+       shortens the slow path (MANUAL, or AUTO with the window closed). */
+    if (s_cycle_enabled && s_cmd_on) {
+        int32_t  delta   = (int32_t)(s_cycle_next_ms - mono);   /* wrap-safe */
+        uint32_t step_ms = (delta > 0) ? (uint32_t)delta : 1u;
+
+        if (step_ms < wait) {
+            wait = step_ms;
+        }
+    }
 
     /* Wake at the opening edge rather than up to 30 s after it: a night lamp
        that comes on late every evening is a bug, not a cadence. */
@@ -667,14 +872,14 @@ static uint32_t next_wait_ms(void)
     return (wait < 1u) ? 1u : wait;
 }
 
-/* One pass: config, window, decision, output, snapshot. */
+/* One pass: config, window, cycle phase, decision, output, snapshot. */
 static void led_tick(bool force)
 {
     uint32_t mono = now_ms();
 
     if (force || (mono - s_last_cfg_ms) >= LED_CFG_MS) {
         s_last_cfg_ms = mono;
-        reload_config();
+        reload_config(mono);
     }
 
     if (force || s_window_dirty || (mono - s_last_window_ms) >= LED_WINDOW_TICK_MS) {
@@ -683,7 +888,12 @@ static void led_tick(bool force)
         refresh_window();
     }
 
-    apply_decision(compute_want(mono));
+    /* Advance the palette before the decision so an ON frame is already the
+       right step. cycle_advance() is a no-op unless the lamp is lit and the
+       cycle is on, and it never runs before the first ON sets the phase. */
+    (void)cycle_advance(mono);
+
+    apply_decision(compute_want(mono), mono);
     output_step(mono);
     publish_state();
 }
@@ -691,8 +901,9 @@ static void led_tick(bool force)
 static void led_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "task started (prio %d, core %d, 30 s window tick, 1 Hz lux)",
-             LED_TASK_PRIO, LED_TASK_CORE);
+    ESP_LOGI(TAG, "task started (prio %d, core %d, 30 s window tick, 1 Hz lux, "
+                  "palette step %u ms)",
+             LED_TASK_PRIO, LED_TASK_CORE, (unsigned)LED_CYCLE_STEP_MS);
 
     led_tick(true);              /* never wait a whole tick for the first read */
 
@@ -755,6 +966,10 @@ esp_err_t svc_led_start(void)
        "mode/colour changed" line; reload_config() overwrites them. */
     s_mode           = SVC_LED_MODE_OFF;
     s_color          = SVC_CONFIG_LED_COLOR_DEFAULT;
+    s_brightness     = (uint8_t)SVC_CONFIG_LED_BRIGHTNESS_DEFAULT;
+    s_cycle_enabled  = false;
+    s_cycle_step     = 0;
+    s_cycle_next_ms  = 0;
     s_manual_on_min  = (uint16_t)SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT;
     s_manual_off_min = (uint16_t)SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT;
     s_window_dirty   = true;
@@ -805,6 +1020,26 @@ esp_err_t svc_led_set_color(uint8_t r, uint8_t g, uint8_t b)
     }
 
     esp_err_t err = svc_config_set_led_color(rgb);
+    wake_task();
+    return err;
+}
+
+esp_err_t svc_led_set_brightness(uint8_t percent)
+{
+    /* Rejected before the config layer sees it: a caller bug is reported, not
+       clamped into a different level. */
+    if (percent > 100u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = svc_config_set_led_brightness(percent);
+    wake_task();
+    return err;
+}
+
+esp_err_t svc_led_set_cycle_enable(bool enabled)
+{
+    esp_err_t err = svc_config_set_led_cycle(enabled);
     wake_task();
     return err;
 }

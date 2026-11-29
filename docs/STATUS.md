@@ -15,16 +15,21 @@ sweep**; Phase 1 landed the same day, see the `svc_led` paragraph below. (d) The
 verification matrix below is new, and `svc_http` was missing from the layer
 tables in `Architecture.md` §1 / `components/README.md`; both fixed.
 
-**`svc_led` Phase 1 (2026-11-29).** The WS2812B night lamp is now automated:
-`components/svc_led` implements OFF / MANUAL / AUTO, one user colour, the MANUAL
-window (default 20:00–07:00), the AUTO window (Maghrib -> sunrise, 18:00–06:00
-fallback), lux hysteresis plus 5 s dwell, and a 500 ms fade — one task at
-`tskIDLE_PRIORITY + 1`, 3 KB, core 0. Started from `app_main()` after
-`svc_prayer_engine_service_start()`. `svc_config` grew `led_mode`, `led_color`,
-`led_manual_on_min`, `led_manual_off_min` and `led_cycle_enable` (Phase 2, read
-by nothing). Build: `pio run -e single_mcu` SUCCESS, no warnings. **Strip
+**`svc_led` Phase 1 + Phase 2 (2026-11-29).** The WS2812B night lamp is now
+automated: `components/svc_led` implements OFF / MANUAL / AUTO, one user colour,
+the MANUAL window (default 20:00–07:00), the AUTO window (Maghrib -> sunrise,
+18:00–06:00 fallback), lux hysteresis plus 5 s dwell, and a 500 ms fade — one task
+at `tskIDLE_PRIORITY + 1`, 3 KB, core 0. Started from `app_main()` after
+`svc_prayer_engine_service_start()`. Phase 2 adds the slow palette cycle
+(four compile-time night colours, 1024 steps per 3600 s loop, one frame every
+**3516 ms**, only while the lamp is lit) and a 0–100 % brightness scale applied as
+a linear RGB multiplier to the colour, to every palette entry and therefore to
+both ends of every fade. `svc_config` grew `led_mode`, `led_color`,
+`led_brightness`, `led_manual_on_min`, `led_manual_off_min` and
+`led_cycle_enable`. Build: `pio run -e single_mcu` SUCCESS, no warnings. **Strip
 hardware verification is still pending** — see the night-lamp section below.
-Phase 2 (the slow colour cycle) is **not** written.
+Still missing: the layer-6 UI, a user-editable palette/period, gamma, per-LED
+effects.
 
 **This is the authoritative list of what is implemented vs. what is
 not.** Where another doc mentions a gap, this file has the detail.
@@ -804,7 +809,7 @@ this, and is it proven?"
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
 | 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below |
-| 5 | `svc_led` | yes | **pending** — logic + task built; strip output unverified, see the night-lamp section below |
+| 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 logic, palette and task built; strip output unverified, see the night-lamp section below |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
@@ -819,7 +824,7 @@ panel/module that no amount of code reading can settle.
 
 ---
 
-## Night lamp (`svc_led` Phase 1 implemented)
+## Night lamp (`svc_led` Phase 1 + Phase 2 implemented)
 
 `components/svc_led` automates the WS2812B strip. The hardware path below it
 (`hal_ws2812b.c` over RMT, `led_api.h`) is unchanged and correct; the service is
@@ -840,23 +845,43 @@ What ships in Phase 1 ([night-lamp-design.md](night-lamp-design.md)):
   contiguous samples, with the 10..20 lux band holding the current state. A
   failed `sensor_get_light()` holds the state too — never "dark".
 - **One low-priority task** (`tskIDLE_PRIORITY + 1`, 3 KB, core 0) does sampling,
-  decisions and output: 1 Hz loop inside an open AUTO window, 30 s otherwise,
-  50 ms during a fade. It samples lux itself; it adds **no second I2C poller**
-  and no `EVENT_SENSOR_UPDATE` publisher (the event still has none — see the
-  known issue below).
+  decisions, the palette step and output: 1 Hz loop inside an open AUTO window,
+  30 s otherwise, 50 ms during a fade, and the queue timeout is shortened to the
+  next palette step while the cycle runs. It samples lux itself; it adds **no
+  second I2C poller** and no `EVENT_SENSOR_UPDATE` publisher (the event still has
+  none — see the known issue below).
 - Output: 10-step / 50 ms fade in both directions, `hil_nightlamp_set_color()` on
   the way up and `hil_nightlamp_off()` + `hil_nightlamp_deinit()` once black, so
-  an off lamp holds no RMT channel.
-- Config keys: `led_mode`, `led_color` (default `0x280F00` = 40,15,0 warm amber),
-  `led_manual_on_min`, `led_manual_off_min`, `led_cycle_enable`.
-- Setters `svc_led_set_mode()` / `svc_led_set_color()` write through
-  `svc_config` (one source of truth) and wake the task; `svc_led_get_state()`
-  is the read path. The service publishes **no events**.
+  an off lamp holds no RMT channel. A change of at most 2 LSB per channel (every
+  palette step) is written as a single frame instead of fading.
 
-Not implemented: **Phase 2** (the slow palette cycle — `led_cycle_enable` is
-persisted and read by nothing), any web-UI or panel control (layer-6 work: the UI
-writes `svc_config`, it never calls the service), and strip hardware
-verification.
+What Phase 2 adds:
+
+- **Palette cycle** (`led_cycle_enable`): four compile-time dim night colours
+  (`0x2A1200` amber, `0x2A0800` ember, `0x22050A` rose, `0x0E0A22` indigo), the
+  last lerping back to the first, **256 steps per segment = 1024 steps** and a
+  **3600 s** loop, so a step is due every **3516 ms** (`period / (n x 256)`).
+  Integer `lerp_rgb()` per channel; phase is an index advanced against a
+  monotonic anchor (late ticks consume the steps that came due in one division),
+  never persisted, and restarted at entry 1 on every ON. Cycling happens **only
+  while the lamp is lit**; with the cycle off the strip shows `led_color`.
+- **Brightness** (`led_brightness`, 0–100 %, default 100): a linear per-channel
+  scale applied inside `active_color()`, i.e. to `led_color`, to every palette
+  entry and therefore to both ends of every fade. 100 % is a no-op; 0 % is a dark
+  lamp (fades to black, channel released) while the mode stays as configured.
+  Gamma is **not** applied.
+- Config keys: `led_mode`, `led_color` (default `0x280F00` = 40,15,0 warm amber),
+  `led_brightness`, `led_manual_on_min`, `led_manual_off_min`,
+  `led_cycle_enable`.
+- Setters `svc_led_set_mode()`, `svc_led_set_color()`,
+  `svc_led_set_brightness()`, `svc_led_set_cycle_enable()` write through
+  `svc_config` (one source of truth) and wake the task; `svc_led_get_state()`
+  reports mode, brightness, cycle phase/palette colour and the window. The
+  service publishes **no events**.
+
+Not implemented: any web-UI or panel control (layer-6 work: the UI writes
+`svc_config`, it never calls the service), a user-editable palette or cycle
+period, gamma correction, per-LED effects, and strip hardware verification.
 
 ---
 
