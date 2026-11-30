@@ -1,21 +1,24 @@
 # Night lamp automation — design
 
-**Status:** **Phase 1 and Phase 2 implemented** (2026-11-29) in
+**Status:** **Phase 1, Phase 2 and Phase 3 (web control) implemented** in
 `components/svc_led`. OFF / MANUAL / AUTO, one user colour, the MANUAL window,
 the Maghrib->sunrise window with the 18:00-06:00 fallback, lux hysteresis plus
 dwell, and the 500 ms fade are live and built. **Phase 2** adds the slow
 multi-colour palette cycle (`led_cycle_enable`) and the 0-100 % brightness scale
 (`led_brightness`); both are written and built and are driven by the same task.
-Hardware verification of the strip itself is still pending (`docs/STATUS.md`).
+**Phase 3 (2026-11-30)** makes the cycle itself editable: four persisted palette
+colours (`led_palette[]`) and the loop period (`led_cycle_period_s`), with the
+step interval derived from the period. Hardware verification of the strip itself
+is still pending (`docs/STATUS.md`).
 
 What is missing is user-facing, not behavioural, and it is now mostly there:
-the **web UI for mode/colour/brightness/cycle landed on 2026-11-29** (Phase 3):
-the six keys below are part of the existing `GET`/`POST /api/config` payload and
-the portal has a "Night Lamp" card for them (§8.1). **Slice 1 of the panel UI
-landed the same day** (§3.1): a whole-screen tap on the clock face cycles the
-lamp mode and a fixed-width badge reports mode + on/off. Still open: Slice 2
-(positioned buttons and the rotation they need), a user-editable palette and
-cycle period, gamma correction, and per-LED effects (§11).
+the **web UI for mode/colour/brightness/cycle/palette/period landed on
+2026-11-29/30** (Phase 3): the eight keys below are part of the existing
+`GET`/`POST /api/config` payload and the portal has a "Night Lamp" card for them
+(§8.1). **Slice 1 of the panel UI landed the same day** (§3.1): a whole-screen tap
+on the clock face cycles the lamp mode and a fixed-width badge reports mode +
+on/off. Still open: Slice 2 (positioned buttons and the rotation they need), a
+palette longer than four entries, gamma correction, and per-LED effects (§11).
 
 This document remains the agreement the code is written against, with the two
 implementation decisions recorded inline (MANUAL is a window, §3; the default
@@ -53,7 +56,7 @@ strip, so releasing the RMT channel does not change what is lit.
 | 2 / 3 | `chronolink_hal`, `hil` | RMT waveform, GRB conversion, latch. Already built |
 | 5 | **`svc_led`** (new) | The lamp state machine: OFF / MANUAL / AUTO, the fade engine, the palette cycle, the brightness scale, the setter entry points, the single automation task |
 | 5 | `svc_config` | Persistence only: user colour, brightness, mode, the cycle switch and any window override live in NVS through the config schema and its accessors. Storage + accessors, no policy |
-| 6 | `ui_producer`, `svc_http` + `www/` | The user-facing selection UX: the settings screen and the web form. Both write through `svc_led`'s setters (`svc_led_set_mode/_color/_brightness/_cycle_enable`), which persist via `svc_config`; the manual window has no `svc_led` setter and is written with `svc_config_set_led_manual_window()` |
+| 6 | `ui_producer`, `svc_http` + `www/` | The user-facing selection UX: the settings screen and the web form. Both write through `svc_led`'s setters (`svc_led_set_mode/_color/_brightness/_cycle_enable/_palette_entry/_cycle_period_s`), which persist via `svc_config`; the manual window has no `svc_led` setter and is written with `svc_config_set_led_manual_window()` |
 
 Layer numbering note, so nobody has to guess: `docs/Architecture.md` §1 lists
 `svc_config` under **layer 5 (Services)**, not layer 6. The split that matters
@@ -332,14 +335,17 @@ reference look. 0 % is a legitimately dark lamp — the target is black, so the
 strip fades to black and the RMT channel is released — while mode OFF remains
 the way to say "no lamp". The scale is **linear, not gamma corrected** (§11).
 
-### 7.2 Phase 2 — slow multi-colour cycle (implemented)
+### 7.2 Phase 2 — slow multi-colour cycle (implemented; Phase 3 makes it editable)
 
 A closed loop over a small ordered palette, each pair connected by a linear
-interpolation. **As built (2026-11-29):** a compile-time palette of four dim
-night colours, 256 interpolation steps per segment, and a fixed **3600 s**
-period (`LED_CYCLE_PERIOD_MS`), stepped by the existing `svc_led` task.
+interpolation. **As built (2026-11-29):** four dim night colours, 256
+interpolation steps per segment and a fixed 3600 s period, stepped by the
+existing `svc_led` task. **Phase 3 (2026-11-30)** makes the four colours and the
+loop period user settings (`led_palette[]`, `led_cycle_period_s`); the palette
+**count** stays fixed at four, because it is the geometry of the loop rather than
+a preference.
 
-| Entry | Value | Look |
+| Entry | Factory value | Look |
 |---|---|---|
 | 1 | `0x2A1200` (42, 18, 0) | warm amber |
 | 2 | `0x2A0800` (42, 8, 0) | deep ember |
@@ -348,14 +354,15 @@ period (`LED_CYCLE_PERIOD_MS`), stepped by the existing `svc_led` task.
 
 | Parameter | Value | Rationale |
 |---|---|---|
-| Cycle length | **3600 s** per full palette loop | Slow ambient transition, not a party effect |
+| Palette count | **4, fixed** (`SVC_CONFIG_LED_PALETTE_COUNT`) | The interpolator, the phase arithmetic and the step interval are all built on 4 x 256. Editing the count would change the shape of the loop, so it is not a key |
+| Cycle length | **`led_cycle_period_s`**, 300..86400 s, default **3600 s** | Slow ambient transition, not a party effect. 300 s is the floor that still reads as a fade (293 ms per step); a day is the point where the loop is indistinguishable from a static colour |
 | Segments | **4**, entry 4 lerps back to entry 1 | The loop closes, so there is no jump at the wrap |
 | Steps per segment | **256** → **1024 steps per loop** | One step is at most one 8-bit LSB per channel, i.e. invisible |
-| Step interval | `period / (n x 256)` = 3600000 / 1024 = 3515.625 ms → **3516 ms** | `period / (n x 256)` is the agreement; the nearest millisecond costs 0.01 % over the loop (1024 x 3.516 s = 3600.4 s) |
+| Step interval | **derived**: `period / (n x 256)`, rounded to the nearest ms | 3600000 / 1024 = 3515.625 ms → **3516 ms** at the default; 300 s → 293 ms; 86400 s → 84375 ms. Recomputed from the config, never stored; the nearest millisecond costs 0.01 % over a 3600 s loop |
 | Interpolation | `lerp_rgb()` per channel, 8-bit integer | Matches the HIL's 8-bit GRB; no gamma table (§11) |
 | Frames per step | **one** | A ≤2 LSB change is written directly (`color_close()`), not faded; ten frames per step would be a 10x cost for an invisible difference |
 | Task | the **same** `svc_led` task | No second task, no timer, no extra I2C poller: one branch in the existing tick |
-| Restart | phase is **not** persisted | A reboot — or any ON — starts at palette entry 1; a clock that reboots at 03:00 should not resume mid-hue |
+| Restart | phase is **not** persisted | A reboot — or any ON — starts at palette entry 1; a clock that reboots at 03:00 should not resume mid-hue. A palette or period **change** also restarts at entry 1: the index the loop is on maps to colours that no longer exist |
 
 How the step is driven, without a busy loop:
 
@@ -365,19 +372,21 @@ led_tick():      cycle_advance(mono)
                    if (!led_cycle_enable || !commanded_on) return false
                    if ((int32_t)(mono - next) < 0)        return false   // wrap-safe
                    late = mono - next
-                   if (late > period)  { restart(mono); return true; }   // > 1 loop behind
+                   step_ms   = period / 1024          // derived from config
+                   if (late > period_ms) { restart(mono); return true; }  // > 1 loop behind
                    due  = 1 + late / step_ms                             // one division
                    step = (step + due) % 1024
                    next += due * step_ms                                 // re-anchored
                  target = active_color()     // palette[step] -> lerp -> brightness scale
 ```
 
-The phase lives in an **index advanced against an anchor** (`s_cycle_next_ms`),
-not in an accumulated clock: a tick that arrives late consumes the steps that
-came due in one division, so a 30 s sleep, an event wake or a stalled task can
-neither spin the loop nor leave the colours permanently offset. A stall longer
-than a whole loop resyncs to entry 1 rather than counting an unbounded number of
-phases.
+The phase and the cadence are both derived, never stored: the phase is an index
+advanced against an anchor (`s_cycle_next_ms`), and the anchor advances by the
+step interval recomputed from `led_cycle_period_s` — a tick that arrives late
+consumes the steps that came due in one division, so a 30 s sleep, an event wake
+or a stalled task can neither spin the loop nor leave the colours permanently
+offset. A stall longer than a whole loop resyncs to entry 1 rather than counting
+an unbounded number of phases.
 
 **Only while the lamp is lit.** `cycle_advance()` returns immediately unless the
 switch is on *and* the lamp is commanded on, so an off lamp transmits no frames
@@ -385,8 +394,11 @@ and keeps no RMT channel. `led_color` is ignored while the cycle runs; switching
 the cycle off returns the lamp to `led_color` immediately (as a fade, because
 that change is far larger than 2 LSB).
 
-The palette and the period are compile-time on purpose: making them editable
-needs a schema, a UI and a validation story, which is Phase 3 work (§11).
+The palette and the period were compile-time in Phase 2. They are **keys now**
+(§8): four colours and a loop period, both edited from the web form (§8.1),
+validated in `svc_config` on write *and* on load, and re-read by `svc_led` every
+tick — so a change applies without a reboot, and the setter only has to persist
+and wake the task. The count stays four: it is the geometry above, not a setting.
 
 ### 7.3 Load rationale — RMT does the work
 
@@ -415,7 +427,7 @@ figure is 1024 frames/hour. A fade (on/off, colour, brightness) is 10 frames ove
 
 ---
 
-## 8. Configuration keys (Phase 1 + Phase 2)
+## 8. Configuration keys (Phase 1 + Phase 2 + Phase 3)
 
 Stored in `svc_config`'s NVS namespace (`config`), added by the `svc_led` PRs:
 
@@ -427,21 +439,24 @@ Stored in `svc_config`'s NVS namespace (`config`), added by the `svc_led` PRs:
 | `led_manual_on_min` | `uint16_t` | 0..1439 minutes since local midnight | **1200 (20:00)** |
 | `led_manual_off_min` | `uint16_t` | 0..1439, different from `on` | **420 (07:00)** |
 | `led_cycle_enable` | `uint8_t` | 0/1 | 0 (one colour; 1 = palette cycle) |
+| `led_palette[0..3]` | `uint32_t` × **4** | `0x000001`..`0xFFFFFF` each | `0x2A1200`, `0x2A0800`, `0x22050A`, `0x0E0A22` (§7.2) |
+| `led_cycle_period_s` | `uint32_t` | 300..86400 s per full loop | **3600** (1 h → 3516 ms per step) |
 
 Validation follows the `svc_http` rule already in force: numeric fields are
 range-checked **before** any integer cast, and an out-of-range value is rejected
 rather than clamped into a different setting. The same checks run again on load,
-so a hand-edited NVS image cannot produce a mode, a colour, a brightness or a
-window the API would have refused. `led_color` = 0 is invalid because black is
-what `led_mode` OFF means; equal manual endpoints are invalid because the window
-would be either empty or 24 h; `led_brightness` > 100 is rejected (0 is legal
-and physically means a dark lamp).
+so a hand-edited NVS image cannot produce a mode, a colour, a brightness, a
+window, a black palette entry or a zero-length loop that the API would have
+refused. `led_color` = 0 is invalid because black is what `led_mode` OFF means;
+equal manual endpoints are invalid because the window would be either empty or
+24 h; `led_brightness` > 100 is rejected (0 is legal and physically means a dark
+lamp); a palette entry of 0 is rejected for the same reason as `led_color` — it
+would blank a whole segment of the loop.
 
-`led_cycle_enable` was persisted in Phase 1 and consumed in Phase 2; it now makes
-`svc_led` cycle the palette instead of showing `led_color`. The cycle **period**
-(3600 s) and the **palette itself** are not keys yet — they are compile-time
-constants (`LED_CYCLE_PERIOD_MS`, `s_palette`), because making them editable
-needs a schema, a UI and validation, which is Phase 3.
+The palette count is **not** a key, and the array is always exactly four entries:
+`svc_led` interpolates four segments of 256 steps, so the count is the geometry of
+the loop (§7.2), not a preference. `led_palette` changes are rejected as a whole
+when the array length is wrong, rather than partially applied.
 
 These keys are **separate** from `night_lamp_enable`, which is the LCD night mode
 (warm fill + low backlight) and has nothing to do with the WS2812B strip.
@@ -449,7 +464,7 @@ These keys are **separate** from `night_lamp_enable`, which is the LCD night mod
 ### 8.1 Web control (Phase 3, implemented 2026-11-29)
 
 The keys are reachable from the existing portal. There is **no lamp-specific
-endpoint** and no second source of truth: `GET`/`POST /api/config` grew six keys
+endpoint** and no second source of truth: `GET`/`POST /api/config` grew eight keys
 and everything else is the mechanism already in place.
 
 | JSON key | `GET /api/config` | `POST /api/config` applies via | Validation |
@@ -460,13 +475,15 @@ and everything else is the mechanism already in place.
 | `led_cycle_enable` | JSON `true`/`false` | `svc_led_set_cycle_enable()` | must be a JSON bool |
 | `led_manual_on_min` | minutes | `svc_config_set_led_manual_window(on, off)` | integral 0..1439 |
 | `led_manual_off_min` | minutes | same call (the pair is only ever written together) | integral 0..1439, different from `on` |
+| `led_palette` | array of **4** `0xRRGGBB` integers, loop order | `svc_led_set_palette_entry(i,r,g,b)` per entry | array of exactly `SVC_CONFIG_LED_PALETTE_COUNT`; each integral 1..0xFFFFFF |
+| `led_cycle_period_s` | seconds per full loop | `svc_led_set_cycle_period_s()` | integral 300..86400 |
 
 Notes that are easy to get wrong later:
 
 - **The four `svc_led` setters, not the `svc_config` setters,** are used for
-  mode/colour/brightness/cycle: they are what the panel tap calls, so a browser
-  write and a panel write take byte-identical paths, and they wake the task, so a
-  change is sub-second rather than "by the next 1 Hz config re-read".
+  mode/colour/brightness/cycle/palette/period: they are what the panel tap calls,
+  so a browser write and a panel write take byte-identical paths, and they wake the
+  task, so a change is sub-second rather than "by the next 1 Hz config re-read".
 - **The window is applied before those setters** on purpose. `svc_config_set_led_manual_window()`
   does not wake `svc_led`; the wake that the following setters cause is what makes
   the task re-read the config, so the window must already be stored when that wake
@@ -477,7 +494,19 @@ Notes that are easy to get wrong later:
   only one half arrived, the request is rejected rather than guessed.
 - **`led_color` is a JSON number, not `"#rrggbb"`.** The colour picker converts in
   `www/index.html` (`rgbToHexCss()` / `hexCssToRgb()`); the device only ever sees
-  the integer, which is also what it returns.
+  the integer, which is also what it returns. `led_palette` follows the same rule:
+  four integers in loop order, so entry N's picker is `#led_pal<N-1>` in the DOM.
+- **The palette block and the manual window are both revealed by their control**
+  (`toggleLedCycle()` / `toggleLedManual()`) and only hidden, never disabled: the
+  inputs stay in the DOM and are still posted, so toggling the checkbox off and on
+  never loses the four colours or the period. The client refuses a black palette
+  entry and a period outside 300..86400 s with a toast, for the same reason it
+  refuses a black `led_color`: one clear message instead of a `400 partial_apply`
+  that leaves the rest of the payload applied.
+- **A palette or period change restarts the phase at entry 1** in `svc_led`, not in
+  the setter: the service re-reads the config on its wake, sees the difference and
+  re-anchors, so every writer (web, panel, a future API) gets the same behaviour
+  and there is no second copy of the palette in the HTTP layer.
 - **Auth is unchanged:** the GET is open in every mode, the POST needs
   `X-Chronolink-Auth: Bearer <token>` exactly like the rest of that payload (or
   the provisioning-AP exemption). A rejected field yields the existing
@@ -490,8 +519,7 @@ Notes that are easy to get wrong later:
   device keeps serving the old page.
 
 Deferred out of v1: threshold/dwell overrides in the UI, per-LED patterns,
-gamma/colour correction, a user-editable palette, a configurable cycle period,
-and the panel's positioned buttons (§3.1, §11).
+gamma/colour correction, and the panel's positioned buttons (§3.1, §11).
 
 ---
 
@@ -502,7 +530,7 @@ and the panel's positioned buttons (§3.1, §11).
 | VEML7700 missing, or `sensor_get_light()` returns `false` | "No decision": hold the current lamp state and log once per N reads. **Never** interpret a failed read as darkness |
 | Prayer snapshot stale / RTC untrusted | Fall back to the 18:00–06:00 window (§4, rule 2); log the transition once |
 | `hil_nightlamp_init()` fails (no RMT channel) | `svc_led` starts, stays dark, logs the error and retries on the next tick that would light the lamp. Non-fatal to every other service, like `svc_touch` |
-| Config read fails / NVS empty | Factory default: OFF, warm amber `0x280F00`, brightness 100 %, defaults for the manual window, cycle off. `svc_led` logs once and keeps its own defaults until a read succeeds |
+| Config read fails / NVS empty | Factory default: OFF, warm amber `0x280F00`, brightness 100 %, defaults for the manual window, cycle off, the factory four-colour palette and a 3600 s loop. `svc_led` logs once and keeps its own defaults until a read succeeds; a single corrupt palette entry falls back to its factory colour, the other three are kept |
 | No trusted clock at all (`svc_time_get_epoch()` fails) | No window can be computed, so nothing lights: the lamp stays dark and one warning is logged per transition into that state |
 | Frame takes longer than the tick | `hil_nightlamp_set_color()` is blocking with a bounded worst case (~0.5 ms for 8 LEDs); the next mailbox wait sees the elapsed time and returns immediately, so the cadence recovers |
 | The lux reading is valid but the sensor is wrong (e.g. the ~16x scale issue in `STATUS.md`) | Not detectable here: the thresholds are absolute lux values, so a mis-scaled sensor shifts the effective light level. Recorded as a hardware-verification item, not a code guard |
@@ -512,10 +540,10 @@ and the panel's positioned buttons (§3.1, §11).
 
 ## 10. Verification checklist
 
-Phase 1 and Phase 2 status as of 2026-11-29: every item below is
-**code-complete and built** (`pio run -e single_mcu`: SUCCESS). The strip items
-are **pending hardware** -- no amount of code reading settles them, exactly as
-with `svc_touch`.
+Phase 1, Phase 2 and Phase 3 (web control, editable palette/period) status as of
+2026-11-30: every item below is **code-complete and built**
+(`pio run -e single_mcu`: SUCCESS). The strip items are **pending hardware** -- no
+amount of code reading settles them, exactly as with `svc_touch`.
 
 1. **OFF at factory default** (code-complete, pending hardware): strip dark after
    boot, no frames transmitted -- `hil_nightlamp_init()` is only called from the
@@ -557,14 +585,22 @@ with `svc_touch`.
     no ghost of a longer label remains after `LAMP MANUAL OFF` -> `LAMP AUTO ON`.
 13. **Web control** (code-complete, browser-testable without the strip): a save
     from the Night Lamp card changes `led_mode`/`led_color`/`led_brightness`/
-    `led_cycle_enable`/the window and `GET /api/config` returns the new values
-    after a page reload; the mode select and the badge on the panel agree (the
-    service log prints `mode OFF -> MANUAL` on the wake); a POST without the token
-    is 403; `led_color: 0`, `led_mode: 3`, `led_brightness: 101` and an equal
-    on/off pair each come back as `400 partial_apply` with that field unchanged;
-    the manual inputs appear only in MANUAL and their values survive a switch to
-    OFF and back. With the strip attached, the same checks are observable as
-    colour/brightness changes.
+    `led_cycle_enable`/the window/palette/period and `GET /api/config` returns the
+    new values after a page reload; the mode select and the badge on the panel
+    agree (the service log prints `mode OFF -> MANUAL` on the wake); a POST without
+    the token is 403; `led_color: 0`, `led_mode: 3`, `led_brightness: 101`, an
+    equal on/off pair, a `led_palette` of the wrong length, a palette entry of `0`
+    and `led_cycle_period_s: 299` each come back as `400 partial_apply` with that
+    field unchanged; the manual inputs appear only in MANUAL and the palette/period
+    block only while the cycle is checked, and both keep their values across a
+    switch back and forth. With the strip attached, the same checks are observable
+    as colour/brightness changes.
+14. **Editable cycle** (code-complete, pending hardware): setting the palette to
+    four new colours and the period to 300 s makes the strip step visibly every
+    ~0.3 s and complete the loop in 5 min; the service log prints
+    `cycle period 3600 s -> 300 s (step 3516 ms -> 293 ms)` and
+    `palette[n] #...... -> #......` on the wake, and the phase restarts at entry 1
+    instead of jumping to an arbitrary colour.
 
 ---
 
@@ -574,13 +610,14 @@ with `svc_touch`.
   for the whole strip; per-LED frames need an `led_api.h` change first.
 - **Adhan indication** (flashing at prayer time). Needs a rule for what happens
   when AUTO has already switched the lamp on.
-- **A user-editable palette and cycle period.** The four colours and the 1 h loop
-  are compile-time (`s_palette`, `LED_CYCLE_PERIOD_MS`). Editing them from the UI
-  needs a `led_palette` schema, a `led_cycle_period_s` key and validation — the
-  remaining Phase 3 work now that the web control (§8.1) exists.
 - **Gamma / colour correction.** Brightness is a linear per-channel scale, so a
   50 % step does not look like half the light to the eye and a dim palette entry
   can band. Recorded as a cosmetic limitation, not a bug.
+- **A palette larger than four entries.** The colours and the loop period are
+  user-editable as of Phase 3 (§8), but the *count* is fixed: `svc_led`
+  interpolates 4 segments of 256 steps and derives the step interval from that
+  product, so a variable-length palette would change the geometry of the loop and
+  the cadence with it. Growing it needs a new agreement, not a new key.
 - **The panel's positioned buttons** (Slice 2) — the panel half of the settings
   UX. **The web half is in the tree** (Phase 3, §8.1): the Night Lamp card writes
   mode/colour/brightness/cycle through the `svc_led` setters and the window

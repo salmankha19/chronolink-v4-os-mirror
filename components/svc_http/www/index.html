@@ -579,9 +579,33 @@
     </div>
 
     <label class="check-row" for="led_cycle_enable">
-      <input type="checkbox" id="led_cycle_enable">
-      Slow colour cycle (about one hour per loop)
+      <input type="checkbox" id="led_cycle_enable" onchange="toggleLedCycle()">
+      Slow colour cycle through the four colours below
     </label>
+
+    <!-- Cycle palette + loop period. Shown only while the cycle is enabled, the
+         same pattern as toggleLedManual(): hidden (not removed), so saveConfig()
+         still reads every value and switching the cycle off never loses the
+         palette or the period. The count is fixed at four on the device side --
+         the loop geometry (4 segments x 256 steps) is what the interpolator and
+         the step interval are built on -- so these are four pickers, not a
+         repeatable list. -->
+    <div class="form-group" id="led_cycle_div" style="display:none;">
+      <label>Cycle Colours</label>
+      <div class="row">
+        <div><label for="led_pal0">1</label><input type="color" id="led_pal0" value="#2a1200"></div>
+        <div><label for="led_pal1">2</label><input type="color" id="led_pal1" value="#2a0800"></div>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <div><label for="led_pal2">3</label><input type="color" id="led_pal2" value="#22050a"></div>
+        <div><label for="led_pal3">4</label><input type="color" id="led_pal3" value="#0e0a22"></div>
+      </div>
+      <p class="helper">The loop fades 1 &rarr; 2 &rarr; 3 &rarr; 4 &rarr; 1. Black is not a colour here &mdash; it would blank one segment of the loop.</p>
+
+      <label for="led_cycle_period">Cycle Period (seconds)</label>
+      <input type="number" id="led_cycle_period" min="300" max="86400" step="60" value="3600">
+      <p class="helper">One full loop, 300&ndash;86400&nbsp;s. 3600 = 1 hour. The device takes 1024 steps per loop, so 3600&nbsp;s is one step every 3.5&nbsp;s and 300&nbsp;s every 0.3&nbsp;s.</p>
+    </div>
 
     <!-- Shown only in Manual, exactly like the custom-angle block follows the
          calculation method: the values are still in the DOM and still posted,
@@ -760,6 +784,17 @@
       div.style.display = (parseInt(sel.value, 10) === 1) ? 'block' : 'none';
     }
 
+    /* The palette and the loop period only matter while the cycle runs, so the
+       block follows the checkbox. Hidden, never disabled: the values stay in the
+       DOM and are still posted, so switching the cycle off and back on never
+       loses the four colours or the period. */
+    function toggleLedCycle() {
+      const box = document.getElementById('led_cycle_enable');
+      const div = document.getElementById('led_cycle_div');
+      if (!box || !div) return;
+      div.style.display = box.checked ? 'block' : 'none';
+    }
+
     function updateLedBrightnessLabel() {
       const slider = document.getElementById('led_brightness');
       const out    = document.getElementById('led_brightness_val');
@@ -888,12 +923,12 @@
                   ? data.adhan_volume : 70);
           updateAdhanVolumeLabel();
 
-          /* Night lamp (svc_led): the six led_* keys of GET /api/config. Mode,
+          /* Night lamp (svc_led): the eight led_* keys of GET /api/config. Mode,
              brightness and the cycle switch go through setEl (which skips a
-             missing key); the colour and the window need a conversion, so they
-             are filled explicitly. Each guard falls back to the element's
-             markup default when the key is absent, which keeps the form usable
-             on an older firmware instead of blanking it. */
+             missing key); the colours, the window and the period need a
+             conversion, so they are filled explicitly. Each guard falls back to
+             the element's markup default when the key is absent, which keeps the
+             form usable on an older firmware instead of blanking it. */
           setEl('led_mode', data.led_mode);
           setEl('led_brightness',
                 (data.led_brightness !== undefined && data.led_brightness !== null)
@@ -910,7 +945,22 @@
           if (ledOffEl && data.led_manual_off_min !== undefined && data.led_manual_off_min !== null) {
             ledOffEl.value = minutesToTime(data.led_manual_off_min);
           }
+          /* Palette: a fixed-length array of 0xRRGGBB integers, in loop order.
+             A short or missing array leaves the markup defaults in place rather
+             than shifting the remaining entries. */
+          for (let i = 0; i < 4; i++) {
+            const palEl = document.getElementById('led_pal' + i);
+            if (palEl && Array.isArray(data.led_palette) && i < data.led_palette.length) {
+              palEl.value = rgbToHexCss(data.led_palette[i]);
+            }
+          }
+          const ledPeriodEl = document.getElementById('led_cycle_period');
+          if (ledPeriodEl
+              && data.led_cycle_period_s !== undefined && data.led_cycle_period_s !== null) {
+            ledPeriodEl.value = data.led_cycle_period_s;
+          }
           toggleLedManual();
+          toggleLedCycle();
           updateLedBrightnessLabel();
         });
     }
@@ -1002,12 +1052,18 @@
 
         // Night lamp (svc_led). Same POST as everything else: the device
         // applies these through svc_led_set_mode/_color/_brightness/
-        // _cycle_enable, so the panel tap and this form share one path.
-        // led_color is one 0xRRGGBB integer, exactly what GET returns.
-        led_mode:         num('led_mode'),
-        led_color:        hexCssToRgb(val('led_color')),
-        led_brightness:   num('led_brightness'),
-        led_cycle_enable: document.getElementById('led_cycle_enable').checked
+        // _cycle_enable/_palette_entry/_cycle_period_s, so the panel tap and
+        // this form share one path. led_color and each palette entry are one
+        // 0xRRGGBB integer, exactly what GET returns.
+        led_mode:           num('led_mode'),
+        led_color:          hexCssToRgb(val('led_color')),
+        led_brightness:     num('led_brightness'),
+        led_cycle_enable:   document.getElementById('led_cycle_enable').checked,
+        led_palette:        [hexCssToRgb(val('led_pal0')),
+                             hexCssToRgb(val('led_pal1')),
+                             hexCssToRgb(val('led_pal2')),
+                             hexCssToRgb(val('led_pal3'))],
+        led_cycle_period_s: num('led_cycle_period')
       };
 
       /* Night-lamp colour: the device rejects 0x000000 because black is what
@@ -1015,6 +1071,20 @@
          would leave the other fields partially applied) into a clear message. */
       if (!data.led_color) {
         showToast('Lamp colour cannot be black — use Off mode instead');
+        return;
+      }
+
+      /* Cycle palette + period: the device rejects a black entry (it would
+         blank one segment of the loop) and a period outside 300..86400 s.
+         Checked here for the same reason as the colour above -- one clear
+         message instead of a partial 400. Always sent, even with the cycle
+         off, so the values survive toggling the checkbox. */
+      if (data.led_palette.some((c) => !c)) {
+        showToast('Cycle colours cannot be black — pick four colours');
+        return;
+      }
+      if (!(data.led_cycle_period_s >= 300 && data.led_cycle_period_s <= 86400)) {
+        showToast('Cycle period must be 300–86400 seconds');
         return;
       }
 

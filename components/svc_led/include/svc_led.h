@@ -5,9 +5,11 @@
  *
  * Phase 1 of docs/night-lamp-design.md: three modes, one user colour, one
  * low-priority task. Phase 2 adds the two things that make it an ambient lamp:
- * a slow compile-time palette cycle (`led_cycle_enable`) and a 0..100 %
- * brightness scale (`led_brightness`) applied to the colour, to every palette
- * entry and therefore to both ends of every fade.
+ * a slow palette cycle (`led_cycle_enable`) and a 0..100 % brightness scale
+ * (`led_brightness`) applied to the colour, to every palette entry and therefore
+ * to both ends of every fade. Phase 3 makes the four cycle colours and the loop
+ * period user configurable (`led_palette[]` / `led_cycle_period_s`); the
+ * palette COUNT stays fixed at four because it is the geometry of the loop.
  *
  * Hardware access goes through the HIL only: `led_api.h` for the strip and
  * `sensor_api.h` for lux (`sensor_get_light()` -> HAL_Sensors_Read() -> the
@@ -57,8 +59,12 @@ typedef svc_config_led_mode_t svc_led_mode_t;
 
 /* Phase 2 cycle geometry, exposed because it is part of the observable state
    (`cycle_step` above) and the layer-6 UI will want to draw a phase bar. The
-   palette itself is compile-time for now: editing it is Phase 3 work. */
-#define SVC_LED_PALETTE_COUNT   4      /* colours in the built-in night palette */
+   COUNT is fixed at four on purpose and is shared with the config schema: the
+   interpolator, the phase arithmetic and the step interval are all built on
+   4 x 256, so growing the palette would change the shape of the loop. What is
+   user configurable (Phase 3) is the four colours and the loop period, both
+   persisted in svc_config as `led_palette[]` / `led_cycle_period_s`. */
+#define SVC_LED_PALETTE_COUNT   SVC_CONFIG_LED_PALETTE_COUNT
 #define SVC_LED_CYCLE_SEG_STEPS 256    /* interpolation steps per palette segment */
 #define SVC_LED_CYCLE_STEPS     (SVC_LED_PALETTE_COUNT * SVC_LED_CYCLE_SEG_STEPS)
 
@@ -81,6 +87,8 @@ typedef struct {
     bool     cycle_active;         /* the palette is driving the lamp right now */
     uint16_t cycle_step;           /* 0..SVC_LED_CYCLE_STEPS-1 (phase of the loop) */
     uint32_t cycle_color;          /* palette colour at that step, unscaled */
+    uint32_t cycle_period_s;       /* configured loop period, seconds */
+    uint32_t cycle_step_ms;        /* derived step interval (period / 1024) */
     bool     window_open;          /* active window is open right now */
     bool     window_fallback;      /* AUTO is using 18:00-06:00, not Maghrib->sunrise */
     bool     window_valid;         /* a window could be computed at all */
@@ -144,14 +152,47 @@ esp_err_t svc_led_set_brightness(uint8_t percent);
 
 /*
  * Persist the palette-cycle switch. When enabled the lamp steps through the
- * built-in palette (one step per period/(palette x 256) seconds, ~3.5 s for the
- * default 1 h loop) instead of showing the single colour; position is not
+ * configured palette (one step per period/(palette x 256) seconds, 3516 ms for
+ * the default 1 h loop) instead of showing the single colour; position is not
  * persisted and restarts at the first entry on every ON.
  *
  * Returns ESP_ERR_INVALID_STATE if svc_config has not started, or the NVS error
  * if the write failed (the switch still applies in RAM).
  */
 esp_err_t svc_led_set_cycle_enable(bool enabled);
+
+/*
+ * Persist one palette colour of the cycle, via svc_config. `index` is the
+ * palette position (0..SVC_LED_PALETTE_COUNT-1, fixed at four: the count is the
+ * geometry of the loop, not a preference) and the lamp fades to the new look
+ * immediately when it is lit. A change restarts the phase at entry 1 -- the
+ * colours the old index mapped to no longer exist, so keeping the index would
+ * jump to an arbitrary new colour. Ignored while the cycle is off, exactly like
+ * led_color is ignored while it is on.
+ *
+ * Returns ESP_ERR_INVALID_ARG if index >= SVC_LED_PALETTE_COUNT or the colour is
+ * black (0x000000 is what mode OFF means, and a black entry would make a whole
+ * segment of the loop invisible). A component above 255 cannot be expressed by
+ * these uint8_t parameters; the equivalent guard lives in
+ * svc_config_set_led_palette_entry(), which takes 0xRRGGBB and rejects anything
+ * above 0xFFFFFF. Returns ESP_ERR_INVALID_STATE if svc_config has not started,
+ * or the NVS error if the write failed (the colour still applies in RAM).
+ */
+esp_err_t svc_led_set_palette_entry(uint8_t index, uint8_t r, uint8_t g, uint8_t b);
+
+/*
+ * Persist the length of one full palette loop, in seconds (300..86400, default
+ * 3600). The step interval is derived, never stored: period / (4 x 256),
+ * rounded to the nearest millisecond, so 3600 s -> 3516 ms and 300 s -> 293 ms.
+ * The phase restarts at entry 1, so the new cadence applies from the first
+ * colour instead of from a position chosen for the old period.
+ *
+ * Returns ESP_ERR_INVALID_ARG for a period outside [SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S,
+ * SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S] (rejected, never clamped), ESP_ERR_INVALID_STATE
+ * if svc_config has not started, or the NVS error if the write failed (the
+ * period still applies in RAM). The task is woken, so a change is sub-second.
+ */
+esp_err_t svc_led_set_cycle_period_s(uint32_t period_s);
 
 /*
  * Copy the current state. Returns ESP_ERR_INVALID_ARG if out is NULL,
