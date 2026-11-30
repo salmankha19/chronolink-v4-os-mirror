@@ -48,6 +48,31 @@ provisioning taps are never replayed. Slice 2 (positioned buttons, and the
 rotation of `svc_touch`'s raw panel coordinates onto the display frame that they
 need) is **not** implemented — see `night-lamp-design.md` §3.1.
 
+**Night-lamp web control (2026-11-29).** The lamp is now configurable from the
+existing portal; **no new endpoint was added**. `GET /api/config` returns six new
+keys — `led_mode`, `led_color` (one 0xRRGGBB integer), `led_brightness` (0–100),
+`led_cycle_enable` (JSON bool), `led_manual_on_min` and `led_manual_off_min`
+(minutes since local midnight) — and `POST /api/config` accepts the same six and
+applies mode/colour/brightness/cycle through `svc_led_set_mode()`,
+`svc_led_set_color()`, `svc_led_set_brightness()` and
+`svc_led_set_cycle_enable()`, i.e. **the same call the panel tap makes**, so a
+browser write and a panel write share one path and one source of truth. The
+manual window has no `svc_led` setter (the service only reads it), so it goes
+through `svc_config_set_led_manual_window()` and is applied **before** the
+setters above: those wake the automation task, and the wake re-reads the whole
+config, so the window is live immediately instead of on the next 30 s tick.
+Validation is integral-and-range before any cast (mode 0..2, colour
+1..0xFFFFFF — 0 is rejected because black is mode OFF, brightness 0..100,
+minutes 0..1439 and mutually different); a rejected field returns the existing
+`400 partial_apply`. Auth is unchanged: the GET is open, the POST needs the token
+like every other field of that payload. `www/index.html` gained a **Night Lamp**
+card in the Device tab (mode select, colour picker, 0–100 slider with live
+readout, cycle checkbox, and on/off time inputs shown only in MANUAL) wired into
+the one save flow; `components/svc_http/src/index_html.c` was regenerated with
+`scripts/embed_html.py`. `svc_http` now `REQUIRES svc_led`. Build:
+`pio run -e single_mcu` SUCCESS — RAM 14.0 % (45 916 B), Flash 29.2 %
+(1 225 617 B, +11 969 B: the page grew by 10 207 B), no warnings.
+
 **This is the authoritative list of what is implemented vs. what is
 not.** Where another doc mentions a gap, this file has the detail.
 
@@ -916,9 +941,17 @@ clock face as the only feedback; the bridge is `svc_led_get_state()` +
 the guard rails (300 ms debounce, ignored during provisioning, 16-column label)
 are in `night-lamp-design.md` §3.1.
 
-Not implemented: a web-UI control, positioned panel buttons (Slice 2), rotation
-of the raw touch coordinates, a user-editable palette or cycle period, gamma
-correction, per-LED effects, and strip hardware verification.
+**Web control (implemented 2026-11-29).** The six `led_*` keys are part of the
+existing `GET`/`POST /api/config` payload — no new endpoint — and the Device tab
+of `www/index.html` has a "Night Lamp" card for them. Mode/colour/brightness/
+cycle go through the `svc_led_set_*()` setters (the same ones the panel tap
+calls); the MANUAL window goes through `svc_config_set_led_manual_window()`.
+Reads stay unauthenticated, the POST uses the existing `X-Chronolink-Auth`
+token. Detail: the summary paragraph at the top of this file.
+
+Not implemented: positioned panel buttons (Slice 2), rotation of the raw touch
+coordinates, a user-editable palette or cycle period, gamma correction, per-LED
+effects, and strip hardware verification.
 
 ---
 
@@ -932,7 +965,7 @@ correction, per-LED effects, and strip hardware verification.
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |
-| Theme registry, web config | do not exist (the prayer scheduler landed in PR 5.6 -- see above) |
+| Theme registry | does not exist — colours are per-backend constants; the web config **does** exist (`GET /`, `GET`/`POST /api/config`, PR 4.3 onward, extended by PR 5.1b and by the lamp keys in 2026-11-29). (The prayer scheduler landed in PR 5.6 -- see above) |
 | SD card | pin defined, no driver |
 | Boot manifest, `hw_profile.json`, signature checks | not implemented |
 | OTA update service | only partition logging |
@@ -1251,19 +1284,28 @@ recompiling. The Prayer Timetable card asks the operator to save the
 configuration **before** uploading a custom calendar and states that any
 settings saved after an upload apply to the uploaded timetable (the fields
 the file omits are filled on read); *Regenerate* / *Delete File* remain the
-controls that replace or remove an upload.
+controls that replace or remove an upload. **Night Lamp card (2026-11-29,
+Device tab):** `#led_mode` (0 OFF / 1 MANUAL / 2 AUTO), `#led_color`
+(`type="color"`, posted as the 0xRRGGBB integer `POST /api/config` expects),
+`#led_brightness` (0–100 slider with a live `#led_brightness_val` readout),
+`#led_cycle_enable` (checkbox) and `#led_manual_on` / `#led_manual_off`
+(`type="time"`, converted to minutes since local midnight; that block is hidden
+unless the mode is MANUAL, following the `toggleCustomAngles()` pattern). All
+six ride the one `saveConfig()` payload — there is no lamp-specific endpoint —
+and the client refuses black (`#000000`) and an empty or equal on/off pair with
+a toast instead of provoking a `400 partial_apply`.
 
 **Tabbed layout (Phase 1 of the web UI refactor):** the portal is five tabs —
 Network, Security, Location, Prayer, Device — picked by `data-tab` on
-`.tab-btn` buttons and matching `.tab-panel` wrappers that group the ten
+`.tab-btn` buttons and matching `.tab-panel` wrappers that group the eleven
 cards. The default tab is Location. Inactive panels are hidden with
 `.tab-panel { display: none }` / `.tab-panel.active`; the nodes are **never**
-removed from the DOM, because `saveConfig()` dereferences 47 ids with no null
-checks. Switching is done by `showTab()` / `initTabs()` in `index.html`, which
-match on `data-tab` — no button on the page carries an id, and cards are
-selected by class, never by tag name (nine are `div`, one is `section`). A
+removed from the DOM, because `saveConfig()` dereferences every form id with no
+null checks. Switching is done by `showTab()` / `initTabs()` in `index.html`,
+which match on `data-tab` — no button on the page carries an id, and cards are
+selected by class, never by tag name (ten are `div`, one is `section`). A
 `position:fixed` `.sticky-save-bar` (z-index 10) sits outside every panel and
-carries **Save All Configuration** (`saveConfig()`; posts the full 47-field
+carries **Save All Configuration** (`saveConfig()`; posts the whole form as one
 payload from whichever tab is open) and **Reset to Saved**
 (`resetToSaved()` — a wrapper that calls `loadConfig()`, which re-reads
 `GET /api/config` and re-runs `toggleCustomAngles()` for the method dropdown,

@@ -320,7 +320,7 @@ changes and can land before `CONFIG_PM_ENABLE` is enabled.
 
 ---
 
-## Phase 10 — Night lamp automation (Phase 1 + Phase 2 shipped 2026-11-29)
+## Phase 10 — Night lamp automation (Phase 1 + Phase 2 + web control shipped 2026-11-29)
 
 Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 
@@ -328,8 +328,9 @@ Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 `app_main()`: OFF/MANUAL/AUTO, one user colour, the MANUAL window
 (20:00–07:00 default), the AUTO window (Maghrib -> sunrise, 18:00–06:00
 fallback), 10 lux on / 20 lux off with 5 s dwell, the 500 ms fade, the slow
-palette cycle and the 0–100 % brightness scale. What remains below is the
-layer-6 UI, an editable palette/period, gamma, and hardware verification.
+palette cycle and the 0–100 % brightness scale. The Phase 3 **web control** is
+also in the tree (§ the follow-up bullet below). What remains below is the panel
+UI (Slice 2), an editable palette/period, gamma, and hardware verification.
 
 - `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
   **Maghrib -> sunrise** (fallback **18:00–06:00**) and needs lux **< 10** for
@@ -343,9 +344,14 @@ layer-6 UI, an editable palette/period, gamma, and hardware verification.
   `svc_led` as a linear per-channel RGB scale to the colour, to every palette
   entry and to both ends of every fade, persisted as `led_brightness`
   (design [night-lamp-design.md](night-lamp-design.md) §7.1 / §8).
-- Follow-up (Phase 3): panel + web UI for mode/colour/brightness/cycle, a
-  user-editable palette and cycle period, gamma correction, per-LED effects
-  (design §11).
+- Follow-up (Phase 3): **web UI for mode/colour/brightness/cycle shipped
+  2026-11-29** — the six `led_*` keys ride the existing `GET`/`POST /api/config`
+  payload and the Device tab has a "Night Lamp" card, with the writes going
+  through `svc_led_set_mode/_color/_brightness/_cycle_enable` and
+  `svc_config_set_led_manual_window()` (design
+  [night-lamp-design.md](night-lamp-design.md) §8.1). Still open from Phase 3:
+  panel Slice 2 (positioned buttons + coordinate rotation), a user-editable
+  palette and cycle period, gamma correction, per-LED effects (design §11).
 - Does **not** reuse `EVENT_SENSOR_UPDATE`: nothing publishes it, so the task
   samples through the HIL itself. If a sensor service later publishes the event,
   `svc_led` subscribes and the decision code is unchanged (see the known issue in

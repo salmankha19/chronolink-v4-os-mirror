@@ -8,12 +8,14 @@ multi-colour palette cycle (`led_cycle_enable`) and the 0-100 % brightness scale
 (`led_brightness`); both are written and built and are driven by the same task.
 Hardware verification of the strip itself is still pending (`docs/STATUS.md`).
 
-What is missing is user-facing, not behavioural: the layer-6 UI that writes
-mode/colour/brightness/cycle, a user-editable palette and cycle period, gamma
-correction, and per-LED effects (§11). **Slice 1 of that UI landed on
-2026-11-29** (§3.1): a whole-screen tap on the clock face cycles the lamp mode
-and a fixed-width badge reports mode + on/off. Slice 2 (positioned buttons and
-the rotation they need) is still open.
+What is missing is user-facing, not behavioural, and it is now mostly there:
+the **web UI for mode/colour/brightness/cycle landed on 2026-11-29** (Phase 3):
+the six keys below are part of the existing `GET`/`POST /api/config` payload and
+the portal has a "Night Lamp" card for them (§8.1). **Slice 1 of the panel UI
+landed the same day** (§3.1): a whole-screen tap on the clock face cycles the
+lamp mode and a fixed-width badge reports mode + on/off. Still open: Slice 2
+(positioned buttons and the rotation they need), a user-editable palette and
+cycle period, gamma correction, and per-LED effects (§11).
 
 This document remains the agreement the code is written against, with the two
 implementation decisions recorded inline (MANUAL is a window, §3; the default
@@ -51,7 +53,7 @@ strip, so releasing the RMT channel does not change what is lit.
 | 2 / 3 | `chronolink_hal`, `hil` | RMT waveform, GRB conversion, latch. Already built |
 | 5 | **`svc_led`** (new) | The lamp state machine: OFF / MANUAL / AUTO, the fade engine, the palette cycle, the brightness scale, the setter entry points, the single automation task |
 | 5 | `svc_config` | Persistence only: user colour, brightness, mode, the cycle switch and any window override live in NVS through the config schema and its accessors. Storage + accessors, no policy |
-| 6 | `ui_producer`, `svc_http` + `www/` | The user-facing selection UX: the settings screen (and the web form) that writes mode/colour through `svc_config` |
+| 6 | `ui_producer`, `svc_http` + `www/` | The user-facing selection UX: the settings screen and the web form. Both write through `svc_led`'s setters (`svc_led_set_mode/_color/_brightness/_cycle_enable`), which persist via `svc_config`; the manual window has no `svc_led` setter and is written with `svc_config_set_led_manual_window()` |
 
 Layer numbering note, so nobody has to guess: `docs/Architecture.md` §1 lists
 `svc_config` under **layer 5 (Services)**, not layer 6. The split that matters
@@ -64,9 +66,11 @@ shipped setters are the config path: `svc_led_set_mode()` / `_set_color()` /
 then wake the task (see `svc_led.h`). Calling one of them from layer 6 and
 writing `svc_config` directly therefore land in the same place — there is still
 one source of truth, and a web write and a panel write still converge. The
-panel's Slice 1 control uses `svc_led_set_mode()`; the web form may write either
-api. What must never happen is a second copy of the state in the UI: layer 6
-reads `svc_led_get_state()`, never a cached mode of its own.
+panel's Slice 1 control uses `svc_led_set_mode()`; the web form uses all four
+setters (`svc_led_set_mode/_color/_brightness/_cycle_enable`) and
+`svc_config_set_led_manual_window()` for the window. What must never happen is a
+second copy of the state in the UI: layer 6 reads `svc_led_get_state()` (panel)
+or `GET /api/config` (browser), never a cached mode of its own.
 
 `svc_led` is a **consumer**, never a publisher of frames:
 
@@ -442,9 +446,52 @@ needs a schema, a UI and validation, which is Phase 3.
 These keys are **separate** from `night_lamp_enable`, which is the LCD night mode
 (warm fill + low backlight) and has nothing to do with the WS2812B strip.
 
+### 8.1 Web control (Phase 3, implemented 2026-11-29)
+
+The keys are reachable from the existing portal. There is **no lamp-specific
+endpoint** and no second source of truth: `GET`/`POST /api/config` grew six keys
+and everything else is the mechanism already in place.
+
+| JSON key | `GET /api/config` | `POST /api/config` applies via | Validation |
+|---|---|---|---|
+| `led_mode` | `0` / `1` / `2` | `svc_led_set_mode()` | integral 0..`SVC_CONFIG_LED_MODE_COUNT-1` |
+| `led_color` | `0xRRGGBB` integer | `svc_led_set_color(r,g,b)` (the integer is split in `svc_http`) | integral 1..0xFFFFFF; 0 rejected |
+| `led_brightness` | `0`..`100` | `svc_led_set_brightness()` | integral 0..100 |
+| `led_cycle_enable` | JSON `true`/`false` | `svc_led_set_cycle_enable()` | must be a JSON bool |
+| `led_manual_on_min` | minutes | `svc_config_set_led_manual_window(on, off)` | integral 0..1439 |
+| `led_manual_off_min` | minutes | same call (the pair is only ever written together) | integral 0..1439, different from `on` |
+
+Notes that are easy to get wrong later:
+
+- **The four `svc_led` setters, not the `svc_config` setters,** are used for
+  mode/colour/brightness/cycle: they are what the panel tap calls, so a browser
+  write and a panel write take byte-identical paths, and they wake the task, so a
+  change is sub-second rather than "by the next 1 Hz config re-read".
+- **The window is applied before those setters** on purpose. `svc_config_set_led_manual_window()`
+  does not wake `svc_led`; the wake that the following setters cause is what makes
+  the task re-read the config, so the window must already be stored when that wake
+  happens. Reversed, the task could read the old window and then sleep up to
+  `LED_WINDOW_TICK_MS` (30 s).
+- **A lone `led_manual_*` key is tolerated:** the missing half is taken from the
+  stored config so the pair stays coherent. If the snapshot cannot be read and
+  only one half arrived, the request is rejected rather than guessed.
+- **`led_color` is a JSON number, not `"#rrggbb"`.** The colour picker converts in
+  `www/index.html` (`rgbToHexCss()` / `hexCssToRgb()`); the device only ever sees
+  the integer, which is also what it returns.
+- **Auth is unchanged:** the GET is open in every mode, the POST needs
+  `X-Chronolink-Auth: Bearer <token>` exactly like the rest of that payload (or
+  the provisioning-AP exemption). A rejected field yields the existing
+  `400 {"error":"partial_apply",...}`, since fields are applied as they parse.
+- The manual-window inputs are hidden with `display:none` unless the mode is
+  MANUAL, but they stay in the DOM and are still posted, so switching modes never
+  drops the configured window.
+- `components/svc_http/src/index_html.c` is generated: after editing
+  `www/index.html` it must be regenerated with `scripts/embed_html.py`, or the
+  device keeps serving the old page.
+
 Deferred out of v1: threshold/dwell overrides in the UI, per-LED patterns,
 gamma/colour correction, a user-editable palette, a configurable cycle period,
-and the layer-6 UI that writes the keys above (§11).
+and the panel's positioned buttons (§3.1, §11).
 
 ---
 
@@ -508,6 +555,16 @@ with `svc_touch`.
     debounce); a tap while the provisioning screen is up does nothing; the badge
     follows `commanded_on` without a tap when AUTO switches the lamp at Maghrib;
     no ghost of a longer label remains after `LAMP MANUAL OFF` -> `LAMP AUTO ON`.
+13. **Web control** (code-complete, browser-testable without the strip): a save
+    from the Night Lamp card changes `led_mode`/`led_color`/`led_brightness`/
+    `led_cycle_enable`/the window and `GET /api/config` returns the new values
+    after a page reload; the mode select and the badge on the panel agree (the
+    service log prints `mode OFF -> MANUAL` on the wake); a POST without the token
+    is 403; `led_color: 0`, `led_mode: 3`, `led_brightness: 101` and an equal
+    on/off pair each come back as `400 partial_apply` with that field unchanged;
+    the manual inputs appear only in MANUAL and their values survive a switch to
+    OFF and back. With the strip attached, the same checks are observable as
+    colour/brightness changes.
 
 ---
 
@@ -519,17 +576,18 @@ with `svc_touch`.
   when AUTO has already switched the lamp on.
 - **A user-editable palette and cycle period.** The four colours and the 1 h loop
   are compile-time (`s_palette`, `LED_CYCLE_PERIOD_MS`). Editing them from the UI
-  needs a `led_palette` schema, a `led_cycle_period_s` key and validation, which
-  is Phase 3 work alongside the UI itself.
+  needs a `led_palette` schema, a `led_cycle_period_s` key and validation — the
+  remaining Phase 3 work now that the web control (§8.1) exists.
 - **Gamma / colour correction.** Brightness is a linear per-channel scale, so a
   50 % step does not look like half the light to the eye and a dim palette entry
   can band. Recorded as a cosmetic limitation, not a bug.
-- **The rest of the layer-6 UI** (panel settings screen + web form) that picks
-  colour, brightness and the cycle switch. **Slice 1 is in the tree** (§3.1): a
-  whole-screen tap cycles the mode through `svc_led_set_mode()` and a badge shows
-  mode + `commanded_on`. `svc_led_set_color/_set_brightness/_set_cycle_enable`
-  are still unused, and the keys can otherwise only be written through
-  `svc_config` directly. Slice 2 (positioned buttons, rotation) is described in
+- **The panel's positioned buttons** (Slice 2) — the panel half of the settings
+  UX. **The web half is in the tree** (Phase 3, §8.1): the Night Lamp card writes
+  mode/colour/brightness/cycle through the `svc_led` setters and the window
+  through `svc_config`, so `svc_led_set_color/_set_brightness/_set_cycle_enable`
+  are now all in use. **Panel Slice 1** (§3.1) cycles the mode on a whole-screen
+  tap and shows a mode badge. Slice 2 needs positioned buttons and the rotation of
+  `svc_touch`'s raw panel coordinates onto the display frame, both described in
   §3.1.
 - **ESP32-side PWM dimming**: a WS2812B has no global brightness register, so
   brightness is the RGB scale above. No PWM peripheral is involved either way.
