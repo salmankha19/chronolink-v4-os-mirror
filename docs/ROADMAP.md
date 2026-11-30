@@ -23,7 +23,7 @@ dependency, not by promise of a date.
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
 | Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs. `ui_producer` is its first consumer (Slice 1): one whole-screen tap cycles the lamp mode and a lamp badge is drawn — nothing hit-tests yet, and coordinates stay raw panel coordinates. Hardware verification pending (coordinate frame, real `UP`, `MOVE` rate). |
-| Night lamp | `svc_led` Phase 1 + Phase 2 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade, a 4-colour palette cycle (1024 steps per 3600 s loop, one frame every 3516 ms) and a 0–100 % linear brightness scale. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending. |
+| Night lamp | `svc_led` Phase 1 + Phase 2 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade, a user-editable 4-colour palette cycle (`led_palette[4]`, 1024 steps per `led_cycle_period_s` loop — default 3600 s, one frame every 3516 ms) and a 0–100 % linear brightness scale. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending. |
 | CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
 | CI | Two workflows, minutes-budgeted (free tier: 2,000 min/month). `firmware-ci` is **PR-only** (plus `workflow_dispatch`) and builds **only** `single_mcu`, path-filtered to `components/**`, `main/**`, `sdkconfig.defaults`, `platformio.ini`, `partitions.csv` and `.github/workflows/*`, with `~/.platformio` plus `.pio`/`managed_components` caches, a pinned `platformio==6.2.0`, a 20 min timeout and a zero-cost `strings`/`grep` guard that the production image contains no `/debug/ntp`. `host-tests` runs the g++ prayer/scheduler/jamat suite (seconds) only when its source trees change. The old `esp-idf-build` job (duplicate `idf.py` build of the same sources) and the two-env matrix are gone, so a PR costs one cached build instead of three; nothing uploads artifacts (release images are cut locally, see `FLASH.md`). |
 
@@ -35,7 +35,8 @@ Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `display_manager`, `ui_producer`, `font_engine`, `font`, `audio_test`.
 Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
 (adhan playback) is implemented as v1, and Phase 10 (night lamp) has its
-Phase 1 and Phase 2 shipped (UI, editable palette/period and gamma remain).
+Phase 1, Phase 2 and Phase 3 shipped (panel Slice 2, gamma and hardware
+verification remain).
 Phase 5 (OTA pull-based) and
 Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
 Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
@@ -320,7 +321,7 @@ changes and can land before `CONFIG_PM_ENABLE` is enabled.
 
 ---
 
-## Phase 10 — Night lamp automation (Phase 1 + Phase 2 + web control shipped 2026-11-29)
+## Phase 10 — Night lamp automation (Phase 1 + Phase 2 + Phase 3 shipped)
 
 Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 
@@ -328,30 +329,36 @@ Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 `app_main()`: OFF/MANUAL/AUTO, one user colour, the MANUAL window
 (20:00–07:00 default), the AUTO window (Maghrib -> sunrise, 18:00–06:00
 fallback), 10 lux on / 20 lux off with 5 s dwell, the 500 ms fade, the slow
-palette cycle and the 0–100 % brightness scale. The Phase 3 **web control** is
-also in the tree (§ the follow-up bullet below). What remains below is the panel
-UI (Slice 2), an editable palette/period, gamma, and hardware verification.
+palette cycle and the 0–100 % brightness scale. The Phase 3 **web control**
+(2026-11-29) and the **editable cycle palette + period** (2026-11-30) are also in
+the tree (§ the follow-up bullet below). What remains below is the panel UI
+(Slice 2), gamma, and hardware verification.
 
 - `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
   **Maghrib -> sunrise** (fallback **18:00–06:00**) and needs lux **< 10** for
   5 s to switch on, lux **> 20** for 5 s to switch off. One low-priority task,
   30 s window tick, 1 Hz lux sampling only inside the window.
 - Phase 1 ships one user colour (**done**). Phase 2 adds the palette cycle
-  (**done**, 2026-11-29): four compile-time night colours, 256 steps per
-  segment = 1024 steps per **3600 s** loop, so one step every **3516 ms**
-  (`period / (n x 256)`), integer lerp, one frame per step, in the same task.
+  (**done**, 2026-11-29): four night colours, 256 steps per segment = 1024 steps
+  per loop, integer lerp, one frame per step, in the same task. Phase 3 makes the
+  four colours and the loop period **user settings** (**done**, 2026-11-30):
+  `led_palette[4]` + `led_cycle_period_s` (300–86400 s, default 3600 s), with the
+  step interval recomputed as `period / 1024` (3516 ms at the default, 293 ms at
+  the floor), the phase restarted at entry 1 on any palette/period change, and the
+  palette **count fixed at four** because it is the geometry of the loop.
 - Phase 2 also adds the user-set **brightness 0–100 %** (**done**), applied in
   `svc_led` as a linear per-channel RGB scale to the colour, to every palette
   entry and to both ends of every fade, persisted as `led_brightness`
   (design [night-lamp-design.md](night-lamp-design.md) §7.1 / §8).
 - Follow-up (Phase 3): **web UI for mode/colour/brightness/cycle shipped
-  2026-11-29** — the six `led_*` keys ride the existing `GET`/`POST /api/config`
-  payload and the Device tab has a "Night Lamp" card, with the writes going
-  through `svc_led_set_mode/_color/_brightness/_cycle_enable` and
+  2026-11-29, palette + period 2026-11-30** — the eight `led_*` keys ride the
+  existing `GET`/`POST /api/config` payload and the Device tab has a "Night Lamp"
+  card, with the writes going through `svc_led_set_mode/_color/_brightness/
+  _cycle_enable/_palette_entry/_cycle_period_s` and
   `svc_config_set_led_manual_window()` (design
   [night-lamp-design.md](night-lamp-design.md) §8.1). Still open from Phase 3:
-  panel Slice 2 (positioned buttons + coordinate rotation), a user-editable
-  palette and cycle period, gamma correction, per-LED effects (design §11).
+  panel Slice 2 (positioned buttons + coordinate rotation), gamma correction,
+  per-LED effects, a palette longer than four entries (design §11).
 - Does **not** reuse `EVENT_SENSOR_UPDATE`: nothing publishes it, so the task
   samples through the HIL itself. If a sensor service later publishes the event,
   `svc_led` subscribes and the decision code is unchanged (see the known issue in

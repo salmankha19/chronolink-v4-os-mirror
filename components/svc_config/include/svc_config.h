@@ -27,10 +27,11 @@
  *       -> svc_config_is_ramadan / svc_config_get_hijri_date, svc_timetable,
  *          svc_http
  *     led_mode, led_color, led_brightness, led_manual_on_min,
- *     led_manual_off_min, led_cycle_enable
+ *     led_manual_off_min, led_cycle_enable, led_palette[], led_cycle_period_s
  *       -> svc_led (night-lamp automation, layer 5): OFF/MANUAL/AUTO, the one
- *          user colour, the 0..100 % brightness scale, the MANUAL window and
- *          the Phase 2 palette-cycle switch. See docs/night-lamp-design.md.
+ *          user colour, the 0..100 % brightness scale, the MANUAL window, the
+ *          palette-cycle switch, the four cycle colours and the loop period.
+ *          See docs/night-lamp-design.md.
  *
  *   Stored only (no consumer yet -- persisted so the web UI can save
  *   them and a future component can honor them without a schema change):
@@ -113,6 +114,30 @@ typedef enum {
 #define SVC_CONFIG_LED_BRIGHTNESS_DEFAULT      100u        /* percent, 100 = as-is */
 #define SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT   (20u * 60u) /* 20:00 local        */
 #define SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT  (7u * 60u)  /* 07:00 local        */
+
+/* Palette cycle (Phase 3): the colours and the loop period are the user's, but
+   the palette COUNT is fixed geometry -- svc_led interpolates
+   SVC_CONFIG_LED_PALETTE_COUNT segments of 256 steps and the RMT cadence is
+   derived from that product, so growing the palette would change the shape of
+   the loop, not just its look (docs/night-lamp-design.md section 7.2). */
+#define SVC_CONFIG_LED_PALETTE_COUNT           4
+
+/* Factory palette = the Phase 2 built-in colours (design section 7.2). Dim on
+   purpose: the strip has no global brightness register, so these are the
+   reference look and led_brightness scales on top of them. The last entry lerps
+   back to the first, so the loop has no visible seam. */
+#define SVC_CONFIG_LED_PAL0_DEFAULT            0x2A1200u  /* 42, 18,  0 warm amber */
+#define SVC_CONFIG_LED_PAL1_DEFAULT            0x2A0800u  /* 42,  8,  0 deep ember */
+#define SVC_CONFIG_LED_PAL2_DEFAULT            0x22050Au  /* 34,  5, 10 muted rose */
+#define SVC_CONFIG_LED_PAL3_DEFAULT            0x0E0A22u  /* 14, 10, 34 dim indigo */
+
+/* One full palette loop, in seconds. 300 s is the floor that still reads as a
+   slow ambient fade (300 000 / 1024 = 293 ms per step); above 86400 s (a day)
+   the cycle is indistinguishable from a static colour. Default 3600 s = 1 h,
+   i.e. the Phase 2 shape, with a 3516 ms step. */
+#define SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT    3600u
+#define SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S      300u
+#define SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S      86400u
 
 /* Jamat anchor: how the congregational time is derived from a base time. */
 typedef enum {
@@ -233,6 +258,14 @@ typedef struct {
     /* Appended after the window on purpose: every field above keeps the offset
        it had before brightness existed, exactly like the Hijri fields above. */
     uint8_t  led_brightness;       /* 0..100 %, linear RGB scale */
+
+    /* Palette cycle (Phase 3), appended for the same reason: the count is fixed
+       geometry (see SVC_CONFIG_LED_PALETTE_COUNT above), the colours and the
+       loop period are the user's. Each entry is 0x000001..0xFFFFFF -- 0 (black)
+       is rejected for the same reason as led_color, because one segment of the
+       loop would then be invisible. */
+    uint32_t led_palette[SVC_CONFIG_LED_PALETTE_COUNT];
+    uint32_t led_cycle_period_s;   /* one full loop, 300..86400 s, default 3600 */
 } svc_config_t;
 
 /* --------------------------------------------------------------------------
@@ -372,12 +405,24 @@ esp_err_t svc_config_set_night_lamp(bool enabled);
    svc_config_set_led_cycle(): the slow palette-cycle switch (Phase 2).
    svc_config_set_led_manual_window(): on_min/off_min are minutes since local
                                midnight, both < 1440, and must differ (equal
-                               values would be an empty or a 24 h window). */
+                               values would be an empty or a 24 h window).
+   svc_config_set_led_palette_entry(): idx is a palette index below
+                               SVC_CONFIG_LED_PALETTE_COUNT (the count is fixed,
+                               so an index past the end is a caller bug), and rgb
+                               is 0x000001..0xFFFFFF. rgb above 0xFFFFFF means a
+                               channel above 255, which the strip cannot express,
+                               so it is rejected rather than truncated; rgb 0 is
+                               rejected exactly like led_color's black.
+   svc_config_set_led_cycle_period_s(): one full palette loop in seconds,
+                               300..86400. svc_led derives the per-step interval
+                               from it as period / (palette x 256). */
 esp_err_t svc_config_set_led_mode(svc_config_led_mode_t mode);
 esp_err_t svc_config_set_led_color(uint32_t rgb);
 esp_err_t svc_config_set_led_brightness(uint8_t percent);
 esp_err_t svc_config_set_led_cycle(bool enabled);
 esp_err_t svc_config_set_led_manual_window(uint16_t on_min, uint16_t off_min);
+esp_err_t svc_config_set_led_palette_entry(uint8_t idx, uint32_t rgb);
+esp_err_t svc_config_set_led_cycle_period_s(uint32_t seconds);
 
 #ifdef __cplusplus
 }

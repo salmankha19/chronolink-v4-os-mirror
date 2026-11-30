@@ -428,20 +428,28 @@ static esp_err_t get_config_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "auto_brightness", cfg.auto_brightness);
     cJSON_AddBoolToObject(root, "night_lamp_enable", cfg.night_lamp_enable);
 
-    /* Night lamp (svc_led) -- Phase 3 web control. Six keys mirroring the
+    /* Night lamp (svc_led) -- Phase 3 web control. Eight keys mirroring the
        svc_config fields that POST /api/config writes. `led_color` is a single
        0xRRGGBB integer (never 0: black is what led_mode OFF means), and the
        manual window is minutes since **local** midnight, the same units
        svc_led computes the window in. `led_cycle_enable` is exposed as a JSON
        bool because the web form binds it to a checkbox; the stored field is a
-       0/1 uint8_t. These are NOT `night_lamp_enable` above, which is the LCD
-       night mode (see docs/night-lamp-design.md §8). */
+       0/1 uint8_t. `led_palette` is the four cycle colours in loop order (the
+       count is fixed at SVC_CONFIG_LED_PALETTE_COUNT) and `led_cycle_period_s`
+       is one full loop in seconds. These are NOT `night_lamp_enable` above,
+       which is the LCD night mode (see docs/night-lamp-design.md §8). */
     cJSON_AddNumberToObject(root, "led_mode", cfg.led_mode);
     cJSON_AddNumberToObject(root, "led_color", cfg.led_color);
     cJSON_AddNumberToObject(root, "led_brightness", cfg.led_brightness);
     cJSON_AddBoolToObject(root, "led_cycle_enable", cfg.led_cycle_enable != 0u);
     cJSON_AddNumberToObject(root, "led_manual_on_min", cfg.led_manual_on_min);
     cJSON_AddNumberToObject(root, "led_manual_off_min", cfg.led_manual_off_min);
+
+    cJSON *led_palette = cJSON_AddArrayToObject(root, "led_palette");
+    for (int i = 0; i < SVC_CONFIG_LED_PALETTE_COUNT; i++) {
+        cJSON_AddItemToArray(led_palette, cJSON_CreateNumber(cfg.led_palette[i]));
+    }
+    cJSON_AddNumberToObject(root, "led_cycle_period_s", cfg.led_cycle_period_s);
 
     cJSON *iqamah = cJSON_AddArrayToObject(root, "iqamah_offsets");
     cJSON *adhan_offsets = cJSON_AddArrayToObject(root, "adhan_offsets");
@@ -824,11 +832,16 @@ static esp_err_t post_config_handler(httpd_req_t *req)
          led_brightness  0..100 (0 is legal and physically means a dark lamp)
          led_manual_*    0..1439 minutes, and different from each other -- the
                          pair is validated by svc_config_set_led_manual_window()
-       Writes go through svc_led_set_mode/_color/_brightness/_cycle_enable so a
-       web write and a panel tap take the same path (they persist via svc_config
-       and wake the task). The window has no svc_led setter -- svc_led only
-       reads it -- so it goes straight to the svc_config setter, which is the
-       accessor svc_led itself reads: still one source of truth. */
+         led_palette     exactly SVC_CONFIG_LED_PALETTE_COUNT entries, each
+                         1..0xFFFFFF (0 rejected for the same reason as
+                         led_color; a black entry would blank one segment)
+         led_cycle_period_s  300..86400 seconds per full loop
+       Writes go through svc_led_set_mode/_color/_brightness/_cycle_enable/
+       _palette_entry/_cycle_period_s so a web write and a panel tap take the
+       same path (they persist via svc_config and wake the task). The window has
+       no svc_led setter -- svc_led only reads it -- so it goes straight to the
+       svc_config setter, which is the accessor svc_led itself reads: still one
+       source of truth. */
     {
         cJSON *on_it  = cJSON_GetObjectItem(root, "led_manual_on_min");
         cJSON *off_it = cJSON_GetObjectItem(root, "led_manual_off_min");
@@ -900,6 +913,46 @@ static esp_err_t post_config_handler(httpd_req_t *req)
             APPLY(svc_led_set_cycle_enable(cJSON_IsTrue(led_cycle)));
         }
     }
+
+    /* Palette (Phase 3): an array of exactly SVC_CONFIG_LED_PALETTE_COUNT
+       integers, in loop order -- entry N lerps towards entry N+1 and the last
+       one back to the first. The count is fixed geometry in svc_led, so a short
+       or long array is rejected as a whole rather than partially applied: a
+       half-updated palette would silently change the loop's shape. Each value is
+       range-checked before the split into channels, so no component can wrap. */
+    {
+        cJSON *led_pal = cJSON_GetObjectItem(root, "led_palette");
+        if (led_pal) {
+            if (cJSON_IsArray(led_pal)
+                && cJSON_GetArraySize(led_pal) == SVC_CONFIG_LED_PALETTE_COUNT) {
+                for (int i = 0; i < SVC_CONFIG_LED_PALETTE_COUNT; i++) {
+                    cJSON *item = cJSON_GetArrayItem(led_pal, i);
+                    double v;
+
+                    if (json_get_uint_range(item, 1, 16777215.0, &v)) {
+                        uint32_t rgb = (uint32_t)v;
+
+                        APPLY(svc_led_set_palette_entry((uint8_t)i,
+                                                        (uint8_t)(rgb >> 16),
+                                                        (uint8_t)(rgb >> 8),
+                                                        (uint8_t)rgb));
+                    } else {
+                        ESP_LOGW(TAG, "rejected led_palette[%d]: not integral in [1,0xFFFFFF]", i);
+                        if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+                    }
+                }
+            } else {
+                ESP_LOGW(TAG, "rejected led_palette: must be an array of %d integers",
+                         (int)SVC_CONFIG_LED_PALETTE_COUNT);
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    APPLY_NUM("led_cycle_period_s",
+              (double)SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S,
+              (double)SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S,
+              svc_led_set_cycle_period_s((uint32_t)v));
 
     cJSON_Delete(root);
     #undef APPLY_NUM

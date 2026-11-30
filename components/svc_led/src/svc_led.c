@@ -8,7 +8,8 @@
  *
  *   fade in progress        50 ms   (10 steps ~ 500 ms, section 7.1)
  *   AUTO window open         1 s    (exactly one lux sample per tick)
- *   palette cycle step     3516 ms  (3600 s / (4 x 256), section 7.2)
+ *   palette cycle step     derived (period / (4 x 256): 3516 ms at the 3600 s
+ *                                   default, 293 ms at the 300 s floor, section 7.2)
  *   anything else           30 s    (the "window tick")
  *
  * and the caller takes the smallest bound that applies, so a palette step is
@@ -68,29 +69,63 @@ static const char *TAG = "svc_led";
 
 #define LED_SECS_PER_DAY        86400
 
-/* Phase 2 (design section 7.2): a closed loop over a small compile-time
-   palette. The entries are deliberately dim -- the strip has no global
-   brightness register, so these values are the reference look and
-   `led_brightness` only scales on top of them. The list is closed: the last
-   entry lerps back to the first, so the loop has no visible seam. Editing the
-   palette is Phase 3 (UI) work, not a config key. */
-static const uint32_t s_palette[SVC_LED_PALETTE_COUNT] = {
-    0x2A1200u,   /* 42, 18,  0  warm amber */
-    0x2A0800u,   /* 42,  8,  0  deep ember */
-    0x22050Au,   /* 34,  5, 10  muted rose */
-    0x0E0A22u,   /* 14, 10, 34  dim indigo */
+/* Phase 2 (design section 7.2): a closed loop over a small palette. The entries
+   are deliberately dim -- the strip has no global brightness register, so these
+   values are the reference look and `led_brightness` only scales on top of them.
+   The list is closed: the last entry lerps back to the first, so the loop has no
+   visible seam.
+
+   Phase 3: the palette is persisted (`led_palette[]` in svc_config) and the
+   count stays fixed at four. These are only the factory values, used to seed the
+   service and to replace a single corrupt entry; svc_config owns the live set. */
+static const uint32_t s_palette_default[SVC_LED_PALETTE_COUNT] = {
+    SVC_CONFIG_LED_PAL0_DEFAULT,
+    SVC_CONFIG_LED_PAL1_DEFAULT,
+    SVC_CONFIG_LED_PAL2_DEFAULT,
+    SVC_CONFIG_LED_PAL3_DEFAULT,
 };
+
+/* Live palette, refreshed from config by reload_config(). Seeded from the
+   factory values so a config read failure never leaves a black loop. */
+static uint32_t s_palette[SVC_LED_PALETTE_COUNT] = {
+    SVC_CONFIG_LED_PAL0_DEFAULT,
+    SVC_CONFIG_LED_PAL1_DEFAULT,
+    SVC_CONFIG_LED_PAL2_DEFAULT,
+    SVC_CONFIG_LED_PAL3_DEFAULT,
+};
+
+/* One full loop, in seconds (300..86400, default 3600). The step interval is
+   derived, never stored: period / (palette x 256). Both are re-read from config
+   every tick, so a change applies without a reboot. */
+static uint32_t s_cycle_period_s = SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT;
 
 #define LED_CYCLE_SEG_STEPS   ((uint16_t)SVC_LED_CYCLE_SEG_STEPS)    /* 256  */
 #define LED_CYCLE_STEPS       ((uint32_t)SVC_LED_CYCLE_STEPS)        /* 1024 */
-#define LED_CYCLE_PERIOD_MS   (3600u * 1000u)   /* one full palette loop = 1 h */
+
+/* Period of one loop in ms. Bounded by SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S
+   (86400 s = 86 400 000 ms), so it fits uint32 with room for the rounding. */
+static uint32_t cycle_period_ms(void)
+{
+    uint32_t period_ms = s_cycle_period_s * 1000u;
+
+    if (period_ms == 0u) {
+        period_ms = SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT * 1000u;
+    }
+    return period_ms;
+}
+
 /* Step interval = period / (palette x 256), rounded to the nearest ms:
    3 600 000 / 1 024 = 3 515.625 ms -> 3 516 ms, so one loop takes
    1 024 x 3.516 s = 3 600.4 s (0.01 % long, which the nearest-ms rounding
    cannot avoid; the phase is re-anchored, never accumulated, so it cannot
-   drift further). */
-#define LED_CYCLE_STEP_MS \
-    ((LED_CYCLE_PERIOD_MS + (LED_CYCLE_STEPS / 2u)) / LED_CYCLE_STEPS)
+   drift further). At the 300 s floor this is 293 ms; at the 86400 s ceiling,
+   84 375 ms. Never 0: a zero-delay sleep would spin the task. */
+static uint32_t cycle_step_ms(void)
+{
+    uint32_t step = (cycle_period_ms() + (LED_CYCLE_STEPS / 2u)) / LED_CYCLE_STEPS;
+
+    return (step == 0u) ? 1u : step;
+}
 
 /* Dwell candidate. NONE means "no pending transition": the current state holds. */
 enum {
@@ -249,14 +284,15 @@ static uint32_t palette_step_color(uint16_t step)
     return lerp_rgb(from, to, off, LED_CYCLE_SEG_STEPS);
 }
 
-/* Restart the palette phase at its first entry. Used when the lamp turns on and
-   when the cycle is switched on mid-evening: the position is deliberately not
-   persisted, so a reboot -- or a manual switch-on -- starts at the palette's
-   first colour instead of resuming mid-hue. */
+/* Restart the palette phase at its first entry. Used when the lamp turns on,
+   when the cycle is switched on mid-evening, and when the palette or the loop
+   period changes (the old index maps to colours that no longer exist): the
+   position is deliberately not persisted, so a reboot -- or a manual switch-on --
+   starts at the palette's first colour instead of resuming mid-hue. */
 static void cycle_restart(uint32_t mono)
 {
     s_cycle_step    = 0;
-    s_cycle_next_ms = mono + (uint32_t)LED_CYCLE_STEP_MS;
+    s_cycle_next_ms = mono + cycle_step_ms();
 }
 
 /* Advance the palette phase if a step is due. O(1): the number of steps that
@@ -266,6 +302,8 @@ static bool cycle_advance(uint32_t mono)
 {
     uint32_t late;
     uint32_t due;
+    uint32_t step_ms = cycle_step_ms();
+    uint32_t period_ms = cycle_period_ms();
 
     if (!s_cycle_enabled || !s_cmd_on) {
         return false;                    /* cycling only while the lamp is lit */
@@ -275,16 +313,16 @@ static bool cycle_advance(uint32_t mono)
     }
 
     late = mono - s_cycle_next_ms;
-    if (late > (uint32_t)LED_CYCLE_PERIOD_MS) {
+    if (late > period_ms) {
         /* More than a whole loop behind: resync instead of counting an unknown
-           number of phases (this also keeps due * step inside uint32). */
+           number of phases (this also keeps due * step_ms inside uint32). */
         cycle_restart(mono);
         return true;
     }
 
-    due = 1u + (late / (uint32_t)LED_CYCLE_STEP_MS);
+    due = 1u + (late / step_ms);
     s_cycle_step    = (uint16_t)(((uint32_t)s_cycle_step + due) % LED_CYCLE_STEPS);
-    s_cycle_next_ms += due * (uint32_t)LED_CYCLE_STEP_MS;
+    s_cycle_next_ms += due * step_ms;
     return true;
 }
 
@@ -557,6 +595,54 @@ static void reload_config(uint32_t mono)
         }
     }
 
+    /* Palette + loop period (Phase 3). A change restarts the phase: the index the
+       loop is on maps to colours that no longer exist, so holding it would jump
+       to an arbitrary new colour. Restarting at entry 1 is the documented rule
+       for every phase reset (design section 7.2). Both are read here rather than
+       pushed by the setters, so a config written by anything -- web, panel, a
+       future API -- is picked up the same way. */
+    bool phase_restart = false;
+
+    for (int i = 0; i < SVC_LED_PALETTE_COUNT; i++) {
+        uint32_t entry = cfg.led_palette[i] & 0x00FFFFFFu;
+
+        if (entry == 0u) {
+            /* svc_config rejects black on load and on write; this is the service
+               refusing to trust a range it does not own. A black entry would make
+               a whole segment of the loop invisible. */
+            entry = s_palette_default[i];
+        }
+        if (entry != s_palette[i]) {
+            ESP_LOGI(TAG, "palette[%d] #%06lx -> #%06lx", i,
+                     (unsigned long)s_palette[i], (unsigned long)entry);
+            s_palette[i] = entry;
+            phase_restart = true;
+        }
+    }
+
+    uint32_t period_s = cfg.led_cycle_period_s;
+    if (period_s < SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S
+        || period_s > SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S) {
+        ESP_LOGW(TAG, "config led_cycle_period_s %lu out of range -- using %lu",
+                 (unsigned long)period_s,
+                 (unsigned long)SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT);
+        period_s = SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT;
+    }
+    if (period_s != s_cycle_period_s) {
+        uint32_t old_period_s = s_cycle_period_s;
+        uint32_t old_step     = cycle_step_ms();
+
+        s_cycle_period_s = period_s;
+        ESP_LOGI(TAG, "cycle period %lu s -> %lu s (step %lu ms -> %lu ms)",
+                 (unsigned long)old_period_s, (unsigned long)period_s,
+                 (unsigned long)old_step, (unsigned long)cycle_step_ms());
+        phase_restart = true;
+    }
+
+    if (phase_restart && s_cycle_enabled) {
+        cycle_restart(mono);
+    }
+
     if (cfg.led_manual_on_min != s_manual_on_min
         || cfg.led_manual_off_min != s_manual_off_min) {
         ESP_LOGI(TAG, "manual window %02u:%02u-%02u:%02u -> %02u:%02u-%02u:%02u",
@@ -815,6 +901,8 @@ static void publish_state(void)
     s_pub.cycle_active       = (s_cycle_enabled && s_cmd_on);
     s_pub.cycle_step         = s_cycle_step;
     s_pub.cycle_color        = palette_step_color(s_cycle_step);
+    s_pub.cycle_period_s     = s_cycle_period_s;
+    s_pub.cycle_step_ms      = cycle_step_ms();
     s_pub.window_open        = s_window_open;
     s_pub.window_fallback    = s_window_fallback;
     s_pub.window_valid       = s_window_valid;
@@ -902,8 +990,8 @@ static void led_task(void *arg)
 {
     (void)arg;
     ESP_LOGI(TAG, "task started (prio %d, core %d, 30 s window tick, 1 Hz lux, "
-                  "palette step %u ms)",
-             LED_TASK_PRIO, LED_TASK_CORE, (unsigned)LED_CYCLE_STEP_MS);
+                  "palette step %lu ms)",
+             LED_TASK_PRIO, LED_TASK_CORE, (unsigned long)cycle_step_ms());
 
     led_tick(true);              /* never wait a whole tick for the first read */
 
@@ -970,6 +1058,10 @@ esp_err_t svc_led_start(void)
     s_cycle_enabled  = false;
     s_cycle_step     = 0;
     s_cycle_next_ms  = 0;
+    s_cycle_period_s = SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT;
+    for (int i = 0; i < SVC_LED_PALETTE_COUNT; i++) {
+        s_palette[i] = s_palette_default[i];
+    }
     s_manual_on_min  = (uint16_t)SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT;
     s_manual_off_min = (uint16_t)SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT;
     s_window_dirty   = true;
@@ -1040,6 +1132,43 @@ esp_err_t svc_led_set_brightness(uint8_t percent)
 esp_err_t svc_led_set_cycle_enable(bool enabled)
 {
     esp_err_t err = svc_config_set_led_cycle(enabled);
+    wake_task();
+    return err;
+}
+
+esp_err_t svc_led_set_palette_entry(uint8_t index, uint8_t r, uint8_t g, uint8_t b)
+{
+    uint32_t rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+
+    /* The count is fixed geometry, not preference: svc_led interpolates
+       SVC_LED_PALETTE_COUNT segments, so an index past the end is a caller bug
+       and never a reason to grow the loop. A component above 255 cannot be
+       expressed by these uint8_t parameters; the equivalent guard is in
+       svc_config_set_led_palette_entry(), which takes 0xRRGGBB and rejects
+       anything above 0xFFFFFF. Black is rejected for the same reason as in
+       svc_led_set_color(): a black entry would blank a whole segment. */
+    if (index >= SVC_LED_PALETTE_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (rgb == 0u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = svc_config_set_led_palette_entry(index, rgb);
+    wake_task();
+    return err;
+}
+
+esp_err_t svc_led_set_cycle_period_s(uint32_t period_s)
+{
+    /* Rejected before the config layer sees it: a caller bug is reported, not
+       clamped into a different cadence. */
+    if (period_s < SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S
+        || period_s > SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = svc_config_set_led_cycle_period_s(period_s);
     wake_task();
     return err;
 }

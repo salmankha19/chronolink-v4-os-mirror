@@ -37,6 +37,11 @@ static const char *TAG = "svc_config";
 #define NVS_KEY_LED_CYCLE      "led_cycle"    /* uint8 0/1, palette cycle */
 #define NVS_KEY_LED_MAN_ON     "led_man_on"   /* uint16, minutes since midnight */
 #define NVS_KEY_LED_MAN_OFF    "led_man_off"  /* uint16, minutes since midnight */
+#define NVS_KEY_LED_PAL0       "led_pal0"     /* uint32, 0xRRGGBB, entry 1 */
+#define NVS_KEY_LED_PAL1       "led_pal1"     /* uint32, 0xRRGGBB, entry 2 */
+#define NVS_KEY_LED_PAL2       "led_pal2"     /* uint32, 0xRRGGBB, entry 3 */
+#define NVS_KEY_LED_PAL3       "led_pal3"     /* uint32, 0xRRGGBB, entry 4 */
+#define NVS_KEY_LED_CYCLEN     "led_cyc_len"  /* uint32, seconds per full loop */
 #define NVS_KEY_HIGH_LAT       "high_lat"
 #define NVS_KEY_ZAWAL_BUF      "zawal_buf"
 /* Seasonal jamat model (5.1a). Per-prayer, per-season anchors/offsets,
@@ -197,6 +202,22 @@ bool svc_config_round_min_is_valid(uint8_t round_min)
     }
 }
 
+/* Factory palette + the NVS keys that override it (Phase 3). One definition of
+   the default colours -- the four macros in the header -- so the defaults in
+   set_defaults(), the load-time validation and svc_led's own seed cannot drift
+   apart. The keys are indexed by palette position, so the element order here is
+   the cycle order. */
+static const uint32_t k_led_palette_default[SVC_CONFIG_LED_PALETTE_COUNT] = {
+    SVC_CONFIG_LED_PAL0_DEFAULT,
+    SVC_CONFIG_LED_PAL1_DEFAULT,
+    SVC_CONFIG_LED_PAL2_DEFAULT,
+    SVC_CONFIG_LED_PAL3_DEFAULT,
+};
+
+static const char *const k_led_palette_keys[SVC_CONFIG_LED_PALETTE_COUNT] = {
+    NVS_KEY_LED_PAL0, NVS_KEY_LED_PAL1, NVS_KEY_LED_PAL2, NVS_KEY_LED_PAL3,
+};
+
 /* Factory defaults = the Horsham, UK city preset, so an unconfigured clock
    has a valid location (location_valid) and produces prayer times as soon
    as the RTC is trusted -- no input needed out of the box. The timezone is
@@ -229,6 +250,14 @@ static void set_defaults(svc_config_t *c)
     c->led_cycle_enable   = 0;
     c->led_manual_on_min  = (uint16_t)SVC_CONFIG_LED_MANUAL_ON_MIN_DEFAULT;
     c->led_manual_off_min = (uint16_t)SVC_CONFIG_LED_MANUAL_OFF_MIN_DEFAULT;
+
+    /* Phase 3 palette defaults = the Phase 2 built-in colours, so an upgraded
+       board keeps the look it had until the user edits it, and the 1 h loop
+       keeps its 3516 ms step. */
+    for (int i = 0; i < SVC_CONFIG_LED_PALETTE_COUNT; i++) {
+        c->led_palette[i] = k_led_palette_default[i];
+    }
+    c->led_cycle_period_s = SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT;
 
     c->season.summer_start_month = 3;
     c->season.summer_start_day   = 25;
@@ -527,6 +556,34 @@ static void load_from_nvs_unlocked(void)
         s_cache.led_manual_off_min = led_off;
     } else if (led_on_err == ESP_OK || led_off_err == ESP_OK) {
         ESP_LOGW(TAG, "stored led manual window invalid -- using defaults");
+    }
+
+    /* Palette + loop period (Phase 3), validated exactly as the setters do:
+       a hand-edited NVS image must not be able to install a black palette entry
+       (one invisible segment) or a zero-length loop. A rejected entry keeps its
+       factory colour rather than shifting the other three. */
+    for (int i = 0; i < SVC_CONFIG_LED_PALETTE_COUNT; i++) {
+        uint32_t pal = 0;
+        if (nvs_get_u32(s_nvs, k_led_palette_keys[i], &pal) == ESP_OK) {
+            if (pal > 0u && pal <= 0x00FFFFFFu) {
+                s_cache.led_palette[i] = pal;
+            } else {
+                ESP_LOGW(TAG, "stored %s 0x%06lx out of range -- using default",
+                         k_led_palette_keys[i], (unsigned long)pal);
+            }
+        }
+    }
+
+    uint32_t cycle_len = 0;
+    if (nvs_get_u32(s_nvs, NVS_KEY_LED_CYCLEN, &cycle_len) == ESP_OK) {
+        if (cycle_len >= SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S
+            && cycle_len <= SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S) {
+            s_cache.led_cycle_period_s = cycle_len;
+        } else {
+            ESP_LOGW(TAG, "stored led_cycle_period_s %lu out of range -- using %lu",
+                     (unsigned long)cycle_len,
+                     (unsigned long)SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT);
+        }
     }
 
     // Hijri offset
@@ -901,6 +958,44 @@ esp_err_t svc_config_set_led_manual_window(uint16_t on_min, uint16_t off_min)
     lock_give();
 
     return (on_err != ESP_OK) ? on_err : off_err;
+}
+
+esp_err_t svc_config_set_led_palette_entry(uint8_t idx, uint32_t rgb)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    /* The count is fixed geometry, not preference: svc_led interpolates
+       SVC_CONFIG_LED_PALETTE_COUNT segments of 256 steps, so an index past the
+       end is a caller bug, never a reason to grow the loop. */
+    if (idx >= SVC_CONFIG_LED_PALETTE_COUNT) return ESP_ERR_INVALID_ARG;
+    /* The same rule as led_color: black is not a colour, and one black entry
+       would make a whole segment of the loop invisible. A value above 0xFFFFFF
+       carries a channel above 255, which the strip has no way to express, so it
+       is rejected before the persist rather than truncated into a colour the
+       caller never asked for. */
+    if (rgb == 0u || rgb > 0x00FFFFFFu) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_palette[idx] = rgb;
+    esp_err_t err = persist_u32(k_led_palette_keys[idx], rgb);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_led_cycle_period_s(uint32_t seconds)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    /* 300 s .. 86400 s: below the floor the loop is a strobe, above a day it is
+       indistinguishable from a static colour. Rejected, never clamped. */
+    if (seconds < SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S
+        || seconds > SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.led_cycle_period_s = seconds;
+    esp_err_t err = persist_u32(NVS_KEY_LED_CYCLEN, seconds);
+    lock_give();
+    return err;
 }
 
 esp_err_t svc_config_set_high_lat_rule(uint8_t rule)
