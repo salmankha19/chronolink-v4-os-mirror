@@ -51,7 +51,7 @@
     .tab-btn.active { background:#117a65; color:white; }
 
     /* Hiding inactive tabs. display:none only -- the nodes stay in the DOM,
-       because saveConfig() reads 47 ids and has no null checks. */
+       because saveConfig() reads the whole form by id with no null checks. */
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
 
@@ -69,15 +69,31 @@
        feedback. .btn-reset:hover outranks button:hover (0,2,0 vs 0,1,1). */
     .btn-reset { background: #6d7879; color: white; }
     .btn-reset:hover { background: #697677; }
+
+    /* ---- Night Lamp card (WS2812B strip, svc_led) ---- */
+
+    /* Colour and time inputs are not covered by the generic input rules above
+       (which only list text/password/number/select), so they need their own
+       width/padding or they render at their platform default size and break
+       the stacked-form rhythm on mobile. type="color" also needs an explicit
+       height: iOS renders it as a thin swatch otherwise. */
+    input[type="color"] { width: 100%; height: 44px; padding: 4px; margin-top: 5px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; background: #fff; }
+    input[type="time"] { width: 100%; padding: 10px; margin-top: 5px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }
+
+    /* A checkbox has no business in a 100%-wide text-input style, so the row
+       is a flex container and the box keeps its intrinsic size. Using a
+       <label> for the row keeps the text clickable. */
+    .check-row { display: flex; align-items: center; gap: 10px; margin-top: 15px; font-weight: bold; font-size: 0.9em; }
+    .check-row input[type="checkbox"] { width: 20px; height: 20px; margin: 0; flex: none; }
   </style>
 </head>
 <body>
   <h1>ChronoLink V4</h1>
 
   <!-- Tab bar. Panels are hidden/shown with CSS, never removed from the DOM:
-       saveConfig() reads 47 ids and has no null checks. Select cards by .card
-       or by data attribute, never by tag name -- the ten cards mix div and
-       section. -->
+       saveConfig() reads the whole form by id with no null checks. Select
+       cards by .card or by data attribute, never by tag name -- the cards mix
+       div and section. -->
   <div class="tab-bar">
     <button class="tab-btn" data-tab="network">Network</button>
     <button class="tab-btn" data-tab="security">Security</button>
@@ -526,6 +542,61 @@
   </div>
 
   <div class="tab-panel" data-tab="device">
+  <!-- Night Lamp (WS2812B strip, svc_led). Part of the SAME form as every
+       other card: the ids are read by saveConfig() and posted to
+       POST /api/config, which applies them through svc_led_set_*(). There is
+       deliberately no separate /api/lamp endpoint -- one source of truth. -->
+  <div class="card" data-tab="device">
+    <h2 style="color:#b1611a;">Night Lamp</h2>
+    <p style="font-size:0.9em; color:#666;">
+      Drives the WS2812B strip behind the clock. <b>Off</b> keeps it dark,
+      <b>Manual</b> lights it inside the window below, <b>Auto</b> lights it
+      from Maghrib to sunrise and only while the room is dark. These are the
+      same settings a tap on the clock face cycles through, and they apply
+      without a reboot.
+    </p>
+
+    <div class="form-group">
+      <label for="led_mode">Lamp Mode</label>
+      <select id="led_mode" onchange="toggleLedManual()">
+        <option value="0">Off</option>
+        <option value="1">Manual &mdash; on inside the window</option>
+        <option value="2">Auto &mdash; Maghrib to sunrise, dark only</option>
+      </select>
+      <p class="helper">Auto falls back to 18:00&ndash;06:00 while the clock is not yet synchronised.</p>
+    </div>
+
+    <div class="form-group">
+      <label for="led_color">Lamp Colour</label>
+      <input type="color" id="led_color" value="#280f00">
+      <p class="helper">One colour for the whole strip. Ignored while the colour cycle is on. Black is not a colour here &mdash; use Off instead.</p>
+    </div>
+
+    <div class="form-group">
+      <label for="led_brightness">Lamp Brightness: <span id="led_brightness_val">100</span>%</label>
+      <input type="range" id="led_brightness" min="0" max="100" value="100">
+      <p class="helper">A linear scale on every channel. 0&nbsp;% is a dark strip while the mode stays as configured.</p>
+    </div>
+
+    <label class="check-row" for="led_cycle_enable">
+      <input type="checkbox" id="led_cycle_enable">
+      Slow colour cycle (about one hour per loop)
+    </label>
+
+    <!-- Shown only in Manual, exactly like the custom-angle block follows the
+         calculation method: the values are still in the DOM and still posted,
+         so switching mode back and forth never loses the window. -->
+    <div class="form-group" id="led_manual_div" style="display:none;">
+      <div class="row">
+        <div><label for="led_manual_on">On at</label><input type="time" id="led_manual_on" value="20:00"></div>
+        <div><label for="led_manual_off">Off at</label><input type="time" id="led_manual_off" value="07:00"></div>
+      </div>
+      <p class="helper">Local time, the same clock as the prayer times. The two must differ.</p>
+    </div>
+
+    <button onclick="saveConfig()">Save Configuration</button>
+  </div>
+
   <!-- Factory Reset -->
   <div class="card" data-tab="device">
     <h2 style="color:#c0392b;">Factory Reset</h2>
@@ -631,8 +702,9 @@
 
     /* Tabs. Panels are shown/hidden with the .active class (inactive panels
        are display:none in CSS); they are NEVER removed from the DOM, because
-       saveConfig() reads 47 ids with no null checks. Buttons and panels are
-       matched by their data-tab value -- no ids, no tag-name selectors. */
+       saveConfig() reads the whole form by id with no null checks. Buttons and
+       panels are matched by their data-tab value -- no ids, no tag-name
+       selectors. */
     function showTab(name) {
       document.querySelectorAll('.tab-btn').forEach(function (b) {
         b.classList.toggle('active', b.dataset.tab === name);
@@ -670,6 +742,63 @@
     function toggleCustomAngles() {
       const method = parseInt(document.getElementById('method').value, 10);
       document.getElementById('custom_angles_div').style.display = (method === 7) ? 'block' : 'none';
+    }
+
+    /* ---- Night lamp (svc_led) helpers ------------------------------------
+       The card is part of the one /api/config form; these helpers only
+       translate between what the browser shows and what the device stores.
+       Nothing here talks to a lamp-specific endpoint, on purpose. */
+
+    /* Mode 1 = MANUAL. The window inputs are only meaningful in MANUAL, so
+       they are hidden (not disabled) in the other modes: display:none keeps
+       them out of the way while saveConfig() can still read them, so a mode
+       change never silently drops the configured window. */
+    function toggleLedManual() {
+      const sel = document.getElementById('led_mode');
+      const div = document.getElementById('led_manual_div');
+      if (!sel || !div) return;
+      div.style.display = (parseInt(sel.value, 10) === 1) ? 'block' : 'none';
+    }
+
+    function updateLedBrightnessLabel() {
+      const slider = document.getElementById('led_brightness');
+      const out    = document.getElementById('led_brightness_val');
+      if (slider && out) out.innerText = slider.value;
+    }
+
+    /* The device stores the manual window as minutes since local midnight
+       (led_manual_on_min / led_manual_off_min, 0..1439); the browser input is
+       type="time". Both conversions are lossless for whole minutes. */
+    function minutesToTime(min) {
+      const m = parseInt(min, 10);
+      if (!(m >= 0 && m < 1440)) return '';
+      const hh = Math.floor(m / 60);
+      const mm = m % 60;
+      return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+    }
+
+    /* Returns null for an empty or malformed value, so the caller can tell
+       "leave the stored window alone" from "set it to 00:00". */
+    function timeToMinutes(str) {
+      const m = /^([0-9]{1,2}):([0-9]{2})$/.exec(String(str || '').trim());
+      if (!m) return null;
+      const hh = parseInt(m[1], 10);
+      const mm = parseInt(m[2], 10);
+      if (!(hh >= 0 && hh < 24) || !(mm >= 0 && mm < 60)) return null;
+      return hh * 60 + mm;
+    }
+
+    /* 0xRRGGBB (the device's led_color) <-> "#rrggbb" (input type="color"). */
+    function rgbToHexCss(rgb) {
+      const n = parseInt(rgb, 10);
+      if (!(n > 0 && n <= 0xFFFFFF)) return '#280f00';   /* device default */
+      return '#' + n.toString(16).padStart(6, '0');
+    }
+
+    function hexCssToRgb(str) {
+      const hex = String(str || '').replace('#', '').trim();
+      const n = parseInt(hex, 16);
+      return (n > 0 && n <= 0xFFFFFF) ? n : 0;
     }
 
     /* The volume slider has no visible text of its own, so mirror its current
@@ -758,6 +887,31 @@
                 (data.adhan_volume !== undefined && data.adhan_volume !== null)
                   ? data.adhan_volume : 70);
           updateAdhanVolumeLabel();
+
+          /* Night lamp (svc_led): the six led_* keys of GET /api/config. Mode,
+             brightness and the cycle switch go through setEl (which skips a
+             missing key); the colour and the window need a conversion, so they
+             are filled explicitly. Each guard falls back to the element's
+             markup default when the key is absent, which keeps the form usable
+             on an older firmware instead of blanking it. */
+          setEl('led_mode', data.led_mode);
+          setEl('led_brightness',
+                (data.led_brightness !== undefined && data.led_brightness !== null)
+                  ? data.led_brightness : 100);
+          const ledColorEl = document.getElementById('led_color');
+          if (ledColorEl) ledColorEl.value = rgbToHexCss(data.led_color);
+          const ledCycleEl = document.getElementById('led_cycle_enable');
+          if (ledCycleEl) ledCycleEl.checked = !!data.led_cycle_enable;
+          const ledOnEl = document.getElementById('led_manual_on');
+          if (ledOnEl && data.led_manual_on_min !== undefined && data.led_manual_on_min !== null) {
+            ledOnEl.value = minutesToTime(data.led_manual_on_min);
+          }
+          const ledOffEl = document.getElementById('led_manual_off');
+          if (ledOffEl && data.led_manual_off_min !== undefined && data.led_manual_off_min !== null) {
+            ledOffEl.value = minutesToTime(data.led_manual_off_min);
+          }
+          toggleLedManual();
+          updateLedBrightnessLabel();
         });
     }
 
@@ -844,8 +998,45 @@
           summer_start_day:   num('season_sum_d'),
           winter_start_month: num('season_win_m'),
           winter_start_day:   num('season_win_d')
-        }
+        },
+
+        // Night lamp (svc_led). Same POST as everything else: the device
+        // applies these through svc_led_set_mode/_color/_brightness/
+        // _cycle_enable, so the panel tap and this form share one path.
+        // led_color is one 0xRRGGBB integer, exactly what GET returns.
+        led_mode:         num('led_mode'),
+        led_color:        hexCssToRgb(val('led_color')),
+        led_brightness:   num('led_brightness'),
+        led_cycle_enable: document.getElementById('led_cycle_enable').checked
       };
+
+      /* Night-lamp colour: the device rejects 0x000000 because black is what
+         mode OFF means. Catching it here turns a whole-request 400 (which
+         would leave the other fields partially applied) into a clear message. */
+      if (!data.led_color) {
+        showToast('Lamp colour cannot be black — use Off mode instead');
+        return;
+      }
+
+      /* Night-lamp manual window, only in MANUAL (the inputs are hidden in the
+         other modes but still read, so switching modes never drops the value).
+         An empty input sends no key at all, which leaves the stored window
+         untouched; a half-filled or zero-length pair is refused locally
+         instead of being sent as a 400 partial_apply. */
+      const ledOnMin  = timeToMinutes(val('led_manual_on'));
+      const ledOffMin = timeToMinutes(val('led_manual_off'));
+      if (ledOnMin !== null || ledOffMin !== null) {
+        if (ledOnMin === null || ledOffMin === null) {
+          showToast('Set both night-lamp times, or clear both');
+          return;
+        }
+        if (ledOnMin === ledOffMin) {
+          showToast('Night-lamp on and off times must differ');
+          return;
+        }
+        data.led_manual_on_min  = ledOnMin;
+        data.led_manual_off_min = ledOffMin;
+      }
 
       /* Optional custom POSIX timezone. The device applies it BEFORE it
          recalculates, so a typo would shift every displayed time: the charset
@@ -1220,6 +1411,10 @@
        dragging, so the number tracks the thumb. */
     const adhanVolEl = document.getElementById('adhan_audio_volume');
     if (adhanVolEl) adhanVolEl.addEventListener('input', updateAdhanVolumeLabel);
+
+    /* Same live readout for the lamp brightness slider. */
+    const ledBrightEl = document.getElementById('led_brightness');
+    if (ledBrightEl) ledBrightEl.addEventListener('input', updateLedBrightnessLabel);
 
     loadConfig();
     loadPrayers();

@@ -7,6 +7,13 @@
 #include "svc_prayer_engine_service.h"
 #include "svc_timetable.h"
 #include "svc_time.h"   /* /debug/ntp hooks + preset TZ application (R4 #132) */
+/* Night-lamp setters for POST /api/config. Same-layer dependency on purpose:
+ * svc_http is the HTTP facade over the services, and going through
+ * svc_led_set_*() (rather than writing svc_config directly) is what makes a
+ * web write and a panel tap take the same path -- the setters persist via
+ * svc_config and wake the automation task. The one exception is the manual
+ * window, which has no svc_led setter because svc_led only reads it. */
+#include "svc_led.h"
 #include "esp_system.h"
 #include "esp_random.h"
 #include "nvs.h"
@@ -421,6 +428,21 @@ static esp_err_t get_config_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "auto_brightness", cfg.auto_brightness);
     cJSON_AddBoolToObject(root, "night_lamp_enable", cfg.night_lamp_enable);
 
+    /* Night lamp (svc_led) -- Phase 3 web control. Six keys mirroring the
+       svc_config fields that POST /api/config writes. `led_color` is a single
+       0xRRGGBB integer (never 0: black is what led_mode OFF means), and the
+       manual window is minutes since **local** midnight, the same units
+       svc_led computes the window in. `led_cycle_enable` is exposed as a JSON
+       bool because the web form binds it to a checkbox; the stored field is a
+       0/1 uint8_t. These are NOT `night_lamp_enable` above, which is the LCD
+       night mode (see docs/night-lamp-design.md §8). */
+    cJSON_AddNumberToObject(root, "led_mode", cfg.led_mode);
+    cJSON_AddNumberToObject(root, "led_color", cfg.led_color);
+    cJSON_AddNumberToObject(root, "led_brightness", cfg.led_brightness);
+    cJSON_AddBoolToObject(root, "led_cycle_enable", cfg.led_cycle_enable != 0u);
+    cJSON_AddNumberToObject(root, "led_manual_on_min", cfg.led_manual_on_min);
+    cJSON_AddNumberToObject(root, "led_manual_off_min", cfg.led_manual_off_min);
+
     cJSON *iqamah = cJSON_AddArrayToObject(root, "iqamah_offsets");
     cJSON *adhan_offsets = cJSON_AddArrayToObject(root, "adhan_offsets");
     for (int i = 0; i < SVC_CONFIG_PRAYER_COUNT; i++) {
@@ -786,6 +808,96 @@ static esp_err_t post_config_handler(httpd_req_t *req)
             ESP_LOGW(TAG, "rejected timezone: must be a non-empty string < %d chars",
                      SVC_TIME_TZ_MAX);
             if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Night lamp (svc_led), Phase 3 web control. Order matters: the manual
+       window is applied FIRST, because the svc_led_set_*() calls below each
+       wake the automation task, and the task re-reads the whole config on the
+       wake. Window-after-wakeup would let the task read the window it saw before
+       the wake and then sleep up to 30 s (LED_WINDOW_TICK_MS) before noticing.
+
+       Validation, all before any cast, following the rule already in force:
+         led_mode        0..SVC_CONFIG_LED_MODE_COUNT-1 (an out-of-range mode
+                         is rejected, never clamped into a different mode)
+         led_color       1..0xFFFFFF (0 is not a colour: black is mode OFF)
+         led_brightness  0..100 (0 is legal and physically means a dark lamp)
+         led_manual_*    0..1439 minutes, and different from each other -- the
+                         pair is validated by svc_config_set_led_manual_window()
+       Writes go through svc_led_set_mode/_color/_brightness/_cycle_enable so a
+       web write and a panel tap take the same path (they persist via svc_config
+       and wake the task). The window has no svc_led setter -- svc_led only
+       reads it -- so it goes straight to the svc_config setter, which is the
+       accessor svc_led itself reads: still one source of truth. */
+    {
+        cJSON *on_it  = cJSON_GetObjectItem(root, "led_manual_on_min");
+        cJSON *off_it = cJSON_GetObjectItem(root, "led_manual_off_min");
+        if (on_it || off_it) {
+            /* A client may legitimately send one half of the pair; the other
+               is taken from the stored config so the window stays coherent.
+               If only one half arrives and the snapshot cannot be read, the
+               request is rejected rather than guessed. */
+            svc_config_t cur;
+            bool have_cur = (svc_config_get(&cur) == ESP_OK);
+            uint16_t on_min  = have_cur ? cur.led_manual_on_min  : 0u;
+            uint16_t off_min = have_cur ? cur.led_manual_off_min : 0u;
+            bool ok = have_cur || (on_it && off_it);
+            double v;
+
+            if (on_it) {
+                if (json_get_uint_range(on_it, 0, 1439, &v)) {
+                    on_min = (uint16_t)v;
+                } else {
+                    ESP_LOGW(TAG, "rejected led_manual_on_min: not integral in [0,1439]");
+                    ok = false;
+                }
+            }
+            if (off_it) {
+                if (json_get_uint_range(off_it, 0, 1439, &v)) {
+                    off_min = (uint16_t)v;
+                } else {
+                    ESP_LOGW(TAG, "rejected led_manual_off_min: not integral in [0,1439]");
+                    ok = false;
+                }
+            }
+            if (ok) {
+                APPLY(svc_config_set_led_manual_window(on_min, off_min));
+            } else if (first_err == ESP_OK) {
+                first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    APPLY_NUM("led_mode", 0, (double)(SVC_CONFIG_LED_MODE_COUNT - 1),
+              svc_led_set_mode((svc_led_mode_t)v));
+    APPLY_NUM("led_brightness", 0, 100,
+              svc_led_set_brightness((uint8_t)v));
+
+    /* Colour: one 0xRRGGBB integer, split here because the setter takes
+       channels (there is no wrapping cast, so 0x1000000 could not slip in). */
+    {
+        cJSON *led_colour = cJSON_GetObjectItem(root, "led_color");
+        if (led_colour) {
+            double v;
+            if (json_get_uint_range(led_colour, 1, 16777215.0, &v)) {
+                uint32_t rgb = (uint32_t)v;
+                APPLY(svc_led_set_color((uint8_t)(rgb >> 16),
+                                        (uint8_t)(rgb >> 8),
+                                        (uint8_t)rgb));
+            } else {
+                ESP_LOGW(TAG, "rejected led_color: not integral in [1,0xFFFFFF]");
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    /* Bool, like auto_brightness / night_lamp_enable above: a JSON bool, not a
+       0/1 number, so a string or an out-of-range int is ignored rather than
+       silently interpreted. */
+    {
+        cJSON *led_cycle = cJSON_GetObjectItem(root, "led_cycle_enable");
+        if (cJSON_IsBool(led_cycle)) {
+            APPLY(svc_led_set_cycle_enable(cJSON_IsTrue(led_cycle)));
         }
     }
 

@@ -239,6 +239,19 @@ flowchart TB
   hardware path is `hal_ws2812b.c` over RMT behind `hil_nightlamp_*`; nothing
   drives it at boot, and `svc_led` is its only caller. The agreed design is
   [night-lamp-design.md](night-lamp-design.md).
+- **Night lamp, web control (implemented 2026-11-29, Phase 3):** there is no
+  lamp-specific endpoint. `GET /api/config` returns the six lamp keys
+  (`led_mode`, `led_color`, `led_brightness`, `led_cycle_enable`,
+  `led_manual_on_min`, `led_manual_off_min`) and `POST /api/config` applies
+  them -- mode/colour/brightness/cycle through `svc_led_set_mode()`,
+  `_set_color()`, `_set_brightness()` and `_set_cycle_enable()`, the manual
+  window through `svc_config_set_led_manual_window()`. A browser save and a
+  panel tap therefore take the same path and there is one source of truth.
+  This is the one service-to-service edge added for the lamp
+  (`svc_http` -> `svc_led`), the same shape as the existing
+  `svc_http` -> `svc_time` and `svc_http` -> `svc_prayer_engine_service`
+  edges: `svc_http` is the HTTP facade over the services, and `svc_led` does
+  not require `svc_http`, so there is no cycle.
 
 Two font formats, two panel families: `FONT_FORMAT_MONO_1BPP`
 (per-pixel draw; `FONT_BUILTIN_8X8`, id 0) is the correct
