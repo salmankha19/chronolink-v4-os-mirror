@@ -22,7 +22,7 @@ dependency, not by promise of a date.
 | `ui_producer` | 250 ms poll task on core 0; builds a single-string `dm_frame_t` (one `draw_text_scaled` for the clock, one for the 16-column lamp badge, up to two date lines, plus an optional 3-command red banner when RTC is untrusted) only when the rendered string changes. Also the first `EVENT_TOUCH_INPUT` consumer (Slice 1): a tap cycles the lamp mode OFF -> MANUAL -> AUTO -> OFF. First frame adds a one-time clear. |
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
-| Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs, in **display-space** coordinates: `touch_rotation` (0..3 quarter turns clockwise), then `touch_mirror_x` / `touch_mirror_y`, then a clamp, all from `svc_config` (`GET`/`POST /api/config`, re-read once a second, default identity). `ui_producer` is its first consumer (Slice 1): one whole-screen tap cycles the lamp mode and a lamp badge is drawn — nothing hit-tests yet. Hardware verification pending (coordinate frame, which rotation the fitted module needs, real `UP`, `MOVE` rate). |
+| Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs, in **display-space** coordinates: `touch_rotation` (0..3 quarter turns clockwise), then `touch_mirror_x` / `touch_mirror_y`, then a clamp, all from `svc_config` (`GET`/`POST /api/config`, re-read once a second, default identity). `ui_producer` is its first consumer (Slice 1): one whole-screen tap cycles the lamp mode and a lamp badge is drawn — nothing hit-tests yet. The Device tab of the portal has a matching **Touch Panel card** (`#touch_rotation`, `#touch_mirror_x`, `#touch_mirror_y`, Slice 2b, 2026-12-01), so the combination is tuned in a browser and applies in ~1 s. Hardware verification pending (coordinate frame, which rotation the fitted module needs, real `UP`, `MOVE` rate). |
 | Night lamp | `svc_led` Phase 1 + Phase 2 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade, a user-editable 4-colour palette cycle (`led_palette[4]`, 1024 steps per `led_cycle_period_s` loop — default 3600 s, one frame every 3516 ms) and a 0–100 % linear brightness scale. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending. |
 | CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
 | CI | Two workflows, minutes-budgeted (free tier: 2,000 min/month). `firmware-ci` is **PR-only** (plus `workflow_dispatch`) and builds **only** `single_mcu`, path-filtered to `components/**`, `main/**`, `sdkconfig.defaults`, `platformio.ini`, `partitions.csv` and `.github/workflows/*`, with `~/.platformio` plus `.pio`/`managed_components` caches, a pinned `platformio==6.2.0`, a 20 min timeout and a zero-cost `strings`/`grep` guard that the production image contains no `/debug/ntp`. `host-tests` runs the g++ prayer/scheduler/jamat suite (seconds) only when its source trees change. The old `esp-idf-build` job (duplicate `idf.py` build of the same sources) and the two-env matrix are gone, so a PR costs one cached build instead of three; nothing uploads artifacts (release images are cut locally, see `FLASH.md`). |
@@ -35,8 +35,8 @@ Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `display_manager`, `ui_producer`, `font_engine`, `font`, `audio_test`.
 Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
 (adhan playback) is implemented as v1, and Phase 10 (night lamp) has its
-Phase 1, Phase 2 and Phase 3 shipped (panel Slice 2, gamma and hardware
-verification remain).
+Phase 1, Phase 2 and Phase 3 shipped (panel Slice 2c, gamma and hardware
+verification remain; Slice 2a and 2b are in the tree).
 Phase 5 (OTA pull-based) and
 Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
 Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
@@ -331,8 +331,8 @@ Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 fallback), 10 lux on / 20 lux off with 5 s dwell, the 500 ms fade, the slow
 palette cycle and the 0–100 % brightness scale. The Phase 3 **web control**
 (2026-11-29) and the **editable cycle palette + period** (2026-11-30) are also in
-the tree (§ the follow-up bullet below). What remains below is the panel UI
-(Slice 2), gamma, and hardware verification.
+the tree (§ the follow-up bullet below). What remains below is the on-device
+control page (Slice 2c), gamma, and hardware verification.
 
 - `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
   **Maghrib -> sunrise** (fallback **18:00–06:00**) and needs lux **< 10** for
@@ -357,9 +357,20 @@ the tree (§ the follow-up bullet below). What remains below is the panel UI
   _cycle_enable/_palette_entry/_cycle_period_s` and
   `svc_config_set_led_manual_window()` (design
   [night-lamp-design.md](night-lamp-design.md) §8.1). Still open from Phase 3:
-  panel Slice 2 (positioned buttons over `svc_touch`'s display-space
-  coordinates), gamma correction,
+  panel Slice **2c** (positioned buttons over `svc_touch`'s display-space
+  coordinates — 2a, the mapping, and 2b, the portal's Touch Panel card, are
+  done), gamma correction,
   per-LED effects, a palette longer than four entries (design §11).
+- Follow-up (touch settings UX, 2026-12-01): **Slice 2a and 2b shipped** —
+  `svc_touch` publishes display-space coordinates (`touch_rotation` 0..3 quarter
+  turns clockwise, then `touch_mirror_x` / `touch_mirror_y`, then a clamp; all
+  three in `svc_config`, re-read once a second, default identity) and the
+  portal's **Touch Panel card** in the Device tab sets them, so the combination
+  the fitted module needs is found by tapping corners in a browser instead of
+  reflashing. Slice 2b is front-end only: no device-side behaviour changed with
+  it. **Slice 2c** — the on-device control page (positioned, labelled buttons
+  hit-tested in display space) — is the remaining app-layer work (design
+  [night-lamp-design.md](night-lamp-design.md) §3.1).
 - Does **not** reuse `EVENT_SENSOR_UPDATE`: nothing publishes it, so the task
   samples through the HIL itself. If a sensor service later publishes the event,
   `svc_led` subscribes and the decision code is unchanged (see the known issue in

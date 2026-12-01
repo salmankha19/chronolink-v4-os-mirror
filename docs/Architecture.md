@@ -232,9 +232,9 @@ flowchart TB
   `"LAMP <MODE> <ON|OFF>"` badge into the draw key, so the tap and svc_led's own
   decisions (AUTO switching the lamp at Maghrib) both reach the panel through
   the existing render-on-change path. Still one task, one producer, no HAL call:
-  application -> service only. Slice 2 (positioned buttons) is not implemented —
-  the coordinate rotation it needs now exists in `svc_touch`; see
-  `night-lamp-design.md` §3.1.
+  application -> service only. Slice 2 is split: 2a (display-space coordinates in
+  `svc_touch`) and 2b (the portal's Touch Panel card) are implemented, while 2c
+  (positioned buttons) is not; see `night-lamp-design.md` §3.1.
 - **Night lamp (implemented):** `svc_led` (layer 5) owns the OFF / MANUAL /
   AUTO state machine, the Maghrib -> sunrise active window, the lux hysteresis
   (on below 10 lux, off above 20 lux, 5 s dwell), the colour fade, the palette
