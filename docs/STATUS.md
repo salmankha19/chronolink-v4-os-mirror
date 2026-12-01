@@ -119,6 +119,39 @@ filled by `loadConfig()` and posted by the one `saveConfig()` payload. Build:
 `svc_touch` nor the event bus, so there is no cycle). **Hardware verification
 pending:** which `touch_rotation` / mirror combination the fitted module needs.
 
+**LCD backlight service (2026-12-01).** The LEDC backlight is no longer dormant:
+new layer-5 component `components/svc_backlight` (`svc_backlight_start()`,
+`svc_backlight_set_percent()`, `svc_backlight_get_percent()`) owns the panel
+level, and `main` + `svc_http` are its only callers. `svc_config` grew
+`backlight_percent` (`uint8_t`, NVS `backlight_pc`, default **100**, range
+**0..100**), appended at the end of `svc_config_t`, validated on write *and* on
+load (a stored value above 100 warns and keeps the default; a setter call above
+100 returns `ESP_ERR_INVALID_ARG` and is **not** clamped). **0 is legal** — a
+dark panel at night — and is never confused with an error. Boot order:
+`svc_config_start()` -> **`svc_backlight_start()`** -> `ui_producer_start()`;
+`svc_backlight_start()` initialises the HIL, reads the persisted level and
+writes it to the PWM **before returning**, and writes hardware first / NVS second
+so a dead NVS still dims the panel. This closes a trap: `pdl_board_init()` no
+longer drives GPIO8 at all (the plain-GPIO-high block is gone; LEDC is now the
+sole owner of the pad), and `HAL_Backlight_Init()` starts at duty 0, so a
+service that initialised without applying a level would leave the panel dark for
+the rest of the uptime. The visible cost is the honest one: the panel is dark
+from reset until that first `hil_backlight_set()`. Web: `GET /api/config`
+returns `backlight_percent`, `POST /api/config` routes it through
+`svc_backlight_set_percent()` (through the existing `APPLY_NUM` 0..100 check, so
+101 is a `400 partial_apply`, not a clamp), and the portal has a **Display
+Backlight** card on the Device tab — one 0–100 slider with a live readout in the
+single `saveConfig()` payload, no new endpoint, no reboot. `index_html.c`
+regenerated with `scripts/embed_html.py` (page is now 79 527 B). `main` and
+`svc_http` both gained `REQUIRES svc_backlight` (same-layer, downward only;
+`svc_backlight` requires `hil` + `svc_config` and nothing else, so no cycle).
+**Deliberately not implemented, and documented as such in `svc_backlight.h`:**
+lux auto-dim from the VEML7700 (`auto_brightness`), the `brightness_mode`
+presets, fades, and the LCD `night_lamp_enable` schedule — all four are still
+stored-only keys. Build: see the build note at the top of this file. **Hardware
+verification pending:** 5 kHz whine and the dimming curve below ~10 %
+(`bringup.md` Stage 1, item 7).
+
 **Night-lamp web control (2026-11-29).** The lamp is now configurable from the
 existing portal; **no new endpoint was added**. `GET /api/config` returns six new
 keys — `led_mode`, `led_color` (one 0xRRGGBB integer), `led_brightness` (0–100),
@@ -242,9 +275,13 @@ is hardware verification only — see "Open verification" in that ledger.
   GPIO3 as the reset output and GPIO11 as the polled INT input itself, so they
   are absent from `PINDBG` / `validate_pdl_pins()` for the same reason: an
   unusable pad surfaces as `HAL_TOUCH_Init()` failing, not as a boot warning.
-  The backlight pin (GPIO8) is the exception: `pdl_board_init()` still
-  configures it and drives it high so the boot screen is lit, and
-  `HAL_Backlight_Init()` later hands the pad to LEDC channel 0 at duty 0.
+  The backlight pin (GPIO8) is no longer configured by `pdl_board_init()` at all:
+  the old plain-output-high block is removed, because `HAL_Backlight_Init()`
+  hands the pad to LEDC channel 0 and a plain GPIO write afterwards would make a
+  second owner for one pad. Validation is not ownership, so
+  `validate_pdl_pins()` still checks it and `PINDBG` still prints it. GPIO8 is
+  therefore undriven from reset until `svc_backlight_start()` applies a level --
+  a window of a few milliseconds, not a fault.
 - **HAL:** GPIO, I2C (mutex-guarded), shared SPI (mutex-guarded),
   DS3231M RTC with oscillator-stop detection and ISO-8601 weekday
   computation on write, RTC-absent short-circuit, and hour/date/year
@@ -278,8 +315,9 @@ is hardware verification only — see "Open verification" in that ledger.
   default 8), touch (`touch_api.h`: FT6336U one-sample read with the event
   flattened to 0..3, outputs zeroed on failure, cached `hil_touch_pressed`
   flag), backlight (`backlight_api.h`: LCD backlight PWM on GPIO8, percent
-  0..100 with the clamp left in the HAL, no cached or persisted level, no
-  fade), GPIO, I2C, SPI.
+  0..100 with the clamp left in the HAL, no cached or persisted level, no fade --
+  `svc_backlight` is its only caller, and the level itself lives in
+  `svc_config` as `backlight_percent`), GPIO, I2C, SPI.
 - **Touch input service (`svc_touch`, layer 5):** one task (`touch`, 4 KB
   stack, `tskIDLE_PRIORITY + 2`, core 0) polls `hil_touch_read()` every 20 ms
   (50 Hz) and publishes `EVENT_TOUCH_INPUT` (7) with a
@@ -926,7 +964,7 @@ this, and is it proven?"
 | Layer | Component / driver | Built | Hardware verification |
 |---|---|---|---|
 | 0 | `partitions.csv` (root) | yes (build input) | OTA slot selection exercised by an upload |
-| 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE/backlight driven at board init |
+| 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
 | 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal) |
@@ -934,7 +972,7 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
 | 2 | `chronolink_hal` — touch FT6336U | yes | **pending** — coordinate frame, real `UP`, `MOVE` rate |
-| 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — 5 kHz whine, curve below 10 % |
+| 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — PWM path is now driven by `svc_backlight` at boot and from `POST /api/config`; 5 kHz whine and the curve below 10 % unverified (`bringup.md` Stage 1 item 7) |
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
 | 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, 16 ms frame pump |
@@ -950,6 +988,7 @@ this, and is it proven?"
 | 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
+| 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`; dimming not yet observed on the panel (`bringup.md` Stage 1 item 7) |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
@@ -1080,12 +1119,15 @@ Verify each against hardware or datasheet before fixing.
    with `ESP_LOGE`, marks the bus disabled and returns `HAL_ERR_INIT`.
    `HAL_Init()` treats that as non-fatal: the clock boots, `HAL_RTC_Init()`
    and `HAL_Sensors_Init()` are skipped, and time comes from NTP.
-4. **Backlight** is switched on in `pdl_board_init`, before the panel
-   is initialised: GPIO8 is a plain output driven high, so the boot screen is
-   lit with no backlight driver involved. `HAL_Backlight_Init()` later routes
-   the pad to LEDC channel 0 and starts at duty 0, so the panel goes dark until
-   a brightness is set -- a consumer that calls it must set a level
-   immediately afterwards.
+4. **Backlight pad ownership (resolved).** `pdl_board_init()` used to drive GPIO8
+   high as a plain output so the boot screen was lit with no backlight driver
+   involved, and `HAL_Backlight_Init()` then took the pad over at duty 0 — a
+   dark-panel trap for any caller that initialised without setting a level.
+   Since 2026-12-01 the PDL does not touch GPIO8 at all and `svc_backlight_start()`
+   is the single owner: it initialises the channel and applies the persisted
+   `backlight_percent` before returning. The remaining exposure is the few
+   milliseconds of undriven pad between reset and that call, which is documented
+   rather than papered over (`bringup.md` Stage 1 item 7).
 5. **ST7796S backend** bypasses the `HAL_SPI` mutex and manages DC
    itself.
 6. **Sensors:** failed probe is permanent; `HAL_Sensors_Init` always
@@ -1401,19 +1443,34 @@ device already carried — the entry at the top of this file — so nothing chan
 on the device side, and `svc_touch` re-reads the orientation once a second, so a
 save applies in ~1 s with no reboot. The card is the tuning UI for the on-glass
 measurement: tap a corner, adjust until the published point matches the finger.
-`index_html.c` was regenerated with `scripts/embed_html.py` (page now 76 441 B).
-This is the web half of panel-UI Slice **2b**; the on-device control page
-(Slice **2c**, positioned buttons) stays app-layer work and is not in the tree.
+`index_html.c` was regenerated with `scripts/embed_html.py` (page grew to
+76 441 B at that point). This is the web half of panel-UI Slice **2b**; the
+on-device control page (Slice **2c**, positioned buttons) stays app-layer work
+and is not in the tree.
+
+**Display Backlight card (2026-12-01, Device tab):** `#backlight_percent`, a
+0–100 range slider with a live `#backlight_percent_val` readout, posted as the
+integer key `backlight_percent` inside the one `saveConfig()` payload. The
+device applies it through `svc_backlight_set_percent()` — PWM write first, NVS
+persist second — so the panel dims **inside** the request: no `/api/backlight`
+endpoint, no reboot, and the level is restored at the next boot.
+`loadConfig()` fills the slider from `GET /api/config` and falls back to 100
+when the key is missing, so a browser talking to an older image can never blank
+the panel on its next save. 0 % is accepted and explained in the helper text as
+"backlight off, clock still running"; unlike the lamp card, which refuses black,
+there is no client-side guard, because a dark screen at night is a legitimate
+setting. `index_html.c` was regenerated again with `scripts/embed_html.py`
+(page now **79 527 B**).
 
 **Tabbed layout (Phase 1 of the web UI refactor):** the portal is five tabs —
 Network, Security, Location, Prayer, Device — picked by `data-tab` on
-`.tab-btn` buttons and matching `.tab-panel` wrappers that group the twelve
+`.tab-btn` buttons and matching `.tab-panel` wrappers that group the thirteen
 cards. The default tab is Location. Inactive panels are hidden with
 `.tab-panel { display: none }` / `.tab-panel.active`; the nodes are **never**
 removed from the DOM, because `saveConfig()` dereferences every form id with no
 null checks. Switching is done by `showTab()` / `initTabs()` in `index.html`,
 which match on `data-tab` — no button on the page carries an id, and cards are
-selected by class, never by tag name (eleven are `div`, one is `section`). A
+selected by class, never by tag name (twelve are `div`, one is `section`). A
 `position:fixed` `.sticky-save-bar` (z-index 10) sits outside every panel and
 carries **Save All Configuration** (`saveConfig()`; posts the whole form as one
 payload from whichever tab is open) and **Reset to Saved**
@@ -1540,8 +1597,11 @@ announced Ramadan start can be matched from the browser.
 - Runtime device presence API.
 - Finer status codes.
 - SPI device-handle API with DC handling; move the ST7796S onto it.
-- Ambient-light auto-dim (VEML7700) and brightness persistence. The backlight
-  PWM itself is implemented (`hal_backlight.c`, LEDC 5 kHz / 10-bit on GPIO8).
+- Ambient-light auto-dim (VEML7700). The backlight PWM itself is implemented
+  (`hal_backlight.c`, LEDC 5 kHz / 10-bit on GPIO8) and the manual level is
+  persisted and exposed (`svc_backlight` + `backlight_percent`, 2026-12-01);
+  what is missing is a policy that reads lux. The same gap covers the
+  `brightness_mode` presets, fades and the LCD night schedule.
 - Button / input HAL (for future input beyond the web UI).
 - RTC extras (weekday, temperature).
 - Audio stop / mute / streaming.

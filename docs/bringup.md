@@ -258,6 +258,11 @@ usable across its range with no audible whine. Closes the matrix rows
 `chronolink_hal — display router + ST7796S` and `chronolink_hal — backlight
 LEDC`; the values belong in [hardware.md](hardware.md) §6.
 
+The backlight is driven in normal operation now: `svc_backlight` (layer 5) owns
+the level, persists it as `backlight_percent`, and is reachable from the web
+portal (**Device** tab → **Display Backlight**). There is nothing to build on the
+bench to test it — item 7 below is the shipped path.
+
 ### Procedure
 
 1. Boot with the panel connected and read the log. Three lines must appear in
@@ -286,16 +291,42 @@ LEDC`; the values belong in [hardware.md](hardware.md) §6.
 6. **Record colour order.** `BGR` is set in the same `MADCTL` byte. If red and
    blue are swapped on the panel, record it (that is the `MADCTL` bit 3 question,
    not a UI issue).
-7. Backlight, present state: the panel is lit from board init (plain GPIO high),
-   because **nothing in the tree calls `HAL_Backlight_Init()` or
-   `hil_backlight_set()` today** — there is no brightness policy yet.
-   - Do **not** call `HAL_Backlight_Init()` on a whim: it hands GPIO8 to LEDC at
-     **duty 0** and the panel goes dark until a level is set. A harness that
-     calls init and forgets to set is the classic "I broke the display" moment.
-   - If a duty sweep is wanted, use a temporary bench harness (a local call, not
-     a committed service): sweep 100 / 50 / 20 / 10 / 5 / 2 / 1 / 0 %, photograph
-     each step and take a lux reading at a fixed distance. The curve is expected
-     to flatten below ~10 % (`hardware.md` §6 "Unverified on hardware" (b)).
+7. **Dimming test — this is the real thing, not a bench harness.** The
+   backlight is no longer driven as a plain GPIO. `pdl_board_init()` leaves
+   GPIO8 completely alone, and `svc_backlight_start()` — called from
+   `app_main()` after `svc_config_start()`, before `ui_producer_start()` —
+   routes the pad onto LEDC channel 0 and applies the persisted
+   `backlight_percent` **in the same call**. Expect on the log:
+
+   ```
+   I (...) svc_backlight: backlight at 100% (persisted level)
+   ```
+
+   `default level` instead of `persisted level` means `svc_config` could not be
+   read (fresh NVS / NVS fault) and the factory 100 % was used. The panel is
+   **dark from reset until that line**: that is the LEDC duty-0 window, not a
+   fault, and it is exactly what the old plain-GPIO high used to paper over.
+   If the line is missing altogether, look for
+   `hil_backlight_init() failed` (no `PDL_PIN_DISPLAY_BL` on this board) or
+   `svc_backlight_start failed: ...` from `main`.
+   - Open the portal → **Device** tab → **Display Backlight**, drag to 50 %,
+     Save. The panel dims *inside* the request and `GET /api/config` reports
+     `"backlight_percent":50`. No reboot.
+   - Sweep 100 / 50 / 20 / 10 / 5 / 2 / 1 / 0 %, photograph each step and take
+     a lux reading at a fixed distance. The curve is expected to flatten below
+     ~10 % (`hardware.md` §6 "Unverified on hardware" (b)).
+   - At 0 % the screen is dark and the clock keeps running: the 1 Hz/250 ms
+     logs continue and `GET /api/prayers` still answers. That is the difference
+     between "backlight off" and "firmware hung".
+   - Power-cycle. The panel comes back at the saved level with no portal
+     interaction — that is the persistence half of the test.
+   - Out of range must be refused, not clamped:
+     `curl -X POST -H "Content-Type: application/json" -H "X-Chronolink-Auth: Bearer <token>" -d "{\"backlight_percent\":101}" http://<ip>/api/config`
+     answers **400** `{"error":"partial_apply",...}` and the panel keeps the
+     level it had.
+   - **Out of scope on this stage:** `auto_brightness` (lux auto-dim) and
+     `brightness_mode` (named presets) have no consumer yet — toggling either
+     changes nothing, and neither may be recorded as a pass.
 8. Whine check: at 50 % and at 10 %, listen at 10 cm in a quiet room. The PWM
    runs at 5 kHz, which some ears hear as a whistle. If audible, record it; the
    documented alternative is 20 kHz at the same 10-bit resolution if the APB
@@ -310,6 +341,7 @@ I (...) st7796s: ST7796S backend init start
 I (...) st7796s: Panel ID (RDDID): 00 80 96 96      <- value varies by module
 I (...) st7796s: ST7796S backend initialized
 I (...) display_manager: Display manager ready (320x480, queue depth=..., max cmds=...)
+I (...) svc_backlight: backlight at 100% (persisted level)
 ```
 
 Failure shapes and what they mean:
@@ -320,6 +352,9 @@ Failure shapes and what they mean:
 | `Panel ID read failed: ...` | the SPI transfer itself failed (bus, not panel) |
 | `Panel init sequence failed` | `HAL_Display_Init()` fails and **boot aborts** — a configured backend that will not init is fatal |
 | `No control pins defined for ST7796S` | `BOARD_LCD_DC`/`RST`/`BL` all missing in the pin map |
+| `hil_backlight_init() failed` (from `svc_backlight`) | no `PDL_PIN_DISPLAY_BL` for this board — the panel stays dark; boot continues |
+| `svc_backlight_start failed: ...` (from `main`) | the level could not be applied; `svc_http` still serves the portal and still stores `backlight_percent` |
+| `rejected backlight_percent: not integral in [0,100]` | a `/api/config` POST asked for >100 or a non-integer; refused, not clamped |
 
 ### Pass criteria
 
@@ -327,8 +362,11 @@ Failure shapes and what they mean:
   proven by a scope) — either way the value is in the record.
 - The boot screen is legible and its orientation and colour order are recorded
   as deliberate, not accidental.
-- Backlight: full on at boot, no flicker at any level tested, and the lowest
-  usable level is recorded (this is what the future auto-dim will be built on).
+- Backlight: the panel lights at boot at the persisted level, a portal save
+  changes it **without a reboot**, the lowest usable level is recorded (this is
+  what the future auto-dim will be built on), and the level survives a
+  power-cycle.
+- `backlight_percent: 101` is rejected with 400 `partial_apply`.
 - No audible whine at 5 kHz, or a recorded "yes, audible, acceptable/rejected".
 
 ### Known risk points
@@ -343,8 +381,10 @@ Failure shapes and what they mean:
 - **The RST-less rig** — with no display reset line the driver skips the reset
   pulse entirely, so only a cold power-up is guaranteed to un-wedge a panel.
   Prefer power-cycling the rig to pressing its reset button.
-- **Backlight init trap** (item 7) — the single most common self-inflicted
-  "dark panel" during bring-up.
+- **Duty-0 window at boot** (item 7) — GPIO8 is undriven out of reset and
+  `HAL_Backlight_Init()` starts LEDC at 0 %, so the panel is dark for the few
+  milliseconds until `svc_backlight_start()` applies a level. It is a window,
+  not a hang; a panel dark for *seconds* means that call failed (see the table).
 - **`LEDC_LOW_SPEED_MODE` is the only mode** on the ESP32-S3; do not add a
   high-speed variant to fix a whine.
 
@@ -358,8 +398,10 @@ Failure shapes and what they mean:
 | Orientation seen (upright / rotated 90 / 180) | | |
 | Colour order (RGB / BGR) | | |
 | Backlight: usable low end, curve notes | | |
+| Portal save dims without reboot (Y/N) | | |
+| Level survives power-cycle (Y/N) | | |
 | Whine at 5 kHz (Y/N, level) | | |
-| Notes (SPI clock used, harness built?) | | |
+| Notes (SPI clock used, PWM level steps) | | |
 
 ---
 

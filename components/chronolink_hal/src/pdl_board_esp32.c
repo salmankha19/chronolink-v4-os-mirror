@@ -410,31 +410,28 @@ static esp_err_t pdl_board_config_pins(void)
     }
 #endif
 
-    /* Backlight
+    /* Backlight: deliberately NOT configured here.
      *
-     * Plain GPIO here, deliberately: driving GPIO8 high before the panel is
-     * initialised is what makes the boot screen visible with no backlight
-     * driver in the picture. HAL_Backlight_Init() later routes this pad onto
-     * LEDC channel 0 (5 kHz, 10-bit) and starts at duty 0, i.e. it takes the
-     * pin over and leaves it dark until a level is set. Until that call runs,
-     * this level is the whole brightness control.
+     * GPIO8 (PDL_PIN_DISPLAY_BL) belongs to LEDC channel 0 / timer 0, which
+     * `HAL_Backlight_Init()` (through hil_backlight_init() from
+     * svc_backlight_start()) sets up: ledc_channel_config() routes the PWM
+     * signal onto the pad and enables its output. Configuring it as a plain
+     * GPIO output and driving it high here would be a second owner of the same
+     * pad -- the level write would race the first duty update, and the "lit at
+     * board init" it bought was a placebo that hid the duty-0 trap behind a
+     * panel that looked alive.
+     *
+     * The consequence is honest: the panel is dark from reset until the first
+     * hil_backlight_set() (a few hundred ms, after the display is initialised,
+     * because a backlight with nothing drawn on it is just a grey rectangle).
+     * svc_backlight_start() always applies a level before returning, and
+     * app_main() calls it before the first frame is produced. If the backlight
+     * pin were ever needed as a plain GPIO again, it would have to be
+     * configured (and un-routed from LEDC) by that owner, not here.
      */
 #ifdef PDL_PIN_DISPLAY_BL
-    memset(&io_conf, 0, sizeof(io_conf));
-    {
-        uint64_t bl_mask = safe_pin_mask(PDL_PIN_DISPLAY_BL, "DISPLAY_BL");
-        if (bl_mask == 0) {
-            return ESP_ERR_INVALID_ARG;
-        }
-        io_conf.pin_bit_mask = bl_mask;
-        io_conf.mode = GPIO_MODE_OUTPUT;
-        io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-        io_conf.intr_type = GPIO_INTR_DISABLE;
-        ESP_LOGD(TAG, "Config display BL mask=0x%llx", (unsigned long long)io_conf.pin_bit_mask);
-        gpio_config(&io_conf);
-        board_gpio_set_level(PDL_PIN_DISPLAY_BL, 1, "PDL_PIN_DISPLAY_BL");
-    }
+    ESP_LOGD(TAG, "Display BL (GPIO%d) left for LEDC (HAL_Backlight_Init)",
+             (int)PDL_PIN_DISPLAY_BL);
 #endif
 
     /* Amplifier SD_MODE (MAX98357A pin 4, GPIO2).

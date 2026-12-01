@@ -38,11 +38,23 @@
  *          publishes on EVENT_TOUCH_INPUT, so a consumer hit-tests in display
  *          space and never sees the panel's own axes. Re-read at runtime (1 Hz),
  *          so a web write takes effect without a reboot. See docs/hil.md.
+ *     backlight_percent
+ *       -> svc_backlight (layer 5): the LCD backlight level, 0..100 %. Read
+ *          once at boot by svc_backlight_start() (the panel would otherwise sit
+ *          at the HAL's duty 0, i.e. dark) and written by
+ *          svc_backlight_set_percent(), which applies the PWM level and
+ *          persists it in one call. This is the ONLY key that changes the
+ *          panel brightness today.
  *
  *   Stored only (no consumer yet -- persisted so the web UI can save
  *   them and a future component can honor them without a schema change):
- *     brightness_mode        -> backlight PWM HAL (separate PR)
- *     auto_brightness        -> backlight PWM + VEML7700 polling (separate PR)
+ *     brightness_mode        -> a NAMED preset (0 daylight / 1 evening / 2 calm)
+ *                               with no consumer: the applied level is the
+ *                               numeric backlight_percent above. Do not wire the
+ *                               two together until the three names have a
+ *                               meaning in percent.
+ *     auto_brightness        -> lux-driven auto-dim (VEML7700) -- deferred, see
+ *                               components/svc_backlight/include/svc_backlight.h
  *     night_lamp_enable      -> full-screen warm fill + low backlight (separate
  *                               PR). This is the LCD night mode and has nothing
  *                               to do with the WS2812B strip: that is led_mode.
@@ -144,6 +156,15 @@ typedef enum {
 #define SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT    3600u
 #define SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S      300u
 #define SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S      86400u
+
+/* LCD backlight level (svc_backlight), 0..100 %. 100 is both the factory value
+   and what "no dimming" means; it matches the plain-GPIO high the pin used to be
+   driven at, so a board upgrading from that build looks unchanged. 0 is a dark
+   panel -- legal and useful (a bedroom clock at 02:00), so it is NOT rejected,
+   unlike the night lamp's black colour. */
+#define SVC_CONFIG_BACKLIGHT_PERCENT_DEFAULT   100u
+#define SVC_CONFIG_BACKLIGHT_PERCENT_MIN       0u
+#define SVC_CONFIG_BACKLIGHT_PERCENT_MAX       100u
 
 /* Jamat anchor: how the congregational time is derived from a base time. */
 typedef enum {
@@ -284,6 +305,16 @@ typedef struct {
     uint8_t  touch_rotation;   /* 0..3 quarter turns clockwise, 0 = as reported */
     bool     touch_mirror_x;   /* mirror the rotated frame along X */
     bool     touch_mirror_y;   /* mirror the rotated frame along Y */
+
+    /* LCD backlight level (svc_backlight), appended last for the same reason as
+       every field above: no existing offset moves. 0..100 %, where 0 is a dark
+       panel (the clock keeps running) and 100 is full scale. The default is 100
+       because that is what the panel used to do when pdl_board_init() drove the
+       pin as a plain GPIO high, so an upgrading board looks unchanged.
+       Persisted under NVS key "backlight_pc"; svc_backlight applies it at boot
+       and on every write. Not to be confused with brightness_mode (a named
+       preset nothing reads) or auto_brightness (lux auto-dim, deferred). */
+    uint8_t  backlight_percent;
 } svc_config_t;
 
 /* --------------------------------------------------------------------------
@@ -464,6 +495,21 @@ esp_err_t svc_config_set_led_cycle_period_s(uint32_t seconds);
 esp_err_t svc_config_set_touch_rotation(uint8_t quarter_turns);
 esp_err_t svc_config_set_touch_mirror_x(bool enabled);
 esp_err_t svc_config_set_touch_mirror_y(bool enabled);
+
+/* LCD backlight level (components/svc_backlight), 0..100 %. Validated on write
+   AND on load -- a hand-edited NVS image cannot install a value the API would
+   reject -- and persisted under NVS key "backlight_pc".
+
+   percent above 100 is rejected (ESP_ERR_INVALID_ARG) rather than clamped, like
+   every other config setter; 0 is accepted, because a dark panel is a legitimate
+   setting (the clock keeps running).
+
+   NOTE: this only stores the value. A caller that wants the panel to change
+   *now* must go through svc_backlight_set_percent(), which persists through this
+   setter and writes the LEDC duty in the same call. Reaching for this function
+   directly is correct only where the hardware is not the point (a factory
+   reset, a bulk import). */
+esp_err_t svc_config_set_backlight_percent(uint8_t percent);
 
 #ifdef __cplusplus
 }

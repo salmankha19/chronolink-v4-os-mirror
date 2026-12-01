@@ -18,7 +18,7 @@ it, through their public headers.
 | 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231M), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A) |
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
-| 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
+| 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
 | 6 | Application | `ui_producer`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). |
 | — | Managed library | `chmorgan/esp-libhelix-mp3` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`. Not a layer and not a `components/` directory: it touches no hardware. Licence: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
 
@@ -52,6 +52,19 @@ takes the layer-5 slot above `hil`, `event_bus`, `svc_config`, `svc_time` and
 `svc_prayer_engine_service` only -- it never calls the HAL, it samples lux
 through `sensor_api.h`, and it publishes no events. See
 [night-lamp-design.md](night-lamp-design.md).
+
+**`svc_backlight`** (layer 5, LCD backlight) is the smallest service in the
+tree on purpose: one state variable (`backlight_percent`, 0-100, persisted by
+`svc_config` in NVS), one HIL call (`hil_backlight_set()`), no task, no event
+subscription, no fade. `svc_backlight_start()` initialises the HIL and applies
+the persisted level **before it returns** -- that ordering is the whole design,
+because `pdl_board_init()` no longer drives GPIO8 and `HAL_Backlight_Init()`
+leaves LEDC at duty 0, so a service that initialised without applying would
+leave the panel dark for the rest of the uptime. `svc_backlight_set_percent()`
+applies the duty first and persists second, so a dead NVS still dims the panel.
+Callers are `main` (boot) and `svc_http` (`POST /api/config`); both are the same
+synchronous call, which is why a web save dims the screen inside the request.
+Requires `hil` + `svc_config` only.
 
 ---
 
@@ -87,6 +100,7 @@ flowchart TB
         TCH[svc_touch]
         AUD[svc_audio]
         LED[svc_led]
+        BL[svc_backlight]
         RB[remote_bridge]
     end
     subgraph KERN["Kernel (4)"]
@@ -126,6 +140,8 @@ flowchart TB
     LED --> HILC
     LED --> CFG
     LED --> EB
+    BL --> HILC
+    BL --> CFG
     UIP --> EB
     UIP --> LED
     TIME --> EB
@@ -139,11 +155,18 @@ flowchart TB
 
 ## 4. Runtime model
 
-- `app_main()` (`main/main.c`) calls `boot_manager_init(0)`, registers
-  the built-in 8x8 font, starts `ui_producer`, starts `svc_time` (RTC +
-  NTP; it must be up before anything can publish
-  `EVENT_NETWORK_CONNECTED`), then starts `svc_network` (non-fatal if
-  Wi-Fi fails; the clock keeps running from the RTC).
+- `app_main()` (`main/main.c`) runs in this order: `boot_manager_init(0)`,
+  the built-in 8x8 font registration, `svc_config_start()` (data-only; the
+  boot continues on factory defaults if it fails), `svc_backlight_start()`
+  (applies the persisted panel level before the first frame is produced),
+  `ui_producer_start()`, `svc_time_start()` (RTC + NTP; it must be up before
+  anything can publish `EVENT_NETWORK_CONNECTED`), `svc_timetable_init()`,
+  `svc_prayer_engine_service_start()`, `svc_led_start()`,
+  `svc_network_start()` (non-fatal if Wi-Fi fails; the clock keeps running
+  from the RTC), `svc_http_start()`, `svc_audio_start()` (only on the
+  `svc_http` success path), `svc_scheduler_init()` / `svc_scheduler_start()`,
+  and finally `svc_touch_init()` / `svc_touch_start()` (~310 ms reset; it must
+  not sit between the event bus coming up and the services that need it).
 - `core_os_init()` creates the event bus and calls
   `display_manager_init()`.
 - `core_os_start()` starts with a kernel-owned `event_dispatch_task`

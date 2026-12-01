@@ -7,19 +7,21 @@
  *   1. boot_manager_init()  — NVS, FATFS, HAL, Core OS
  *   2. font_engine_register() — Register built-in 8×8 font (id = 0)
  *   3. svc_config_start()   — Configuration service (NVS namespace "config")
- *   4. ui_producer_start()  — Start declarative UI frame producer
- *   5. svc_time_start()     — RTC + NTP time service (first event-bus subscriber)
- *   6. svc_timetable_init() — Load year timetable from /storage (if present)
- *   7. svc_prayer_engine_service_start() — Prayer times + EVENT_PRAYER_TIMES_UPDATED
- *   8. svc_led_start()      — Night lamp (OFF/MANUAL/AUTO, lux hysteresis)
- *   9. svc_network_start()  — WiFi station; publishes EVENT_NETWORK_CONNECTED
- *  10. svc_http_start()     — HTTP server (REST + web UI + OTA)
- *  11. svc_audio_start()    — Adhan playback (after svc_http success)
- *  12. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
- *  13. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7),
- *      consumed by `ui_producer`'s tap handler (registered at step 4)
- *  14. audio_test_init()    — Initialize audio (if enabled)
- *  15. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
+ *   4. svc_backlight_start() — LCD backlight: LEDC owns GPIO8, persisted level
+ *      applied immediately (the HAL starts at duty 0, i.e. dark)
+ *   5. ui_producer_start()  — Start declarative UI frame producer
+ *   6. svc_time_start()     — RTC + NTP time service (first event-bus subscriber)
+ *   7. svc_timetable_init() — Load year timetable from /storage (if present)
+ *   8. svc_prayer_engine_service_start() — Prayer times + EVENT_PRAYER_TIMES_UPDATED
+ *   9. svc_led_start()      — Night lamp (OFF/MANUAL/AUTO, lux hysteresis)
+ *  10. svc_network_start()  — WiFi station; publishes EVENT_NETWORK_CONNECTED
+ *  11. svc_http_start()     — HTTP server (REST + web UI + OTA)
+ *  12. svc_audio_start()    — Adhan playback (after svc_http success)
+ *  13. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
+ *  14. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7),
+ *      consumed by `ui_producer`'s tap handler (registered at step 5)
+ *  15. audio_test_init()    — Initialize audio (if enabled)
+ *  16. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
  *      only after all services above are running (#129 R2: was previously
  *      called inside boot_manager_init(), before any service started).
  *
@@ -35,6 +37,7 @@
 #include "svc_time.h"
 #include "svc_network.h"
 #include "svc_config.h"
+#include "svc_backlight.h"
 #include "svc_prayer_engine_service.h"
 #include "svc_timetable.h"
 #include "svc_scheduler.h"
@@ -80,6 +83,24 @@ void app_main(void)
     if (config_err != ESP_OK) {
         ESP_LOGW(TAG, "svc_config_start failed: %s -- running on defaults",
                  esp_err_to_name(config_err));
+    }
+
+    /* LCD backlight (svc_backlight, layer 5). Here, and not later, for two
+       reasons:
+         - boot_manager_init() already ran HAL_Init(), so the panel exists and
+           a lit backlight shows something instead of a grey rectangle;
+         - pdl_board_init() no longer drives GPIO8 -- LEDC owns the pad from
+           this call on -- and HAL_Backlight_Init() starts at duty 0, so the
+           panel is DARK until svc_backlight_start() applies a level. It reads
+           `backlight_percent` from svc_config (hence after svc_config_start)
+           and writes it before returning, which is what closes that window.
+       Before ui_producer_start() so the first frame is never produced for a
+       dark panel. Non-fatal: a board without the pin keeps time, and svc_http
+       keeps working (the portal still stores the level). */
+    esp_err_t bl_err = svc_backlight_start();
+    if (bl_err != ESP_OK) {
+        ESP_LOGW(TAG, "svc_backlight_start failed: %s -- panel backlight not driven",
+                 esp_err_to_name(bl_err));
     }
 
     ui_producer_start();
@@ -178,7 +199,7 @@ void app_main(void)
        blocks ~310 ms for the FT6336U reset, so it must not sit between the
        event bus coming up and the services that need it. Its only consumer is
        ui_producer's tap handler, which registers its EVENT_TOUCH_INPUT
-       subscription in ui_producer_start() at step 4 -- long before this point,
+       subscription in ui_producer_start() at step 5 -- long before this point,
        so no event of the first presses can be missed. Non-fatal in both
        directions -- a controller that does not ACK means no touch input, and
        the clock is unaffected; that is why it is not part of the CR #3 gate

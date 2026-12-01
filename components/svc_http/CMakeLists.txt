@@ -17,6 +17,12 @@ idf_component_register(
         # No cycle: svc_led requires svc_config, svc_time and
         # svc_prayer_engine_service, none of which require svc_http.
         svc_led
+        # LCD backlight: POST /api/config writes `backlight_percent` through
+        # svc_backlight_set_percent(), which applies the LEDC duty and persists
+        # it in one call, so a web save dims the panel inside the request. Same
+        # layer argument as svc_led above; no cycle (svc_backlight requires
+        # hil + svc_config only).
+        svc_backlight
         # event_bus is unconditional even though only the /debug/audio hook
         # (CHRONOLINK_TEST_HOOKS) publishes an event: the linkage must not
         # depend on a build flag, the handler itself does. Same rule as

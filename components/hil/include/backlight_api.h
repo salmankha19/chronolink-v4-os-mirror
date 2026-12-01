@@ -20,9 +20,11 @@ extern "C" {
    belongs to the service which owns the panel, not to a thin adapter. */
 
 /* Configures the LEDC timer and channel and routes GPIO8 onto the LEDC signal.
-   The backlight goes OFF when this returns (the HAL initialises at duty 0 and
-   takes the pad over from the plain-GPIO high that pdl_board_init() left it
-   at), so call hil_backlight_set() straight afterwards. Idempotent.
+   The backlight goes OFF when this returns (the HAL initialises at duty 0), so
+   call hil_backlight_set() straight afterwards -- the pad is left untouched by
+   pdl_board_init() precisely so LEDC is its only owner, which also means the
+   panel is dark from reset until the first hil_backlight_set().
+   Idempotent.
 
    Returns false when the board has no backlight pin or the LEDC peripheral
    cannot be configured -- there is no mock fallback. */

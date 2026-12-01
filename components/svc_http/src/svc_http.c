@@ -14,6 +14,11 @@
  * svc_config and wake the automation task. The one exception is the manual
  * window, which has no svc_led setter because svc_led only reads it. */
 #include "svc_led.h"
+/* LCD backlight level for POST /api/config. Same-layer dependency on purpose,
+ * and the same path as the lamp: svc_backlight_set_percent() writes the LEDC
+ * duty AND persists `backlight_percent`, so a web save dims the panel inside
+ * the request and a reboot comes back to the same level. */
+#include "svc_backlight.h"
 #include "esp_system.h"
 #include "esp_random.h"
 #include "nvs.h"
@@ -423,6 +428,11 @@ static esp_err_t get_config_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "adhan_mode", cfg.adhan_mode);
     cJSON_AddNumberToObject(root, "adhan_volume", cfg.adhan_volume);
     cJSON_AddNumberToObject(root, "brightness_mode", cfg.brightness_mode);
+    /* LCD backlight (svc_backlight): the level the PWM is at right now, i.e. the
+       field svc_backlight_set_percent() writes. NOT the same thing as
+       `brightness_mode` above -- that is a named preset (daylight/evening/calm)
+       with no consumer yet, and nothing derives one from the other. */
+    cJSON_AddNumberToObject(root, "backlight_percent", cfg.backlight_percent);
     cJSON_AddNumberToObject(root, "high_lat_rule", cfg.high_lat_rule);
     cJSON_AddNumberToObject(root, "zawal_buffer_min", cfg.zawal_buffer_min);
     cJSON_AddBoolToObject(root, "auto_brightness", cfg.auto_brightness);
@@ -653,6 +663,13 @@ static esp_err_t post_config_handler(httpd_req_t *req)
               svc_config_set_adhan_volume((uint8_t)v));
     APPLY_NUM("brightness_mode", 0, 2,
               svc_config_set_brightness_mode((uint8_t)v));
+    /* LCD backlight, 0..100 %. Through svc_backlight_set_percent(), NOT
+       svc_config_set_backlight_percent(): the service setter writes the LEDC
+       duty and persists in the same call, so the panel dims inside this
+       request. 0 is legal (a dark panel at night -- the clock keeps running)
+       and is not confused with an error. */
+    APPLY_NUM("backlight_percent", 0, 100,
+              svc_backlight_set_percent((uint8_t)v));
 
     /* Bools */
     cJSON *auto_bright = cJSON_GetObjectItem(root, "auto_brightness");

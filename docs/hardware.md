@@ -231,7 +231,7 @@ handles both cases); (e) the `MOVE` rate under load.
 
 | Signal | Pin | Notes |
 |---|---|---|
-| `PDL_PIN_DISPLAY_BL` | 8 | gates the ST7796S module's LED string. Active high: driven high = lit. Plain GPIO, no strapping role |
+| `PDL_PIN_DISPLAY_BL` | 8 | gates the ST7796S module's LED string. Active high: higher duty = brighter, duty 0 = dark. PWM-only since 2026-12-01 -- `pdl_board_init()` does not touch the pad, `svc_backlight` owns it through LEDC. No strapping role |
 | PWM | - | LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE`, **5 kHz**, **10-bit** (duty 0..1023), `LEDC_AUTO_CLK` |
 
 The ST7796S has no brightness register -- a panel cannot dim its own backlight
@@ -242,22 +242,33 @@ the panel's own contrast curve.
 
 ### 6.1 Firmware path (implemented)
 
-1. `pdl_board_init()` configures GPIO8 as a plain push-pull output and drives it
-   **high**, before the panel is initialised, so the boot screen is visible with
-   no backlight driver involved. See `STATUS.md` for that ordering.
+1. `pdl_board_init()` no longer touches GPIO8. It used to configure it as a plain
+   push-pull output and drive it **high** so the boot screen was lit with no
+   backlight driver involved; that block was removed when `svc_backlight`
+   landed (2026-12-01), because a plain GPIO write and LEDC would then be two
+   owners of one pad. The pin stays undriven from reset until the LEDC path
+   below applies a level.
 2. `HAL_Backlight_Init()` (`components/chronolink_hal/src/hal_backlight.c`)
    configures LEDC timer 0 (5 kHz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`) and
    channel 0 (timer 0, GPIO8, duty 0, hpoint 0, no output inversion, interrupt
    left at `LEDC_INTR_DISABLE`). The channel configuration is what routes the
-   pad from plain GPIO onto the LEDC signal, so the pin stops being a static
-   high: **the panel goes dark** at duty 0 until a level is set.
+   pad onto the LEDC signal, so the pin starts at duty 0: **the panel is dark**
+   until a level is set.
 3. `HAL_Backlight_SetBrightness(percent)` clamps to 0..100, maps to duty
    0..1023 rounded to nearest, and calls `ledc_set_duty()` followed by
    `ledc_update_duty()`. `HAL_Backlight_Off()` is the 0 % wrapper.
 4. The HIL (`components/hil/include/backlight_api.h`, `hil_backlight_init` /
    `_set` / `_off`) only turns `hal_status_t` into `bool`. It caches no level,
-   persists nothing and applies no policy: fades, an NVS brightness value and
-   VEML7700 auto-dim are service-layer work.
+   persists nothing and applies no policy.
+5. **`svc_backlight` (layer 5) is the only caller.** `svc_backlight_start()`
+   runs from `app_main()` after `svc_config_start()` and before
+   `ui_producer_start()`: it calls `hil_backlight_init()`, reads the persisted
+   `backlight_percent` (default 100) and applies it **before returning**, so the
+   duty-0 window in step 2 lasts milliseconds instead of the whole uptime.
+   `svc_backlight_set_percent(0..100)` writes the PWM first and persists second,
+   and is called from `POST /api/config`. A value above 100 is rejected, never
+   clamped. What is still missing is policy, not plumbing: fades, VEML7700
+   auto-dim and the LCD night schedule.
 5. **`LEDC_LOW_SPEED_MODE` is the only mode on this chip.**
    `SOC_LEDC_SUPPORT_HS_MODE` is not defined for the ESP32-S3, so
    `LEDC_HIGH_SPEED_MODE` is not a member of `ledc_mode_t` and naming it would
