@@ -68,9 +68,51 @@ draw key, drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1, h=18) at the top of th
 face, clear of the bottom red banner. Still one producer, one task (stack raised
 3072 -> 4096 B for the frame + drain locals), no HAL call. The queue is flushed
 with `xQueueReset()` when the clock face returns from the AP screen, so
-provisioning taps are never replayed. Slice 2 (positioned buttons, and the
-rotation of `svc_touch`'s raw panel coordinates onto the display frame that they
-need) is **not** implemented — see `night-lamp-design.md` §3.1.
+provisioning taps are never replayed. Slice 2 (positioned buttons) is **not**
+implemented — but the rotation of `svc_touch`'s coordinates onto the display
+frame that it needed now exists, see the next entry.
+
+**Touch orientation is configurable (2026-12-01).** `svc_touch` now publishes
+**display-space** coordinates instead of raw panel coordinates. `svc_config`
+grew three fields, appended at the end of `svc_config_t` so no existing offset
+moved: `touch_rotation` (`uint8_t`, NVS `touch_rot`, **0..3 quarter turns
+clockwise**, default **0**), `touch_mirror_x` and `touch_mirror_y` (`bool`, NVS
+`touch_mir_x` / `touch_mir_y`, default **false**). All three are validated on
+write *and* on load: a stored rotation above 3 keeps the identity mapping and
+logs a warning, and a rotation above 3 sent to the setter is rejected with
+`ESP_ERR_INVALID_ARG` rather than masked (masking would turn "270 deg" into "no
+rotation"). The poll task applies them to every sample before publishing —
+rotate in the panel frame, mirror in the **rotated** frame, clamp last — and
+derives the output frame from `HIL_TOUCH_MAX_X/Y` alone, so `svc_touch` still
+includes no `HAL_GFX` and no `display_manager` header. Transform, integer only:
+
+| Output frame | Size | `x'` | `y'` |
+|---|---|---|---|
+| rotation 0 | 480x320 | `x` | `y` |
+| rotation 1 (90 CW) | 320x480 | `319 - y` | `x` |
+| rotation 2 (180) | 480x320 | `479 - x` | `319 - y` |
+| rotation 3 (270 CW) | 320x480 | `y` | `479 - x` |
+
+then `x' = W' - 1 - x'` if `touch_mirror_x`, `y' = H' - 1 - y'` if
+`touch_mirror_y` (where `W' x H'` is the output frame above), then clamp to
+`W'-1` / `H'-1`. `s_last_x` / `s_last_y` hold published coordinates, so the
+synthetic `UP` and the `MOVE`-changed test both work in the published frame
+rather than mixing raw and display values. The orientation is re-read once a
+second (`TOUCH_ORIENT_REFRESH_FRAMES`, i.e. 50 polls, so the config mutex is taken
+1x/s not 50x/s), which means a web write applies within ~1 s **without a
+reboot**, and every `DOWN` logs `raw (x,y) -> display (x,y)` at **debug** level
+(the persisted `sdkconfig.single_mcu` has `CONFIG_LOG_MAXIMUM_LEVEL=3`, i.e.
+INFO, so `ESP_LOGD` is compiled out today: raise `CONFIG_LOG_MAXIMUM_LEVEL` to
+DEBUG and rebuild for an on-glass session -- `esp_log_level_set()` alone cannot
+turn it back on). Web: `GET /api/config` returns
+`touch_rotation`, `touch_mirror_x`, `touch_mirror_y`; `POST /api/config` accepts
+them through `svc_config_set_touch_rotation/_mirror_x/_mirror_y` (the rotation
+through the existing `APPLY_NUM` range check, the mirrors as JSON bools). No
+auth change, no new endpoint, and the portal has no Touch card yet — the keys
+are API-only until the app-layer UI lands. Build: `svc_touch` now
+`REQUIRES svc_config` (same layer, downward only — `svc_config` requires neither
+`svc_touch` nor the event bus, so there is no cycle). **Hardware verification
+pending:** which `touch_rotation` / mirror combination the fitted module needs.
 
 **Night-lamp web control (2026-11-29).** The lamp is now configurable from the
 existing portal; **no new endpoint was added**. `GET /api/config` returns six new
@@ -786,7 +828,8 @@ escape hatch: `docs/boot.md`.
 Code: `components/svc_touch` (public header `svc_touch.h`, source
 `svc_touch.c`); event id `EVENT_TOUCH_INPUT = 7` in `event_bus.h`, payload
 `touch_event_payload_t` in `svc_touch.h`. Consumes the HIL only
-(`touch_api.h`): no HAL header, no ESP-IDF driver header, no I2C call.
+(`touch_api.h`) plus `svc_config` for the panel orientation: no HAL header, no
+ESP-IDF driver header, no I2C call.
 
 Shape: `svc_touch_init()` calls `hil_touch_init()` once (blocks ~310 ms for
 the FT6336U reset -- 10 ms low + 300 ms settle -- plus up to three probes)
@@ -826,11 +869,20 @@ logged once per 100 (~2 s), with a recovery line when reads come back.
 
 Known limitations (design decisions, not bugs):
 
-- **Coordinates are raw panel coordinates** (0..479 x 0..319). Rotation /
-  mirroring onto the display frame is not applied yet; it belongs to this
-  service and lands with the first consumer that hit-tests against the panel.
-  `docs/hal.md` "Capacitive touch FT6336U" still records the frame itself as
-  unverified on hardware (480x320 landscape vs 320x480 portrait).
+- **Coordinates are display-space, not raw panel coordinates.** Each sample is
+  rotated by `touch_rotation` (0..3 quarter turns clockwise), mirrored by
+  `touch_mirror_x` / `touch_mirror_y` in the rotated frame, then clamped to the
+  output frame; the published frame is 480x320 at rotation 0/180 and 320x480 at
+  90/270, derived from `HIL_TOUCH_MAX_X/Y` only (no `HAL_GFX`, no
+  `display_manager`). Defaults (rotation 0, no mirror) are the identity mapping.
+  The values live in `svc_config`, so they persist in NVS, are on `GET`/`POST
+  /api/config`, and are re-read once a second -- a write applies within ~1 s with
+  no reboot. Because the rotation decides the frame size, changing it while a
+  finger is down can move that press's `UP` into the new frame: harmless for a
+  tap, worth knowing for a drag. Which combination the fitted module needs is
+  **still unverified** -- a one-session on-glass measurement with the `DOWN`
+  debug log, not an inference (and the panel's own frame is likewise unverified
+  on hardware, 480x320 landscape vs 320x480 portrait, see `docs/hal.md`).
 - **No gestures.** Tap / click / long-press classification is consumer-side;
   the service publishes edges only.
 - **Publish policy.** `event_bus_publish()` never blocks: on a full 32-slot
@@ -845,12 +897,15 @@ Known limitations (design decisions, not bugs):
 - **Polled, not interrupt-driven.** `HAL_TOUCH_IsInterruptAsserted()` exists
   but the HIL does not expose it, so INT (GPIO11) is unused for now. At 50 Hz
   the cost is one 5-byte burst per 20 ms and the latency is at most 20 ms.
-- **No calibration / no persisted state** -- none is needed for a capacitive
-  panel, and nothing here survives a reboot.
+- **No calibration** -- a capacitive panel needs none, and nothing in this
+  component survives a reboot. The one piece of state it honours, the
+  orientation, is persisted by `svc_config` (`touch_rotation`, `touch_mirror_x`,
+  `touch_mirror_y`), not here.
 
-Hardware verification pending: the coordinate frame, whether a real `UP`
-event ever arrives in practice (the table handles both cases), and the `MOVE`
-rate under load.
+Hardware verification pending: the coordinate frame, which `touch_rotation` /
+mirror combination the fitted module needs, whether a real `UP` event ever
+arrives in practice (the table handles both cases), and the `MOVE` rate under
+load.
 
 ---
 
@@ -880,14 +935,14 @@ this, and is it proven?"
 | 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
-| 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys (incl. `led_palette[4]`, `led_cycle_period_s`) |
+| 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys (incl. `led_palette[4]`, `led_cycle_period_s`), `touch_rotation` / `touch_mirror_x` / `touch_mirror_y` |
 | 5 | `svc_prayer_engine` | yes | verified — host tests, +/-30 s vs AlAdhan |
 | 5 | `svc_prayer_engine_service` | yes | verified — three-tier snapshot, byte-identical log check |
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
 | 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
-| 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below |
+| 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
@@ -979,9 +1034,10 @@ goes through `svc_config_set_led_manual_window()`. Reads stay unauthenticated, t
 POST uses the existing `X-Chronolink-Auth` token. Detail: the summary paragraph at
 the top of this file.
 
-Not implemented: positioned panel buttons (Slice 2), rotation of the raw touch
-coordinates, a palette longer than four entries, gamma correction, per-LED
-effects, and strip hardware verification.
+Not implemented: positioned panel buttons (Slice 2), a palette longer than four
+entries, gamma correction, per-LED effects, and strip hardware verification. (The
+rotation of the touch coordinates itself now exists — `svc_touch` publishes
+display-space coordinates, see its section above.)
 
 ---
 

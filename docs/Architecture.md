@@ -183,10 +183,12 @@ flowchart TB
   the previous sample and synthesises the UP on the DOWN/MOVE -> NONE
   transition; it also never emits a second DOWN while the finger stays down,
   and a failed I2C read (the HIL returns `false`) leaves the state untouched
-  instead of manufacturing a release. Coordinates are raw panel coordinates --
-  rotation onto the display frame is not applied yet. Non-fatal: a controller
-  that does not ACK means no touch input and the clock is unaffected. Details
-  in `STATUS.md` (`svc_touch`).
+  instead of manufacturing a release. Coordinates are published in
+  **display-space**: the service applies `svc_config`'s `touch_rotation` (0..3
+  quarter turns clockwise), then `touch_mirror_x` / `touch_mirror_y`, then a
+  clamp, so a consumer hit-tests the frame the display shows. Non-fatal: a
+  controller that does not ACK means no touch input and the clock is unaffected.
+  Details in `STATUS.md` (`svc_touch`).
 - `svc_audio_start()` runs on `svc_http_start()`'s success path and
   **before** the scheduler, so the first prayer event already has a
   subscriber. One task (`svc_audio`, 6 KB stack,
@@ -230,8 +232,9 @@ flowchart TB
   `"LAMP <MODE> <ON|OFF>"` badge into the draw key, so the tap and svc_led's own
   decisions (AUTO switching the lamp at Maghrib) both reach the panel through
   the existing render-on-change path. Still one task, one producer, no HAL call:
-  application -> service only. Slice 2 (positioned buttons, rotation of the raw
-  panel coordinates) is not implemented; see `night-lamp-design.md` §3.1.
+  application -> service only. Slice 2 (positioned buttons) is not implemented —
+  the coordinate rotation it needs now exists in `svc_touch`; see
+  `night-lamp-design.md` §3.1.
 - **Night lamp (implemented):** `svc_led` (layer 5) owns the OFF / MANUAL /
   AUTO state machine, the Maghrib -> sunrise active window, the lux hysteresis
   (on below 10 lux, off above 20 lux, 5 s dwell), the colour fade, the palette

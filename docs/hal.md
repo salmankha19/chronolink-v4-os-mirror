@@ -214,12 +214,15 @@ two GPIOs of its own.
   leaves RST high, so a retry is just another call.
 - **Out of scope at this layer (service layer instead):** mapping raw panel
   coordinates onto the display (rotation, mirror, scaling) and publishing touch
-  events on the kernel event bus. Publishing is now implemented by `svc_touch`
-  (50 Hz poll -> `EVENT_TOUCH_INPUT`, synthetic `NONE -> UP` release; see
-  `docs/STATUS.md`); rotation/mirroring is still unapplied. The clamp bounds
-  above are the 480x320 landscape frame; a module that reports in 320x480
-  portrait instead needs them swapped. Unverified on hardware -- see
-  `STATUS.md`.
+  events on the kernel event bus. Both are implemented by `svc_touch` (50 Hz
+  poll -> `EVENT_TOUCH_INPUT`, synthetic `NONE -> UP` release; see
+  `docs/STATUS.md`). `svc_touch` applies the orientation from `svc_config`
+  (`touch_rotation` 0..3 quarter turns clockwise, then `touch_mirror_x` /
+  `touch_mirror_y`, then a clamp), so the coordinates it publishes are already
+  display-space. The clamp bounds above are the 480x320 landscape frame; a module
+  that reports in 320x480 portrait instead needs them swapped -- and then
+  `touch_rotation` must be 0 or 2 if the published frame is to stay 320x480.
+  Unverified on hardware -- see `STATUS.md`.
 
 ### Backlight PWM (GPIO8)
 

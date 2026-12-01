@@ -19,7 +19,10 @@ extern "C" {
 
    Out of scope here, deliberately: mapping raw panel coordinates onto the
    display (rotation, mirror, scaling) and publishing touch events on the
-   kernel event bus. Both belong to the service that owns the touch input. */
+   kernel event bus. Both belong to the service that owns the touch input --
+   `svc_touch` publishes `EVENT_TOUCH_INPUT` and applies the configurable
+   rotation / mirror from `svc_config` before it does, so nothing above this
+   layer ever sees a raw panel coordinate. */
 
 /* Values written to *event by hil_touch_read(). Plain numbers rather than an
    enum so the HIL owns no HAL type; they match HAL_TOUCH_* by construction via

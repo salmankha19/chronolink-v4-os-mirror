@@ -32,6 +32,12 @@
  *          user colour, the 0..100 % brightness scale, the MANUAL window, the
  *          palette-cycle switch, the four cycle colours and the loop period.
  *          See docs/night-lamp-design.md.
+ *     touch_rotation, touch_mirror_x, touch_mirror_y
+ *       -> svc_touch (layer 5): the orientation of the touch panel relative to
+ *          the display frame. svc_touch applies them to every coordinate it
+ *          publishes on EVENT_TOUCH_INPUT, so a consumer hit-tests in display
+ *          space and never sees the panel's own axes. Re-read at runtime (1 Hz),
+ *          so a web write takes effect without a reboot. See docs/hil.md.
  *
  *   Stored only (no consumer yet -- persisted so the web UI can save
  *   them and a future component can honor them without a schema change):
@@ -266,6 +272,18 @@ typedef struct {
        loop would then be invisible. */
     uint32_t led_palette[SVC_CONFIG_LED_PALETTE_COUNT];
     uint32_t led_cycle_period_s;   /* one full loop, 300..86400 s, default 3600 */
+
+    /* Touch orientation (svc_touch), appended last for the same reason as every
+       field above: no existing offset moves. `touch_rotation` is the number of
+       90 deg CLOCKWISE quarter turns applied to the panel's own coordinates
+       before they are published (0..3 = 0/90/180/270 deg); the two mirror flags
+       are applied AFTER the rotation, in the rotated (display) frame. The
+       defaults are the identity mapping, so a fresh board publishes exactly what
+       the panel reports. The rotation also decides the published dimensions:
+       0/180 keep the panel-native frame, 90/270 swap it. */
+    uint8_t  touch_rotation;   /* 0..3 quarter turns clockwise, 0 = as reported */
+    bool     touch_mirror_x;   /* mirror the rotated frame along X */
+    bool     touch_mirror_y;   /* mirror the rotated frame along Y */
 } svc_config_t;
 
 /* --------------------------------------------------------------------------
@@ -423,6 +441,29 @@ esp_err_t svc_config_set_led_cycle(bool enabled);
 esp_err_t svc_config_set_led_manual_window(uint16_t on_min, uint16_t off_min);
 esp_err_t svc_config_set_led_palette_entry(uint8_t idx, uint32_t rgb);
 esp_err_t svc_config_set_led_cycle_period_s(uint32_t seconds);
+
+/* Touch orientation (components/svc_touch). svc_touch applies these to every
+   coordinate it publishes on `EVENT_TOUCH_INPUT`, so a consumer hit-tests the
+   display frame and never has to know the panel's own axes
+   (docs/hil.md, "Capacitive touch").
+
+   svc_config_set_touch_rotation(): quarter turns CLOCKWISE, 0..3
+                               (0/90/180/270 deg). Anything above 3 is rejected,
+                               not wrapped into a different orientation.
+   svc_config_set_touch_mirror_x(): mirror the rotated frame along X.
+   svc_config_set_touch_mirror_y(): mirror the rotated frame along Y.
+                               Both default to false. A mirror is applied AFTER
+                               the rotation, so it flips the frame the display
+                               actually shows rather than the panel's own axes.
+
+   All three are validated on write AND on load, are persisted to NVS, and are
+   re-read by svc_touch at runtime (1 Hz), so a change takes effect without a
+   reboot. Because the rotation decides the published dimensions too, a change
+   of rotation while a finger is down can shift the coordinates of that press's
+   UP by one frame -- harmless for a tap, worth knowing for a drag. */
+esp_err_t svc_config_set_touch_rotation(uint8_t quarter_turns);
+esp_err_t svc_config_set_touch_mirror_x(bool enabled);
+esp_err_t svc_config_set_touch_mirror_y(bool enabled);
 
 #ifdef __cplusplus
 }

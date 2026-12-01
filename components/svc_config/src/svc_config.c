@@ -58,6 +58,12 @@ static const char *TAG = "svc_config";
 #define NVS_KEY_SEASON_WINTER_D "season_win_d"
 #define NVS_KEY_HIJRI_OFFSET    "hijri_off"
 #define NVS_KEY_HIJRI_METHOD    "hijri_meth"
+/* Touch panel orientation (svc_touch). `touch_rot` is 0..3 quarter turns
+   clockwise; the mirrors are 0/1. Same namespace as every other setting, so a
+   factory reset (which erases it) returns the panel to its native frame. */
+#define NVS_KEY_TOUCH_ROT      "touch_rot"   /* uint8, 0..3 */
+#define NVS_KEY_TOUCH_MIR_X    "touch_mir_x" /* uint8, 0/1 */
+#define NVS_KEY_TOUCH_MIR_Y    "touch_mir_y" /* uint8, 0/1 */
 static const char *const k_adhan_offset_keys[SVC_CONFIG_PRAYER_COUNT] = {
     "adhan_off_0",
     "adhan_off_1",
@@ -263,6 +269,13 @@ static void set_defaults(svc_config_t *c)
     c->season.summer_start_day   = 25;
     c->season.winter_start_month = 10;
     c->season.winter_start_day   = 25;
+
+    /* Touch orientation (svc_touch): identity. A fresh board publishes exactly
+       the frame the FT6336U reports, so nothing is silently rotated before an
+       installer has tuned it on glass (docs/hil.md). */
+    c->touch_rotation = 0;
+    c->touch_mirror_x = false;
+    c->touch_mirror_y = false;
 
     apply_preset_unlocked(c, SVC_CONFIG_PRESET_HORSHAM_UK);
 }
@@ -584,6 +597,31 @@ static void load_from_nvs_unlocked(void)
                      (unsigned long)cycle_len,
                      (unsigned long)SVC_CONFIG_LED_CYCLE_PERIOD_DEFAULT);
         }
+    }
+
+    /* Touch orientation (svc_touch), validated exactly as the setters validate
+       it: a hand-edited NVS image must not be able to install a fourth turn
+       (which would divide the frame by a dimension that does not exist). A
+       rejected rotation keeps the identity mapping rather than a guessed
+       quarter turn; the mirrors are plain 0/1 flags, so anything non-zero is
+       true, exactly like auto_brightness / night_lamp_enable above. */
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_TOUCH_ROT, &v) == ESP_OK) {
+        if (v <= 3u) {
+            s_cache.touch_rotation = v;
+        } else {
+            ESP_LOGW(TAG, "stored touch_rotation %u out of range -- using 0", v);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_TOUCH_MIR_X, &v) == ESP_OK) {
+        s_cache.touch_mirror_x = (v != 0);
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_TOUCH_MIR_Y, &v) == ESP_OK) {
+        s_cache.touch_mirror_y = (v != 0);
     }
 
     // Hijri offset
@@ -994,6 +1032,53 @@ esp_err_t svc_config_set_led_cycle_period_s(uint32_t seconds)
 
     s_cache.led_cycle_period_s = seconds;
     esp_err_t err = persist_u32(NVS_KEY_LED_CYCLEN, seconds);
+    lock_give();
+    return err;
+}
+
+/* --------------------------------------------------------------------------
+ * Touch orientation (components/svc_touch)
+ *
+ * Storage + validation only, exactly like the night-lamp group above: svc_touch
+ * reads these and applies them to the coordinates it publishes on
+ * EVENT_TOUCH_INPUT. A rotation above 3 is a caller bug (there is no fourth
+ * quarter turn), so it is rejected rather than masked to 0 -- masking would
+ * silently turn "270 deg" into "no rotation at all".
+ * -------------------------------------------------------------------------- */
+
+esp_err_t svc_config_set_touch_rotation(uint8_t quarter_turns)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (quarter_turns > 3u) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.touch_rotation = quarter_turns;
+    esp_err_t err = persist_u8(NVS_KEY_TOUCH_ROT, quarter_turns);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_touch_mirror_x(bool enabled)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.touch_mirror_x = enabled;
+    esp_err_t err = persist_u8(NVS_KEY_TOUCH_MIR_X, enabled ? 1 : 0);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_touch_mirror_y(bool enabled)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.touch_mirror_y = enabled;
+    esp_err_t err = persist_u8(NVS_KEY_TOUCH_MIR_Y, enabled ? 1 : 0);
     lock_give();
     return err;
 }

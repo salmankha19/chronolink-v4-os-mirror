@@ -19,12 +19,20 @@
  * tap would look like a press that never ends. A consumer can therefore treat
  * DOWN and UP as a matched pair and never has to know about the controller.
  *
- * **Coordinates are raw panel coordinates** in the frame the controller
- * reports: 0..`HIL_TOUCH_MAX_X` and 0..`HIL_TOUCH_MAX_Y` (479 / 319 on this
- * build). Rotation / mirroring onto the display frame is deliberately NOT
- * applied here yet -- it belongs to this service (the owner of the touch
- * input, see `docs/hil.md`) and lands with the first consumer that hit-tests
- * against the panel. See `docs/STATUS.md`, section `svc_touch`.
+ * **Coordinates are display-space.** Every published coordinate has had the
+ * panel orientation applied: `touch_rotation` (0..3 quarter turns clockwise)
+ * first, then `touch_mirror_x` / `touch_mirror_y`, then a clamp. The three live
+ * in `svc_config` (keys `touch_rotation`, `touch_mirror_x`, `touch_mirror_y`,
+ * written from POST /api/config) and are re-read once a second, so a change
+ * takes effect without a reboot. With the defaults (rotation 0, no mirror) the
+ * transform is the identity -- the published coordinate is the one the FT6336U
+ * reported.
+ *
+ * The published frame is 480 x 320 for rotation 0 / 180 and 320 x 480 for
+ * rotation 90 / 270, derived from `HIL_TOUCH_MAX_X` / `HIL_TOUCH_MAX_Y` -- this
+ * service never includes `HAL_GFX` or `display_manager`, so the HIL stays the
+ * only geometry source. A consumer therefore hit-tests the frame the display
+ * shows without knowing the panel's own axes. See `docs/hil.md`.
  */
 #pragma once
 
@@ -42,10 +50,15 @@ extern "C" {
 #endif
 
 /* Payload of EVENT_TOUCH_INPUT (7). Consumers cast evt->data to this type.
-   6 bytes: x (2) + y (2) + event (1) + 1 pad. Fits event_t.data[32]. */
+   6 bytes: x (2) + y (2) + event (1) + 1 pad. Fits event_t.data[32].
+
+   x / y are published coordinates: 0..published_width-1 and
+   0..published_height-1, where the published frame is the panel frame (480 x
+   320) turned by touch_rotation (so 320 x 480 at 90 / 270 deg) and optionally
+   mirrored. That is the frame the display shows, not the panel's own axes. */
 typedef struct {
-    uint16_t x;     /* 0..HIL_TOUCH_MAX_X */
-    uint16_t y;     /* 0..HIL_TOUCH_MAX_Y */
+    uint16_t x;     /* 0..479 at rot 0/2, 0..319 at rot 1/3 (published frame) */
+    uint16_t y;     /* 0..319 at rot 0/2, 0..479 at rot 1/3 (published frame) */
     uint8_t  event; /* HIL_TOUCH_EVENT_DOWN / _MOVE / _UP -- never _NONE */
 } touch_event_payload_t;
 

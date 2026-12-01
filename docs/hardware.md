@@ -191,22 +191,34 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    `touch_event_payload_t { x, y, event }` per edge. Because a release arrives
    as `NONE` rather than `UP` (item 5 above), the service keeps the previous
    sample and synthesises the UP itself; the full edge table is in
-   `docs/STATUS.md` (`svc_touch`). **Rotation / mirroring onto the display
-   frame is not applied** — the service publishes raw panel coordinates, and
-   that mapping is deferred to the first UI consumer that hit-tests against the
-   panel. The first consumer is `ui_producer` (Slice 1, `night-lamp-design.md`
-   §3.1), which is a whole-screen tap and therefore still does not hit-test, so
-   the mapping is still owed to Slice 2's positioned buttons. INT (GPIO11) is
-   unused: the HIL does not expose the level read, so the service is polled, not
-   interrupt-driven.
+   `docs/STATUS.md` (`svc_touch`). **The coordinates it publishes are
+   display-space**: before publishing, each sample is rotated by
+   `svc_config.touch_rotation` (0..3 quarter turns clockwise), then mirrored by
+   `touch_mirror_x` / `touch_mirror_y` in the rotated frame, then clamped. The
+   output frame is derived from `HIL_TOUCH_MAX_X/Y`, not from the display
+   driver: 480x320 at rotation 0/180, 320x480 at 90/270. Defaults (rotation 0,
+   no mirror) are the identity mapping, so the published point is the one the
+   panel reported until an installer tunes it. The three settings are read
+   through `svc_config` (so they persist in NVS and are on `GET`/`POST
+   /api/config`) and re-read once a second by the poll task — a web write takes
+   effect within ~1 s, no reboot. A `DOWN` also logs its raw -> published pair at
+   **debug** level, which is the quickest way to pick the right rotation on
+   glass. The first consumer is `ui_producer` (Slice 1, `night-lamp-design.md`
+   §3.1), which is a whole-screen tap and therefore does not hit-test; the
+   positioned buttons of Slice 2 get an honest frame to hit-test now. INT
+   (GPIO11) is unused: the HIL does not expose the level read, so the service is
+   polled, not interrupt-driven.
 
 **Unverified on hardware:** (a) the coordinate frame the module reports -- the
 clamp assumes 480x320 landscape, a module that reports 320x480 portrait needs
-`HAL_TOUCH_MAX_X/Y` swapped; (b) whether the module fits its own pull-up on INT,
-since the driver only enables the ESP32 internal one (~45 kR), which is fine for
-a short trace and weak for a long one; (c) whether a real `UP` event ever
-arrives in practice (`svc_touch` handles both cases); (d) the `MOVE` rate under
-load.
+`HAL_TOUCH_MAX_X/Y` swapped (and `touch_rotation` 0 or 2 to keep the published
+frame 320x480); (b) which `touch_rotation` / mirror combination actually lands
+the published point under the finger on the fitted module -- that is a
+one-session on-glass measurement with the debug log above, not an inference;
+(c) whether the module fits its own pull-up on INT, since the driver only enables
+the ESP32 internal one (~45 kR), which is fine for a short trace and weak for a
+long one; (d) whether a real `UP` event ever arrives in practice (`svc_touch`
+handles both cases); (e) the `MOVE` rate under load.
 
 ---
 
