@@ -197,7 +197,8 @@ static void refresh_lamp_label(void)
    Slice 1 is a whole-screen control: every tap advances the mode, whatever the
    coordinates. Slice 2 replaces this with positioned buttons (docs/STATUS.md,
    docs/night-lamp-design.md), which is why the coordinates are logged now --
-   they are raw panel coordinates, and nothing hit-tests against that frame yet.
+   svc_touch publishes display-space coordinates (its own rotation/mirror from
+   svc_config already applied), so Slice 2 can hit-test the frame it draws in.
 
    Only HIL_TOUCH_EVENT_DOWN is accepted. svc_touch emits exactly one DOWN per
    press (the controller repeats DOWN while a finger rests) and pairs it with a

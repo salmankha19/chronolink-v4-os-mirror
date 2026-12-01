@@ -451,6 +451,15 @@ static esp_err_t get_config_handler(httpd_req_t *req)
     }
     cJSON_AddNumberToObject(root, "led_cycle_period_s", cfg.led_cycle_period_s);
 
+    /* Touch panel orientation (svc_touch). `touch_rotation` is quarter turns
+       clockwise (0..3), the two mirrors are JSON bools, because the web form
+       binds them to checkboxes while the stored fields are 0/1 uint8_t. svc_touch
+       reads them once a second, so a write here takes effect without a reboot and
+       without the client knowing it re-orients the panel. See docs/hil.md. */
+    cJSON_AddNumberToObject(root, "touch_rotation", cfg.touch_rotation);
+    cJSON_AddBoolToObject(root, "touch_mirror_x", cfg.touch_mirror_x);
+    cJSON_AddBoolToObject(root, "touch_mirror_y", cfg.touch_mirror_y);
+
     cJSON *iqamah = cJSON_AddArrayToObject(root, "iqamah_offsets");
     cJSON *adhan_offsets = cJSON_AddArrayToObject(root, "adhan_offsets");
     for (int i = 0; i < SVC_CONFIG_PRAYER_COUNT; i++) {
@@ -953,6 +962,29 @@ static esp_err_t post_config_handler(httpd_req_t *req)
               (double)SVC_CONFIG_LED_CYCLE_PERIOD_MIN_S,
               (double)SVC_CONFIG_LED_CYCLE_PERIOD_MAX_S,
               svc_led_set_cycle_period_s((uint32_t)v));
+
+    /* Touch orientation (svc_touch). Validation before the cast, same rule as
+       everywhere above: the rotation is 0..3 quarter turns clockwise and a value
+       outside that is rejected rather than masked (a silent "4" would become "no
+       rotation at all"), and the mirrors are JSON bools so a string or an
+       out-of-range int is ignored instead of being read as "mirrored".
+
+       No recalculate() is needed for these: they do not move a prayer time. The
+       unconditional recalculate at the end of this handler still runs, which is
+       harmless -- it is the same path a night-lamp write takes. */
+    APPLY_NUM("touch_rotation", 0, 3,
+              svc_config_set_touch_rotation((uint8_t)v));
+    {
+        cJSON *mir_x = cJSON_GetObjectItem(root, "touch_mirror_x");
+        if (cJSON_IsBool(mir_x)) {
+            APPLY(svc_config_set_touch_mirror_x(cJSON_IsTrue(mir_x)));
+        }
+
+        cJSON *mir_y = cJSON_GetObjectItem(root, "touch_mirror_y");
+        if (cJSON_IsBool(mir_y)) {
+            APPLY(svc_config_set_touch_mirror_y(cJSON_IsTrue(mir_y)));
+        }
+    }
 
     cJSON_Delete(root);
     #undef APPLY_NUM
