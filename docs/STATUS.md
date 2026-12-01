@@ -69,8 +69,9 @@ face, clear of the bottom red banner. Still one producer, one task (stack raised
 3072 -> 4096 B for the frame + drain locals), no HAL call. The queue is flushed
 with `xQueueReset()` when the clock face returns from the AP screen, so
 provisioning taps are never replayed. Slice 2 (positioned buttons) is **not**
-implemented — but the rotation of `svc_touch`'s coordinates onto the display
-frame that it needed now exists, see the next entry.
+implemented — but its two prerequisites are: the rotation of `svc_touch`'s
+coordinates onto the display frame (Slice 2a) and the portal's Touch Panel card
+(Slice 2b), see the next entry.
 
 **Touch orientation is configurable (2026-12-01).** `svc_touch` now publishes
 **display-space** coordinates instead of raw panel coordinates. `svc_config`
@@ -108,8 +109,12 @@ turn it back on). Web: `GET /api/config` returns
 `touch_rotation`, `touch_mirror_x`, `touch_mirror_y`; `POST /api/config` accepts
 them through `svc_config_set_touch_rotation/_mirror_x/_mirror_y` (the rotation
 through the existing `APPLY_NUM` range check, the mirrors as JSON bools). No
-auth change, no new endpoint, and the portal has no Touch card yet — the keys
-are API-only until the app-layer UI lands. Build: `svc_touch` now
+auth change, no new endpoint. The portal's **Touch Panel card (2026-12-01,
+Device tab)** exposes the same three keys for on-glass tuning — front-end only
+(`www/index.html`; `index_html.c` regenerated with `scripts/embed_html.py`, page
+now 76 441 B): a four-option rotation select plus the two mirror checkboxes,
+filled by `loadConfig()` and posted by the one `saveConfig()` payload. Build:
+`svc_touch` now
 `REQUIRES svc_config` (same layer, downward only — `svc_config` requires neither
 `svc_touch` nor the event bus, so there is no cycle). **Hardware verification
 pending:** which `touch_rotation` / mirror combination the fitted module needs.
@@ -876,8 +881,9 @@ Known limitations (design decisions, not bugs):
   90/270, derived from `HIL_TOUCH_MAX_X/Y` only (no `HAL_GFX`, no
   `display_manager`). Defaults (rotation 0, no mirror) are the identity mapping.
   The values live in `svc_config`, so they persist in NVS, are on `GET`/`POST
-  /api/config`, and are re-read once a second -- a write applies within ~1 s with
-  no reboot. Because the rotation decides the frame size, changing it while a
+  /api/config`, are settable from the portal's Touch Panel card (Device tab,
+  front-end only), and are re-read once a second -- a write applies within ~1 s
+  with no reboot. Because the rotation decides the frame size, changing it while a
   finger is down can move that press's `UP` into the new frame: harmless for a
   tap, worth knowing for a drag. Which combination the fitted module needs is
   **still unverified** -- a one-session on-glass measurement with the `DOWN`
@@ -1034,10 +1040,11 @@ goes through `svc_config_set_led_manual_window()`. Reads stay unauthenticated, t
 POST uses the existing `X-Chronolink-Auth` token. Detail: the summary paragraph at
 the top of this file.
 
-Not implemented: positioned panel buttons (Slice 2), a palette longer than four
-entries, gamma correction, per-LED effects, and strip hardware verification. (The
-rotation of the touch coordinates itself now exists — `svc_touch` publishes
-display-space coordinates, see its section above.)
+Not implemented: the on-device control page (positioned panel buttons, Slice 2c),
+a palette longer than four entries, gamma correction, per-LED effects, and strip
+hardware verification. (The rest of Slice 2 is in the tree: 2a — `svc_touch`
+publishes display-space coordinates — and 2b — the portal's Touch Panel card; see
+the sections above.)
 
 ---
 
@@ -1387,15 +1394,26 @@ refuses black (`#000000`, and in any palette slot), an empty or equal on/off pai
 and a period outside 300–86400 s with a toast instead of provoking a
 `400 partial_apply`.
 
+**Touch Panel card (2026-12-01, Device tab, front-end only):** `#touch_rotation`
+(four-option select, posted as the 0..3 quarter-turn integer), `#touch_mirror_x`
+and `#touch_mirror_y` (checkboxes, posted as JSON booleans). It exposes keys the
+device already carried — the entry at the top of this file — so nothing changed
+on the device side, and `svc_touch` re-reads the orientation once a second, so a
+save applies in ~1 s with no reboot. The card is the tuning UI for the on-glass
+measurement: tap a corner, adjust until the published point matches the finger.
+`index_html.c` was regenerated with `scripts/embed_html.py` (page now 76 441 B).
+This is the web half of panel-UI Slice **2b**; the on-device control page
+(Slice **2c**, positioned buttons) stays app-layer work and is not in the tree.
+
 **Tabbed layout (Phase 1 of the web UI refactor):** the portal is five tabs —
 Network, Security, Location, Prayer, Device — picked by `data-tab` on
-`.tab-btn` buttons and matching `.tab-panel` wrappers that group the eleven
+`.tab-btn` buttons and matching `.tab-panel` wrappers that group the twelve
 cards. The default tab is Location. Inactive panels are hidden with
 `.tab-panel { display: none }` / `.tab-panel.active`; the nodes are **never**
 removed from the DOM, because `saveConfig()` dereferences every form id with no
 null checks. Switching is done by `showTab()` / `initTabs()` in `index.html`,
 which match on `data-tab` — no button on the page carries an id, and cards are
-selected by class, never by tag name (ten are `div`, one is `section`). A
+selected by class, never by tag name (eleven are `div`, one is `section`). A
 `position:fixed` `.sticky-save-bar` (z-index 10) sits outside every panel and
 carries **Save All Configuration** (`saveConfig()`; posts the whole form as one
 payload from whichever tab is open) and **Reset to Saved**

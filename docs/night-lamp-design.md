@@ -17,9 +17,10 @@ the **web UI for mode/colour/brightness/cycle/palette/period landed on
 `GET`/`POST /api/config` payload and the portal has a "Night Lamp" card for them
 (§8.1). **Slice 1 of the panel UI landed the same day** (§3.1): a whole-screen tap
 on the clock face cycles the lamp mode and a fixed-width badge reports mode +
-on/off. Still open: Slice 2 (positioned buttons over the now display-space
-coordinates), a palette longer than four entries, gamma correction, and per-LED
-effects (§11).
+on/off. Slice 2 is split (§3.1): **2a** (display-space touch coordinates) and
+**2b** (the portal's Touch Panel card) landed on 2026-12-01, while **2c** (the
+on-device control page) is still open, along with a palette longer than four
+entries, gamma correction, and per-LED effects (§11).
 
 This document remains the agreement the code is written against, with the two
 implementation decisions recorded inline (MANUAL is a window, §3; the default
@@ -137,17 +138,32 @@ the first frame that has a **valid** time snapshot. Before that the panel shows
 the splash, and a tap still changes the mode (it is persisted, so nothing is
 lost) — it just has no on-screen confirmation yet.
 
-**Slice 2 (planned, not in the tree):** positioned controls — a row of labelled
-buttons for mode / colour / brightness / cycle, hit-tested in display space. The
-coordinate mapping this needs now exists: `svc_touch` publishes coordinates in
-the **display** frame, not the panel's own axes — it applies `svc_config`'s
-`touch_rotation` (0..3 quarter turns clockwise), then `touch_mirror_x` /
-`touch_mirror_y`, then a clamp, re-read once a second. With rotation 90 or 270 the
-published frame is 320x480, i.e. the portrait display frame a button rect is
-expressed in; rotation 0 or 180 keeps the panel's 480x320 frame, so a rect drawn
-in portrait would not line up. Picking the correct combination for the fitted
-module is still a hardware measurement (`docs/hardware.md` §5), and the web UI has
-no Touch card yet — that card belongs to the app layer together with Slice 2.
+**Slice 2 (split into 2a / 2b / 2c):** the panel half of the settings UX.
+
+- **2a — display-space coordinates (implemented 2026-12-01).** `svc_touch`
+  publishes points in the **display** frame, not the panel's own axes: it applies
+  `svc_config`'s `touch_rotation` (0..3 quarter turns clockwise), then
+  `touch_mirror_x` / `touch_mirror_y`, then a clamp, re-read once a second. With
+  rotation 90 or 270 the published frame is 320x480, i.e. the portrait display
+  frame a button rect is expressed in; rotation 0 or 180 keeps the panel's
+  480x320 frame, so a rect drawn in portrait would not line up. Picking the
+  correct combination for the fitted module is still a hardware measurement
+  (`docs/hardware.md` §5).
+- **2b — web Touch Panel card (implemented 2026-12-01, front-end only).** The
+  Device tab of `www/index.html` has a Touch Panel card: a four-option
+  rotation select and the two mirror checkboxes, filled by `loadConfig()` and
+  posted by the one `saveConfig()` payload like every other field. Nothing
+  changed on the device side beyond the page bytes — `GET`/`POST /api/config`
+  already carried the three keys (`svc_config_set_touch_rotation/_mirror_x/
+  _mirror_y`), and `svc_touch` re-reads them once a second, so a save applies in
+  about a second with no reboot. This card is the tuning UI for 2a: tap a
+  corner, adjust until the published point matches the finger.
+- **2c — on-device control page (planned, not in the tree).** A row of labelled
+  buttons for mode / colour / brightness / cycle over the clock face,
+  hit-tested in display space against 2a's coordinates, so the lamp is
+  reachable without a browser. That is what remains of Slice 2, and it is
+  app-layer work (`ui_producer` plus a hit-test helper) — `svc_touch` needs no
+  further change for it.
 
 ---
 
@@ -607,6 +623,16 @@ amount of code reading settles them, exactly as with `svc_touch`.
     `cycle period 3600 s -> 300 s (step 3516 ms -> 293 ms)` and
     `palette[n] #...... -> #......` on the wake, and the phase restarts at entry 1
     instead of jumping to an arbitrary colour.
+15. **Touch Panel card** (code-complete, browser-testable without a panel yet):
+    the Device tab shows one rotation select (four options) and two mirror
+    checkboxes; a page reload shows the values the device returns; a save posts
+    `touch_rotation` (integer 0..3) and `touch_mirror_x` / `touch_mirror_y` (JSON
+    booleans) in the one `/api/config` payload, and `GET /api/config` returns
+    them unchanged after the reload. On a board with the panel fitted, the
+    published coordinates follow the mapping table in `STATUS.md` (a
+    `touch_rotation` of 1 or 3 publishes a 320x480 frame, 0 or 2 keeps 480x320)
+    and a change applies within ~1 s with no reboot. The card is **front-end
+    only**: no device-side behaviour changed with it.
 
 ---
 
@@ -624,14 +650,14 @@ amount of code reading settles them, exactly as with `svc_touch`.
   interpolates 4 segments of 256 steps and derives the step interval from that
   product, so a variable-length palette would change the geometry of the loop and
   the cadence with it. Growing it needs a new agreement, not a new key.
-- **The panel's positioned buttons** (Slice 2) — the panel half of the settings
-  UX. **The web half is in the tree** (Phase 3, §8.1): the Night Lamp card writes
-  mode/colour/brightness/cycle through the `svc_led` setters and the window
-  through `svc_config`, so `svc_led_set_color/_set_brightness/_set_cycle_enable`
-  are now all in use. **Panel Slice 1** (§3.1) cycles the mode on a whole-screen
-  tap and shows a mode badge. Slice 2 needs positioned buttons; the coordinate
-  mapping they hit-test against now exists in `svc_touch` (both described in
-  §3.1).
+- **The panel's positioned buttons** (Slice 2c) — the panel half of the settings
+  UX. The rest of Slice 2 is in the tree: **2a** (`svc_touch` publishes
+  display-space coordinates, §3.1) and **2b** (the portal's Touch Panel card).
+  **The web half of the lamp settings** is Phase 3 (§8.1): the Night Lamp card
+  writes mode/colour/brightness/cycle through the `svc_led` setters and the
+  window through `svc_config`. **Panel Slice 1** (§3.1) cycles the mode on a
+  whole-screen tap and shows a mode badge. 2c is the labelled button page that
+  hit-tests against 2a's coordinates.
 - **ESP32-side PWM dimming**: a WS2812B has no global brightness register, so
   brightness is the RGB scale above. No PWM peripheral is involved either way.
 - **The LCD backlight** (`hal_backlight.c`). Two different lights, two policies;

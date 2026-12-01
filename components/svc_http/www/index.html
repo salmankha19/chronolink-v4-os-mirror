@@ -621,6 +621,49 @@
     <button onclick="saveConfig()">Save Configuration</button>
   </div>
 
+  <!-- Touch Panel (svc_touch). Frontend only: the three keys already ride
+       GET/POST /api/config and are applied by svc_config_set_touch_rotation /
+       _mirror_x / _mirror_y, and svc_touch re-reads the orientation once a
+       second, so a save re-orients the panel in about a second with no reboot.
+       The device maps rotate (panel frame) -> mirror (rotated frame) -> clamp,
+       which is why the rotation goes first: a mirror alone cannot undo a
+       rotated panel. -->
+  <div class="card" data-tab="device">
+    <h2 style="color:#117a65;">Touch Panel</h2>
+    <p style="font-size:0.9em; color:#666;">
+      Matches the touch controller to the way the screen is fitted. Touch points
+      are published in <b>display</b> coordinates, so these settings are what make
+      a tap land where the finger is. The defaults (0&deg;, no mirror) are the
+      panel's own axes &mdash; correct as long as the module is fitted the way it
+      was designed.
+    </p>
+
+    <div class="form-group">
+      <label for="touch_rotation">Rotation</label>
+      <select id="touch_rotation">
+        <option value="0">0&deg; &mdash; panel as wired</option>
+        <option value="1">90&deg; clockwise</option>
+        <option value="2">180&deg;</option>
+        <option value="3">270&deg; clockwise</option>
+      </select>
+      <p class="helper">Quarter turns clockwise. 0&deg; and 180&deg; publish a 480&times;320 frame; 90&deg; and 270&deg; publish 320&times;480.</p>
+    </div>
+
+    <label class="check-row" for="touch_mirror_x">
+      <input type="checkbox" id="touch_mirror_x">
+      Mirror X &mdash; flip left &harr; right
+    </label>
+
+    <label class="check-row" for="touch_mirror_y">
+      <input type="checkbox" id="touch_mirror_y">
+      Mirror Y &mdash; flip top &varr; bottom
+    </label>
+
+    <p class="helper">Tune on glass: tap a corner, adjust until the published point matches the finger. The mirrors apply <i>after</i> the rotation, so pick the rotation first. This affects input only &mdash; the drawing is untouched.</p>
+
+    <button onclick="saveConfig()">Save Configuration</button>
+  </div>
+
   <!-- Factory Reset -->
   <div class="card" data-tab="device">
     <h2 style="color:#c0392b;">Factory Reset</h2>
@@ -959,6 +1002,18 @@
               && data.led_cycle_period_s !== undefined && data.led_cycle_period_s !== null) {
             ledPeriodEl.value = data.led_cycle_period_s;
           }
+
+          /* Touch panel orientation (svc_touch): three keys of GET /api/config.
+             Rotation is a plain integer 0..3 and goes through setEl (which skips
+             a missing key, so an older firmware leaves the markup default in
+             place); the mirrors are JSON booleans, so they are assigned with
+             !! to turn a missing or null key back into an unchecked box. */
+          setEl('touch_rotation', data.touch_rotation);
+          const touchMirXEl = document.getElementById('touch_mirror_x');
+          if (touchMirXEl) touchMirXEl.checked = !!data.touch_mirror_x;
+          const touchMirYEl = document.getElementById('touch_mirror_y');
+          if (touchMirYEl) touchMirYEl.checked = !!data.touch_mirror_y;
+
           toggleLedManual();
           toggleLedCycle();
           updateLedBrightnessLabel();
@@ -1063,7 +1118,16 @@
                              hexCssToRgb(val('led_pal1')),
                              hexCssToRgb(val('led_pal2')),
                              hexCssToRgb(val('led_pal3'))],
-        led_cycle_period_s: num('led_cycle_period')
+        led_cycle_period_s: num('led_cycle_period'),
+
+        // Touch panel orientation (svc_touch). Rotation is quarter turns
+        // clockwise 0..3 -- what the select can produce, and the device rejects
+        // anything above 3 rather than masking it -- and the mirrors are JSON
+        // booleans, exactly what GET returns. No conversion is needed, so they
+        // ride the one payload like every other field.
+        touch_rotation: num('touch_rotation'),
+        touch_mirror_x: document.getElementById('touch_mirror_x').checked,
+        touch_mirror_y: document.getElementById('touch_mirror_y').checked
       };
 
       /* Night-lamp colour: the device rejects 0x000000 because black is what
