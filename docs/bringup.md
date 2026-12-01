@@ -1,0 +1,1136 @@
+# Hardware bring-up checklist
+
+A bench procedure, stage by stage, for taking a ChronoLink board from "flashed
+and booting" to "every peripheral proven". It is written for **two** boards:
+
+- the **ChronoLink V4 PCB** (final revision, `chronolink-v4-hardware/`), and
+- the **ES3C40P test rig** (a generic ESP32-S3 dev board used as a stand-in
+  while no V4 board is on the bench).
+
+There is no code in this document and nothing here changes behaviour. It is a
+checklist: each stage has a goal, a procedure, the serial lines you should see,
+pass criteria, known risks, and a result block to fill in **on the bench, with a
+date**.
+
+> **Authority.** If this document disagrees with the code, the code wins; fix
+> this document. Pin numbers here are copied from
+> `components/chronolink_hal/include/pdl_pins.h`, which is the only pin source
+> (`.clinerules` "Pin sources"). Peripheral behaviour is documented in
+> [hardware.md](hardware.md), [hal.md](hal.md), [hil.md](hil.md) and
+> [boot.md](boot.md); this file only sequences the bench work.
+
+---
+
+## 0. How to use this checklist
+
+1. **Stages are ordered and each one is a gate.** Do not start stage N+1 on a
+   board that failed stage N: a dead rail or a wedged SPI bus shows up as
+   "three unrelated peripherals broken" two stages later.
+2. **One board per column.** Fill the result block per board; the same stage is
+   expected to pass on both, and a stage that does not apply to a board is marked
+   **N/A** (stage 4 on the rig, stage 3 without a strip).
+3. **A failure stops the line.** Record *what the serial log said*, not what you
+   think it meant, then treat it as an open item. Do not "work around" a
+   failure by editing a pin, a Kconfig default or `sdkconfig.*` — see the
+   gotchas in §0.2.
+4. **Write the result back.** Every stage names the `STATUS.md` matrix row(s) it
+   closes and the section of `hardware.md` (or `night-lamp-design.md`) that owns
+   the measured value. A stage is not finished until the value is recorded
+   there — this file is the procedure, not the record.
+5. **Do not re-derive.** Values already measured (RTC read/write, NVS, prayer
+   maths) are marked *already verified* in the matrix; re-check them only as
+   noted.
+
+### 0.1 Building for a stage
+
+```powershell
+pio run -e single_mcu               # production-like image
+pio run -e single_mcu -t upload
+pio device monitor                  # 115200 8N1 on V4 (UART0)
+```
+
+Use the **PlatformIO-penv** core for all of these
+(`$env:USERPROFILE\.platformio\penv\Scripts\pio.exe`). The system-Python core is
+obsolete — do not run `python -m platformio`, and do not add `idf.py` steps to the
+procedure (`.clinerules` "Project shape", [README.md](README.md) "Build quick
+start").
+
+Three environments matter here (from `platformio.ini` /
+`platformio.local.ini`):
+
+| Env | Extra flags | Use it for |
+|---|---|---|
+| `single_mcu` | none | every stage unless noted; this is what ships |
+| `single_mcu_debug` | `-DCHRONOLINK_DEBUG_PRINT_TOKEN=1`, `-DCHRONOLINK_TEST_HOOKS=1` | stage 0 on a board with no panel, stage 6 (AP passphrase + `GET /debug/ntp`) |
+| `single_mcu_test` | `-DCHRONOLINK_TEST_HOOKS=1` | `GET /debug/ntp` without the passphrase print |
+
+`platformio.local.ini` is **git-ignored**, so `env:single_mcu_debug` exists only
+on a developer machine. `CHRONOLINK_DEBUG_PRINT_TOKEN` makes `svc_http` print
+the API token and `svc_network` print the AP passphrase on the serial line; it is
+compiled out entirely when undefined. Never ship an image built from that env.
+
+Console ports:
+
+| Board | Console | Notes |
+|---|---|---|
+| V4 | UART0 on GPIO43/44 via the on-board USB-serial bridge | 115200 8N1; GPIO43/44 are not in the pin map for this reason |
+| ES3C40P rig | USB-Serial-JTAG (native USB, GPIO19/20) | appears as a COM port; the baud rate is ignored by the CDC path. A reset re-enumerates the device, so the monitor may need reconnecting |
+
+### 0.2 Build gotchas that will bite during bring-up
+
+- Changing `platformio.ini` `build_flags` invalidates every object file: expect
+  a 4–8 minute rebuild.
+- Adding a component to `REQUIRES` in a component `CMakeLists.txt` does **not**
+  trigger a CMake reconfigure. If a header appears "missing" after such an edit,
+  bump the root `CMakeLists.txt` mtime and rebuild:
+  `(Get-Item CMakeLists.txt).LastWriteTime = Get-Date`.
+- Changing `sdkconfig.defaults` has **no effect** until `sdkconfig.single_mcu`
+  (and ideally `.pio/build/single_mcu`) is deleted. The persisted file wins.
+  This applies to every item in §0.3.
+- Never add `-DCONFIG_*` to `build_flags`; if a build-time option is needed it
+  must be a real Kconfig entry.
+
+### 0.3 Switches you may need to flip (human, not the agent)
+
+| Need | Where | Why |
+|---|---|---|
+| DEBUG log lines (`ESP_LOGD`, e.g. the touch `DOWN raw -> display` line) | `CONFIG_LOG_MAXIMUM_LEVEL=4` in `sdkconfig.single_mcu` | the persisted value is **3** (INFO), so `ESP_LOGD` is compiled out; `esp_log_level_set()` cannot bring it back at runtime |
+| At least 240 MHz and a known clock | `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y` in `sdkconfig.defaults`, then delete `sdkconfig.single_mcu` | the persisted file still says 160 until it is regenerated; record which is in force in stage 0 |
+| A test tone instead of an MP3 | `CONFIG_AUDIO_TEST_ENABLE=y` (real Kconfig entry in `components/audio_test/Kconfig`) | bench harness only, off by default, not shipped |
+
+---
+
+## 1. V4 vs ES3C40P — what differs on the bench
+
+Peripheral map for the V4 PCB (copy of `pdl_pins.h`; **the header wins**):
+
+| Function | V4 GPIO | Rig |
+|---|---|---|
+| SPI SCLK / MOSI / MISO | 4 / 5 / 6 | different pads — see the rig's pinout notes |
+| TFT CS / DC / RST / BL | 7 / 10 / **16** / 8 | **no dedicated RST** |
+| SD card CS | 9 (allocated, **no driver**) | microSD on SDMMC (1-bit), not wired to this firmware |
+| I2C SCL / SDA | 17 / 18 | different pads |
+| I2S BCLK / WS / DOUT | 47 / 48 / 21 | **ES8311 codec**, unsupported |
+| MAX98357A SD_MODE | 2 | n/a |
+| WS2812B DIN | 1 (through R26, 100 R) | not fitted |
+| Touch RST / INT | 3 / 11 | FT6336U on the rig's own pads |
+| BOOT button | 0 | 0 (BOOT strap) |
+
+Differences that change the *procedure*, not just the pin numbers:
+
+| Topic | ChronoLink V4 | ES3C40P rig | Consequence for bring-up |
+|---|---|---|---|
+| Display reset | Dedicated `PDL_PIN_DISPLAY_RST` (GPIO16), pulsed by the driver | **None** — the panel is reset by board power-on only | The driver tolerates `BOARD_LCD_RST < 0` and skips the reset pulse, so the panel must be cleanly powered each time; a warm MCU reset can leave a wedged panel (`Panel ID read failed` / blank screen) — power-cycle the rig instead |
+| Audio | MAX98357A, I2S + SD_MODE on GPIO2 | **ES8311 codec** (I2C control + I2S), no SD_MODE | Stage 4 is **V4 only**. There is no ES8311 driver in the tree; `MAX98357A I2S ready` cannot appear on the rig. Do not "make it work" by editing the HAL |
+| SD storage | None used: FATFS lives on the internal `storage` partition | microSD wired to SDMMC | Ignore it. The firmware has no SD driver and must not grow one for bring-up; `/storage` is the internal FATFS partition on both boards |
+| Console | UART0 (GPIO43/44) over the USB bridge | Native USB-Serial-JTAG (GPIO19/20) | Different monitor port, re-enumeration on reset, no baud sensitivity |
+| Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** | Never add a pull-up/pull-down or drive these on the rig before checking its notes; they are sampled at reset and decide flash voltage / download mode. GPIO0 and GPIO3 are strapping on both boards |
+| BOOT/EN buttons | SW1/SW2, inside the case | Available | Needed for flash-mode recovery on the rig |
+| Night lamp | 8-LED WS2812B on GPIO1 | Not fitted | Stage 3 is **V4 only** (a strip can be clipped on if the rig has a free 5 V rail and one GPIO) |
+| Module / PSRAM | Bench N16R8, production N16R2; PSRAM **disabled** | Check the module marking | One image must run on both: no code may assume PSRAM, and GPIO35–37 are usable only on a no-PSRAM part. Do not use them |
+
+**Provenance note.** The rig rows above come from the ES3C40P pinout notes kept
+outside this repository; they are not verifiable from the tree. Before wiring
+anything to the rig, confirm each row against those notes or the silkscreen, and
+correct this table if it is wrong. Any firmware change needed to run on the rig
+is a `pdl_pins.h` edit (the only pin source) — not a new pin file, not a
+`build_flags` override (`.clinerules` "Pin sources").
+
+---
+
+## 2. Stage overview
+
+Result codes: **PASS** / **FAIL** / **N/A** (not fitted on that board). Fill
+these and the per-stage result blocks; the detail lives in each section.
+
+| # | Stage | Goal | V4 | Rig | Closes (`STATUS.md` matrix row) | Result / date |
+|---|---|---|---|---|---|---|
+| 0 | Power & silent boot | Rails, current, no whine, boot log reaches the end | required | required | none directly — proves the PDL and `boot_manager` rows still hold | |
+| 1 | Display / backlight | Panel ACKs, init sequence accepted, orientation recorded, backlight sane | required | required | `display router + ST7796S`; `backlight LEDC` | |
+| 2 | Touch | FT6336U ACKs, DOWN/MOVE/UP behave, rotation x mirror chosen | required | required | `touch FT6336U`; `svc_touch`; the tap part of `ui_producer` | |
+| 3 | Night lamp | Strip lights, colours correct at the far end, modes + palette + web round-trip | required | N/A unless a strip is clipped on | `WS2812B (RMT)`; `svc_led` | |
+| 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | N/A (ES8311 unsupported) | `audio MAX98357A` / `svc_audio` — the `audio-adhan-design.md` §7 figures | |
+| 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach via I2C header, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231M` | |
+| 6 | Network / provisioning / OTA | AP join, portal, STA, NTP, token gating, OTA | required | required | `svc_network` (provisioning "hardware verification open"); `svc_http` OTA path | |
+| 7 | Persistence | NVS round-trip, factory reset | required | required | `svc_config` re-check; `boot_manager` factory-reset path | |
+
+Stages 1 and 2 are the only ones that need a human at the glass; 3 and 4 need
+ears and an ear/microphone at 10 cm; 5–7 are scriptable.
+
+---
+
+## Stage 0 — power and silent boot
+
+**Goal.** Both rails present and in tolerance, no audible or visible artefact at
+power-up, and the boot log reaching its last milestone in order. Nothing about
+the peripherals is judged here; this stage answers "is the board alive and
+quiet?".
+
+### Procedure
+
+1. With the module **not** fitted, apply 5 V through the USB-C entry and measure
+   `+5V_POST_FUSE` after D1/F1 (TVS + 1.5 A PTC) and the 3.3 V rail at the
+   module footprint. Record both; add a scope reading of 3.3 V ripple if you
+   have one (20 MHz bandwidth limit).
+2. Fit the module, power up, and record the current draw at 5 V in three states:
+   (a) idle after boot, no lamp; (b) backlight on (the default); (c) strip lit at
+   full white (V4 only). Use a bench supply with the limit raised above the
+   expected peak — a 500 mA USB default will sag and mask a real fault.
+3. Listen and watch at power-up: the MAX98357A must be silent (SD_MODE held low
+   from board init, 0.6 uA shutdown — [hardware.md](hardware.md) §2), the
+   WS2812B strip must stay dark ([hardware.md](hardware.md) §4.1 item 5), and
+   the panel backlight must come on with the boot screen (GPIO8 is driven high
+   by `pdl_board_init()` before the panel is initialised).
+4. Capture the whole boot log to a file and check the milestones below against
+   it. The times are **targets**, not measurements: only the order is
+   contractual.
+5. On a board with no panel (typical for the rig), build `single_mcu_debug` so
+   the AP passphrase and API token appear on the serial line; without that flag
+   a headless board cannot be provisioned (see stage 6).
+
+### Expected serial observations
+
+| ~T+ | Line (as emitted today) | Source |
+|---|---|---|
+| 0.2 s | bootloader banner, `rst:0x1 (POWERON)` / `rst:0xc` after a software reset | ROM / 2nd stage |
+| **0.5 s** | `ChronoLink v4 OS - ESP32-S3 Starting` | `main/main.c` |
+| 0.5 s | `Log level configured`, `NVS initialized`, `FATFS mounted at /storage` | `boot_manager` |
+| 0.7 s | `HWINIT pdl_board_init start` followed by the `PINDBG` pin dump | PDL |
+| 0.8 s | `I2C pins SDA=18 SCL=17`, then `DS3231M ready` or `DS3231M not detected at 0x68` | HAL |
+| 0.9 s | `ST7796S backend init start` -> `Panel ID (RDDID): .. .. .. ..` -> `ST7796S backend initialized` | HAL display |
+| 1.0 s | `Core OS init complete`, `event_dispatch_task started`, `Core OS start complete, tasks running` | `core_os` (handoff ~**1.2 s**) |
+| 1.2 s | `UI producer started (... touch ...)`, `HTTP Server started on port 80` | UI / `svc_http` |
+| ~3 s | `STA started, connecting...` -> `Associated to AP, waiting for IP...` -> `Got IP: <ip>` | `svc_network` |
+| ~8 s | `NTP sync ok (...): UTC YYYY-MM-DD hh:mm:ss`, then `prayer times updated (...)`, `OTA image marked valid (rollback cancelled)` | `svc_time` / prayer engine / `main` |
+| end | `ChronoLink initialized successfully` | `main` |
+
+On a board with no saved WiFi credentials the ~3 s row is replaced by
+`Starting provisioning AP (SSID: ChronoLink-XXXX)` (plus
+`AP passphrase (bench debug): ...` on the debug build) and no NTP line appears.
+That is correct behaviour, not a stage-0 failure — see [boot.md](boot.md)
+"WiFi provisioning mode".
+
+### Pass criteria
+
+- 5 V and 3.3 V within module and panel datasheet tolerances, stable under (b)
+  and (c): no sag that trips the brownout detector.
+- The boot log reaches `ChronoLink initialized successfully` **once**, in order,
+  with no `Brownout`, no `rst:` loop, no `abort()` / `Guru Meditation`.
+- Nothing audible at 10 cm in a quiet room at power-up, and no strip flash.
+- Current recorded for all three states, so stages 3 and 4 can be compared later.
+
+### Known risk points
+
+- **Bench supply limit** — a 500 mA default on a USB port will brown out during
+  an 8-LED full-white test or an adhan, and it looks exactly like a crash.
+- **Persisted sdkconfig** — `sdkconfig.single_mcu` still says 160 MHz until it is
+  deleted and regenerated, while `sdkconfig.defaults` says 240. Record which
+  frequency was actually in force; every timing figure above assumes 240 MHz.
+- **Silent boot is a hardware property** — if a click *is* heard at power-up, the
+  cause is the SD_MODE strap (R21 DNP, R15 10 kR pull-down) or a pad driven
+  before firmware runs. Both are board faults, not firmware faults.
+- **Debug-build leakage** — the token/passphrase print is bench-only. Do not
+  leave `single_mcu_debug` flashed on a device in use.
+- **Rig straps** — leave GPIO45/46 alone. An accidental pull changes VDD_SPI
+  selection or boot mode and the board simply stops booting, with no log.
+- **USB-CDC monitor** — on the rig the port disappears on reset. A monitor that
+  lost its COM port is not proof of a hang.
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| 5 V / 3.3 V measured | | |
+| Idle / backlight / strip current | | |
+| Time to `ChronoLink initialized successfully` | | |
+| Audible or visible artefact (describe) | | |
+| Notes (CPU frequency in force, reset reason) | | |
+
+---
+
+## Stage 1 — display and backlight
+
+**Goal.** The panel ACKs on the SPI bus, accepts the ST7796S init sequence, shows
+the boot screen in the right orientation and colour order, and the backlight is
+usable across its range with no audible whine. Closes the matrix rows
+`chronolink_hal — display router + ST7796S` and `chronolink_hal — backlight
+LEDC`; the values belong in [hardware.md](hardware.md) §6.
+
+### Procedure
+
+1. Boot with the panel connected and read the log. Three lines must appear in
+   this order: `ST7796S backend init start`, `Panel ID (RDDID): xx xx xx xx`,
+   `ST7796S backend initialized`. Then `Display manager ready (320x480, ...)`.
+2. **Copy the RDDID bytes into the result block.** A non-zero value proves MISO
+   is really connected and the panel is talking; a clone part may return a
+   different value and that is *not* a failure — the driver logs the ID and never
+   gates on it (`hal_display_st7796s.c`, "not fatal" comment).
+3. If the log says `Panel ID all zero -- SPI miswired, or no panel`, treat it as
+   a wiring fault, not a driver fault: check SCLK 4, MOSI 5, MISO 6, CS 7, DC 10
+   in that order (MISO is the usual culprit — the boot screen still draws
+   without it, which is why this is easy to miss). On the rig check the
+   equivalent pads from its pinout notes.
+4. Look at the panel. The UI draws nothing until `svc_time` has a snapshot: it
+   logs `time not yet valid` once and skips the frame. The first real frame is
+   marked by `time valid, producing`. A panel that stays blank for ever while
+   those two lines alternate is a display problem; one that draws nothing **and**
+   never logs `time valid, producing` is a time problem (RTC + NTP, stage 5).
+5. **Record the orientation.** The default `MADCTL` is `0x48` (`MX | BGR`), which
+   leaves the panel in its **native 320 wide x 480 high portrait** frame with X
+   mirrored. If the case mounts the panel landscape, the boot screen will appear
+   rotated — record it and raise it as a finding. `HAL_Display_ST7796S_SetMadctl()`
+   exists in the HAL but nothing above it calls it today, so a rotation change is
+   a code change, not a bench setting.
+6. **Record colour order.** `BGR` is set in the same `MADCTL` byte. If red and
+   blue are swapped on the panel, record it (that is the `MADCTL` bit 3 question,
+   not a UI issue).
+7. Backlight, present state: the panel is lit from board init (plain GPIO high),
+   because **nothing in the tree calls `HAL_Backlight_Init()` or
+   `hil_backlight_set()` today** — there is no brightness policy yet.
+   - Do **not** call `HAL_Backlight_Init()` on a whim: it hands GPIO8 to LEDC at
+     **duty 0** and the panel goes dark until a level is set. A harness that
+     calls init and forgets to set is the classic "I broke the display" moment.
+   - If a duty sweep is wanted, use a temporary bench harness (a local call, not
+     a committed service): sweep 100 / 50 / 20 / 10 / 5 / 2 / 1 / 0 %, photograph
+     each step and take a lux reading at a fixed distance. The curve is expected
+     to flatten below ~10 % (`hardware.md` §6 "Unverified on hardware" (b)).
+8. Whine check: at 50 % and at 10 %, listen at 10 cm in a quiet room. The PWM
+   runs at 5 kHz, which some ears hear as a whistle. If audible, record it; the
+   documented alternative is 20 kHz at the same 10-bit resolution if the APB
+   clock allows it that high.
+9. Deinit is not exercised in normal operation (`ST7796S deinitialized` only
+   appears if something calls deinit); note whether it does.
+
+### Expected serial observations
+
+```
+I (...) st7796s: ST7796S backend init start
+I (...) st7796s: Panel ID (RDDID): 00 80 96 96      <- value varies by module
+I (...) st7796s: ST7796S backend initialized
+I (...) display_manager: Display manager ready (320x480, queue depth=..., max cmds=...)
+```
+
+Failure shapes and what they mean:
+
+| Log | Meaning |
+|---|---|
+| `Panel ID all zero -- SPI miswired, or no panel` | panel absent, or MISO/CS/DC wiring wrong; non-fatal by design |
+| `Panel ID read failed: ...` | the SPI transfer itself failed (bus, not panel) |
+| `Panel init sequence failed` | `HAL_Display_Init()` fails and **boot aborts** — a configured backend that will not init is fatal |
+| `No control pins defined for ST7796S` | `BOARD_LCD_DC`/`RST`/`BL` all missing in the pin map |
+
+### Pass criteria
+
+- RDDID non-zero and recorded, **or** an explained zero (panel draws, wiring
+  proven by a scope) — either way the value is in the record.
+- The boot screen is legible and its orientation and colour order are recorded
+  as deliberate, not accidental.
+- Backlight: full on at boot, no flicker at any level tested, and the lowest
+  usable level is recorded (this is what the future auto-dim will be built on).
+- No audible whine at 5 kHz, or a recorded "yes, audible, acceptable/rejected".
+
+### Known risk points
+
+- **SPI clock 20 MHz by default** (`CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ`), with
+  an 8 KB DMA chunk. Long or unshielded flex cables at 20 MHz give sporadic
+  corruption; drop to 10 MHz to prove a wiring hypothesis, then record whether
+  the shipped value works.
+- **Shared SPI bus** — `HAL_SPI_Init()` owns SPI2 and the SD chip-select
+  (GPIO9) is allocated in the pin map although nothing drives it. Do not add an
+  SD device on the bench without reading [hal.md](hal.md) §"SPI".
+- **The RST-less rig** — with no display reset line the driver skips the reset
+  pulse entirely, so only a cold power-up is guaranteed to un-wedge a panel.
+  Prefer power-cycling the rig to pressing its reset button.
+- **Backlight init trap** (item 7) — the single most common self-inflicted
+  "dark panel" during bring-up.
+- **`LEDC_LOW_SPEED_MODE` is the only mode** on the ESP32-S3; do not add a
+  high-speed variant to fix a whine.
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| RDDID bytes | | |
+| Orientation seen (upright / rotated 90 / 180) | | |
+| Colour order (RGB / BGR) | | |
+| Backlight: usable low end, curve notes | | |
+| Whine at 5 kHz (Y/N, level) | | |
+| Notes (SPI clock used, harness built?) | | |
+
+---
+
+## Stage 2 — touch (FT6336U)
+
+**Goal.** The controller ACKs at 0x38, the edge table behaves (DOWN / MOVE /
+synthetic UP), and one `touch_rotation` x mirror combination puts the published
+point under the finger. Closes the matrix rows `chronolink_hal — touch FT6336U`,
+`svc_touch` and the touch/tap part of `ui_producer`; the winning combination is
+recorded in [hardware.md](hardware.md) §5 and in `STATUS.md`.
+
+### Procedure
+
+1. Boot. Expect
+   `FT6336U present at 0x38: vendor ID 0x.., chip ID 0x.. (probe 1/3; presence is the ACK, not the values)`.
+   Three failed probes give `FT6336U probe 3/3 failed (...)` and
+   `svc_touch_init failed: ... -- continuing without touch`. A missing panel is
+   non-fatal by design: the clock still runs, there is just no touch.
+2. **Turn the debug line on.** `svc_touch` logs its raw -> published pair at
+   **debug** level, and `ESP_LOGD` is compiled out at the persisted
+   `CONFIG_LOG_MAXIMUM_LEVEL=3`. Set it to **4** in `sdkconfig.single_mcu`,
+   rebuild, reflash. `esp_log_level_set()` alone cannot bring the line back.
+3. Tap once and read `DOWN raw (%u,%u) -> display (%u,%u)`. The left pair is what
+   the panel reported (clamped to 479/319); the right pair is what every consumer
+   sees. `DOWN` is logged once per press, not per resting sample; a press whose
+   first sample was a `MOVE` logs `DOWN (from MOVE) raw ...` instead.
+4. **The sweep.** For each of the 16 cells (4 rotations x 4 mirror combinations):
+   save the values from the portal's **Touch Panel card** (Device tab) or
+   `POST /api/config`, wait ~1 s (the orientation is re-read once a second, no
+   reboot), then tap the four corners and the centre and mark whether the logged
+   `display (x,y)` corresponds to the finger. Fill the grid below.
+
+   | rotation | no mirror | `touch_mirror_x` | `touch_mirror_y` | both |
+   |---|---|---|---|---|
+   | 0 | | | | |
+   | 1 (90 CW) | | | | |
+   | 2 (180) | | | | |
+   | 3 (270 CW) | | | | |
+
+   Published frame size is part of the result: rotations 0 and 2 publish
+   **480x320**, rotations 1 and 3 publish **320x480** (`HIL_TOUCH_MAX_X/Y` is
+   479/319 and the frame is derived from it, not from the display driver).
+5. Record the winner: rotation, both mirror flags, the frame size it publishes,
+   and the four corner values. Put it in [hardware.md](hardware.md) §5
+   ("Unverified on hardware" (a) and (b)) and clear the `svc_touch` /
+   FT6336U rows in `STATUS.md`.
+6. Edge-table behaviour, with the winner in place:
+   - one tap -> exactly one `DOWN` and one `UP` reaching the consumer (a single
+     lamp-mode toggle in `ui_producer`, no double toggle);
+   - a slow drag -> `MOVE` events, no repeated `DOWN` while the finger rests;
+   - lift -> one synthetic `UP` at the last coordinates (`NONE` from the
+     controller is normal — it clears `TD_STATUS`, so a real `UP` is rare).
+7. `MOVE` rate under load: drag while the UI is redrawing. `ui_producer` drains
+   its 8-deep queue once per 250 ms, so a long drag may drop samples; what must
+   **not** appear is `Frame queue full` or touch read failures.
+
+### Expected serial observations
+
+```
+I (...) ft6336u: FT6336U present at 0x38: vendor ID 0x.., chip ID 0x.. (probe 1/3; ...)
+I (...) svc_touch: initialised (panel frame 480x320 -> publishes 480x320, rot=0 ...)
+I (...) svc_touch: orientation rot=1 mirror_x=0 mirror_y=0 -> publishes 320x480
+D (...) svc_touch: DOWN raw (123,45) -> display (200,160)      <- needs LOG level 4
+```
+
+The `orientation ...` line is printed every time the stored rotation or a mirror
+flag actually changes — i.e. about one second after each save in step 4, without
+a reboot. If a save does not produce it, the value did not reach `svc_config`.
+
+Failure shapes: `FT6336U probe 1/3 failed` (retried 50 ms apart),
+`%lu consecutive read failures (shared I2C0 contention, or the controller stopped
+answering)` — logged once every 100 failures, i.e. about every 2 s — followed by
+`touch reads recovered after %lu failures` when the bus comes back, and
+`svc_touch_init failed: ESP_ERR_NOT_FOUND -- continuing without touch` when the
+controller never ACKs at all.
+
+### Pass criteria
+
+- ACK at 0x38 on the first probe (or a recorded reason why it took three).
+- All 16 cells of the grid marked, one marked as the winner, and that winner
+  committed to `hardware.md` §5 + `STATUS.md`.
+- With the winner set: all four corners and the centre land under the finger, a
+  tap toggles the lamp mode exactly once, and a save applies within ~1 s with no
+  reboot.
+- No repeated read-failure lines in a quiet 5 minute soak.
+
+### Known risk points
+
+- **Frame mismatch is the whole point of this stage.** The display is
+  **320 wide x 480 high** and the touch HIL clamps to a **480x320 landscape**
+  frame. One of the two is wrong for the fitted module and this sweep settles
+  which. Do not "fix" it by editing `HIL_TOUCH_MAX_X/Y` before the grid is
+  filled — a swapped clamp changes what every cell means.
+- **Shared I2C0** — the FT6336U, the DS3231M and all sensors share SCL 17 /
+  SDA 18. The bus runs at **400 kHz** (`HAL_I2C_FREQ_HZ` in
+  `hal_i2c_esp32.c`); `CONFIG_PDL_I2C_FREQ_HZ` / `PIN_I2C_FREQ_HZ` (100 kHz) are
+  **not** what the HAL uses, so do not assume 100 kHz timing.
+- **No GPIO interrupt** — INT (GPIO11) is polled, not an ISR, because the bus
+  mutex cannot be taken from an ISR. Latency is at most one 20 ms poll; do not
+  add an ISR to "fix" it.
+- **INT pull-up** — the driver enables the ESP32 internal one (~45 kR), fine for
+  a short trace and weak for a long one; whether the module fits its own is a
+  board question (`hardware.md` §5 (c)).
+- **GPIO3 is a strapping pin** (JTAG source select) and doubles as touch RST.
+  Nothing may hold it low through a reset.
+- **Rotation mid-gesture** — changing the rotation while a finger is down moves
+  that press's `UP` into the new frame. Harmless for a tap, worth knowing for a
+  drag; wait for the lift between cells.
+- **Rig pin map** — if the rig's touch pads differ, the change is a `pdl_pins.h`
+  edit (the only pin source). Do not add a second pin header.
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| Vendor ID / chip ID / probe count | | |
+| Winning rotation / mirrors | | |
+| Published frame (480x320 or 320x480) | | |
+| Corner error at the winner (px) | | |
+| Real `UP` ever seen? (Y/N) | | |
+| Notes (MOVE rate, read failures) | | |
+
+---
+
+## Stage 3 — night lamp (WS2812B)
+
+**Goal.** The strip lights, every LED shows the same colour, the far end is not
+wrong (the `VIH` question), and OFF / MANUAL / AUTO, lux hysteresis, the palette
+cycle, brightness and the web round-trip all behave. Closes the matrix rows
+`chronolink_hal — WS2812B (RMT)` and `svc_led`, and items 1–14 of the
+[night-lamp-design.md](night-lamp-design.md) §10 checklist. Item 12 also needs
+stages 1 and 2 (a tap needs a panel); item 7 is re-checked in stage 7; item 8 is a
+CPU measurement that may have to be recorded as "not measured" if the bench has
+no profiler.
+
+### Procedure
+
+1. Before power: DIN from GPIO1 through **R26 (100 R)**, strip on the **5 V**
+   rail (not 3.3 V), grounds common. Confirm the fitted LED count matches
+   `HIL_NIGHTLAMP_LED_COUNT` (default **8**, override at build time with
+   `-DHIL_NIGHTLAMP_LED_COUNT=n`) — a mismatch shows as the tail of the strip
+   showing stale colours. Budget the current: 8 LEDs at 60 mA worst case is
+   close to 0.5 A, on the same 1.5 A PTC as the panel and the amplifier.
+2. Boot: the strip must stay **dark**, and no `WS2812B on GPIO1: RMT TX ...`
+   line appears — the RMT channel is claimed lazily on the first colour, so
+   silence here is the pass condition (design §10 item 1).
+3. From the portal's **Night Lamp card**, set mode MANUAL and a colour. Expect
+   `mode OFF -> MANUAL`, `colour #...... -> #......`, then on the first frame
+   `WS2812B on GPIO1: RMT TX @ ... Hz, T0H=... T0L=... T1H=... T1L=... ticks`,
+   and `lamp ON (MANUAL ...)`. The change lands within about a second, no reboot
+   (item 2).
+4. Look at the strip: all LEDs identical, no flicker, and **check the far end
+   specifically** for colour shifts, ghosting or a flickering last LED. That is
+   the `VIH` question — WS2812B wants ~0.7 x VDD (3.5 V at 5 V) and the ESP32-S3
+   drives 3.3 V ([hardware.md](hardware.md) §4). If the far end misbehaves the
+   fix is a level shifter (e.g. 74AHCT1G125), not a pull-up and not a timing
+   tweak.
+5. Brightness 100 -> 50 -> 10 -> 0 %. At 50 % the latched frame is half of
+   `led_color` per channel; at 0 % the lamp fades to black and the channel is
+   released (`WS2812B released (the strip keeps its last latched colour)`) while
+   `led_mode` stays MANUAL (item 10). 100 % restores the colour.
+6. Palette cycle: enable `led_cycle_enable` with the four default colours. The
+   colour advances one step every ~3.5 s (3516 ms) and closes the loop in about
+   an hour; no visible stepping, no frame burst after a stall (item 11). Then set
+   a 300 s period and four new colours: expect
+   `cycle period 3600 s -> 300 s (step 3516 ms -> 293 ms)` and
+   `palette[n] #...... -> #......`, visible stepping every ~0.3 s, loop in 5 min,
+   and the phase restarting at entry 1 (item 14).
+7. OFF: the lamp fades out, `lamp OFF`, then the channel is released (item 9).
+   After release the strip must **stay black** — a latched frame, not a floating
+   data line.
+8. AUTO needs a trusted snapshot and a trusted clock:
+   - with a snapshot: `prayer window in use (Maghrib -> sunrise)`, lamp on after
+     Maghrib and off after sunrise (item 3);
+   - without one: `no usable prayer snapshot -- AUTO falls back to 18:00-06:00`
+     and exactly one log line per transition (item 4);
+   - with an untrusted clock: `no trusted time -- the lamp stays dark until the
+     clock is valid`. The lamp staying dark is correct here, not a failure.
+9. Lux hysteresis and dwell (items 5, 6): cover and uncover the VEML7700 by hand.
+   Nothing toggles while the reading sits inside 10..20 lux, transitions are at
+   least 5 s apart, and a 2 s shadow does not switch the lamp on. Watch for
+   `lux read failed (...) -- holding lamp state`: a failed read must hold, not
+   flip.
+10. Web round-trip (item 13, doable without a strip): the Night Lamp card saves
+    `led_mode` / `led_color` / `led_brightness` / `led_cycle_enable` / the manual
+    window / palette / period, a reload returns the new values, a POST without the
+    token is 403, and each out-of-range case returns `400 partial_apply` with that
+    field unchanged.
+11. Panel tap (item 12) once stages 1 and 2 pass: one tap cycles
+    OFF -> MANUAL -> AUTO -> OFF, the badge follows, two taps 100 ms apart change
+    the mode once, and a tap on the provisioning screen does nothing.
+12. Reboot mid-window (item 7): at a time inside the AUTO window, pull power and
+    let it come back. Mode, colour, brightness and the cycle switch are re-read
+    from NVS, so the lamp returns with the same look; with the cycle on it
+    restarts at palette entry 1 rather than resuming mid-hue (the phase is not
+    persisted). CPU cost (item 8): with the cycle running the lamp transmits
+    roughly 1024 frames per hour (one per step, ~0.015 % of one core at the upper
+    bound) and a static colour transmits nothing — measure it, or record that the
+    bench could not.
+
+### Expected serial observations
+
+```
+I (...) svc_led: started
+I (...) svc_led: mode OFF -> MANUAL
+I (...) svc_led: colour #2a1200 -> #ff8000
+I (...) hal_ws2812b: WS2812B on GPIO1: RMT TX @ ... Hz, T0H=... T0L=... T1H=... T1L=... ticks, ...
+I (...) svc_led: lamp ON (MANUAL, ...)
+I (...) svc_led: lamp OFF (...)
+I (...) hal_ws2812b: WS2812B released (the strip keeps its last latched colour)
+```
+
+Error shapes that matter: `hil_nightlamp_init failed (no RMT channel)`,
+`hil_nightlamp_set_color failed -- retrying the same step` (once per retry, not a
+storm), `config led_mode %u out of range -- treating as OFF`.
+
+### Pass criteria
+
+- Strip dark at boot, dark after OFF and dark after channel release.
+- All LEDs identical at 100 %, 50 % and 10 %; the far end of the strip is clean.
+- MANUAL and AUTO reachable from the web and from a tap, applied within ~1 s, no
+  reboot.
+- Hysteresis and the 5 s dwell hold; a 2 s shadow does not light the lamp.
+- No repeating `hil_nightlamp_* failed` in a 5 minute soak.
+
+### Known risk points
+
+- **`VIH` (3.3 V logic into a 5 V part)** — the documented open question
+  (`hardware.md` §4). Only the far end of the strip answers it. Do not raise the
+  data-line voltage or move the strip to 3.3 V to compensate.
+- **Supply sag** — a full-white 8-LED frame plus the panel plus the amplifier can
+  brown out. Measure at the strip, not at the PSU.
+- **Wrong LED count** — `HIL_NIGHTLAMP_LED_COUNT` is a build-time define; changing
+  it is a rebuild (`build_flags`), and a mismatch silently shadows the tail.
+- **RMT channel discipline** — one TX channel, claimed on first use and released
+  when the lamp goes dark; two frames never interleave (`SetPixels` holds the
+  channel mutex, and a WS2812B shifts one continuous stream).
+- **Brightness 0 is not OFF mode** — the channel is released but `led_mode` is
+  unchanged; a test expecting OFF mode after a 0 % write is testing the wrong
+  thing.
+- **Not fitted on the ES3C40P rig** — record this stage **N/A** there unless a
+  strip is deliberately clipped to a free GPIO (then the pin change is a
+  `pdl_pins.h` edit and `HIL_NIGHTLAMP_LED_COUNT` must match that strip).
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| LED count fitted / HIL count | | |
+| Far-end behaviour (clean / shifted / flicker) | | |
+| Lowest usable brightness | | |
+| Cycle observed (step interval, loop time) | | |
+| Hysteresis + dwell (fresh / covered / uncovered) | | |
+| Notes (level shifter used? current at full white) | | |
+
+---
+
+## Stage 4 — audio / adhan (V4 only)
+
+**Goal.** `/storage/adhan.mp3` decodes and plays through the MAX98357A at the
+configured volume, the amplifier returns to shutdown afterwards, and the
+resource figures in [audio-adhan-design.md](audio-adhan-design.md) §7 stop being
+"pending build". Closes the `audio MAX98357A` / `svc_audio` rows.
+
+> **Not applicable to the ES3C40P rig.** It carries an **ES8311** codec (I2C
+> control + I2S), and there is no ES8311 driver in the tree: `MAX98357A I2S
+> ready`, `SD_MODE ...` and any adhan audio simply cannot happen there. Record
+> **N/A**. Porting the HAL to ES8311 is a feature, not bring-up.
+
+### Procedure
+
+1. Put the asset in place. The host copy is `data/adhan.mp3`;
+   `pio run -e single_mcu -t uploadfs` writes the whole FATFS `storage`
+   partition, which is the only FATFS in the project (never SPIFFS/LittleFS).
+   **`uploadfs` erases `storage`**: it removes `/storage/timetable.json` (which
+   regenerates at the next boot) and any uploaded mosque calendar. Re-upload the
+   calendar afterwards if the unit is a configured one.
+2. Boot and confirm nothing audio-related happens: no `MAX98357A I2S ready`, no
+   `SD_MODE GPIO2 high`. I2S is created at playback and deleted after it —
+   silence at boot is the pass condition ([boot.md](boot.md) `HAL_Init()` step 8).
+3. Trigger a playback. Any of:
+   - wait for a real prayer time (the honest test, but slow);
+   - run the test harness, which points the device at a mock NTP server and
+     boots it at a scenario time so a prayer fires within seconds:
+     `python test_harness/run_all.py --port COM7 --quick` or
+     `python test_harness/run_all.py --port COM7 --only single_prayer`
+     (see `test_harness/README.md`);
+   - build with `CONFIG_AUDIO_TEST_ENABLE=y` for a **test tone** through the HAL
+     (bench harness only, off in shipped images — it does not exercise
+     `svc_audio`, the decoder or the volume path).
+4. Read the playback: `%s adhan: mode=%s volume=%u free_heap=%u` ->
+   `decoder opened: free heap ... -> ... (delta ... bytes)` ->
+   `SD_MODE GPIO2 high -- amplifier enabled (waited ... ms for tON)` ->
+   `MAX98357A I2S ready` -> `%s decode: N frame(s), mean ... us, max ... us` ->
+   `%s adhan complete` -> `SD_MODE GPIO2 low -- amplifier in shutdown` ->
+   `MAX98357A I2S deinitialized`.
+5. Listen: no click at start (the amplifier is released and only then are the
+   clocks started, with a >= 10 ms tON guard) and no click or tail at the end
+   (digital silence is flushed before shutdown — [hardware.md](hardware.md) §2.2).
+   Record whether the level at `adhan_volume: 100` is adequate for the room; the
+   path is capped at 0.70 (-3.1 dB) in software and the amplifier has no digital
+   gain, so loudness is a speaker/amp-gain question, not a config one.
+6. Sweep `adhan_volume` (0 / 50 / 100) through the portal and confirm 0 is silent
+   and the steps are audible but not doubled: the HAL's `audio_set_volume` is
+   honestly a no-op, all scaling is in `svc_audio`.
+7. Truncation and failure shapes: remove or rename the asset and confirm
+   `%s is absent or unreadable -- adhan skipped` and that the clock keeps
+   running. A corrupt file must end in
+   `no decodable MP3 frame in the asset`, not a hang.
+8. Record the §7 figures while you are here: free heap before/after the decoder,
+   the stack high-water line (`stack high-water: %u bytes free of %d`), and
+   whether an adhan completes without `EVENT_AUDIO_ERROR`.
+
+### Expected serial observations
+
+```
+I (...) svc_audio: task started (core ..., stack ..., prio ...)
+I (...) svc_audio: Dhuhr adhan: mode=FULL volume=80 free_heap=...
+I (...) svc_audio: decoder opened: free heap ... -> ... (delta ... bytes)
+I (...) max98357a: SD_MODE GPIO2 high -- amplifier enabled (waited ... ms for tON)
+I (...) max98357a: MAX98357A I2S ready
+I (...) svc_audio: Dhuhr decode: ... frame(s), mean ... us, max ... us, ...
+I (...) svc_audio: Dhuhr adhan complete
+I (...) max98357a: SD_MODE GPIO2 low -- amplifier in shutdown
+I (...) max98357a: MAX98357A I2S deinitialized
+```
+
+### Pass criteria
+
+- Silent boot: no I2S channel and no SD_MODE line until a playback.
+- One adhan plays end to end, audible at a sensible level, with no click at
+  either end and no truncation.
+- The amp returns to shutdown and the I2S channel is deleted after playback
+  (`deinitialized` line present). Idle current back to the stage-0 figure.
+- Free heap and stack high-water recorded; a missing asset degrades to "skipped"
+  with the clock unaffected.
+
+### Known risk points
+
+- **`uploadfs` wipes `/storage`** — timetable and uploaded calendars included.
+  On a unit that is already commissioned, back the calendar up first.
+- **Sample rate** — the decoder refuses a rate other than 44.1 kHz
+  (`decoded sample rate %d Hz != %d Hz (no resampler)`); re-encode the asset
+  rather than adding a resampler for bring-up.
+- **Mono left slot only** — the I2S channel is 16-bit mono in the LEFT slot, and
+  SD_MODE high selects (L+R)/2, which is where the ~6 dB loss comes from. A
+  "quiet" adhan is expected to a degree; do not compensate by raising the
+  software ceiling past 0.70.
+- **Brownout on the first adhan** — the amplifier pulls a transient on the 5 V
+  rail; if the board resets mid-adhan, that is stage 0's current budget, not
+  `svc_audio`.
+- **A dead amplifier is not a boot failure** — it surfaces as class 3a'/3a at
+  the first playback (`EVENT_AUDIO_ERROR`), by design.
+- **Do not add audio to `HAL_Init()`** to make bring-up easier; the lazy lifecycle
+  is a deliberate fix (no idle I2S channel, no Play-vs-Deinit race).
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| Asset size / duration / rate | | |
+| Decoder free-heap delta | | |
+| Stack high-water | | |
+| Volume sweep (0 / 50 / 100) | | |
+| Clicks at start / end (Y/N) | | |
+| Notes (mode, `EVENT_AUDIO_ERROR`?) | | |
+
+---
+
+## Stage 5 — sensors and RTC
+
+**Goal.** The DS3231M and each fitted sensor ACK on I2C0, the lux scale is
+measured (the ~16x question), and RTC trust behaves: an untrusted clock blocks
+prayer times, an NTP sync corrects the RTC and clears the flag. Closes the
+`SHT4x / BME280 / VEML7700` matrix row and re-checks `RTC DS3231M`.
+
+### Procedure
+
+1. Boot and read the registry:
+   `Registered sensor '<name>' caps=0x..` then `Init OK: <name>` for each part,
+   or `Init FAIL: <name> (<code>)` for one that does not answer. Which drivers
+   are registered is decided by `pdl_capabilities.h`, so a part that is fitted
+   but absent from that list will never be probed.
+2. `DS3231M ready` or `DS3231M not detected at 0x68`. If the bus itself is down
+   the log shows `Invalid I2C pins from pdl_pins.h ...` and both the RTC and the
+   sensors are skipped — fix the bus first (stage 2 already proves it if touch
+   works).
+3. **Lux scale** (the one sensor value with a visible consumer). In AUTO mode the
+   lamp transition line carries the reading:
+   `lamp ON (AUTO, %d.%d lux...)`. Put a phone lux meter next to the VEML7700,
+   cover/uncover it and compare. A ratio near 16 is `STATUS.md` known issue 1
+   (the default gain/integration config), not a wiring fault. Record the ratio.
+4. **Temperature / humidity / pressure have no consumer today** — no screen, no
+   endpoint, no log reads them. The pass criterion is therefore the `Init OK`
+   line plus (optionally) a temporary harness call to `sensor_get_temperature()`
+   / `_humidity()` / `_pressure()` and a sane reading. Do not add a portal
+   endpoint for this during bring-up.
+5. **RTC trust.** Power the board with the RTC's backup cell removed (or the
+   oscillator stopped), so `OSF` is set. Expect
+   `OSF set: RTC oscillator stopped since last check -- ...`, then the UI showing
+   `--:--` (and the red warning banner once the device is more than 60 s past
+   boot), and the prayer service logging
+   `time is untrusted (OSF set or corrupt year) -- refusing to publish`.
+   That is the pass condition: untrusted time must **not** produce prayer times.
+6. Let NTP run (`NTP sync ok (...)`), then confirm the chain: the RTC is written
+   and verified, the OSF flag is cleared
+   (`hil_rtc_clear_lost_power_flag()`), the banner disappears, and
+   `prayer times updated (...)` follows. If the write verification fails you will
+   see `RTC write verification failed -- ...`.
+7. Power-cycle with the cell fitted: the time must survive and the UI must **not**
+   show the untrusted banner. Then check the hourly correction runs:
+   `hourly correction: snapped system clock to RTC (drift ... s)`.
+8. On the rig, sensors and RTC exist only if they are wired to the I2C header;
+   record **N/A** otherwise. The rig's own I2C devices (if any) are not in the
+   V4 pin map — pins come from `pdl_pins.h` only.
+
+### Expected serial observations
+
+```
+I (...) hal_sensors: Registered sensor 'veml7700' caps=0x..
+I (...) hal_sensors: Init OK: sht4x
+I (...) hal_sensors: Init OK: bme280
+I (...) hal_sensors: Init OK: veml7700
+I (...) ds3231m: DS3231M ready
+I (...) svc_led: lamp ON (AUTO, 12.4 lux...)          <- the only visible lux value
+I (...) svc_time: NTP sync ok (...): UTC ....
+I (...) svc_time: hourly correction: snapped system clock to RTC (drift ... s)
+```
+
+### Pass criteria
+
+- Every fitted part reports `Init OK`; nothing reports `Init FAIL` that is
+  actually fitted (a part in the list but missing from the board is a config
+  question, record it).
+- Lux ratio to a reference meter recorded (≈16x is known issue 1, not a fault).
+- OSF set -> untrusted UI + no prayer times; NTP sync -> RTC written, OSF
+  cleared, banner gone, prayer times published.
+- Time survives a power cycle with the backup cell fitted, and no banner appears.
+
+### Known risk points
+
+- **I2C at 400 kHz, not 100 kHz** — `STATUS.md` known issue 2: the Kconfig value
+  is ignored. A marginal pull-up (long trace, weak internal pull-up) fails at
+  400 kHz while it would pass at 100 kHz; that is the first thing to check on a
+  flaky sensor.
+- **One bus, one mutex** — touch polling takes the bus 50 times a second. A
+  sensor that stretches the clock can surface as intermittent
+  `hil_touch_read failed` instead of a sensor error.
+- **No RTC INT on the V4 board** (`PDL_PIN_RTC_INT` is `-1`); nothing may rely on
+  the square-wave output.
+- **The backup cell** — a dead cell makes every power-up an OSF event, and the
+  untrusted banner is then correct behaviour, not a bug.
+- **Don't "fix" the lux scale by scaling in `svc_led`** — the correction belongs
+  in the VEML7700 driver's gain/integration config, and the ratio must be
+  measured first.
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| Sensors fitted / `Init OK` list | | |
+| Lux ratio vs reference meter | | |
+| OSF path observed (Y/N) | | |
+| NTP -> RTC write + OSF clear (Y/N) | | |
+| Notes (`Init FAIL` parts, cell state) | | |
+
+---
+
+## Stage 6 — network, provisioning and OTA
+
+**Goal.** The provisioning AP can be joined and used, credentials can be handed
+over, STA + NTP work, the write endpoints are token-gated and the OTA upload
+lands in the inactive slot. This clears the "hardware verification open" note on
+the `svc_network` provisioning row in [STATUS.md](STATUS.md) and confirms the
+`svc_http` OTA path. Behaviour reference: [boot.md](boot.md) "WiFi provisioning
+mode", [Architecture.md](Architecture.md) §4.3,
+[sessions/cr2-wifi-lockout-design.md](sessions/cr2-wifi-lockout-design.md).
+
+### Procedure
+
+1. **Headless board?** Build `single_mcu_debug` so the AP passphrase is printed
+   (`AP passphrase (bench debug): <16 hex>`) right after
+   `Starting provisioning AP (SSID: ChronoLink-XXXX)`. On a board with a panel,
+   read it off the provisioning screen instead.
+2. **Join the AP.** SSID `ChronoLink-<last two STA MAC bytes>`, WPA2-PSK on
+   channel 1, up to 4 clients, passphrase 16 uppercase hex characters generated
+   per entry. Browse to `http://192.168.4.1/`. Pass: the page loads, the
+   provisioning screen and the portal agree on SSID/passphrase/address, and
+   `GET /api/config` answers **without** any token (reads are open in every
+   mode).
+3. **Write gating in AP mode.** `POST /api/wifi` (and `/api/config`,
+   `/api/timetable`, `/api/reboot`) must work **without** the
+   `X-Chronolink-Auth` header but **only** with `Content-Type: application/json`;
+   a form-style POST is refused. Outside those four exempt paths every write
+   needs `X-Chronolink-Auth: Bearer <device token>`.
+4. **Hand over real credentials.** `POST /api/wifi` with the site SSID/password:
+   expect `STA started, connecting...` -> `Associated to AP, waiting for IP...` ->
+   `Got IP: <ip>`, and the AP going away. The clock face returns, NTP follows
+   (`NTP sync ok (...)`), and the timetable is regenerated if the location or time
+   changed.
+5. **Recovery path (wrong password).** Save a wrong password. Expect
+   `auth-class reason=..., consecutive=1..5` about 1/2/4/8 s apart, then
+   `Starting provisioning AP (...)`, i.e. roughly **30 s** after boot. Join it,
+   correct the password, then confirm the 10 minute cooldown (failures are not
+   counted during it) and that `Got IP` clears it.
+6. **Slow path (router off).** With a correct password but no AP in range:
+   `Disconnected (reason=201 ...)` counts up to
+   `AP unreachable (24 consecutive failures), ...` at roughly the 10 minute mark,
+   then the same provisioning AP. Both counters must stay frozen while the AP is
+   up.
+7. **Timeouts.** With the AP up and no HTTP traffic it exits after 15 minutes
+   idle; with steady traffic it still exits at 30 minutes absolute. On the setup
+   path the link then stays down for 10 minutes and re-enters the AP with a
+   **rotated** passphrase; on the recovery path it returns to STA. Verify the
+   power-cycle escape hatch: pulling power clears the counters, so the AP comes
+   back in ~30 s on a still-wrong password.
+8. **NTP endpoint.** On a `single_mcu_test` / `single_mcu_debug` image,
+   `GET /debug/ntp` reports the time/sync state; the handler does not exist in the
+   shipped image.
+9. **OTA.** `POST /api/ota` requires **both** the device token and
+   `X-OTA-Token: <OTA_SHARED_TOKEN>`. With the shipped default
+   (`change-me-before-flashing`) the endpoint refuses with `403 ota_disabled` —
+   verify that first, then rebuild with a real `-DOTA_SHARED_TOKEN=...` (a
+   `build_flags` change, full rebuild) and upload a `.bin` from the portal: it
+   streams to the inactive slot, sets the boot partition and reboots; the new
+   image runs and `OTA image marked valid (rollback cancelled)` appears at the end
+   of `app_main()`. A wrong or missing `X-OTA-Token` returns `401` and leaves the
+   running image untouched.
+10. **Rollback.** Upload an image that never marks itself valid (a deliberately
+    broken build). The bootloader must revert on the next reset. An earlier
+    rollback test left `stage3_rollback.log` and `firmware_v3_bad.bin` in the repo
+    root — reuse the log format, but check that the artefact still matches the
+    current partition layout before reusing the file.
+
+### Expected serial observations
+
+```
+W (...) svc_network: Starting provisioning AP (SSID: ChronoLink-1A2B)
+W (...) svc_network:  AP passphrase (bench debug): 0A1B2C3D4E5F6071   <- debug build only
+I (...) svc_network: STA started, connecting...
+I (...) svc_network: Associated to AP, waiting for IP...
+I (...) svc_network: Got IP: 192.168.1.42
+W (...) svc_network: auth-class reason=205, consecutive=1        <- wrong-password test
+I (...) svc_network: setup re-entry: credentials now present, STA path taken
+I (...) svc_http: HTTP Server started on port 80
+W (...) svc_http: API token (debug): ...                        <- debug build only
+W (...) svc_http: OTA rejected: shared token still set to default
+```
+
+### Pass criteria
+
+- AP joinable from a phone and a laptop; portal usable; the provisioning screen
+  and the AP identity agree.
+- Credentials handed over without a token in AP mode, but only as
+  `application/json`; a write to a non-exempt path without the token is 403.
+- STA + IP + NTP in the expected order; both failure paths (wrong password,
+  router off) end in the provisioning AP with the documented timings.
+- 15 min idle / 30 min absolute exit observed. If the full wait is impractical,
+  shorten the observation by reading the armed timers from the log and say so in
+  the record.
+- OTA with a real `OTA_SHARED_TOKEN` succeeds; with the default token it is
+  refused; a bad token leaves the image running; a non-marking image rolls back.
+
+### Known risk points
+
+- **The AP passphrase and the API token are secrets.** The debug print exists so a
+  headless board can be provisioned. Do not leave a `single_mcu_debug` image
+  flashed, and never paste a captured log into a document or an issue.
+- **OTA token default** — the compile-time default is in the public source tree,
+  which is exactly why the endpoint refuses while it is unset. Set it per build.
+- **`X-Chronolink-Auth` vs `X-OTA-Token`** — OTA needs both; the device token is
+  the primary gate, the OTA token is defence in depth.
+- **Channel 1 congestion** — the AP is fixed to channel 1; several boards flapping
+  on one bench can look like an auth failure.
+- **Timers are RAM-only** — a power cycle clears counters, cooldowns and guards,
+  so "it recovered on its own after I pulled the plug" is expected, not a bug.
+- **Do not run the test harness and the OTA test at once** — the harness owns the
+  serial port and rewrites the NVS NTP slot; interleaving them corrupts the
+  observation.
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| AP SSID / channel / clients | | |
+| Portal reachable at 192.168.4.1 (Y/N) | | |
+| STA IP / time to `Got IP` | | |
+| Recovery path entered after (s) | | |
+| Slow path entered after (min) | | |
+| OTA result (ok / refused / rollback) | | |
+| Notes (`/debug/ntp`, cooldown, escape hatch) | | |
+
+---
+
+## Stage 7 — persistence and factory reset
+
+**Goal.** Configuration survives a power cycle through NVS, and a factory reset
+returns the unit to defaults and reboots cleanly. Re-checks the `svc_config` row
+and the factory-reset path of the `boot_manager` row. Reference:
+[boot.md](boot.md) "Reset mechanisms".
+
+### Procedure
+
+1. **NVS round-trip.** Change several unrelated settings (city preset, a prayer
+   method, `touch_rotation`, a lamp colour, the NTP server) through the portal,
+   then read `GET /api/config` and keep a copy. Power-cycle (not a soft reboot —
+   pull power). Read `GET /api/config` again: every value must match, including
+   the touch rotation. A value that reverts is an NVS write failure; look for
+   `svc_config` warnings at boot (the service is non-fatal and runs on defaults
+   when it cannot load).
+2. **NVS under a full/flaky namespace.** Optional but cheap: boot with
+   `boot_manager` reporting a broken NVS (`NVS init returned ..., erasing and
+   retrying`) and confirm the device comes up on defaults rather than hanging.
+3. **Factory reset.** `POST /api/factory-reset` (needs the device token; exempt
+   in AP mode) writes NVS `boot_req/flag` and reboots. On the next boot expect, in
+   order: `Factory reset requested via NVS (svc_http)`,
+   `Factory reset: erasing NVS and /storage partition`, `NVS erased`,
+   `storage partition erased (%u bytes)`, `Factory reset complete, rebooting`.
+4. **After the reset:** the unit boots with factory defaults — the Horsham, UK
+   preset (so `location_valid` is true and the clock computes prayer times), no
+   WiFi credentials (so the provisioning AP comes up), a regenerated
+   `/storage/timetable.json`, and default lamp/touch settings. `GET /api/config`
+   must show those defaults, and the device token must be a **new** one.
+5. **What must survive:** `otadata` (the boot slot preference) and `phy_init` (RF
+   calibration) are deliberately not erased, so the unit stays on the same app
+   slot and does not recalibrate. Confirm the same slot boots and that no
+   re-calibration noise appears.
+6. **Re-provision** the unit (stage 6, steps 2–4) to prove the reset left it
+   commissionable, not merely booting.
+
+### Expected serial observations
+
+```
+I (...) boot_manager: NVS initialized
+W (...) boot_manager: Factory reset requested via NVS (svc_http)
+W (...) boot_manager: Factory reset: erasing NVS and /storage partition
+W (...) boot_manager: NVS erased
+W (...) boot_manager: storage partition erased (8257536 bytes)
+W (...) boot_manager: Factory reset complete, rebooting
+```
+
+### Pass criteria
+
+- Every setting survives a power cycle unchanged, including the three touch keys.
+- A factory reset completes with all five log lines, reboots once, and comes up
+  with defaults + provisioning AP + a regenerated timetable.
+- `otadata`/`phy_init` untouched (same slot, no recalibration).
+- The unit can be provisioned again afterwards with no manual intervention.
+
+### Known risk points
+
+- **Do not pull power during the erase.** The window is short (NVS is 32 KB, the
+  `storage` partition is ~7.9 MB) but an interrupted erase leaves a partition that
+  mounts only after a reformat.
+- **The reset flag is one-shot** — it is written, then read and cleared on the
+  next boot. Two resets in a row must not reset twice.
+- **Factory reset does not touch `otadata`**, so it cannot be used to escape a
+  bad OTA image; that is what rollback (stage 6, step 10) is for.
+- **A full NVS partition is not the same failure as a corrupt one** —
+  `nvs_flash_init()` returning "no free pages" triggers erase-and-retry, which
+  also discards the saved configuration. Record which happened.
+- **Losing WiFi on reset is expected** and is exactly why the provisioning AP must
+  work (stage 6) before this stage can pass.
+
+### Record
+
+| Field | V4 | ES3C40P rig |
+|---|---|---|
+| Result (PASS / FAIL / N/A) | | |
+| Date / operator | | |
+| Settings that survived the power cycle | | |
+| Factory reset log complete (Y/N) | | |
+| Defaults restored (city / AP / timetable) | | |
+| Same slot after reset (Y/N) | | |
+| Re-provisioned successfully (Y/N) | | |
+| Notes (erase duration, token rotated?) | | |
+
+---
+
+## Recording results
+
+A stage is closed only when the measured value is written where the project
+keeps authoritative facts. Result blocks in this file are the raw evidence; the
+rows below are the record.
+
+| Stage | Row to update in [STATUS.md](STATUS.md) "Ownership and verification matrix" | Value lives in |
+|---|---|---|
+| 0 | (none) — but check that `PDL: pdl_pins.h, pdl_board_esp32.c` and `boot_manager` still read *verified* on this board | this file only |
+| 1 | `chronolink_hal — display router + ST7796S` (**panel not wired**, RDDID all-zero) and `chronolink_hal — backlight LEDC` (**pending**) | [hardware.md](hardware.md) §6 (and §5 for the frame) |
+| 2 | `chronolink_hal — touch FT6336U`, `svc_touch`, and the "Slice-1 tap control" part of `ui_producer` | [hardware.md](hardware.md) §5 (a)–(e) |
+| 3 | `chronolink_hal — WS2812B (RMT)` and `svc_led` | [hardware.md](hardware.md) §4, [night-lamp-design.md](night-lamp-design.md) §10 items 1–14 |
+| 4 | `chronolink_hal — audio MAX98357A`, `svc_audio` | [audio-adhan-design.md](audio-adhan-design.md) §7 |
+| 5 | `chronolink_hal — SHT4x / BME280 / VEML7700` (probe + ~16x lux) and `RTC DS3231M` | [hardware.md](hardware.md) §5, `STATUS.md` "Known issues" 1 |
+| 6 | `svc_network` (provisioning "hardware verification open"), `svc_http` (OTA) | [boot.md](boot.md) provisioning section; the design doc's checklist |
+| 7 | `svc_config`, `boot_manager` (factory reset) | [boot.md](boot.md) "Reset mechanisms" |
+
+Rules for the edit itself:
+
+- Replace the *pending* wording with the measured fact and the date, e.g.
+  `**pending** — 5 kHz whine, curve below 10 %` becomes
+  `verified 2026-12-04 — no audible whine at 50 %; usable down to 4 %`.
+- **Do not delete a caveat you did not test.** If only part of a row was
+  exercised, say which part, and leave the rest as pending.
+- If a stage FAILED, add the finding to `STATUS.md` "Known issues (code)" or to
+  the relevant design doc — a failing checklist item that is not written down
+  gets rediscovered the hard way.
+- If hardware and a document disagree, the **schematic wins** and the document
+  gets fixed ([hardware.md](hardware.md) preamble).
+- A long bench session is worth a short note under `docs/sessions/` (board,
+  firmware commit, what passed, what failed). One page is enough; link it from
+  this file's result block.
+
+---
+
+## Cross-links
+
+| Topic | Document |
+|---|---|
+| Layer model and dependency rules | [Architecture.md](Architecture.md) |
+| Startup order, reset mechanisms, rollback | [boot.md](boot.md) |
+| PDL/HAL reference: init order, APIs, status codes, pins | [hal.md](hal.md) |
+| The API services may use (thin adapters) | [hil.md](hil.md) |
+| Board facts: module variants, MAX98357A wiring, WS2812B, FT6336U, backlight | [hardware.md](hardware.md) |
+| Flash layout and partition sizes | [partitions.md](partitions.md), `../partitions.csv` |
+| Night lamp design + its own verification checklist | [night-lamp-design.md](night-lamp-design.md) |
+| Adhan pipeline design (§7 numbers are filled in by stage 4) | [audio-adhan-design.md](audio-adhan-design.md) |
+| Prayer-time domain model | [prayer-times-model.md](prayer-times-model.md) |
+| WiFi lockout / provisioning AP design | [sessions/cr2-wifi-lockout-design.md](sessions/cr2-wifi-lockout-design.md) |
+| What is implemented vs. planned (this file's status source) | [STATUS.md](STATUS.md) |
+| Serial-driven regression harness (mock NTP, scenarios) | `../test_harness/README.md` |
+| Mandatory project rules | [CHRONOLINK_CONSTITUTION.md](CHRONOLINK_CONSTITUTION.md), [rules.md](rules.md) |
+
+---
+
+## Not covered by this checklist
+
+Deliberately out of scope, so nobody assumes a green checklist means a shippable
+unit:
+
+- **RF and antenna behaviour** — range, throughput, coexistence. The PCB antenna
+  area and the case are the usual culprits; ESP-IDF's own RF test tooling applies.
+- **EMC / pre-compliance**, including the WS2812B and I2S edges.
+- **Thermal soak** — hours at 100 % backlight plus a lit strip plus an adhan, in
+  a closed case, measuring the regulator's temperature.
+- **Mechanical fit** — panel, touch layer, diffuser, buttons, cable routing.
+- **Long-term RTC drift** — the hourly correction exists; measuring it is a
+  multi-week job, not a bench stage.
+- **Production test fixture** — a factory jig needs a scripted subset of these
+  stages plus a fixture, which does not exist yet.
+- **SD card support** — the V4 pin map allocates a CS (GPIO9) but there is no
+  driver; the rig's SDMMC card is not used by this firmware. Adding either is a
+  feature, not bring-up.
+- **Prayer-time accuracy** — that is settled by the host tests and the AlAdhan
+  comparison in `STATUS.md`, not on the bench.
+- **ES8311 audio, gamma-corrected dimming, per-LED effects, a palette longer than
+  four entries** — planned work, see [ROADMAP.md](ROADMAP.md) and
+  [STATUS.md](STATUS.md).
+
+---
+
+*Created 2026-12-01. No stage has been run against this document yet: every
+result block above is empty on purpose, and the `STATUS.md` rows named in
+"Recording results" are still pending until the bench fills them in.*
+

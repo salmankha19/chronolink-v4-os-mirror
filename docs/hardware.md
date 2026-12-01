@@ -4,6 +4,10 @@ Facts here are copied from the tree (`components/chronolink_hal/include/pdl_pins
 `sdkconfig.defaults`, `docs/STATUS.md`) or are datasheet facts about the parts.
 If a line disagrees with the schematic, the schematic wins — fix this file.
 
+The bench procedure that exercises everything below, in order and with pass
+criteria, is [bringup.md](bringup.md). The "unverified on hardware" notes in this
+file are the items that checklist closes.
+
 ---
 
 ## 1. Module variants (bench vs production)
