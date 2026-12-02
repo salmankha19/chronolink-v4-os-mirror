@@ -152,7 +152,16 @@ HIL, so the layer rule holds. **Known limitation:** the curve anchors are tied t
 the VEML7700 lux scale (known issue 1: possibly ~16x low), so they are the one
 calibration knob — `bringup.md` Stage 1 item 7 now covers cover/uncover, the
 deadband, the seed-on-auto-off and the persist-across-reboot cases.
-**Hardware verification pending**, like the manual path.
+**Host-tested (2026-12-02):** `svc_backlight_host_tests/` (`make test`, CI job
+`backlight-host-tests`) compiles the **real** `svc_backlight.c` against stub
+HIL / svc_config / FreeRTOS and drives the actual task loop on a virtual 200 ms
+clock — 48 checks covering the curve table and its monotonicity, the 101 %
+rejection, the boot level, dim/brighten at <= 1 % per tick, the 3 % deadband
+hold, the auto -> manual seed, the instant manual apply, the dead-sensor hold
+and the stale-ramp-on-entry guard (removing `s_last_ramp_ms = mono;` from the
+AUTO-entry branch makes that last one fail with a 5 % step, verified against a
+scratch copy of the source). **Hardware verification pending**, like the manual
+path.
 
 **LCD backlight service (2026-12-01).** The LEDC backlight is no longer dormant:
 new layer-5 component `components/svc_backlight` (`svc_backlight_start()`,
@@ -1024,7 +1033,7 @@ this, and is it proven?"
 | 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
-| 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode (curve/ramp/deadband unit-untested on hardware); dimming not yet observed on the panel (`bringup.md` Stage 1 item 7) |
+| 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
