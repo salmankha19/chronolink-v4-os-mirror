@@ -147,7 +147,7 @@ these and the per-stage result blocks; the detail lives in each section.
 |---|---|---|---|---|---|---|
 | 0 | Power & silent boot | Rails, current, no whine, boot log reaches the end | required | required | none directly — proves the PDL and `boot_manager` rows still hold | |
 | 1 | Display / backlight | Panel ACKs, init sequence accepted, orientation recorded, backlight sane | required | required | `display router + ST7796S`; `backlight LEDC` | |
-| 2 | Touch | FT6336U ACKs, DOWN/MOVE/UP behave, rotation x mirror chosen | required | required | `touch FT6336U`; `svc_touch`; the tap part of `ui_producer` | |
+| 2 | Touch | FT6336U ACKs, DOWN/MOVE/UP behave, rotation x mirror chosen | required | required | `touch FT6336U`; `svc_touch`; the SET button + control page in `ui_producer` | |
 | 3 | Night lamp | Strip lights, colours correct at the far end, modes + palette + web round-trip | required | N/A unless a strip is clipped on | `WS2812B (RMT)`; `svc_led` | |
 | 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | N/A (ES8311 unsupported) | `audio MAX98357A` / `svc_audio` — the `audio-adhan-design.md` §7 figures | |
 | 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach via I2C header, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231M` | |
@@ -531,9 +531,9 @@ controller never ACKs at all.
 - ACK at 0x38 on the first probe (or a recorded reason why it took three).
 - All 16 cells of the grid marked, one marked as the winner, and that winner
   committed to `hardware.md` §5 + `STATUS.md`.
-- With the winner set: all four corners and the centre land under the finger, a
-  tap toggles the lamp mode exactly once, and a save applies within ~1 s with no
-  reboot.
+- With the winner set: all four corners and the centre land under the finger, the
+  face's SET button opens the control page from anywhere inside its zone, a tap
+  outside it changes nothing, and a save applies within ~1 s with no reboot.
 - No repeated read-failure lines in a quiet 5 minute soak.
 
 ### Known risk points
@@ -640,9 +640,12 @@ no profiler.
     window / palette / period, a reload returns the new values, a POST without the
     token is 403, and each out-of-range case returns `400 partial_apply` with that
     field unchanged.
-11. Panel tap (item 12) once stages 1 and 2 pass: one tap cycles
-    OFF -> MANUAL -> AUTO -> OFF, the badge follows, two taps 100 ms apart change
-    the mode once, and a tap on the provisioning screen does nothing.
+11. Panel control page (items 12 and 16) once stages 1 and 2 pass: the face's
+    SET button opens the CONTROL page and BACK returns; `MODE` cycles
+    OFF -> MANUAL -> AUTO -> OFF, `BRI-`/`BRI+` step the lamp brightness by 10 %,
+    `CYCLE LAMP` and `BL` flip their switches, and each row's label follows; two
+    taps 100 ms apart act once; a tap on the provisioning screen does nothing;
+    a face tap outside the SET zone changes nothing.
 12. Reboot mid-window (item 7): at a time inside the AUTO window, pull power and
     let it come back. Mode, colour, brightness and the cycle switch are re-read
     from NVS, so the lamp returns with the same look; with the cycle on it
@@ -1149,7 +1152,7 @@ rows below are the record.
 |---|---|---|
 | 0 | (none) — but check that `PDL: pdl_pins.h, pdl_board_esp32.c` and `boot_manager` still read *verified* on this board | this file only |
 | 1 | `chronolink_hal — display router + ST7796S` (**panel not wired**, RDDID all-zero) and `chronolink_hal — backlight LEDC` (**pending**) | [hardware.md](hardware.md) §6 (and §5 for the frame) |
-| 2 | `chronolink_hal — touch FT6336U`, `svc_touch`, and the "Slice-1 tap control" part of `ui_producer` | [hardware.md](hardware.md) §5 (a)–(e) |
+| 2 | `chronolink_hal — touch FT6336U`, `svc_touch`, and the "SET button + control page" part of `ui_producer` | [hardware.md](hardware.md) §5 (a)–(e) |
 | 3 | `chronolink_hal — WS2812B (RMT)` and `svc_led` | [hardware.md](hardware.md) §4, [night-lamp-design.md](night-lamp-design.md) §10 items 1–14 |
 | 4 | `chronolink_hal — audio MAX98357A`, `svc_audio` | [audio-adhan-design.md](audio-adhan-design.md) §7 |
 | 5 | `chronolink_hal — SHT4x / BME280 / VEML7700` (probe + ~16x lux) and `RTC DS3231M` | [hardware.md](hardware.md) §5, `STATUS.md` "Known issues" 1 |

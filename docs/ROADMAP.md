@@ -19,10 +19,10 @@ dependency, not by promise of a date.
 | Network | WiFi station connects and gets an IP; on the guest network NTP is reachable and a sync completes. |
 | Event bus | `event_dispatch_task` drains the kernel queue; `event_bus_subscribe()` fans out per type (16 subscriber slots since 2026-11-29, up from 8 which was already one short of the tree's 9 rules; 10 are live today). |
 | `svc_time` | First event-bus subscriber. NTP syncs, the DS3231M write path soft-fails on a bare devkit, POSIX TZ (default UK `GMT0BST,M3.5.0/1,M10.5.0`), 1 Hz tick on the snapshot, publishes `EVENT_TIME_UPDATE`. |
-| `ui_producer` | 250 ms poll task on core 0; builds a single-string `dm_frame_t` (one `draw_text_scaled` for the clock, one for the 16-column lamp badge, up to two date lines, plus an optional 3-command red banner when RTC is untrusted) only when the rendered string changes. Also the first `EVENT_TOUCH_INPUT` consumer (Slice 1): a tap cycles the lamp mode OFF -> MANUAL -> AUTO -> OFF. First frame adds a one-time clear. |
+| `ui_producer` | 250 ms poll task on core 0; builds a single-string `dm_frame_t` (one `draw_text_scaled` for the clock, one for the 16-column lamp badge, one outline + one label for the corner SET button, up to two date lines, plus an optional 3-command red banner when RTC is untrusted) only when the rendered string changes. Also the first `EVENT_TOUCH_INPUT` consumer: Slice 1's lamp badge plus Slice 2c's two pages — the face's SET button opens a five-row CONTROL page (lamp mode, lamp brightness −/+, lamp cycle, backlight AUTO, BACK), all six hit-tested in display space. First frame (and any page switch) adds a clear. |
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
-| Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs, in **display-space** coordinates: `touch_rotation` (0..3 quarter turns clockwise), then `touch_mirror_x` / `touch_mirror_y`, then a clamp, all from `svc_config` (`GET`/`POST /api/config`, re-read once a second, default identity). `ui_producer` is its first consumer (Slice 1): one whole-screen tap cycles the lamp mode and a lamp badge is drawn — nothing hit-tests yet. The Device tab of the portal has a matching **Touch Panel card** (`#touch_rotation`, `#touch_mirror_x`, `#touch_mirror_y`, Slice 2b, 2026-12-01), so the combination is tuned in a browser and applies in ~1 s. Hardware verification pending (coordinate frame, which rotation the fitted module needs, real `UP`, `MOVE` rate). |
+| Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs, in **display-space** coordinates: `touch_rotation` (0..3 quarter turns clockwise), then `touch_mirror_x` / `touch_mirror_y`, then a clamp, all from `svc_config` (`GET`/`POST /api/config`, re-read once a second, default identity). `ui_producer` is its first consumer: since Slice 2c (2026-12-02) every DOWN is hit-tested against the page on screen (the face's SET corner, or one of the CONTROL page's six buttons), one action per tap with the 300 ms debounce. The Device tab of the portal has a matching **Touch Panel card** (`#touch_rotation`, `#touch_mirror_x`, `#touch_mirror_y`, Slice 2b, 2026-12-01), so the combination is tuned in a browser and applies in ~1 s. Hardware verification pending (coordinate frame, which rotation the fitted module needs, real `UP`, `MOVE` rate). |
 | LCD backlight | `svc_backlight` (layer 5, 2026-12-01) owns two values: `backlight_percent` (0–100, NVS-persisted by `svc_config`, default 100) and `auto_brightness` (room-light mode). `svc_backlight_start()` applies the persisted level before returning, which is what keeps the panel out of the LEDC duty-0 window; `POST /api/config` writes the same value through `svc_backlight_set_percent()` and dims inside the request. **AUTO** (2026-12-01): one low-priority task samples the VEML7700 every 5 s, EMA-smooths it, maps lux → percent through a clamped log curve (`10 + 90·(log10(lux) − log10(1))/(log10(300) − log10(1))`, so 10 % at 1 lx, 46 % at 10 lx, 83 % at 100 lx, 100 % at 300 lx) and slews at ≤ 5 %/s with a 3 % deadband; switching auto off seeds the manual level from the duty on the pad, so nothing jumps. Portal: **Display Backlight** card on the Device tab (slider + Auto checkbox). Above 100 is rejected, never clamped; 0 is legal (dark panel, clock still runs). Still not implemented: `brightness_mode` presets, fades, the LCD night schedule. Panel dimming — and therefore the AUTO curve — unverified on hardware (5 kHz whine, curve below 10 %, VEML7700 lux scale). |
 | Night lamp | `svc_led` Phase 1 + Phase 2 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade, a user-editable 4-colour palette cycle (`led_palette[4]`, 1024 steps per `led_cycle_period_s` loop — default 3600 s, one frame every 3516 ms) and a 0–100 % linear brightness scale. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending. |
 | CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
@@ -36,8 +36,8 @@ Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `display_manager`, `ui_producer`, `font_engine`, `font`, `audio_test`.
 Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
 (adhan playback) is implemented as v1, and Phase 10 (night lamp) has its
-Phase 1, Phase 2 and Phase 3 shipped (panel Slice 2c, gamma and hardware
-verification remain; Slice 2a and 2b are in the tree).
+Phase 1, Phase 2 and Phase 3 shipped (gamma and hardware verification remain;
+panel Slices 2a, 2b and 2c are in the tree).
 Phase 5 (OTA pull-based) and
 Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
 Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
@@ -332,8 +332,9 @@ Goal: the WS2812B strip becomes a night lamp instead of an unlit extra.
 fallback), 10 lux on / 20 lux off with 5 s dwell, the 500 ms fade, the slow
 palette cycle and the 0–100 % brightness scale. The Phase 3 **web control**
 (2026-11-29) and the **editable cycle palette + period** (2026-11-30) are also in
-the tree (§ the follow-up bullet below). What remains below is the on-device
-control page (Slice 2c), gamma, and hardware verification.
+the tree (§ the follow-up bullets below), and so is the **on-device control page**
+(Slice 2c, 2026-12-02, `ui_producer`). What remains below is gamma correction
+and hardware verification.
 
 - `svc_led` (layer 5). Modes **OFF / MANUAL / AUTO**; AUTO runs
   **Maghrib -> sunrise** (fallback **18:00–06:00**) and needs lux **< 10** for
@@ -358,10 +359,8 @@ control page (Slice 2c), gamma, and hardware verification.
   _cycle_enable/_palette_entry/_cycle_period_s` and
   `svc_config_set_led_manual_window()` (design
   [night-lamp-design.md](night-lamp-design.md) §8.1). Still open from Phase 3:
-  panel Slice **2c** (positioned buttons over `svc_touch`'s display-space
-  coordinates — 2a, the mapping, and 2b, the portal's Touch Panel card, are
-  done), gamma correction,
-  per-LED effects, a palette longer than four entries (design §11).
+  gamma correction, per-LED effects and a palette longer than four entries
+  (design §11); panel Slice **2c** landed on 2026-12-02 (next bullet).
 - Follow-up (touch settings UX, 2026-12-01): **Slice 2a and 2b shipped** —
   `svc_touch` publishes display-space coordinates (`touch_rotation` 0..3 quarter
   turns clockwise, then `touch_mirror_x` / `touch_mirror_y`, then a clamp; all
@@ -369,9 +368,16 @@ control page (Slice 2c), gamma, and hardware verification.
   portal's **Touch Panel card** in the Device tab sets them, so the combination
   the fitted module needs is found by tapping corners in a browser instead of
   reflashing. Slice 2b is front-end only: no device-side behaviour changed with
-  it. **Slice 2c** — the on-device control page (positioned, labelled buttons
-  hit-tested in display space) — is the remaining app-layer work (design
-  [night-lamp-design.md](night-lamp-design.md) §3.1).
+  it.
+- Follow-up (panel control page, 2026-12-02): **Slice 2c shipped** in
+  `ui_producer` — the clock face gains a corner **SET** button and the
+  **CONTROL** page behind it has six hit-tested buttons (lamp mode, lamp
+  brightness −/+, lamp cycle, backlight AUTO, BACK), laid out from the live
+  display size and labelled with the live values from `svc_led_get_state()` /
+  `svc_backlight_get_*()`. Slice 1's whole-screen lamp tap is gone; taps outside
+  the SET corner do nothing. Same task, same render-on-change path, no new
+  service (design [night-lamp-design.md](night-lamp-design.md) §3.1). Hardware
+  verification pending with the rest of the touch work.
 - Does **not** reuse `EVENT_SENSOR_UPDATE`: nothing publishes it, so the task
   samples through the HIL itself. If a sensor service later publishes the event,
   `svc_led` subscribes and the decision code is unchanged (see the known issue in
