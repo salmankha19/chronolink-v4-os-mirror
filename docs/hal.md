@@ -79,9 +79,10 @@ typedef enum {
     `pdl_board_init()` no longer touches GPIO8 (that plain-output-high block was
     removed when `svc_backlight` landed) — so the panel is dark until the first
     level is written. `svc_backlight_start()` is the single owner of that
-    sequence: it calls init and then applies the persisted
-    `backlight_percent` before returning, which is what closes the dark window
-    inside boot rather than leaving it open for the uptime. Costs no delay.
+    sequence: it calls init, applies the persisted `backlight_percent` before
+    returning, which is what closes the dark window inside boot rather than
+    leaving it open for the uptime, and then creates its AUTO task (idle until
+    `auto_brightness` is on). Costs no delay.
 
 Full per-step rationale is in [boot.md](boot.md).
 

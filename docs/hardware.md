@@ -267,8 +267,10 @@ the panel's own contrast curve.
    duty-0 window in step 2 lasts milliseconds instead of the whole uptime.
    `svc_backlight_set_percent(0..100)` writes the PWM first and persists second,
    and is called from `POST /api/config`. A value above 100 is rejected, never
-   clamped. What is still missing is policy, not plumbing: fades, VEML7700
-   auto-dim and the LCD night schedule.
+   clamped. `svc_backlight_set_auto()` switches the lux-driven AUTO mode
+   (VEML7700 through `sensor_api.h`, 5 s sample, <= 5 %/s ramp, 3 % deadband,
+   10..100 % floor/ceiling); what is still missing is policy, not plumbing:
+   fades and the LCD night schedule.
 5. **`LEDC_LOW_SPEED_MODE` is the only mode on this chip.**
    `SOC_LEDC_SUPPORT_HS_MODE` is not defined for the ESP32-S3, so
    `LEDC_HIGH_SPEED_MODE` is not a member of `ledc_mode_t` and naming it would

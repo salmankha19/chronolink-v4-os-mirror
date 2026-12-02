@@ -245,8 +245,15 @@ was resolved the way this section already allowed:
   `EVENT_SENSOR_UPDATE` and §5 applies unchanged — the decision code takes a lux
   value and a timestamp, not an event.
 
-Either way the constraint holds: **at most one task polls the VEML7700 and it is
-low priority**, so it can never delay the RTC or the scheduler on the bus.
+Either way the constraint holds: **every task that polls the VEML7700 is low
+priority**, so it can never delay the RTC or the scheduler on the bus. Since
+2026-12-01 there are **two** such pollers, and both go through
+`HAL_Sensors_Read()`, which serialises on the shared-I2C mutex: this service's
+task (1 Hz, and only while its window is open) and `svc_backlight`'s task
+(0.2 Hz, and only while `auto_brightness` is on). The earlier "at most one
+poller" rule was a proxy for that mutual exclusion, not a goal in itself — what
+matters is that neither poller is above idle+1 and that neither can hold the bus
+while sleeping.
 
 **Sampling requirement.** ">= 5 s sustained" only means something if samples
 arrive faster than 5 s. The v1 cadence is the **30 s window tick** for the state
@@ -660,8 +667,11 @@ amount of code reading settles them, exactly as with `svc_touch`.
   hit-tests against 2a's coordinates.
 - **ESP32-side PWM dimming**: a WS2812B has no global brightness register, so
   brightness is the RGB scale above. No PWM peripheral is involved either way.
-- **The LCD backlight** (`hal_backlight.c`). Two different lights, two policies;
-  VEML7700 auto-dim of the *panel* is tracked in `STATUS.md` "Planned HAL work".
+- **The LCD backlight** (`hal_backlight.c`). Two different lights, two policies:
+  the strip is the lamp above, the panel is `svc_backlight`, which since
+  2026-12-01 also owns the VEML7700 auto-dim of the *panel*
+  (`auto_brightness`, measured by its own task). The two consumers of the sensor
+  are independent — the panel dimming does not gate the lamp, and vice versa.
 - **DFS interaction beyond §7.3**: the RMT driver takes `ESP_PM_CPU_FREQ_MAX`
   around a non-DMA transfer, and the channel divider comes from APB **at init** —
   which is why `ROADMAP.md` Phase 9 requires the WS2812B clock source to move to

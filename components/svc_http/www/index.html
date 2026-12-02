@@ -546,10 +546,11 @@
        string on GPIO8 through the LEDC peripheral -- the ST7796S has no
        brightness register, so there is nothing to write on the panel itself.
        Part of the SAME form as every other card: saveConfig() posts
-       `backlight_percent` to POST /api/config, and the device applies it
-       through svc_backlight_set_percent(), which writes the PWM and persists
-       the level in one call. There is deliberately no /api/backlight
-       endpoint, and no reboot is needed. -->
+       `auto_brightness` and `backlight_percent` to POST /api/config, and the
+       device applies them through svc_backlight_set_auto() and
+       svc_backlight_set_percent(), which write the PWM and persist the values in
+       one call each. There is deliberately no /api/backlight endpoint, and no
+       reboot is needed. -->
   <div class="card" data-tab="device">
     <h2 style="color:#2471a3;">Display Backlight</h2>
     <p style="font-size:0.9em; color:#666;">
@@ -558,15 +559,33 @@
       that one is the strip behind it.
     </p>
 
+    <!-- Auto (room light) mode: the device samples the VEML7700 every 5 s and
+         drives the panel from a clamped lux curve, ramping at <= 5 %/s. The
+         slider below is disabled rather than hidden while this is ticked --
+         saveConfig() still reads it, and the device seeds backlight_percent from
+         the level on the panel when auto is switched off, so a disabled slider
+         can never post a stale brightness over the real one. -->
+    <label class="check-row" for="auto_brightness">
+      <input type="checkbox" id="auto_brightness" onchange="toggleBacklightAuto()">
+      Auto &mdash; follow the room light sensor
+    </label>
+
     <div class="form-group">
       <label for="backlight_percent">Screen Brightness: <span id="backlight_percent_val">100</span>%</label>
       <input type="range" id="backlight_percent" min="0" max="100" value="100">
-      <p class="helper">
+      <p class="helper" id="backlight_manual_help">
         0&nbsp;% switches the backlight off completely &mdash; the clock keeps
         running, the screen is just dark. The level is saved and restored at the
         next boot, so a bedroom clock can be set once.
       </p>
     </div>
+
+    <p class="helper" id="backlight_auto_help" style="display:none;">
+      Auto is on: brightness follows the ambient light sensor, sampled every
+      5&nbsp;s, ramped at no more than 5&nbsp;%/s and never below 10&nbsp;%.
+      Cover the sensor to watch the panel dim. The stored manual level above is
+      what the screen returns to when Auto is switched off.
+    </p>
 
     <button onclick="saveConfig()">Save Configuration</button>
   </div>
@@ -882,6 +901,25 @@
       if (slider && out) out.innerText = slider.value;
     }
 
+    /* Auto (room light) mode for the LCD backlight. The slider is disabled while
+       auto is on: the device is driving the panel from the lux curve then, and a
+       slider the firmware ignores is worse than a greyed-out one. Disabled (not
+       removed), so saveConfig() still reads it -- the device seeds
+       `backlight_percent` from the duty on the panel when auto is switched off,
+       so the number posted here cannot overwrite the real brightness. */
+    function toggleBacklightAuto() {
+      const box    = document.getElementById('auto_brightness');
+      const slider = document.getElementById('backlight_percent');
+      const manual = document.getElementById('backlight_manual_help');
+      const auto   = document.getElementById('backlight_auto_help');
+      if (!box || !slider) return;
+
+      slider.disabled = box.checked;
+      if (manual) manual.style.display = box.checked ? 'none' : 'block';
+      if (auto)   auto.style.display   = box.checked ? 'block' : 'none';
+      updateBacklightLabel();
+    }
+
     /* The device stores the manual window as minutes since local midnight
        (led_manual_on_min / led_manual_off_min, 0..1439); the browser input is
        type="time". Both conversions are lossless for whole minutes. */
@@ -1060,7 +1098,15 @@
           setEl('backlight_percent',
                 (data.backlight_percent !== undefined && data.backlight_percent !== null)
                   ? data.backlight_percent : 100);
-          updateBacklightLabel();
+
+          /* Auto (room light) mode. A missing key means "this build has no such
+             switch", so the checkbox stays unticked -- which posts `false` next
+             time and leaves the panel manual, the behaviour of every build
+             before it. */
+          const autoBacklightEl = document.getElementById('auto_brightness');
+          if (autoBacklightEl) autoBacklightEl.checked = !!data.auto_brightness;
+
+          toggleBacklightAuto();
 
           toggleLedManual();
           toggleLedCycle();
@@ -1096,6 +1142,13 @@
         zawal_buffer_min: num('zawal'),
         hijri_calc_method: parseInt(val('hijri_method'), 10),
         hijri_offset_days: parseInt(val('hijri_offset'), 10),
+
+        // Auto (room light) mode (svc_backlight). Posted BEFORE
+        // backlight_percent and applied in that order by the device: switching
+        // auto off seeds the manual level from the duty on the panel, then the
+        // slider value below wins, so a save that turns auto off and picks a
+        // level does what the user sees.
+        auto_brightness: document.getElementById('auto_brightness').checked,
 
         // LCD backlight (svc_backlight), 0-100 %. The device applies this
         // through svc_backlight_set_percent(), which dims the panel and

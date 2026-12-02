@@ -260,8 +260,9 @@ LEDC`; the values belong in [hardware.md](hardware.md) §6.
 
 The backlight is driven in normal operation now: `svc_backlight` (layer 5) owns
 the level, persists it as `backlight_percent`, and is reachable from the web
-portal (**Device** tab → **Display Backlight**). There is nothing to build on the
-bench to test it — item 7 below is the shipped path.
+portal (**Device** tab → **Display Backlight**). The same card carries the
+**Auto** (room light) switch, which maps the VEML7700 to the panel level — so
+item 7 below is the shipped path for both modes, not a bench harness.
 
 ### Procedure
 
@@ -298,12 +299,14 @@ bench to test it — item 7 below is the shipped path.
    routes the pad onto LEDC channel 0 and applies the persisted
    `backlight_percent` **in the same call**. Expect on the log:
 
-   ```
-   I (...) svc_backlight: backlight at 100% (persisted level)
+   ```text
+   I (...) svc_backlight: backlight at 100% (persisted level), mode manual
    ```
 
    `default level` instead of `persisted level` means `svc_config` could not be
-   read (fresh NVS / NVS fault) and the factory 100 % was used. The panel is
+   read (fresh NVS / NVS fault) and the factory 100 % was used. `mode auto`
+   means `auto_brightness` was already on and the panel will follow the light
+   sensor instead of the slider. The panel is
    **dark from reset until that line**: that is the LEDC duty-0 window, not a
    fault, and it is exactly what the old plain-GPIO high used to paper over.
    If the line is missing altogether, look for
@@ -324,9 +327,39 @@ bench to test it — item 7 below is the shipped path.
      `curl -X POST -H "Content-Type: application/json" -H "X-Chronolink-Auth: Bearer <token>" -d "{\"backlight_percent\":101}" http://<ip>/api/config`
      answers **400** `{"error":"partial_apply",...}` and the panel keeps the
      level it had.
-   - **Out of scope on this stage:** `auto_brightness` (lux auto-dim) and
-     `brightness_mode` (named presets) have no consumer yet — toggling either
-     changes nothing, and neither may be recorded as a pass.
+   - **Out of scope on this stage:** `brightness_mode` (named presets) still has
+     no consumer — toggling it changes nothing and it may not be recorded as a
+     pass. `auto_brightness` **is** in scope: see the next bullet.
+
+   **Auto (room-light) mode.** Tick **Auto — follow the room light sensor** on
+   the same card and Save. The slider greys out (the device ignores it while
+   auto is on) and the panel is now driven by the VEML7700:
+   - `GET /api/config` reports `"auto_brightness":true`, and the log shows
+     `svc_backlight: auto ON: 5000 ms lux cadence, ramp <= 5 %/s, 3 % deadband`
+     followed by `lux X.Y lx -> target N% (was M%)`.
+   - **Cover the sensor** with a hand or a cloth and hold it. The panel must
+     **dim smoothly** — no step, no flicker — reaching the 10 % floor in the
+     dark. Roughly 18 s for a floor-to-ceiling change: the ramp is capped at
+     5 %/s by design, so a slow transition is a pass, a jump is a failure.
+   - **Uncover it** (room light or a phone torch). The panel brightens on the
+     same ramp and stops at 100 % without overshoot.
+   - Wave a hand over the sensor for a second and take it away: inside the 3 %
+     deadband the panel must **not** twitch. A visible wobble at a fixed light
+     level is a failure (record the lux figures — the anchors in
+     `svc_backlight.h` are the calibration knob).
+   - With auto on, set the slider to some level anyway and Save: the request
+     must be accepted (`200`) and the panel must **not** move — auto owns the
+     brightness and the value is only stored for later.
+   - Untick **Auto** and Save. The panel must **not jump**: the device seeds
+     `backlight_percent` from the duty already on the pad, logs
+     `auto OFF: manual level N% (seeded from the panel)`, and a following
+     `GET /api/config` reports that same N. Then move the slider: it applies
+     immediately again, exactly like the manual test above.
+   - Power-cycle with auto on. The panel comes up at the stored manual level and
+     walks to the sensor's target within one sample (~5 s), never with a step.
+   - A board **without** the VEML7700 (or with a failed I2C read) must log
+     `lux read failed (N) -- holding X%` once every 60 samples and keep the last
+     level. Auto must never read "no sensor" as "dark".
 8. Whine check: at 50 % and at 10 %, listen at 10 cm in a quiet room. The PWM
    runs at 5 kHz, which some ears hear as a whistle. If audible, record it; the
    documented alternative is 20 kHz at the same 10-bit resolution if the APB
@@ -341,7 +374,8 @@ I (...) st7796s: ST7796S backend init start
 I (...) st7796s: Panel ID (RDDID): 00 80 96 96      <- value varies by module
 I (...) st7796s: ST7796S backend initialized
 I (...) display_manager: Display manager ready (320x480, queue depth=..., max cmds=...)
-I (...) svc_backlight: backlight at 100% (persisted level)
+I (...) svc_backlight: backlight at 100% (persisted level), mode manual
+I (...) svc_backlight: task started (prio 1, core 0, 5000 ms lux cadence)
 ```
 
 Failure shapes and what they mean:
@@ -355,6 +389,8 @@ Failure shapes and what they mean:
 | `hil_backlight_init() failed` (from `svc_backlight`) | no `PDL_PIN_DISPLAY_BL` for this board — the panel stays dark; boot continues |
 | `svc_backlight_start failed: ...` (from `main`) | the level could not be applied; `svc_http` still serves the portal and still stores `backlight_percent` |
 | `rejected backlight_percent: not integral in [0,100]` | a `/api/config` POST asked for >100 or a non-integer; refused, not clamped |
+| `lux read failed (N) -- holding X%` | AUTO is on but no VEML7700 (or the I2C read failed). The level is held, never driven to 0 — a pass, not a failure, on a board without the sensor |
+| `config read failed (...) -- holding level and mode` | `svc_config` stopped answering; the panel keeps its level and its mode and the task retries at 1 Hz |
 
 ### Pass criteria
 
@@ -364,8 +400,11 @@ Failure shapes and what they mean:
   as deliberate, not accidental.
 - Backlight: the panel lights at boot at the persisted level, a portal save
   changes it **without a reboot**, the lowest usable level is recorded (this is
-  what the future auto-dim will be built on), and the level survives a
-  power-cycle.
+  the floor the AUTO curve is built on), and the level survives a power-cycle.
+- AUTO: a covered sensor dims the panel **smoothly** to the 10 % floor and an
+  uncovered one brightens it back, with no step, no flicker and no twitch inside
+  the 3 % deadband; switching auto off does **not** move the panel and seeds
+  `backlight_percent` to the level that was on screen.
 - `backlight_percent: 101` is rejected with 400 `partial_apply`.
 - No audible whine at 5 kHz, or a recorded "yes, audible, acceptable/rejected".
 
@@ -387,6 +426,13 @@ Failure shapes and what they mean:
   not a hang; a panel dark for *seconds* means that call failed (see the table).
 - **`LEDC_LOW_SPEED_MODE` is the only mode** on the ESP32-S3; do not add a
   high-speed variant to fix a whine.
+- **The AUTO curve is anchored to the lux scale, not to the light.** The
+  VEML7700 driver multiplies raw counts by 0.0036 (`hal_sensor_veml7700.c`) and
+  `STATUS.md` "Known issues" 1 says that may be ~16x low. The response is not to
+  guess: cover/uncover the sensor, record the lux it reports and what the panel
+  does, and move `SVC_BACKLIGHT_AUTO_LUX_FLOOR` / `_CEIL` in
+  `svc_backlight.h` — the ramp, the deadband and the 10 % floor are independent
+  of that calibration and should not be touched.
 
 ### Record
 
@@ -398,6 +444,8 @@ Failure shapes and what they mean:
 | Orientation seen (upright / rotated 90 / 180) | | |
 | Colour order (RGB / BGR) | | |
 | Backlight: usable low end, curve notes | | |
+| AUTO: lux covered / uncovered, dim+brighten smooth (Y/N) | | |
+| AUTO: level with sensor covered, floor reached (%) | | |
 | Portal save dims without reboot (Y/N) | | |
 | Level survives power-cycle (Y/N) | | |
 | Whine at 5 kHz (Y/N, level) | | |

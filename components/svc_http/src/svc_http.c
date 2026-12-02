@@ -17,7 +17,10 @@
 /* LCD backlight level for POST /api/config. Same-layer dependency on purpose,
  * and the same path as the lamp: svc_backlight_set_percent() writes the LEDC
  * duty AND persists `backlight_percent`, so a web save dims the panel inside
- * the request and a reboot comes back to the same level. */
+ * the request and a reboot comes back to the same level.
+ * svc_backlight_set_auto() does the same for the AUTO (room-light) switch: it
+ * persists `auto_brightness` and wakes the service's task, so turning auto on or
+ * off applies without a reboot and without waiting for a poll. */
 #include "svc_backlight.h"
 #include "esp_system.h"
 #include "esp_random.h"
@@ -428,13 +431,18 @@ static esp_err_t get_config_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "adhan_mode", cfg.adhan_mode);
     cJSON_AddNumberToObject(root, "adhan_volume", cfg.adhan_volume);
     cJSON_AddNumberToObject(root, "brightness_mode", cfg.brightness_mode);
-    /* LCD backlight (svc_backlight): the level the PWM is at right now, i.e. the
-       field svc_backlight_set_percent() writes. NOT the same thing as
-       `brightness_mode` above -- that is a named preset (daylight/evening/calm)
-       with no consumer yet, and nothing derives one from the other. */
+    /* LCD backlight (svc_backlight): `backlight_percent` is the level the slider
+       owns -- what svc_backlight_set_percent() writes and what the panel returns
+       to when AUTO is off. While `auto_brightness` is true the pad is driven by
+       the lux curve instead, so this number and the brightness on screen can
+       differ; svc_backlight_get_percent() is the applied one. NOT the same thing
+       as `brightness_mode` above -- that is a named preset
+       (daylight/evening/calm) with no consumer yet. */
     cJSON_AddNumberToObject(root, "backlight_percent", cfg.backlight_percent);
     cJSON_AddNumberToObject(root, "high_lat_rule", cfg.high_lat_rule);
     cJSON_AddNumberToObject(root, "zawal_buffer_min", cfg.zawal_buffer_min);
+    /* AUTO (room-light) mode, consumed by svc_backlight. Written through
+       svc_backlight_set_auto(), which persists this key and wakes its task. */
     cJSON_AddBoolToObject(root, "auto_brightness", cfg.auto_brightness);
     cJSON_AddBoolToObject(root, "night_lamp_enable", cfg.night_lamp_enable);
 
@@ -663,19 +671,31 @@ static esp_err_t post_config_handler(httpd_req_t *req)
               svc_config_set_adhan_volume((uint8_t)v));
     APPLY_NUM("brightness_mode", 0, 2,
               svc_config_set_brightness_mode((uint8_t)v));
+
+    /* AUTO (room-light) mode. Applied BEFORE `backlight_percent` below, and the
+       order is deliberate: switching AUTO off seeds `backlight_percent` from the
+       duty currently on the panel (no brightness jump), so a payload that turns
+       auto off *and* sets a level in the same save must have the level applied
+       last, or the seed would overwrite the number the user just chose. Through
+       svc_backlight_set_auto(), not svc_config_set_auto_brightness(): the
+       service setter persists and wakes its task, so the switch is in effect
+       without a reboot. */
+    cJSON *auto_bright = cJSON_GetObjectItem(root, "auto_brightness");
+    if (cJSON_IsBool(auto_bright)) {
+        APPLY(svc_backlight_set_auto(cJSON_IsTrue(auto_bright)));
+    }
+
     /* LCD backlight, 0..100 %. Through svc_backlight_set_percent(), NOT
        svc_config_set_backlight_percent(): the service setter writes the LEDC
        duty and persists in the same call, so the panel dims inside this
        request. 0 is legal (a dark panel at night -- the clock keeps running)
-       and is not confused with an error. */
+       and is not confused with an error. While AUTO is on this only stores the
+       number (AUTO owns the brightness); it is the level the panel returns to
+       when AUTO is switched off. */
     APPLY_NUM("backlight_percent", 0, 100,
               svc_backlight_set_percent((uint8_t)v));
 
     /* Bools */
-    cJSON *auto_bright = cJSON_GetObjectItem(root, "auto_brightness");
-    if (cJSON_IsBool(auto_bright)) {
-        APPLY(svc_config_set_auto_brightness(cJSON_IsTrue(auto_bright)));
-    }
     cJSON *night_lamp = cJSON_GetObjectItem(root, "night_lamp_enable");
     if (cJSON_IsBool(night_lamp)) {
         APPLY(svc_config_set_night_lamp(cJSON_IsTrue(night_lamp)));

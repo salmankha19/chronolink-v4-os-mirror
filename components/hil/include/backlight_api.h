@@ -16,8 +16,10 @@ extern "C" {
    file without seeing the PWM peripheral.
 
    Out of scope here, deliberately: persisting a brightness level, ramping
-   (fades), and ambient-light auto-dim from the VEML7700. Each is a policy that
-   belongs to the service which owns the panel, not to a thin adapter. */
+   (fades), and deciding a level from ambient light. Each is a policy that
+   belongs to the service which owns the panel, not to a thin adapter -- and all
+   three now live in svc_backlight (auto mode: 5 s lux sample, <= 5 %/s ramp,
+   3 % deadband). This layer must stay a plain duty write with no state. */
 
 /* Configures the LEDC timer and channel and routes GPIO8 onto the LEDC signal.
    The backlight goes OFF when this returns (the HAL initialises at duty 0), so
