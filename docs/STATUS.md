@@ -68,10 +68,12 @@ draw key, drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1, h=18) at the top of th
 face, clear of the bottom red banner. Still one producer, one task (stack raised
 3072 -> 4096 B for the frame + drain locals), no HAL call. The queue is flushed
 with `xQueueReset()` when the clock face returns from the AP screen, so
-provisioning taps are never replayed. Slice 2 (positioned buttons) is **not**
-implemented — but its two prerequisites are: the rotation of `svc_touch`'s
-coordinates onto the display frame (Slice 2a) and the portal's Touch Panel card
-(Slice 2b), see the next entry.
+provisioning taps are never replayed. Slice 1's whole-screen tap has since been
+**replaced** by the positioned pages of Slice 2c (2026-12-02, see the top of this
+file): the face now carries a small corner SET button and the CONTROL page holds
+the lamp and backlight buttons. Slice 2's two prerequisites both landed before
+it — the rotation of `svc_touch`'s coordinates onto the display frame (Slice 2a)
+and the portal's Touch Panel card (Slice 2b), see the next entry.
 
 **Touch orientation is configurable (2026-12-01).** `svc_touch` now publishes
 **display-space** coordinates instead of raw panel coordinates. `svc_config`
@@ -162,6 +164,53 @@ and the stale-ramp-on-entry guard (removing `s_last_ramp_ms = mono;` from the
 AUTO-entry branch makes that last one fail with a 5 % step, verified against a
 scratch copy of the source). **Hardware verification pending**, like the manual
 path.
+
+**Panel control page, Slice 2c (2026-12-02).** `ui_producer` now owns two pages
+and is still one producer with one task. The clock face keeps its 16-column lamp
+badge and gains a small outlined **SET** button in the top-left corner
+(`x = 4..54`, `y = 4..34` at 320x480); a tap inside it opens the **CONTROL**
+page, and a tap anywhere else on the face does nothing. The provisional Slice-1
+whole-screen lamp-cycle tap is gone. CONTROL is a five-row page laid out from
+the live display size (`control_layout()`), so 320x480 (rows at
+y = 48/134/220/306/392, h = 78) and 480x320 (y = 34/91/148/205/262, h = 49)
+come out of one table, and each row shows the value it acts on:
+
+| Row | Button | Rect at 320x480 | Action |
+|---|---|---|---|
+| 0 | `MODE <MODE> <ON\|OFF>` | x 8..312, y 48..126 | `svc_led_set_mode((mode + 1) % 3)` — OFF -> MANUAL -> AUTO |
+| 1 | `BRI- <n>%` | x 8..156, y 134..212 | `svc_led_set_brightness(n - 10)`, floored at 0 |
+| 1 | `BRI+ <n>%` | x 164..312, y 134..212 | `svc_led_set_brightness(n + 10)`, capped at 100 |
+| 2 | `CYCLE LAMP <ON\|OFF>` | x 8..312, y 220..298 | `svc_led_set_cycle_enable(!cycle_enable)` |
+| 3 | `BL <AUTO\|MAN> <n>%` | x 8..312, y 306..384 | `svc_backlight_set_auto(!auto)` |
+| 4 | `BACK` | x 8..312, y 392..470 | back to the clock face |
+
+Hit-testing is display-space and shared with the renderer: `rect_hit()` is
+half-open on every edge (`x >= r.x && x < r.x + r.w`, same for y) so two buttons
+that share an edge can never both claim a point, the face tests the single
+`face_set_rect()` rect, and CONTROL rebuilds the same `control_layout()` rects
+and takes the **first** hit, so one tap is one action. Only
+`HIL_TOUCH_EVENT_DOWN` counts, the 300 ms debounce is unchanged, and a lamp
+button whose `svc_led_get_state()` snapshot is unavailable is dropped rather
+than guessed (a mode outside the enum is still treated as OFF before the
+modulo). The AP branch is untouched: taps are still drained after it and the
+queue is still `xQueueReset()` on the way out of provisioning.
+
+Render-on-change is kept and extended: the draw key now carries a page prefix
+(`FACE_...` / `CTL_...`), so a page switch always forces a `DM_CMD_CLEAR` plus a
+full repaint, and the CONTROL key is the six padded labels — mode + lamp on/off,
+lamp brightness, cycle, backlight AUTO + live percent — so a tap, an `svc_led`
+decision (AUTO lighting the lamp at Maghrib) and an `svc_backlight` AUTO ramp
+all reach the panel through the same path. Every label is padded to a fixed
+column count (15 / 9 / 9 / 14 / 12 / 4) because a scaled glyph blit paints its
+own background: a shorter value can never leave the previous value's tail on
+screen, and the space glyph is 8 px wide in the placeholder font, so the pad
+really does erase. Frame budget: the face is 1 clear + 3 + 2 + 3 = 9 commands,
+the control page 1 clear + 1 title + 6 rects + 6 labels = 14, both under
+`DM_MAX_CMDS_PER_FRAME` 16. `ui_producer` gained `REQUIRES svc_backlight`
+(same-layer, downward only) and its task stack went **4096 -> 5120 B**, because
+the control page builds its own `dm_frame_t` inside the render call while the
+clock face's frame slot is still live. **Hardware verification pending** with the
+rest of the touch work (`bringup.md`, `night-lamp-design.md` §10).
 
 **LCD backlight service (2026-12-01).** The LEDC backlight is no longer dormant:
 new layer-5 component `components/svc_backlight` (`svc_backlight_start()`,
@@ -370,9 +419,10 @@ is hardware verification only — see "Open verification" in that ledger.
   reports a release as `HIL_TOUCH_EVENT_NONE` rather than `_UP`, the service
   tracks the previous sample and synthesises the UP itself -- see the
   `svc_touch` section below for the full edge table. Its **first consumer is
-  `ui_producer`** (layer 6, Slice 1 of the night-lamp UI): one tap on the clock
-  face cycles OFF -> MANUAL -> AUTO -> OFF and a 16-column badge reports the mode
-  and whether the lamp is lit. See the Slice-1 paragraph at the top of this
+  `ui_producer`** (layer 6): the clock face carries a lamp badge and a corner
+  SET button, and the CONTROL page behind it has six hit-tested buttons (lamp
+  mode, lamp brightness -/+, lamp cycle, backlight AUTO, back) — Slice 1 plus
+  Slice 2c of the night-lamp UI. See the Slice-2c paragraph at the top of this
   file and `night-lamp-design.md` section 3.1.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
   `event_dispatch_task` created first in `core_os_start()`.
@@ -488,7 +538,7 @@ is hardware verification only — see "Open verification" in that ledger.
   handles the adhan tier (`kind == PRAYER_KIND_ADHAN`) and logs + drops every
   other kind. `ui_producer` still subscribes to nothing here: display state
   comes from `svc_time` and the prayer snapshot, not from this event (its one
-  subscription is `EVENT_TOUCH_INPUT`, for the Slice-1 tap control). The payload
+  subscription is `EVENT_TOUCH_INPUT`, for the panel control pages). The payload
   already carries everything a consumer needs (`prayer_id`, `kind`,
   `scheduled_epoch`).
   Decision logic is pure C (`scheduler_logic.c`: no ESP-IDF, no
@@ -1037,7 +1087,7 @@ this, and is it proven?"
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
-| 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 tap control + lamp badge: **pending** (needs the touch panel and the strip) |
+| 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
@@ -1108,12 +1158,16 @@ What Phase 2 adds:
   derived step interval, and the window. The
   service publishes **no events**.
 
-**Panel control, Slice 1 (implemented 2026-11-29).** `ui_producer` consumes
-`EVENT_TOUCH_INPUT` and cycles the mode on a tap, with a fixed-width badge on the
-clock face as the only feedback; the bridge is `svc_led_get_state()` +
-`svc_led_set_mode()`, both of which write/read through `svc_config`. Details and
-the guard rails (300 ms debounce, ignored during provisioning, 16-column label)
-are in `night-lamp-design.md` §3.1.
+**Panel control, Slice 1 + Slice 2c (2026-11-29 / 2026-12-02).** `ui_producer`
+consumes `EVENT_TOUCH_INPUT` and owns two pages, still as one producer and one
+task: the clock face (16-column lamp badge + a corner SET button) and a CONTROL
+page with six hit-tested buttons — lamp mode, lamp brightness -/+, lamp cycle,
+backlight AUTO and BACK. Every value shown comes from `svc_led_get_state()` /
+`svc_backlight_get_*()` and every write goes through the `svc_led_set_*()` /
+`svc_backlight_set_auto()` setters, so the panel and the browser converge on the
+same config and there is no second copy of the state in the UI. Details, the
+button-rectangle table and the hit-test rules (display space, half-open rects,
+first hit wins, 300 ms debounce) are in `night-lamp-design.md` §3.1.
 
 **Web control (implemented 2026-11-29, cycle palette 2026-11-30).** The eight
 `led_*` keys are part of the existing `GET`/`POST /api/config` payload — no new
@@ -1124,11 +1178,11 @@ goes through `svc_config_set_led_manual_window()`. Reads stay unauthenticated, t
 POST uses the existing `X-Chronolink-Auth` token. Detail: the summary paragraph at
 the top of this file.
 
-Not implemented: the on-device control page (positioned panel buttons, Slice 2c),
-a palette longer than four entries, gamma correction, per-LED effects, and strip
-hardware verification. (The rest of Slice 2 is in the tree: 2a — `svc_touch`
-publishes display-space coordinates — and 2b — the portal's Touch Panel card; see
-the sections above.)
+Not implemented: a palette longer than four entries, gamma correction, per-LED
+effects, and strip hardware verification. Panel Slice 1 (lamp badge) and Slice
+2c (the on-device control page) are both in the tree, as are 2a — `svc_touch`
+publishes display-space coordinates — and 2b — the portal's Touch Panel card;
+see the sections above.
 
 ---
 

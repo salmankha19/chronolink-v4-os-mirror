@@ -207,10 +207,11 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    /api/config`) and re-read once a second by the poll task — a web write takes
    effect within ~1 s, no reboot. A `DOWN` also logs its raw -> published pair at
    **debug** level, which is the quickest way to pick the right rotation on
-   glass. The first consumer is `ui_producer` (Slice 1, `night-lamp-design.md`
-   §3.1), which is a whole-screen tap and therefore does not hit-test; a future
-   positioned-button page (Slice 2c) gets an honest frame to hit-test, and the
-   portal's Touch Panel card (Slice 2b) sets the mapping. INT
+   glass. The first consumer is `ui_producer` (Slice 1 + Slice 2c,
+   `night-lamp-design.md` §3.1): since 2026-12-02 it hit-tests positioned
+   buttons against exactly this frame — the clock face's corner SET zone and the
+   six rows of the CONTROL page — and the portal's Touch Panel card (Slice 2b)
+   sets the mapping. INT
    (GPIO11) is unused: the HIL does not expose the level read, so the service is
    polled, not interrupt-driven.
 

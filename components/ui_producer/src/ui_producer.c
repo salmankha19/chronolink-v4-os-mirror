@@ -1,10 +1,11 @@
 /*
  * ui_producer.c
  *
- * ChronoLink V4 OS -- live clock face (H:MM AM/PM)
+ * ChronoLink V4 OS -- live clock face (H:MM AM/PM) + on-device control page
  *
  * Application band (layer 6, Constitution section 11): this file owns UI and
- * display logic, uses the svc_time service, and never calls the HAL directly.
+ * display logic, uses the svc_time / svc_led / svc_backlight services, and
+ * never calls the HAL directly.
  *
  * Design: poll, do not subscribe. The face is a consumer of the clock, so it
  * calls svc_time_get_snapshot() from its own task -- svc_time.h licenses the
@@ -20,41 +21,52 @@
  *     frame per second reaches the 3-slot queue and it cannot fill.
  *   - Clear the screen on the first frame only. A full-screen DM_CMD_CLEAR
  *     costs ~15-20 ms of DMA and lazily allocates the driver's 8 kB fill
- *     buffer, so it happens once. Each frame contains the clock string and the
- *     lamp badge (one DM_CMD_DRAW_TEXT_SCALED each), the two date lines, plus
- *     an optional red banner (fill + 2 text commands) when the RTC is
- *     untrusted. No per-frame erase: each scaled glyph blit paints its full
- *     rect including background, which is also why the badge is padded to a
- *     fixed column count. Maximum is 1 clear + 2 + 2 + 3 = 8 commands against
- *     DM_MAX_CMDS_PER_FRAME 16.
+ *     buffer, so it happens once per screen entry. Each frame contains the
+ *     clock string, the lamp badge and the SET button (two DM_CMD_DRAW_TEXT_SCALED
+ *     plus one DM_CMD_DRAW_RECT each), the two date lines, plus an optional red
+ *     banner (fill + 2 text commands) when the RTC is untrusted. No per-frame
+ *     erase: each scaled glyph blit paints its full rect including background,
+ *     which is also why every label is padded to a fixed column count. Maximum
+ *     is 1 clear + 3 + 2 + 3 = 9 commands against DM_MAX_CMDS_PER_FRAME 16; the
+ *     control page uses 1 clear + 1 title + 6 rects + 6 labels = 14.
  *
  * The submit runs in this task, never in an esp_timer callback or the kernel
  * dispatcher: display_manager_submit_frame() can block for ~10 ms worst case
  * (5 ms mutex + 5 ms queue). The task is pinned to core 0, leaving core 1 to
  * the 60 Hz display pump in core1_task.
  *
- * The task owns two screens: the provisioning AP screen (one unified layout
- * for both entry scenarios -- no credentials stored, and credential lockout)
- * and the clock face.
+ * The task owns three screens: the provisioning AP screen (one unified layout
+ * for both entry scenarios -- no credentials stored, and credential lockout),
+ * and the two interactive pages below (clock face, control page).
  * While the AP screen is up the loop submits one self-contained layout
- * (leading DM_CMD_CLEAR) and skips the clock work entirely. s_last_text holds
- * the draw key of whatever is on the panel -- "AP_<ssid>_<passphrase>" or the
- * clock key -- so a mode change, a passphrase rotation, or a time/date change
- * always forces a re-render.
+ * (leading DM_CMD_CLEAR) and skips the page work entirely. s_last_text holds
+ * the draw key of whatever is on the panel -- "AP_<ssid>_<passphrase>",
+ * "FACE_..." or "CTL_..." -- so an AP re-entry, a page switch, a passphrase
+ * rotation, or a time/date change always forces a re-render.
  *
- * Touch (Slice 1 of the night-lamp UI, see docs/night-lamp-design.md). The face
- * carries one interactive control: a whole-screen tap cycles the WS2812B lamp
- * mode OFF -> MANUAL -> AUTO -> OFF through svc_led_set_mode(), and a 16-column
- * badge at the top of the face shows the mode plus whether the lamp is
- * commanded on. Touch arrives as EVENT_TOUCH_INPUT on an 8-deep subscriber
- * queue that ui_producer_start() creates and registers; the loop drains it
- * non-blocking once per poll, after the AP branch, so a tap is ignored while
- * the provisioning screen owns the panel and the queue is flushed when that
- * screen goes away. Only HIL_TOUCH_EVENT_DOWN is a tap (the service already
- * collapses a held finger into one DOWN), and taps closer than 300 ms are
- * dropped. This is still one producer and one task: the badge is just another
- * command in the same frame, and the call is application -> service, never the
- * HAL.
+ * Touch (Slice 2c of the night-lamp UI, see docs/night-lamp-design.md section
+ * 3.1). The panel carries two pages, and both are owned by this one task:
+ *
+ *   FACE     the clock above, plus a small SET button in the top-left corner
+ *            (UI_SET_* geometry) that opens the control page. A tap anywhere
+ *            else on the face does nothing -- the provisional whole-screen
+ *            lamp-cycle control from Slice 1 is gone.
+ *   CONTROL  a five-row button page (mode, brightness -/+, cycle, backlight
+ *            auto, back), laid out from the live display size so it fits
+ *            320x480 and 480x320 alike. Each button shows the value it acts on,
+ *            read from svc_led_get_state() / svc_backlight_get_*(), so the page
+ *            is a view of the services and never a second copy of the state.
+ *
+ * Touch arrives as EVENT_TOUCH_INPUT on an 8-deep subscriber queue that
+ * ui_producer_start() creates and registers; the loop drains it non-blocking
+ * once per poll, after the AP branch, so a tap is ignored while the
+ * provisioning screen owns the panel and the queue is flushed when that screen
+ * goes away. Only HIL_TOUCH_EVENT_DOWN is a tap (the service already collapses
+ * a held finger into one DOWN), taps closer than 300 ms are dropped, and every
+ * tap is hit-tested against rectangles expressed in the same display space
+ * Slice 2a makes svc_touch publish -- exactly one action per tap. This is still
+ * one producer and one task: the buttons are just more commands in the same
+ * frame, and every call is application -> service, never the HAL.
  */
 #include "ui_producer.h"
 #include "display_manager.h"
@@ -62,6 +74,7 @@
 #include "svc_network.h"
 #include "svc_prayer_engine_service.h"
 #include "svc_led.h"
+#include "svc_backlight.h"
 #include "svc_touch.h"   /* touch_event_payload_t + the HIL_TOUCH_EVENT_* codes */
 #include "event_bus.h"   /* EVENT_TOUCH_INPUT, event_bus_subscribe() */
 #include "esp_log.h"
@@ -83,6 +96,78 @@ static const char *TAG = "ui_producer";
 #define UI_CLOCK_Y 232
 
 #define UI_POLL_PERIOD_MS 250
+
+/* --------------------------------------------------------------------------
+ * Pages (night-lamp Slice 2c)
+ *
+ * FACE is the clock. CONTROL is the on-device settings page. Only the producer
+ * task touches s_page, and a tap is its only writer.
+ * -------------------------------------------------------------------------- */
+typedef enum {
+    UI_PAGE_FACE = 0,
+    UI_PAGE_CONTROL = 1,
+} ui_page_t;
+
+/* Draw-key prefixes. s_last_text holds the key of what is actually on the
+   panel, so its prefix is also how a page change is detected: switching pages
+   always yields a different key, and a page whose key does not match the panel
+   asks for a full clear before it paints. */
+#define UI_KEY_AP      "AP_"
+#define UI_KEY_FACE    "FACE_"
+#define UI_KEY_CONTROL "CTL_"
+
+/* Corner button on the face that opens the control page. Top-LEFT on purpose:
+   the lamp badge is centred at the top (x = 64..256 at 320 px wide) and the
+   red time-invalid banner owns the bottom 60 px, so this corner is the only
+   strip that no other element claims in every state. */
+#define UI_SET_X 4
+#define UI_SET_Y 4
+#define UI_SET_W 50
+#define UI_SET_H 30
+
+/* Control page skeleton -- five rows, therefore six buttons:
+   MODE | BRI- BRI+ | CYCLE | BL AUTO | BACK. Every coordinate is derived from
+   the live display size in control_layout(), so the page fits 320x480 and
+   480x320 without a second table. */
+#define UI_CTL_ROWS    5
+#define UI_MARGIN      8   /* page margin: left, right, bottom */
+#define UI_ROW_GAP     8   /* between rows, and between the two BRI buttons */
+#define UI_LABEL_PAD   4   /* between a button edge and its label */
+#define UI_LABEL_MIN_H 10
+#define UI_LABEL_MAX_H 24  /* never taller than the clock's own 24 px face */
+
+/* One label field, NUL included: 15 columns is the longest label
+   ("MODE MANUAL OFF"). */
+#define UI_LABEL_MAX 16
+
+/* Lamp brightness step of the -/+ buttons, in percent. 10 % is one visible
+   notch of the 0..100 range; a tap renders exactly one frame, so the step size
+   costs nothing and never repeats. */
+#define UI_LAMP_BRI_STEP 10
+
+typedef enum {
+    UI_BTN_MODE = 0,     /* cycle OFF -> MANUAL -> AUTO */
+    UI_BTN_BRI_DOWN,     /* lamp brightness -10 % */
+    UI_BTN_BRI_UP,       /* lamp brightness +10 % */
+    UI_BTN_CYCLE,        /* palette cycle on/off */
+    UI_BTN_BL_AUTO,      /* LCD backlight AUTO on/off */
+    UI_BTN_BACK,         /* return to the clock face */
+    UI_BTN_COUNT
+} ui_btn_t;
+
+/* Fixed column count per label. The scaled-glyph blit paints its whole rect
+   including background, so a shorter value drawn over a longer one would leave
+   the tail of the old value visible. Each number is the exact length of the
+   longest form of that label -- see build_control_labels(). */
+static const uint8_t k_btn_cols[UI_BTN_COUNT] = { 15, 9, 9, 14, 12, 4 };
+
+/* Axis-aligned rectangle in display space: the frame svc_touch publishes
+   (Slice 2a) and the frame HAL_GFX draws in, which is what lets one set of
+   numbers be both drawn and hit-tested. */
+typedef struct {
+    int16_t x, y, w, h;
+} ui_rect_t;
+
 
 /* Lamp badge (Slice 1 touch feedback). Fixed column count on purpose: the
    scaled-glyph blit paints its whole rect including background, so a shorter
@@ -131,6 +216,11 @@ static bool       s_have_last_tap = false;
 static char s_lamp_label[UI_LAMP_LABEL_W + 1] = {0};
 static bool s_lamp_known = false;
 
+/* Which page the panel should be showing. FACE at boot (the splash is a clock
+   screen); the only writers are the SET tap and the BACK tap, both in the
+   producer task, so there is nothing to lock. */
+static ui_page_t s_page = UI_PAGE_FACE;
+
 
 
 /* --------------------------------------------------------------------------
@@ -147,22 +237,36 @@ static const char *lamp_mode_name(uint8_t mode)
     }
 }
 
-/* Write `raw` into the badge as exactly UI_LAMP_LABEL_W columns: padded with
-   spaces, or cut if it were ever longer than the field. Explicit rather than
-   snprintf("%-*s") so the width is a property of this function, not of the
-   format string, and so a longer label can never produce a wider rect. */
+/* Write `raw` into `dst` as exactly `cols` columns: padded with spaces, or cut
+   if it were ever longer than the field. Explicit rather than snprintf("%-*s")
+   so the width is a property of the caller, not of a format string, and so a
+   longer label can never produce a wider rect than the one already on screen
+   (which is what would leave glyph residue behind). */
+static void set_field(char *dst, size_t cap, const char *raw, uint8_t cols)
+{
+    if (cap == 0) {
+        return;
+    }
+    if ((size_t)cols + 1 > cap) {
+        cols = (uint8_t)(cap - 1);   /* defensive: never write past the buffer */
+    }
+
+    size_t len = strlen(raw);
+    if (len > (size_t)cols) {
+        len = (size_t)cols;
+    }
+
+    memcpy(dst, raw, len);
+    for (size_t i = len; i < (size_t)cols; i++) {
+        dst[i] = ' ';
+    }
+    dst[cols] = '\0';
+}
+
+/* The lamp badge is just one field of UI_LAMP_LABEL_W columns. */
 static void set_lamp_label(const char *raw)
 {
-    size_t len = strlen(raw);
-
-    if (len > (size_t)UI_LAMP_LABEL_W) {
-        len = (size_t)UI_LAMP_LABEL_W;
-    }
-    memcpy(s_lamp_label, raw, len);
-    for (size_t i = len; i < (size_t)UI_LAMP_LABEL_W; i++) {
-        s_lamp_label[i] = ' ';
-    }
-    s_lamp_label[UI_LAMP_LABEL_W] = '\0';
+    set_field(s_lamp_label, sizeof s_lamp_label, raw, UI_LAMP_LABEL_W);
 }
 
 /* Re-read the lamp state and rebuild the padded badge.
@@ -192,20 +296,281 @@ static void refresh_lamp_label(void)
     }
 }
 
-/* Drain the touch queue without blocking and turn press edges into mode changes.
+/* --------------------------------------------------------------------------
+ * Hit-test geometry (night-lamp Slice 2c)
+ *
+ * One source of truth per control: the same functions return the rectangles the
+ * renderer draws and the rectangles the tap handler tests, so the two can never
+ * drift apart. Everything is in display space -- svc_touch already applied
+ * touch_rotation / touch_mirror_* (Slice 2a) -- and in the same frame that
+ * HAL_GFX_GetDisplayWidth() / Height() report, which is the frame drawn in.
+ * -------------------------------------------------------------------------- */
 
-   Slice 1 is a whole-screen control: every tap advances the mode, whatever the
-   coordinates. Slice 2 replaces this with positioned buttons (docs/STATUS.md,
-   docs/night-lamp-design.md), which is why the coordinates are logged now --
-   svc_touch publishes display-space coordinates (its own rotation/mirror from
-   svc_config already applied), so Slice 2 can hit-test the frame it draws in.
+/* Is (x, y) inside `r`? Half-open on every edge, so two buttons that share an
+   edge can never both claim a point. Compared as int: the payload's coordinates
+   are unsigned and a rect may legitimately sit at 0. */
+static bool rect_hit(const ui_rect_t *r, uint16_t x, uint16_t y)
+{
+    return (int)x >= (int)r->x && (int)x < (int)r->x + (int)r->w &&
+           (int)y >= (int)r->y && (int)y < (int)r->y + (int)r->h;
+}
+
+/* The face's SET button: a fixed-size corner zone, so nothing else on the clock
+   face has to move and the rect is stable at every panel size. */
+static void face_set_rect(ui_rect_t *r)
+{
+    r->x = UI_SET_X;
+    r->y = UI_SET_Y;
+    r->w = UI_SET_W;
+    r->h = UI_SET_H;
+}
+
+/* Height reserved above the first control row, for the "CONTROL" title. */
+static int control_head_h(int H)
+{
+    int h = H / 12;
+    if (h < 16) h = 16;
+    if (h > 40) h = 40;
+    return h;
+}
+
+/* Lay the control page out for a W x H display. Five equal rows: row 0 full
+   width (MODE), row 1 split in two (BRI- / BRI+), rows 2..4 full width (CYCLE,
+   BL AUTO, BACK). A very short panel keeps a 24 px floor per row instead of
+   shrinking the labels into illegibility; the bottom row then runs past the
+   edge and is clipped, which is a better failure than an unreadable button.
+   320x480 gives rows at y = 48, 134, 220, 306, 392 (h = 78); 480x320 gives
+   y = 34, 91, 148, 205, 262 (h = 49). */
+static void control_layout(int W, int H, ui_rect_t out[UI_BTN_COUNT])
+{
+    const int m      = UI_MARGIN;
+    const int head_h = control_head_h(H);
+    const int y0     = head_h + UI_ROW_GAP;
+    int       avail  = H - y0 - m;
+    int       row_h  = (avail - (UI_CTL_ROWS - 1) * UI_ROW_GAP) / UI_CTL_ROWS;
+    int       y      = y0;
+    int       full_w;
+    int       half_w;
+
+    if (row_h < 24) {
+        row_h = 24;
+    }
+
+    full_w = W - 2 * m;
+    half_w = (full_w - UI_ROW_GAP) / 2;
+
+    out[UI_BTN_MODE] = (ui_rect_t){ .x = (int16_t)m,
+                                    .y = (int16_t)y,
+                                    .w = (int16_t)full_w,
+                                    .h = (int16_t)row_h };
+    y += row_h + UI_ROW_GAP;
+
+    out[UI_BTN_BRI_DOWN] = (ui_rect_t){ .x = (int16_t)m,
+                                        .y = (int16_t)y,
+                                        .w = (int16_t)half_w,
+                                        .h = (int16_t)row_h };
+    out[UI_BTN_BRI_UP] = (ui_rect_t){ .x = (int16_t)(m + half_w + UI_ROW_GAP),
+                                      .y = (int16_t)y,
+                                      .w = (int16_t)half_w,
+                                      .h = (int16_t)row_h };
+    y += row_h + UI_ROW_GAP;
+
+    out[UI_BTN_CYCLE] = (ui_rect_t){ .x = (int16_t)m,
+                                     .y = (int16_t)y,
+                                     .w = (int16_t)full_w,
+                                     .h = (int16_t)row_h };
+    y += row_h + UI_ROW_GAP;
+
+    out[UI_BTN_BL_AUTO] = (ui_rect_t){ .x = (int16_t)m,
+                                       .y = (int16_t)y,
+                                       .w = (int16_t)full_w,
+                                       .h = (int16_t)row_h };
+    y += row_h + UI_ROW_GAP;
+
+    out[UI_BTN_BACK] = (ui_rect_t){ .x = (int16_t)m,
+                                    .y = (int16_t)y,
+                                    .w = (int16_t)full_w,
+                                    .h = (int16_t)row_h };
+}
+
+/* Build the six control labels from the services.
+ *
+ * Every field is padded to k_btn_cols, so a value that gets shorter can never
+ * leave residue, and the draw key changes only when a displayed value changes.
+ * svc_led and svc_backlight both start *after* this task in main.c, so the
+ * first polls see "not answered yet" and draw dashes instead of a guess; the
+ * buttons stay tappable and a tap on a value nobody can read is dropped by
+ * control_action(). The whole set is re-read on every poll: svc_led decides on
+ * its own tick (window open/closed, lux dwell) and svc_backlight's AUTO ramp
+ * moves the live percent every second, so neither has an event to tell us.
+ */
+static void build_control_labels(char labels[UI_BTN_COUNT][UI_LABEL_MAX])
+{
+    char raw[24];
+    svc_led_state_t led;
+
+    if (svc_led_get_state(&led) == ESP_OK) {
+        /* Longest form "MODE MANUAL OFF" = 15 columns. */
+        snprintf(raw, sizeof raw, "MODE %-6s %-3s", lamp_mode_name(led.mode),
+                 led.commanded_on ? "ON" : "OFF");
+        set_field(labels[UI_BTN_MODE], UI_LABEL_MAX, raw, k_btn_cols[UI_BTN_MODE]);
+
+        snprintf(raw, sizeof raw, "BRI- %3u%%", (unsigned)led.brightness);
+        set_field(labels[UI_BTN_BRI_DOWN], UI_LABEL_MAX, raw,
+                  k_btn_cols[UI_BTN_BRI_DOWN]);
+        snprintf(raw, sizeof raw, "BRI+ %3u%%", (unsigned)led.brightness);
+        set_field(labels[UI_BTN_BRI_UP], UI_LABEL_MAX, raw,
+                  k_btn_cols[UI_BTN_BRI_UP]);
+
+        /* "CYCLE LAMP ON" is 13 columns, the OFF form is 14: padded to 14. */
+        snprintf(raw, sizeof raw, "CYCLE LAMP %s", led.cycle_enable ? "ON" : "OFF");
+        set_field(labels[UI_BTN_CYCLE], UI_LABEL_MAX, raw, k_btn_cols[UI_BTN_CYCLE]);
+    } else {
+        set_field(labels[UI_BTN_MODE], UI_LABEL_MAX, "MODE ------ ---",
+                  k_btn_cols[UI_BTN_MODE]);
+        set_field(labels[UI_BTN_BRI_DOWN], UI_LABEL_MAX, "BRI-  --%",
+                  k_btn_cols[UI_BTN_BRI_DOWN]);
+        set_field(labels[UI_BTN_BRI_UP], UI_LABEL_MAX, "BRI+  --%",
+                  k_btn_cols[UI_BTN_BRI_UP]);
+        set_field(labels[UI_BTN_CYCLE], UI_LABEL_MAX, "CYCLE LAMP --",
+                  k_btn_cols[UI_BTN_CYCLE]);
+    }
+
+    /* svc_backlight fails closed with a value rather than an error: the getters
+       report the persisted mode before start and 0 % until the first level is
+       applied, so there is nothing to distinguish "not up yet" from "0 %". */
+    snprintf(raw, sizeof raw, "BL %-4s %3u%%",
+             svc_backlight_get_auto() ? "AUTO" : "MAN",
+             (unsigned)svc_backlight_get_percent());
+    set_field(labels[UI_BTN_BL_AUTO], UI_LABEL_MAX, raw, k_btn_cols[UI_BTN_BL_AUTO]);
+
+    set_field(labels[UI_BTN_BACK], UI_LABEL_MAX, "BACK", k_btn_cols[UI_BTN_BACK]);
+}
+
+/* One button press on the control page. The caller passes the button the
+   hit-test selected, so exactly one action runs per tap.
+
+   BACK and BL AUTO commit without reading svc_led; the lamp buttons are all
+   "current value +/- one step", so they need the snapshot and a missing
+   snapshot is dropped rather than guessed -- the rule Slice 1 already used for
+   its mode tap. */
+static void control_action(ui_btn_t btn, uint16_t x, uint16_t y)
+{
+    esp_err_t err;
+
+    switch (btn) {
+    case UI_BTN_BACK:
+        s_page = UI_PAGE_FACE;
+        ESP_LOGI(TAG, "tap (%u,%u): back to the clock face",
+                 (unsigned)x, (unsigned)y);
+        return;
+
+    case UI_BTN_BL_AUTO: {
+        bool next = !svc_backlight_get_auto();
+        err = svc_backlight_set_auto(next);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "tap (%u,%u): set_auto(%d) failed: %s",
+                     (unsigned)x, (unsigned)y, (int)next, esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "tap (%u,%u): backlight auto -> %s",
+                     (unsigned)x, (unsigned)y, next ? "on" : "off");
+        }
+        return;
+    }
+
+    default:
+        break;
+    }
+
+    svc_led_state_t led;
+    if (svc_led_get_state(&led) != ESP_OK) {
+        /* svc_led is not up yet (main.c starts it after this task) or its
+           snapshot lock timed out. Without the current value there is nothing
+           to step, and assuming one would silently change the lamp. */
+        ESP_LOGD(TAG, "tap at (%u,%u) dropped: lamp state unavailable",
+                 (unsigned)x, (unsigned)y);
+        return;
+    }
+
+    switch (btn) {
+    case UI_BTN_MODE: {
+        /* A mode outside the enum can only come from a corrupted NVS image
+           (svc_config validates on load as well); treat it as OFF instead of
+           letting the modulo land anywhere. */
+        unsigned cur = ((unsigned)led.mode < (unsigned)SVC_LED_MODE_COUNT)
+                       ? (unsigned)led.mode
+                       : (unsigned)SVC_LED_MODE_OFF;
+        svc_led_mode_t next =
+            (svc_led_mode_t)((cur + 1u) % (unsigned)SVC_LED_MODE_COUNT);
+
+        err = svc_led_set_mode(next);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "tap (%u,%u): set_mode(%u) failed: %s",
+                     (unsigned)x, (unsigned)y, (unsigned)next, esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "tap (%u,%u): lamp mode %u -> %u",
+                     (unsigned)x, (unsigned)y, cur, (unsigned)next);
+        }
+        return;
+    }
+
+    case UI_BTN_BRI_DOWN:
+    case UI_BTN_BRI_UP: {
+        int cur  = (int)led.brightness;
+        int next = (btn == UI_BTN_BRI_UP) ? cur + UI_LAMP_BRI_STEP
+                                          : cur - UI_LAMP_BRI_STEP;
+        if (next < 0) {
+            next = 0;
+        }
+        if (next > 100) {
+            next = 100;
+        }
+
+        err = svc_led_set_brightness((uint8_t)next);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "tap (%u,%u): set_brightness(%d) failed: %s",
+                     (unsigned)x, (unsigned)y, next, esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "tap (%u,%u): lamp brightness %d -> %d %%",
+                     (unsigned)x, (unsigned)y, cur, next);
+        }
+        return;
+    }
+
+    case UI_BTN_CYCLE: {
+        bool next = !led.cycle_enable;
+        err = svc_led_set_cycle_enable(next);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "tap (%u,%u): set_cycle_enable(%d) failed: %s",
+                     (unsigned)x, (unsigned)y, (int)next, esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "tap (%u,%u): lamp cycle -> %s",
+                     (unsigned)x, (unsigned)y, next ? "on" : "off");
+        }
+        return;
+    }
+
+    default:
+        return;   /* unreachable: the caller only passes the seven above */
+    }
+}
+
+/* Drain the touch queue without blocking and route press edges to the page that
+   is on the panel.
+
+   Slice 2c replaced Slice 1's provisional whole-screen tap. A tap is now
+   hit-tested against the rectangles the current page draws, in display space
+   (svc_touch publishes the frame the panel shows, Slice 2a), so one set of
+   numbers both draws and tests. FACE accepts only its corner SET button --
+   everywhere else on the clock face a tap does nothing -- and CONTROL accepts
+   the first button whose rect contains the point, so one tap is one action.
 
    Only HIL_TOUCH_EVENT_DOWN is accepted. svc_touch emits exactly one DOWN per
    press (the controller repeats DOWN while a finger rests) and pairs it with a
    synthetic UP, so acting on DOWN makes the response immediate instead of
-   waiting for the lift while a held finger still cycles only once. The UP that
+   waiting for the lift while a held finger still acts only once. The UP that
    follows is drained and ignored: acting on it would double-count the tap, and
-   a drag (DOWN, MOVE, MOVE, UP) must still be one mode change, not four. */
+   a drag (DOWN, MOVE, MOVE, UP) must still be one action, not four. */
 static void poll_touch_taps(void)
 {
     if (!s_touch_q) {
@@ -239,35 +604,155 @@ static void poll_touch_taps(void)
         s_last_tap_tick = now;
         s_have_last_tap = true;
 
-        svc_led_state_t led;
-        if (svc_led_get_state(&led) != ESP_OK) {
-            /* svc_led is not up yet (main.c starts it after this task) or its
-               snapshot lock timed out. There is no mode to advance: drop the
-               tap rather than guess, and never assume OFF. */
-            ESP_LOGD(TAG, "tap dropped: lamp state unavailable");
+        if (s_page == UI_PAGE_FACE) {
+            ui_rect_t set;
+
+            face_set_rect(&set);
+            if (!rect_hit(&set, touch.x, touch.y)) {
+                /* A face tap outside the corner button is not a control. Log
+                   it at DEBUG -- that line is how the touch mapping is tuned
+                   on real hardware -- and let nothing happen. */
+                ESP_LOGD(TAG, "face tap at (%u,%u): outside the SET button",
+                         (unsigned)touch.x, (unsigned)touch.y);
+                continue;
+            }
+
+            s_page = UI_PAGE_CONTROL;
+            ESP_LOGI(TAG, "tap (%u,%u): open the control page",
+                     (unsigned)touch.x, (unsigned)touch.y);
             continue;
         }
 
-        /* A mode outside the enum can only come from a corrupted NVS image
-           (svc_config validates on load as well); treat it as OFF instead of
-           letting the modulo land anywhere. */
-        unsigned cur = ((unsigned)led.mode < (unsigned)SVC_LED_MODE_COUNT)
-                       ? (unsigned)led.mode
-                       : (unsigned)SVC_LED_MODE_OFF;
-        svc_led_mode_t next =
-            (svc_led_mode_t)((cur + 1u) % (unsigned)SVC_LED_MODE_COUNT);
+        /* CONTROL: rebuild the same rects the renderer used and take the first
+           hit. control_layout() is a pure function of W and H, so this is
+           exactly the geometry that is on the panel. */
+        ui_rect_t btn[UI_BTN_COUNT];
+        control_layout(HAL_GFX_GetDisplayWidth(), HAL_GFX_GetDisplayHeight(), btn);
 
-        esp_err_t err = svc_led_set_mode(next);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "tap at (%u,%u): set_mode(%u) failed: %s",
-                     (unsigned)touch.x, (unsigned)touch.y,
-                     (unsigned)next, esp_err_to_name(err));
-        } else {
-            ESP_LOGI(TAG, "tap at (%u,%u): lamp mode %u -> %u",
-                     (unsigned)touch.x, (unsigned)touch.y,
-                     cur, (unsigned)next);
+        for (int i = 0; i < (int)UI_BTN_COUNT; i++) {
+            if (rect_hit(&btn[i], touch.x, touch.y)) {
+                control_action((ui_btn_t)i, touch.x, touch.y);
+                break;   /* one action per tap */
+            }
         }
     }
+}
+
+/* --------------------------------------------------------------------------
+ * Control page renderer
+ * -------------------------------------------------------------------------- */
+
+/* Label height for a button: as tall as the row allows, but never taller than
+   UI_LABEL_MAX_H and never wide enough to leave the button.
+
+   The scaled path advances by each glyph's own width, and the shipped
+   FONT_UI_SANS placeholder is 8x8 -- square -- so `cols` glyphs are up to
+   `cols * h` pixels wide. Sizing against that worst case keeps a label inside
+   its rect with the placeholder *and* with the real Inter face (~2/3 of it),
+   instead of clipping into the neighbouring button. */
+static uint16_t control_label_h(const ui_rect_t *r, int cols)
+{
+    const int inner_w  = (int)r->w - 2 * UI_LABEL_PAD;
+    const int h_by_row = (int)r->h - 2 * UI_LABEL_PAD;
+    int       h        = h_by_row;
+
+    if (cols > 0 && inner_w / cols < h) {
+        h = inner_w / cols;
+    }
+    if (h < UI_LABEL_MIN_H) h = UI_LABEL_MIN_H;
+    if (h > UI_LABEL_MAX_H) h = UI_LABEL_MAX_H;
+
+    return (uint16_t)h;
+}
+
+/* One button: outline plus a centred, fixed-width label. Two commands, so the
+   six buttons, the title and the clear come to 14 of DM_MAX_CMDS_PER_FRAME's
+   16. The outline is drawn rather than a fill because a fill would have to be
+   repainted on every value change anyway, and an outline leaves the label's own
+   (black) background alone -- which is what the space padding relies on to
+   erase the glyphs of the previous value. */
+static void draw_control_button(dm_frame_t *frame, uint8_t *n,
+                                const ui_rect_t *r, const char *text)
+{
+    const int      cols = (int)strlen(text);
+    const uint16_t h    = control_label_h(r, cols);
+    const int16_t  tw   = (int16_t)(cols * (int)h);   /* square-glyph worst case */
+    const int16_t  tx   = (int16_t)(r->x + ((int)r->w - tw) / 2);
+    const int16_t  ty   = (int16_t)(r->y + ((int)r->h - (int)h) / 2);
+
+    dm_cmd_draw_rect(&frame->cmds[(*n)++], r->x, r->y, r->w, r->h, UI_COLOR_WHITE);
+    dm_cmd_draw_text_scaled(&frame->cmds[(*n)++], tx, ty, /* font_id */ 1, h, text);
+}
+
+/* Build and submit the control page. Returns true when a frame was accepted, so
+   the caller knows the panel shows this page now (and can drop first_frame).
+
+   The key covers the page and every value the page displays, so a tap, an
+   svc_led decision (AUTO switching the lamp at Maghrib) and an svc_backlight
+   AUTO ramp all reach the panel through the same render-on-change path -- there
+   is no per-frame repaint and no second producer. */
+static bool render_control_page(bool need_clear)
+{
+    char labels[UI_BTN_COUNT][UI_LABEL_MAX];
+    char draw_key[160];
+
+    build_control_labels(labels);
+
+    snprintf(draw_key, sizeof draw_key, UI_KEY_CONTROL "%s|%s|%s|%s|%s|%s",
+             labels[UI_BTN_MODE], labels[UI_BTN_BRI_DOWN], labels[UI_BTN_BRI_UP],
+             labels[UI_BTN_CYCLE], labels[UI_BTN_BL_AUTO], labels[UI_BTN_BACK]);
+
+    if (strcmp(draw_key, s_last_text) == 0) {
+        return false;   /* nothing the page shows has changed */
+    }
+
+    const int W = HAL_GFX_GetDisplayWidth();
+    const int H = HAL_GFX_GetDisplayHeight();
+
+    ui_rect_t btn[UI_BTN_COUNT];
+    control_layout(W, H, btn);
+
+    dm_frame_t frame;
+    memset(&frame, 0, sizeof frame);
+    frame.flags = DM_FRAME_FLAG_NONE;
+
+    uint8_t n = 0;
+
+    if (need_clear) {
+        /* Entering the page always repaints the whole panel: the clock face
+           owns rects this layout does not, and only a clear (or a blit over
+           each of them) takes those glyphs away. */
+        dm_cmd_clear(&frame.cmds[n++], UI_COLOR_BLACK);
+    }
+
+    /* Title. 7 glyphs is 168 px at UI_LABEL_MAX_H, so it fits any panel. */
+    {
+        const int head_h = control_head_h(H);
+        int       h      = head_h - 8;
+
+        if (h < UI_LABEL_MIN_H) h = UI_LABEL_MIN_H;
+        if (h > UI_LABEL_MAX_H) h = UI_LABEL_MAX_H;
+
+        dm_cmd_draw_text_scaled(&frame.cmds[n++],
+                                (int16_t)((W - 7 * h) / 2),
+                                (int16_t)((head_h - h) / 2),
+                                /* font_id */ 1, (uint16_t)h, "CONTROL");
+    }
+
+    for (int i = 0; i < (int)UI_BTN_COUNT; i++) {
+        draw_control_button(&frame, &n, &btn[i], labels[i]);
+    }
+
+    frame.cmd_count = n;
+
+    if (!display_manager_submit_frame(&frame)) {
+        ESP_LOGW(TAG, "control frame submit failed");
+        return false;
+    }
+
+    strncpy(s_last_text, draw_key, sizeof s_last_text - 1);
+    s_last_text[sizeof s_last_text - 1] = '\0';
+    return true;
 }
 
 /* --------------------------------------------------------------------------
@@ -320,7 +805,7 @@ static void ui_producer_task(void *arg)
             }
 
             char draw_key[128];
-            snprintf(draw_key, sizeof(draw_key), "AP_%s_%s", ssid, pass);
+            snprintf(draw_key, sizeof(draw_key), UI_KEY_AP "%s_%s", ssid, pass);
 
             if (strcmp(draw_key, s_last_text) != 0) {
                 dm_frame_t frame;
@@ -360,29 +845,49 @@ static void ui_producer_task(void *arg)
             continue; /* Skip the clock logic below */
         }
 
-        /* If we just left AP mode, force a full clock redraw. first_frame
-           matters here: it is what emits the DM_CMD_CLEAR, and the AP screen
-           paints outside the clock's own rects (down to y=235), so without the
-           clear its lines would survive underneath the clock. The AP key is
-           compared by prefix because it embeds the SSID and passphrase. */
-        if (strncmp(s_last_text, "AP_", 3) == 0) {
+        /* If we just left AP mode, force a full redraw. first_frame matters
+           here: it is what emits the DM_CMD_CLEAR, and the AP screen paints
+           outside the clock's own rects (down to y=235), so without the clear
+           its lines would survive underneath the clock. The AP key is compared
+           by prefix because it embeds the SSID and passphrase. The page is left
+           alone: whatever was up before provisioning comes back, and its key
+           prefix (FACE_/CTL_) differs from AP_'s, so the clear happens either
+           way. */
+        if (strncmp(s_last_text, UI_KEY_AP, sizeof(UI_KEY_AP) - 1) == 0) {
             s_last_text[0] = '\0';
             first_frame = true;
             /* Taps made at the provisioning screen are not commands to the
-               clock face: drop whatever queued while the AP screen owned the
-               panel (at most UI_TOUCH_QUEUE_DEPTH stale presses) instead of
-               replaying them here and cycling the lamp on the way out.
-               xQueueReset() never blocks. */
+               clock: drop whatever queued while the AP screen owned the panel
+               (at most UI_TOUCH_QUEUE_DEPTH stale presses) instead of replaying
+               them here and changing the lamp on the way out. xQueueReset()
+               never blocks. */
             if (s_touch_q) {
                 xQueueReset(s_touch_q);
             }
         }
 
-        /* Touch (Slice 1): one tap cycles the lamp mode. Drained after the AP
-           handling so a tap never acts while provisioning is on screen, and so
-           the flush above always wins on the transition poll. Non-blocking: no
-           event means the queue is empty and the poll continues immediately. */
+        /* Touch (Slice 2c): a tap either opens the control page (the face's
+           corner SET button) or activates one button on it. Drained after the
+           AP handling so a tap never acts while provisioning is on screen, and
+           so the flush above always wins on the transition poll. Non-blocking:
+           no event means the queue is empty and the poll continues immediately. */
         poll_touch_taps();
+
+        /* Control page: a view of svc_led and svc_backlight only, so it needs
+           no clock and is drawn even before the time is valid -- the lamp and
+           the panel should be reachable from the first frame, which is the
+           point of an on-device control page. */
+        if (s_page == UI_PAGE_CONTROL) {
+            const bool need_clear =
+                first_frame ||
+                (strncmp(s_last_text, UI_KEY_CONTROL,
+                         sizeof(UI_KEY_CONTROL) - 1) != 0);
+
+            if (render_control_page(need_clear)) {
+                first_frame = false;
+            }
+            continue;
+        }
 
         svc_time_snapshot_t snap;
         if (svc_time_get_snapshot(&snap) != ESP_OK || !snap.valid) {
@@ -448,14 +953,14 @@ static void ui_producer_task(void *arg)
            its own tick with no event to announce it. */
         refresh_lamp_label();
 
-        /* Unique hash including dates, banner state and the lamp badge forces
-           redraws on transitions (midnight, RTC trust change, banner
-           show/hide, a tap, svc_led switching the lamp on or off).
-           160 bytes covers the type-level worst case: buf[48] +
-           greg_date[24] + hijri_date[32] + s_lamp_label[17] + separators +
-           %d + NUL = 126, with headroom for future growth. */
+        /* Unique hash including the page, the dates, the banner state and the
+           lamp badge forces redraws on transitions (page switch, midnight, RTC
+           trust change, banner show/hide, svc_led switching the lamp on or
+           off). 160 bytes covers the type-level worst case: prefix[5] +
+           buf[48] + greg_date[24] + hijri_date[32] + s_lamp_label[17] +
+           separators + %d + NUL = 131, with headroom for future growth. */
         char draw_key[160];
-        snprintf(draw_key, sizeof(draw_key), "%s|%s|%s|%d|%s",
+        snprintf(draw_key, sizeof(draw_key), UI_KEY_FACE "%s|%s|%s|%d|%s",
                  buf, greg_date, hijri_date, (int)show_banner, s_lamp_label);
 
         if (strcmp(draw_key, s_last_text) == 0) {
@@ -482,9 +987,18 @@ static void ui_producer_task(void *arg)
 
         uint8_t n = 0;
 
-        if (first_frame) {
+        /* A clear is needed whenever the panel is not already showing this
+           page: first_frame covers the splash and the return from the AP
+           screen, and the key prefix covers a page switch (the CONTROL page's
+           key starts with CTL_). first_frame is dropped only after a
+           successful submit below, so a dropped frame retries the clear
+           instead of leaving the splash text underneath. */
+        const bool face_clear =
+            first_frame ||
+            (strncmp(s_last_text, UI_KEY_FACE, sizeof(UI_KEY_FACE) - 1) != 0);
+
+        if (face_clear) {
             dm_cmd_clear(&frame.cmds[n++], UI_COLOR_BLACK);
-            first_frame = false;
         }
 
         /* Center the clock string based on its actual width. */
@@ -517,6 +1031,20 @@ static void ui_producer_task(void *arg)
             }
             dm_cmd_draw_text_scaled(&frame.cmds[n++], lamp_x, UI_LAMP_LABEL_Y,
                                     /* font_id */ 1, lamp_h, s_lamp_label);
+        }
+
+        /* SET button: the only interactive part of the face. An outlined corner
+           zone with a fixed-width label, drawn exactly where face_set_rect()
+           hit-tests (UI_SET_X/Y/W/H), so the picture and the tap target cannot
+           disagree. Its label is 3 columns, i.e. 42 px at h=14 -- inside the
+           50 px zone even with the square placeholder glyphs. */
+        {
+            ui_rect_t set;
+            char      set_label[8];
+
+            face_set_rect(&set);
+            set_field(set_label, sizeof set_label, "SET", 3);
+            draw_control_button(&frame, &n, &set, set_label);
         }
 
         /* Two lines below the clock: Gregorian, then Hijri. Both at h=22,
@@ -559,6 +1087,10 @@ static void ui_producer_task(void *arg)
         if (!display_manager_submit_frame(&frame)) {
             ESP_LOGW(TAG, "frame submit failed");
         } else {
+            /* first_frame is cleared here, not when the clear was queued: a
+               dropped frame must retry the clear, or the splash text survives
+               underneath the clock. */
+            first_frame = false;
             strncpy(s_last_text, draw_key, sizeof s_last_text - 1);
             s_last_text[sizeof(s_last_text) - 1] = '\0';
         }
@@ -599,11 +1131,14 @@ void ui_producer_start(void)
         s_touch_q = NULL;
     }
 
-    /* 4096 B, not the original 3072: the task holds a whole dm_frame_t (~700 B)
-       plus the draw key and the label/date strings, and it now also drains an
-       event_t and a svc_led_state_t snapshot. Nothing measures the high-water
-       mark, and an overflow here reboots the clock, so the margin is deliberate. */
-    if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 4096, NULL,
+    /* 5120 B, not the original 3072 (4096 since Slice 1, 5120 since Slice 2c):
+       the task holds a whole dm_frame_t (~700 B) plus the draw key and the
+       label/date strings, drains an event_t and a svc_led_state_t snapshot, and
+       the control-page path builds a second frame (a button rect + label per
+       row) inside render_control_page() while the clock face's own frame slot is
+       still in this function's frame. Nothing measures the high-water mark and an
+       overflow here reboots the clock, so the margin is deliberate. */
+    if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 5120, NULL,
                                 tskIDLE_PRIORITY + 2, &s_producer_task, 0) != pdPASS) {
         ESP_LOGE(TAG, "failed to create producer task");
         s_producer_task = NULL;

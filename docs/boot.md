@@ -141,8 +141,9 @@ on-panel check is still open). WPA2-PSK on channel 1 with up to 4 clients, for
 both entry paths -- a mis-provisioned device and an unconfigured one raise the
 same AP. The passphrase is 16 uppercase hex characters from
 `esp_fill_random()` (8 bytes), regenerated at every entry and never written to
-NVS. `ui_producer` replaces the clock face with one provisioning screen showing
-the SSID and the passphrase (plus `192.168.4.1` and "Auto-exits when idle"); the
+NVS. `ui_producer` replaces whatever page is on the panel with one provisioning
+screen showing the SSID and the passphrase (plus `192.168.4.1` and "Auto-exits
+when idle"); the
 normal web UI is served on that AP, with the shared token exempted for the
 commissioning endpoints `/api/wifi`, `/api/config`, `/api/timetable` and
 `/api/reboot`. A bench board with no panel has nowhere to display that screen,
