@@ -552,11 +552,11 @@
        one call each. There is deliberately no /api/backlight endpoint, and no
        reboot is needed. -->
   <div class="card" data-tab="device">
-    <h2 style="color:#2471a3;">Display Backlight</h2>
+    <h2 style="color:#2471a3;">Screen Brightness</h2>
     <p style="font-size:0.9em; color:#666;">
-      Dims the LCD backlight with a 5&nbsp;kHz PWM (10-bit, 1024 steps) on the
-      panel's BL pin. Independent of the night lamp: this one is the screen,
-      that one is the strip behind it.
+      Controls how bright the clock's screen is. This is the screen you read the
+      time on &mdash; the coloured glow behind the clock is a separate setting,
+      found under Night Lamp.
     </p>
 
     <!-- Auto (room light) mode: the device samples the VEML7700 every 5 s and
@@ -567,24 +567,23 @@
          can never post a stale brightness over the real one. -->
     <label class="check-row" for="auto_brightness">
       <input type="checkbox" id="auto_brightness" onchange="toggleBacklightAuto()">
-      Auto &mdash; follow the room light sensor
+      Auto &mdash; match the room light
     </label>
 
     <div class="form-group">
-      <label for="backlight_percent">Screen Brightness: <span id="backlight_percent_val">100</span>%</label>
+      <label for="backlight_percent">Screen brightness: <span id="backlight_percent_val">100</span>%</label>
       <input type="range" id="backlight_percent" min="0" max="100" value="100">
       <p class="helper" id="backlight_manual_help">
-        0&nbsp;% switches the backlight off completely &mdash; the clock keeps
-        running, the screen is just dark. The level is saved and restored at the
-        next boot, so a bedroom clock can be set once.
+        0% turns the screen off completely &mdash; the clock keeps running, the
+        screen is just dark. Your level is remembered after a restart.
       </p>
     </div>
 
     <p class="helper" id="backlight_auto_help" style="display:none;">
-      Auto is on: brightness follows the ambient light sensor, sampled every
-      5&nbsp;s, ramped at no more than 5&nbsp;%/s and never below 10&nbsp;%.
-      Cover the sensor to watch the panel dim. The stored manual level above is
-      what the screen returns to when Auto is switched off.
+      The clock checks the room light every few seconds and eases the screen
+      brighter or dimmer to suit. It never dims below a soft minimum, so the
+      time stays readable in the dark. When you switch Auto off, the screen
+      returns to the level you set below.
     </p>
 
     <button onclick="saveConfig()">Save Configuration</button>
@@ -597,38 +596,38 @@
   <div class="card" data-tab="device">
     <h2 style="color:#b1611a;">Night Lamp</h2>
     <p style="font-size:0.9em; color:#666;">
-      Drives the WS2812B strip behind the clock. <b>Off</b> keeps it dark,
-      <b>Manual</b> lights it inside the window below, <b>Auto</b> lights it
-      from Maghrib to sunrise and only while the room is dark. These are the
-      same settings a tap on the clock face cycles through, and they apply
-      without a reboot.
+      The coloured light that glows behind the clock. <b>Off</b> keeps it dark,
+      <b>Manual</b> keeps it on at your colour and brightness, and <b>Auto</b>
+      switches it on from Maghrib until sunrise &mdash; but only while the room
+      is dark. Changes apply straight away, no restart needed. The main settings
+      are also on the clock's own settings screen.
     </p>
 
     <div class="form-group">
       <label for="led_mode">Lamp Mode</label>
       <select id="led_mode" onchange="toggleLedManual()">
         <option value="0">Off</option>
-        <option value="1">Manual &mdash; on inside the window</option>
-        <option value="2">Auto &mdash; Maghrib to sunrise, dark only</option>
+        <option value="1">Manual &mdash; on during your set hours</option>
+        <option value="2">Auto &mdash; on from Maghrib to sunrise, only while the room is dark</option>
       </select>
-      <p class="helper">Auto falls back to 18:00&ndash;06:00 while the clock is not yet synchronised.</p>
+      <p class="helper">Until the clock has the correct time, Auto uses 6:00 pm to 6:00 am.</p>
     </div>
 
     <div class="form-group">
       <label for="led_color">Lamp Colour</label>
       <input type="color" id="led_color" value="#280f00">
-      <p class="helper">One colour for the whole strip. Ignored while the colour cycle is on. Black is not a colour here &mdash; use Off instead.</p>
+      <p class="helper">One colour for the light. Not used while the colour cycle is on.</p>
     </div>
 
     <div class="form-group">
       <label for="led_brightness">Lamp Brightness: <span id="led_brightness_val">100</span>%</label>
       <input type="range" id="led_brightness" min="0" max="100" value="100">
-      <p class="helper">A linear scale on every channel. 0&nbsp;% is a dark strip while the mode stays as configured.</p>
+      <p class="helper">How bright the light is.</p>
     </div>
 
     <label class="check-row" for="led_cycle_enable">
       <input type="checkbox" id="led_cycle_enable" onchange="toggleLedCycle()">
-      Slow colour cycle through the four colours below
+      Slowly fade through my four colours
     </label>
 
     <!-- Cycle palette + loop period. Shown only while the cycle is enabled, the
@@ -648,11 +647,11 @@
         <div><label for="led_pal2">3</label><input type="color" id="led_pal2" value="#22050a"></div>
         <div><label for="led_pal3">4</label><input type="color" id="led_pal3" value="#0e0a22"></div>
       </div>
-      <p class="helper">The loop fades 1 &rarr; 2 &rarr; 3 &rarr; 4 &rarr; 1. Black is not a colour here &mdash; it would blank one segment of the loop.</p>
+      <p class="helper">The light fades 1 &rarr; 2 &rarr; 3 &rarr; 4 and back to 1, over and over.</p>
 
-      <label for="led_cycle_period">Cycle Period (seconds)</label>
+      <label for="led_cycle_period">Time for one full round (seconds)</label>
       <input type="number" id="led_cycle_period" min="300" max="86400" step="60" value="3600">
-      <p class="helper">One full loop, 300&ndash;86400&nbsp;s. 3600 = 1 hour. The device takes 1024 steps per loop, so 3600&nbsp;s is one step every 3.5&nbsp;s and 300&nbsp;s every 0.3&nbsp;s.</p>
+      <p class="helper">How long one complete round of the four colours takes. 3600 = one hour. Bigger number = slower, calmer fades.</p>
     </div>
 
     <!-- Shown only in Manual, exactly like the custom-angle block follows the
@@ -679,11 +678,8 @@
   <div class="card" data-tab="device">
     <h2 style="color:#117a65;">Touch Panel</h2>
     <p style="font-size:0.9em; color:#666;">
-      Matches the touch controller to the way the screen is fitted. Touch points
-      are published in <b>display</b> coordinates, so these settings are what make
-      a tap land where the finger is. The defaults (0&deg;, no mirror) are the
-      panel's own axes &mdash; correct as long as the module is fitted the way it
-      was designed.
+      If taps land in the wrong place, use these to line the touch up with the
+      way the screen is fitted.
     </p>
 
     <div class="form-group">
@@ -694,20 +690,22 @@
         <option value="2">180&deg;</option>
         <option value="3">270&deg; clockwise</option>
       </select>
-      <p class="helper">Quarter turns clockwise. 0&deg; and 180&deg; publish a 480&times;320 frame; 90&deg; and 270&deg; publish 320&times;480.</p>
+      <p class="helper">Turns the touch a quarter turn at a time.</p>
     </div>
 
     <label class="check-row" for="touch_mirror_x">
       <input type="checkbox" id="touch_mirror_x">
-      Mirror X &mdash; flip left &harr; right
+      Mirror X
     </label>
+    <p class="helper">Flips left &harr; right</p>
 
     <label class="check-row" for="touch_mirror_y">
       <input type="checkbox" id="touch_mirror_y">
-      Mirror Y &mdash; flip top &varr; bottom
+      Mirror Y
     </label>
+    <p class="helper">Flips top &varr; bottom</p>
 
-    <p class="helper">Tune on glass: tap a corner, adjust until the published point matches the finger. The mirrors apply <i>after</i> the rotation, so pick the rotation first. This affects input only &mdash; the drawing is untouched.</p>
+    <p class="helper">After each change, tap the four corners until the tap matches your finger.</p>
 
     <button onclick="saveConfig()">Save Configuration</button>
   </div>

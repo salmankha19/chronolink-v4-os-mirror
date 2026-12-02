@@ -260,7 +260,7 @@ LEDC`; the values belong in [hardware.md](hardware.md) §6.
 
 The backlight is driven in normal operation now: `svc_backlight` (layer 5) owns
 the level, persists it as `backlight_percent`, and is reachable from the web
-portal (**Device** tab → **Display Backlight**). The same card carries the
+portal (**Device** tab → **Screen Brightness**). The same card carries the
 **Auto** (room light) switch, which maps the VEML7700 to the panel level — so
 item 7 below is the shipped path for both modes, not a bench harness.
 
@@ -312,7 +312,7 @@ item 7 below is the shipped path for both modes, not a bench harness.
    If the line is missing altogether, look for
    `hil_backlight_init() failed` (no `PDL_PIN_DISPLAY_BL` on this board) or
    `svc_backlight_start failed: ...` from `main`.
-   - Open the portal → **Device** tab → **Display Backlight**, drag to 50 %,
+   - Open the portal → **Device** tab → **Screen Brightness**, drag to 50 %,
      Save. The panel dims *inside* the request and `GET /api/config` reports
      `"backlight_percent":50`. No reboot.
    - Sweep 100 / 50 / 20 / 10 / 5 / 2 / 1 / 0 %, photograph each step and take
@@ -331,7 +331,7 @@ item 7 below is the shipped path for both modes, not a bench harness.
      no consumer — toggling it changes nothing and it may not be recorded as a
      pass. `auto_brightness` **is** in scope: see the next bullet.
 
-   **Auto (room-light) mode.** Tick **Auto — follow the room light sensor** on
+   **Auto (room-light) mode.** Tick **Auto — match the room light** on
    the same card and Save. The slider greys out (the device ignores it while
    auto is on) and the panel is now driven by the VEML7700:
    - `GET /api/config` reports `"auto_brightness":true`, and the log shows
