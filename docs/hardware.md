@@ -241,6 +241,14 @@ audible range and leaves resolution headroom (13 bits would fit at 5 kHz from
 the 80 MHz APB clock); 10 bits gives 1024 steps, which is already finer than
 the panel's own contrast curve.
 
+**Where these numbers live (2026-12-02):** the portal's **Screen Brightness**
+card deliberately states none of this — it describes what the setting does for
+the person reading the time, in plain language. The rate, the bit depth and the
+pin stay here (§6 for the panel, §4 for the strip on `PDL_PIN_WS2812B_DIN`,
+§5 for the touch mapping). Do not move them back into
+`components/svc_http/www/index.html`; §6.1, §4.1 and §5.1 are the firmware path
+those numbers describe.
+
 ### 6.1 Firmware path (implemented)
 
 1. `pdl_board_init()` no longer touches GPIO8. It used to configure it as a plain

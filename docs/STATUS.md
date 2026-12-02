@@ -52,8 +52,8 @@ and `cycle_step_ms`. Web control: `GET`/`POST /api/config` now carry
 `led_palette` (array of four 0xRRGGBB integers, loop order) and
 `led_cycle_period_s`; the portal's Night Lamp card reveals four colour pickers
 and a period box under the cycle checkbox (`toggleLedCycle()`), hidden but still
-posted like the MANUAL window. `index_html.c` regenerated (page is now
-73 010 B).
+posted like the MANUAL window. `index_html.c` regenerated (page was
+73 010 B at that point).
 
 **Layer-6 touch control, Slice 1 (2026-11-29).** `ui_producer` is now the first
 consumer of `EVENT_TOUCH_INPUT`: `ui_producer_start()` creates an 8-deep queue
@@ -114,7 +114,7 @@ through the existing `APPLY_NUM` range check, the mirrors as JSON bools). No
 auth change, no new endpoint. The portal's **Touch Panel card (2026-12-01,
 Device tab)** exposes the same three keys for on-glass tuning — front-end only
 (`www/index.html`; `index_html.c` regenerated with `scripts/embed_html.py`, page
-now 76 441 B): a four-option rotation select plus the two mirror checkboxes,
+76 441 B at the time): a four-option rotation select plus the two mirror checkboxes,
 filled by `loadConfig()` and posted by the one `saveConfig()` payload. Build:
 `svc_touch` now
 `REQUIRES svc_config` (same layer, downward only — `svc_config` requires neither
@@ -145,10 +145,11 @@ already returned `auto_brightness`; `POST /api/config` now routes it through
 `svc_backlight_set_auto()`, **applied before `backlight_percent`** so a save that
 turns auto off and picks a level lets the level win over the seed. While AUTO is
 on, `svc_backlight_set_percent()` stores the number but does not move the pad —
-AUTO owns the brightness. Portal: an **Auto** checkbox on the existing Display
-Backlight card; the slider is disabled (not hidden) while it is ticked, so
-`saveConfig()` still posts the stored level. `index_html.c` regenerated (page is
-now **82 532 B**, in sync with `www/index.html`). New: `freertos` in
+AUTO owns the brightness. Portal: an **Auto** checkbox on the existing
+backlight card (titled **Screen Brightness** since the 2026-12-02 copy pass);
+the slider is disabled (not hidden) while it is ticked, so
+`saveConfig()` still posts the stored level. `index_html.c` regenerated (page was
+**82 532 B** at that point). New: `freertos` in
 `svc_backlight`'s `REQUIRES`; `sensor_api.h` is the only new dependency and it is
 HIL, so the layer rule holds. **Known limitation:** the curve anchors are tied to
 the VEML7700 lux scale (known issue 1: possibly ~16x low), so they are the one
@@ -212,6 +213,13 @@ the control page builds its own `dm_frame_t` inside the render call while the
 clock face's frame slot is still live. **Hardware verification pending** with the
 rest of the touch work (`bringup.md`, `night-lamp-design.md` §10).
 
+**Portal copy pass (2026-12-02).** The three Device-tab cards were rewritten in
+layperson language — **Display Backlight is now Screen Brightness** — with the
+engineering detail left in `docs/hardware.md` §4–§6 rather than on the page. No
+id, JS function, endpoint or client-side guard changed; `index_html.c`
+regenerated (**81 844 B**, byte-identical to `www/index.html`). Full mapping in
+the "Layperson copy pass" paragraph under "Web / config work (in progress)".
+
 **LCD backlight service (2026-12-01).** The LEDC backlight is no longer dormant:
 new layer-5 component `components/svc_backlight` (`svc_backlight_start()`,
 `svc_backlight_set_percent()`, `svc_backlight_get_percent()`) owns the panel
@@ -232,8 +240,9 @@ the rest of the uptime. The visible cost is the honest one: the panel is dark
 from reset until that first `hil_backlight_set()`. Web: `GET /api/config`
 returns `backlight_percent`, `POST /api/config` routes it through
 `svc_backlight_set_percent()` (through the existing `APPLY_NUM` 0..100 check, so
-101 is a `400 partial_apply`, not a clamp), and the portal has a **Display
-Backlight** card on the Device tab — one 0–100 slider with a live readout in the
+101 is a `400 partial_apply`, not a clamp), and the portal has a **Screen
+Brightness** card on the Device tab (titled *Display Backlight* until the
+2026-12-02 copy pass) — one 0–100 slider with a live readout in the
 single `saveConfig()` payload, no new endpoint, no reboot. `index_html.c`
 regenerated with `scripts/embed_html.py` (page was 79 527 B at that point). `main` and
 `svc_http` both gained `REQUIRES svc_backlight` (same-layer, downward only;
@@ -1544,10 +1553,11 @@ save applies in ~1 s with no reboot. The card is the tuning UI for the on-glass
 measurement: tap a corner, adjust until the published point matches the finger.
 `index_html.c` was regenerated with `scripts/embed_html.py` (page grew to
 76 441 B at that point). This is the web half of panel-UI Slice **2b**; the
-on-device control page (Slice **2c**, positioned buttons) stays app-layer work
-and is not in the tree.
+on-device control page (Slice **2c**, positioned buttons) is in the tree since
+2026-12-02 — see the Slice 2c paragraph at the top of this file.
 
-**Display Backlight card (2026-12-01, Device tab):** `#backlight_percent`, a
+**Screen Brightness card (2026-12-01, Device tab; titled *Display Backlight*
+until the 2026-12-02 copy pass):** `#backlight_percent`, a
 0–100 range slider with a live `#backlight_percent_val` readout, posted as the
 integer key `backlight_percent` inside the one `saveConfig()` payload. The
 device applies it through `svc_backlight_set_percent()` — PWM write first, NVS
@@ -1555,8 +1565,9 @@ persist second — so the panel dims **inside** the request: no `/api/backlight`
 endpoint, no reboot, and the level is restored at the next boot.
 `loadConfig()` fills the slider from `GET /api/config` and falls back to 100
 when the key is missing, so a browser talking to an older image can never blank
-the panel on its next save. 0 % is accepted and explained in the helper text as
-"backlight off, clock still running"; unlike the lamp card, which refuses black,
+the panel on its next save. 0 % is accepted, and the helper text says so in plain
+words ("0% turns the screen off completely — the clock keeps running, the screen
+is just dark."); unlike the lamp card, which refuses black,
 there is no client-side guard, because a dark screen at night is a legitimate
 setting. `index_html.c` was regenerated again with `scripts/embed_html.py`
 (page was 79 527 B at that point).
@@ -1568,8 +1579,51 @@ payload. `toggleBacklightAuto()` disables — never hides or removes — the sli
 while it is ticked, and swaps the helper text for the AUTO explanation, so
 `saveConfig()` still reads the stored manual level. `loadConfig()` fills the box
 from `GET /api/config`, defaulting to unticked when the key is missing (the
-behaviour of every earlier image). Page size after the AUTO card edit is
-**82 532 B**.
+behaviour of every earlier image). Page size after the AUTO card edit was
+**82 532 B**; the 2026-12-02 copy pass below took it to **81 844 B**.
+
+**Layperson copy pass (2026-12-02, text only, no device code):** the three
+Device-tab cards a fitter actually touches were rewritten for a non-technical
+reader, and this is now the house style for new cards. **Display Backlight is
+now titled Screen Brightness**; its 5 kHz / 10-bit PWM explanation was replaced
+by what the setting does for the reader plus a pointer to Night Lamp for the
+coloured glow, the Auto helper describes the behaviour ("checks the room light
+every few seconds and eases the screen brighter or dimmer … never dims below a
+soft minimum") instead of the VEML7700, the 5 s sample and the 5 %/s ramp, the
+slider is labelled "Screen brightness" and its helper keeps the one fact that
+matters at the bottom of the range (0 % is a dark screen, not a stopped clock)
+plus the persistence promise. **Night Lamp:** the WS2812B sentence became "the
+coloured light that glows behind the clock", with **Off** / **Manual** /
+**Auto** still bolded and the three modes described by what they do, and the
+intro's closing sentence became "The main settings are also on the clock's own
+settings screen."; the two mode option labels lost their engineering shorthand
+("Manual — on inside the window" → "Manual — on during your set hours";
+"Auto — Maghrib to sunrise, dark only" → "Auto — on from Maghrib to sunrise,
+only while the room is dark") and the note under the select dropped
+`18:00–06:00` / "not yet synchronised" for "Until the clock has the correct
+time, Auto uses 6:00 pm to 6:00 am."; the colour helper no longer explains that
+black is rejected (the client guard is untouched), the brightness helper no
+longer explains the linear per-channel scale, the cycle checkbox reads "Slowly
+fade through my four colours", the palette helper drops the black-slot warning,
+and the period helper drops both
+the 300–86400 s range and the 1024-step timing in favour of "3600 = one hour.
+Bigger number = slower, calmer fades." **Touch Panel:** the intro is one
+sentence about taps landing in the wrong place, the rotation helper says "Turns
+the touch a quarter turn at a time." without the published 480x320 / 320x480
+frames, `Mirror X` / `Mirror Y` are now bare checkbox labels each followed by
+its own `.helper` paragraph ("Flips left ↔ right", "Flips top ↕ bottom") instead
+of an inline "Mirror X &mdash; flip …" label, and the tune note is a single
+instruction (the mirror-after-rotation order and the input-only note are gone
+from the page). Nothing else moved: no id, no `name`, no class `saveConfig()` or
+the toggles read, no JS function and no endpoint changed, and the client-side
+guards still fire with the same toasts (the lamp still refuses black, a black
+palette slot and a period outside 300–86400 s; the screen still accepts 0 %), so
+the copy explains less while the behaviour is identical. The dropped numbers are
+documented in `docs/hardware.md` §4 / §5 / §6 (with §4.1 / §5.1 / §6.1 for the
+firmware path) and `docs/night-lamp-design.md`, and `hardware.md` now says
+explicitly that the page must not restate them. `index_html.c` regenerated with
+`scripts/embed_html.py`: **81 844 B**, byte-identical to `www/index.html`
+(checked by decoding the array back and comparing against the file).
 
 **Tabbed layout (Phase 1 of the web UI refactor):** the portal is five tabs —
 Network, Security, Location, Prayer, Device — picked by `data-tab` on
