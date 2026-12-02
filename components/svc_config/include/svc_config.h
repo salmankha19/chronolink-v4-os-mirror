@@ -53,11 +53,17 @@
  *                               numeric backlight_percent above. Do not wire the
  *                               two together until the three names have a
  *                               meaning in percent.
- *     auto_brightness        -> lux-driven auto-dim (VEML7700) -- deferred, see
- *                               components/svc_backlight/include/svc_backlight.h
  *     night_lamp_enable      -> full-screen warm fill + low backlight (separate
  *                               PR). This is the LCD night mode and has nothing
  *                               to do with the WS2812B strip: that is led_mode.
+ *
+ *   Consumed, but not a level of its own:
+ *     auto_brightness        -> svc_backlight AUTO mode (2026-12-01). True means
+ *                               the panel is driven by the VEML7700 lux curve
+ *                               (5 s sample, <= 5 %/s ramp, 3 % deadband,
+ *                               10..100 %), and `backlight_percent` becomes the
+ *                               level the panel returns to when AUTO is switched
+ *                               off. Written through svc_backlight_set_auto().
  *
  * The honest-stub rule (Constitution section 12) forbids returning success
  * from a function that does nothing. It does not forbid storing a value that
@@ -313,7 +319,9 @@ typedef struct {
        pin as a plain GPIO high, so an upgrading board looks unchanged.
        Persisted under NVS key "backlight_pc"; svc_backlight applies it at boot
        and on every write. Not to be confused with brightness_mode (a named
-       preset nothing reads) or auto_brightness (lux auto-dim, deferred). */
+       preset nothing reads). When auto_brightness is true this is the level the
+       panel returns to when AUTO is switched off, not the level currently
+       applied -- svc_backlight seeds it from the duty on the pad at that moment. */
     uint8_t  backlight_percent;
 } svc_config_t;
 
@@ -438,6 +446,10 @@ esp_err_t svc_config_set_hijri_offset(int8_t offset_days);
 // 0 = Tabular (Kuwaiti), 1 = Umm al-Qura (KSA). Persisted to NVS.
 esp_err_t svc_config_set_hijri_method(uint8_t method);
 
+/* svc_backlight AUTO mode (room-light auto-dim). See svc_backlight.h for the
+   curve and the ramp. Prefer svc_backlight_set_auto(): it persists this key AND
+   wakes the backlight task, whereas this setter only persists and the service
+   picks the change up on its next 1 Hz poll. */
 esp_err_t svc_config_set_auto_brightness(bool enabled);
 esp_err_t svc_config_set_night_lamp(bool enabled);
 

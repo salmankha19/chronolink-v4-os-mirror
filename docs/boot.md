@@ -383,9 +383,10 @@ to begin a 3 s hold. A factory reset is now requested only through
     reset now (`pdl_board_init()` no longer drives it high), so it is **dark
     until a level is written**; `svc_backlight_start()` runs right after
     `svc_config_start()` in `app_main()` and closes that window by applying the
-    persisted `backlight_percent` before returning. On the ESP32-S3 only
-    `LEDC_LOW_SPEED_MODE` exists — there is no high-speed mode to select. See
-    [hal.md](hal.md) §4.
+    persisted `backlight_percent` before returning (and then creates its AUTO
+    task, which is idle until `auto_brightness` is switched on). On the ESP32-S3
+    only `LEDC_LOW_SPEED_MODE` exists — there is no high-speed mode to select.
+    See [hal.md](hal.md) §4.
 
 ---
 

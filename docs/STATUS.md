@@ -119,6 +119,41 @@ filled by `loadConfig()` and posted by the one `saveConfig()` payload. Build:
 `svc_touch` nor the event bus, so there is no cycle). **Hardware verification
 pending:** which `touch_rotation` / mirror combination the fitted module needs.
 
+**LCD backlight AUTO mode (2026-12-01).** `auto_brightness` stopped being a
+stored-only key: it now switches `svc_backlight` into room-light mode, and the
+manual path above is unchanged. One low-priority task (`"backlight"`, prio
+idle+1, core 0) samples the VEML7700 through `sensor_get_light()` every **5 s**,
+smooths the reading with an EMA (`0.3`, ~15 s), maps lux -> percent through a
+clamped **log** curve and slews the duty toward that target at **<= 5 %/s**
+(1 % per 200 ms tick) with a **3 % deadband** on target moves. The curve:
+`pct = 10 + 90 * (log10(lux) - log10(1)) / (log10(300) - log10(1))`, clamped to
+`10..100 %` — i.e. ~10 % at 1 lx, ~27 % at 3 lx, ~46 % at 10 lx, ~64 % at
+30 lx, ~83 % at 100 lx, 100 % at 300 lx. The 10 % floor exists because 0 % at
+night is unreadable; 0 % is still reachable by switching AUTO off. Handover is
+step-free in both directions: entering AUTO starts the ramp at the level on the
+pad, and leaving it **seeds `backlight_percent` from the applied duty** (one NVS
+write, only when it differs), so the manual level the UI inherits is the
+brightness already on the screen. A failed lux read is "no information", never
+"dark" — the target is held and the failure is logged once per 60 samples
+(`svc_led`'s cadence). Mode and level are read from `svc_config` at 1 Hz, and
+`svc_backlight_set_auto()` also notifies the task, so a switch applies in
+milliseconds **without a reboot**. Cost is ~0.05 % CPU (one I2C read per 5 s,
+one wake per second, a duty write only while moving). Web: `GET /api/config`
+already returned `auto_brightness`; `POST /api/config` now routes it through
+`svc_backlight_set_auto()`, **applied before `backlight_percent`** so a save that
+turns auto off and picks a level lets the level win over the seed. While AUTO is
+on, `svc_backlight_set_percent()` stores the number but does not move the pad —
+AUTO owns the brightness. Portal: an **Auto** checkbox on the existing Display
+Backlight card; the slider is disabled (not hidden) while it is ticked, so
+`saveConfig()` still posts the stored level. `index_html.c` regenerated (page is
+now **82 532 B**, in sync with `www/index.html`). New: `freertos` in
+`svc_backlight`'s `REQUIRES`; `sensor_api.h` is the only new dependency and it is
+HIL, so the layer rule holds. **Known limitation:** the curve anchors are tied to
+the VEML7700 lux scale (known issue 1: possibly ~16x low), so they are the one
+calibration knob — `bringup.md` Stage 1 item 7 now covers cover/uncover, the
+deadband, the seed-on-auto-off and the persist-across-reboot cases.
+**Hardware verification pending**, like the manual path.
+
 **LCD backlight service (2026-12-01).** The LEDC backlight is no longer dormant:
 new layer-5 component `components/svc_backlight` (`svc_backlight_start()`,
 `svc_backlight_set_percent()`, `svc_backlight_get_percent()`) owns the panel
@@ -142,13 +177,14 @@ returns `backlight_percent`, `POST /api/config` routes it through
 101 is a `400 partial_apply`, not a clamp), and the portal has a **Display
 Backlight** card on the Device tab — one 0–100 slider with a live readout in the
 single `saveConfig()` payload, no new endpoint, no reboot. `index_html.c`
-regenerated with `scripts/embed_html.py` (page is now 79 527 B). `main` and
+regenerated with `scripts/embed_html.py` (page was 79 527 B at that point). `main` and
 `svc_http` both gained `REQUIRES svc_backlight` (same-layer, downward only;
-`svc_backlight` requires `hil` + `svc_config` and nothing else, so no cycle).
-**Deliberately not implemented, and documented as such in `svc_backlight.h`:**
-lux auto-dim from the VEML7700 (`auto_brightness`), the `brightness_mode`
-presets, fades, and the LCD `night_lamp_enable` schedule — all four are still
-stored-only keys. Build: see the build note at the top of this file. **Hardware
+`svc_backlight` requires `hil` + `svc_config` + `freertos` and nothing else, so
+no cycle). **Deliberately not implemented, and documented as such in
+`svc_backlight.h`:** the `brightness_mode` presets, fades, and the LCD
+`night_lamp_enable` schedule — all three are still stored-only keys. (The fourth,
+`auto_brightness`, was wired on the same day: see the AUTO entry above.)
+Build: see the build note at the top of this file. **Hardware
 verification pending:** 5 kHz whine and the dimming curve below ~10 %
 (`bringup.md` Stage 1, item 7).
 
@@ -968,7 +1004,7 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
 | 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal) |
-| 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO |
+| 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
 | 2 | `chronolink_hal` — touch FT6336U | yes | **pending** — coordinate frame, real `UP`, `MOVE` rate |
@@ -988,7 +1024,7 @@ this, and is it proven?"
 | 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
-| 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`; dimming not yet observed on the panel (`bringup.md` Stage 1 item 7) |
+| 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode (curve/ramp/deadband unit-untested on hardware); dimming not yet observed on the panel (`bringup.md` Stage 1 item 7) |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
@@ -1460,7 +1496,17 @@ the panel on its next save. 0 % is accepted and explained in the helper text as
 "backlight off, clock still running"; unlike the lamp card, which refuses black,
 there is no client-side guard, because a dark screen at night is a legitimate
 setting. `index_html.c` was regenerated again with `scripts/embed_html.py`
-(page now **79 527 B**).
+(page was 79 527 B at that point).
+
+The same card carries the **Auto** switch (also 2026-12-01): a
+`#auto_brightness` checkbox with `onchange="toggleBacklightAuto()"`, posted as
+the JSON bool `auto_brightness` **before** `backlight_percent` in the same
+payload. `toggleBacklightAuto()` disables — never hides or removes — the slider
+while it is ticked, and swaps the helper text for the AUTO explanation, so
+`saveConfig()` still reads the stored manual level. `loadConfig()` fills the box
+from `GET /api/config`, defaulting to unticked when the key is missing (the
+behaviour of every earlier image). Page size after the AUTO card edit is
+**82 532 B**.
 
 **Tabbed layout (Phase 1 of the web UI refactor):** the portal is five tabs —
 Network, Security, Location, Prayer, Device — picked by `data-tab` on
@@ -1597,11 +1643,11 @@ announced Ramadan start can be matched from the browser.
 - Runtime device presence API.
 - Finer status codes.
 - SPI device-handle API with DC handling; move the ST7796S onto it.
-- Ambient-light auto-dim (VEML7700). The backlight PWM itself is implemented
-  (`hal_backlight.c`, LEDC 5 kHz / 10-bit on GPIO8) and the manual level is
-  persisted and exposed (`svc_backlight` + `backlight_percent`, 2026-12-01);
-  what is missing is a policy that reads lux. The same gap covers the
-  `brightness_mode` presets, fades and the LCD night schedule.
+- Ambient-light auto-dim (VEML7700) — **done** (`svc_backlight` AUTO mode,
+  2026-12-01; see the AUTO entry above). The backlight PWM itself
+  (`hal_backlight.c`, LEDC 5 kHz / 10-bit on GPIO8) and the persisted manual level
+  (`backlight_percent`) predate it. Still missing **on top of** that policy: the
+  `brightness_mode` presets, fades, and the LCD night schedule.
 - Button / input HAL (for future input beyond the web UI).
 - RTC extras (weekday, temperature).
 - Audio stop / mute / streaming.

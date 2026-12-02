@@ -54,17 +54,25 @@ through `sensor_api.h`, and it publishes no events. See
 [night-lamp-design.md](night-lamp-design.md).
 
 **`svc_backlight`** (layer 5, LCD backlight) is the smallest service in the
-tree on purpose: one state variable (`backlight_percent`, 0-100, persisted by
-`svc_config` in NVS), one HIL call (`hil_backlight_set()`), no task, no event
-subscription, no fade. `svc_backlight_start()` initialises the HIL and applies
-the persisted level **before it returns** -- that ordering is the whole design,
-because `pdl_board_init()` no longer drives GPIO8 and `HAL_Backlight_Init()`
-leaves LEDC at duty 0, so a service that initialised without applying would
-leave the panel dark for the rest of the uptime. `svc_backlight_set_percent()`
-applies the duty first and persists second, so a dead NVS still dims the panel.
-Callers are `main` (boot) and `svc_http` (`POST /api/config`); both are the same
-synchronous call, which is why a web save dims the screen inside the request.
-Requires `hil` + `svc_config` only.
+tree on purpose: one level (`backlight_percent`, 0-100, persisted by
+`svc_config` in NVS), one HIL call (`hil_backlight_set()`), one low-priority
+task, no event subscription, no fade. `svc_backlight_start()` initialises the
+HIL, applies the persisted level **before it returns** -- that ordering is the
+whole design, because `pdl_board_init()` no longer drives GPIO8 and
+`HAL_Backlight_Init()` leaves LEDC at duty 0, so a service that initialised
+without applying would leave the panel dark for the rest of the uptime -- and
+then creates the `backlight` task. `svc_backlight_set_percent()` applies the
+duty first and persists second, so a dead NVS still dims the panel.
+
+Two modes sit on that one level. **MANUAL** is the synchronous path above:
+`main` (boot) and `svc_http` (`POST /api/config`) both call it, which is why a
+web save dims the screen inside the request. **AUTO** (`auto_brightness`) is
+the task: a 5 s lux sample through `sensor_api.h`, an EMA, a clamped log curve
+lux -> percent, and a <= 5 %/s slew with a 3 % deadband. It reads the sensor
+through the HIL and never touches LEDC or I2C directly, and it publishes no
+events -- a mode switch is a config write, and the task polls that at 1 Hz (the
+service setters also wake it, so the switch is immediate). Requires `hil` +
+`svc_config` + `freertos` only.
 
 ---
 
