@@ -75,12 +75,13 @@ typedef enum {
     input, so the controller simply reports nothing.
 11. The LCD backlight is **not** configured here either.
     `hil_backlight_init()` -> `HAL_Backlight_Init()` sets up LEDC timer 0 /
-    channel 0 and routes GPIO8 onto it. Until then the pad stays the plain
-    output that `pdl_board_init()` drove **high**, which is why the boot screen
-    is lit at full brightness before any UI code runs. The first
-    `HAL_Backlight_Init()` takes the pad away from plain GPIO and leaves the
-    channel at duty 0, so the panel goes dark at that moment: the caller sets a
-    level immediately afterwards. Costs no delay at boot.
+    channel 0 and routes GPIO8 onto it. The pad is **undriven out of reset** —
+    `pdl_board_init()` no longer touches GPIO8 (that plain-output-high block was
+    removed when `svc_backlight` landed) — so the panel is dark until the first
+    level is written. `svc_backlight_start()` is the single owner of that
+    sequence: it calls init and then applies the persisted
+    `backlight_percent` before returning, which is what closes the dark window
+    inside boot rather than leaving it open for the uptime. Costs no delay.
 
 Full per-step rationale is in [boot.md](boot.md).
 

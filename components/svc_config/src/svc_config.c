@@ -64,6 +64,9 @@ static const char *TAG = "svc_config";
 #define NVS_KEY_TOUCH_ROT      "touch_rot"   /* uint8, 0..3 */
 #define NVS_KEY_TOUCH_MIR_X    "touch_mir_x" /* uint8, 0/1 */
 #define NVS_KEY_TOUCH_MIR_Y    "touch_mir_y" /* uint8, 0/1 */
+/* LCD backlight level (svc_backlight), 0..100 %. Applied by svc_backlight at
+   boot and on every write; see components/svc_backlight. */
+#define NVS_KEY_BACKLIGHT_PC   "backlight_pc" /* uint8, 0..100 */
 static const char *const k_adhan_offset_keys[SVC_CONFIG_PRAYER_COUNT] = {
     "adhan_off_0",
     "adhan_off_1",
@@ -276,6 +279,11 @@ static void set_defaults(svc_config_t *c)
     c->touch_rotation = 0;
     c->touch_mirror_x = false;
     c->touch_mirror_y = false;
+
+    /* LCD backlight (svc_backlight): full brightness, which is what the panel
+       looked like when pdl_board_init() drove the pin high as a plain GPIO. A
+       fresh board must not come up dimmed or dark. */
+    c->backlight_percent = (uint8_t)SVC_CONFIG_BACKLIGHT_PERCENT_DEFAULT;
 
     apply_preset_unlocked(c, SVC_CONFIG_PRESET_HORSHAM_UK);
 }
@@ -622,6 +630,20 @@ static void load_from_nvs_unlocked(void)
     v = 0;
     if (nvs_get_u8(s_nvs, NVS_KEY_TOUCH_MIR_Y, &v) == ESP_OK) {
         s_cache.touch_mirror_y = (v != 0);
+    }
+
+    /* LCD backlight level (svc_backlight). Validated exactly as the setter
+       validates it, so a hand-edited NVS image cannot install a level the API
+       would reject (101..255 would otherwise reach the PWM as a lookup). A
+       rejected value keeps the factory 100 % instead of guessing. */
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_BACKLIGHT_PC, &v) == ESP_OK) {
+        if (v <= SVC_CONFIG_BACKLIGHT_PERCENT_MAX) {
+            s_cache.backlight_percent = v;
+        } else {
+            ESP_LOGW(TAG, "stored backlight_percent %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_BACKLIGHT_PERCENT_DEFAULT);
+        }
     }
 
     // Hijri offset
@@ -1079,6 +1101,30 @@ esp_err_t svc_config_set_touch_mirror_y(bool enabled)
 
     s_cache.touch_mirror_y = enabled;
     esp_err_t err = persist_u8(NVS_KEY_TOUCH_MIR_Y, enabled ? 1 : 0);
+    lock_give();
+    return err;
+}
+
+/* --------------------------------------------------------------------------
+ * LCD backlight (components/svc_backlight)
+ *
+ * Storage + validation only, like the touch group above: svc_backlight is the
+ * component that writes the LEDC duty, and svc_backlight_set_percent() is the
+ * usual caller because it persists through here AND applies the level in one
+ * call. 0 is accepted (a dark panel is a real setting at night); above 100 is
+ * rejected rather than clamped, because a caller that sends 300 has a bug that
+ * a silent 100 would hide.
+ * -------------------------------------------------------------------------- */
+
+esp_err_t svc_config_set_backlight_percent(uint8_t percent)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (percent > SVC_CONFIG_BACKLIGHT_PERCENT_MAX) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.backlight_percent = percent;
+    esp_err_t err = persist_u8(NVS_KEY_BACKLIGHT_PC, percent);
     lock_give();
     return err;
 }

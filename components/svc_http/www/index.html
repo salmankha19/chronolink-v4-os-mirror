@@ -542,6 +542,35 @@
   </div>
 
   <div class="tab-panel" data-tab="device">
+  <!-- LCD Backlight (svc_backlight). Duty-cycle dimming of the panel's LED
+       string on GPIO8 through the LEDC peripheral -- the ST7796S has no
+       brightness register, so there is nothing to write on the panel itself.
+       Part of the SAME form as every other card: saveConfig() posts
+       `backlight_percent` to POST /api/config, and the device applies it
+       through svc_backlight_set_percent(), which writes the PWM and persists
+       the level in one call. There is deliberately no /api/backlight
+       endpoint, and no reboot is needed. -->
+  <div class="card" data-tab="device">
+    <h2 style="color:#2471a3;">Display Backlight</h2>
+    <p style="font-size:0.9em; color:#666;">
+      Dims the LCD backlight with a 5&nbsp;kHz PWM (10-bit, 1024 steps) on the
+      panel's BL pin. Independent of the night lamp: this one is the screen,
+      that one is the strip behind it.
+    </p>
+
+    <div class="form-group">
+      <label for="backlight_percent">Screen Brightness: <span id="backlight_percent_val">100</span>%</label>
+      <input type="range" id="backlight_percent" min="0" max="100" value="100">
+      <p class="helper">
+        0&nbsp;% switches the backlight off completely &mdash; the clock keeps
+        running, the screen is just dark. The level is saved and restored at the
+        next boot, so a bedroom clock can be set once.
+      </p>
+    </div>
+
+    <button onclick="saveConfig()">Save Configuration</button>
+  </div>
+
   <!-- Night Lamp (WS2812B strip, svc_led). Part of the SAME form as every
        other card: the ids are read by saveConfig() and posted to
        POST /api/config, which applies them through svc_led_set_*(). There is
@@ -844,6 +873,15 @@
       if (slider && out) out.innerText = slider.value;
     }
 
+    /* Same readout for the LCD backlight slider (svc_backlight). Separate id
+       and separate label: 100 % here is the panel, 100 % on the lamp is the
+       strip, and confusing the two is the one mistake this card can cause. */
+    function updateBacklightLabel() {
+      const slider = document.getElementById('backlight_percent');
+      const out    = document.getElementById('backlight_percent_val');
+      if (slider && out) out.innerText = slider.value;
+    }
+
     /* The device stores the manual window as minutes since local midnight
        (led_manual_on_min / led_manual_off_min, 0..1439); the browser input is
        type="time". Both conversions are lossless for whole minutes. */
@@ -1014,6 +1052,16 @@
           const touchMirYEl = document.getElementById('touch_mirror_y');
           if (touchMirYEl) touchMirYEl.checked = !!data.touch_mirror_y;
 
+          /* LCD backlight (svc_backlight): one 0..100 key, applied by the device
+             the moment it is saved. The fallback matters more here than
+             anywhere else on this page -- a missing key must leave the slider
+             at 100 (the markup default) instead of posting 0 back and blanking
+             the panel on the next save from a build that did not have the key. */
+          setEl('backlight_percent',
+                (data.backlight_percent !== undefined && data.backlight_percent !== null)
+                  ? data.backlight_percent : 100);
+          updateBacklightLabel();
+
           toggleLedManual();
           toggleLedCycle();
           updateLedBrightnessLabel();
@@ -1048,6 +1096,12 @@
         zawal_buffer_min: num('zawal'),
         hijri_calc_method: parseInt(val('hijri_method'), 10),
         hijri_offset_days: parseInt(val('hijri_offset'), 10),
+
+        // LCD backlight (svc_backlight), 0-100 %. The device applies this
+        // through svc_backlight_set_percent(), which dims the panel and
+        // persists the level in one call, so the screen responds to the save
+        // itself rather than to the next reboot.
+        backlight_percent: num('backlight_percent'),
 
         // 5.1b additions
         adhan_offsets: [
@@ -1549,6 +1603,10 @@
     /* Same live readout for the lamp brightness slider. */
     const ledBrightEl = document.getElementById('led_brightness');
     if (ledBrightEl) ledBrightEl.addEventListener('input', updateLedBrightnessLabel);
+
+    /* And for the LCD backlight slider (svc_backlight). */
+    const backlightEl = document.getElementById('backlight_percent');
+    if (backlightEl) backlightEl.addEventListener('input', updateBacklightLabel);
 
     loadConfig();
     loadPrayers();

@@ -11,7 +11,7 @@ dependency, not by promise of a date.
 
 ---
 
-## Current state (2026-11-29)
+## Current state (2026-12-01)
 
 | Area | State |
 |---|---|
@@ -23,6 +23,7 @@ dependency, not by promise of a date.
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
 | Touch | `svc_touch` polls the FT6336U at 50 Hz and publishes `EVENT_TOUCH_INPUT` (id 7) with matched DOWN/UP pairs, in **display-space** coordinates: `touch_rotation` (0..3 quarter turns clockwise), then `touch_mirror_x` / `touch_mirror_y`, then a clamp, all from `svc_config` (`GET`/`POST /api/config`, re-read once a second, default identity). `ui_producer` is its first consumer (Slice 1): one whole-screen tap cycles the lamp mode and a lamp badge is drawn — nothing hit-tests yet. The Device tab of the portal has a matching **Touch Panel card** (`#touch_rotation`, `#touch_mirror_x`, `#touch_mirror_y`, Slice 2b, 2026-12-01), so the combination is tuned in a browser and applies in ~1 s. Hardware verification pending (coordinate frame, which rotation the fitted module needs, real `UP`, `MOVE` rate). |
+| LCD backlight | `svc_backlight` (layer 5, 2026-12-01) owns one value: `backlight_percent` (0–100, NVS-persisted by `svc_config`, default 100). `svc_backlight_start()` applies it before returning, which is what keeps the panel out of the LEDC duty-0 window; `POST /api/config` writes the same value through `svc_backlight_set_percent()` and dims inside the request. Portal: **Display Backlight** card on the Device tab. Above 100 is rejected, never clamped; 0 is legal (dark panel, clock still runs). Policy — VEML7700 auto-dim, `brightness_mode` presets, fades, the LCD night schedule — is not implemented. Panel dimming unverified on hardware (5 kHz whine, curve below 10 %). |
 | Night lamp | `svc_led` Phase 1 + Phase 2 automation over `hal_ws2812b.c` (RMT) + `hil_nightlamp_*`: OFF/MANUAL/AUTO, one colour, Maghrib->sunrise with an 18:00–06:00 fallback, lux hysteresis + 5 s dwell, 500 ms fade, a user-editable 4-colour palette cycle (`led_palette[4]`, 1024 steps per `led_cycle_period_s` loop — default 3600 s, one frame every 3516 ms) and a 0–100 % linear brightness scale. Factory default OFF, so a fresh board still transmits no frame. Strip hardware verification pending. |
 | CPU | Pinned at 240 MHz / 80 MHz APB (`sdkconfig.defaults`, 2026-11-29); no DFS. |
 | CI | Two workflows, minutes-budgeted (free tier: 2,000 min/month). `firmware-ci` is **PR-only** (plus `workflow_dispatch`) and builds **only** `single_mcu`, path-filtered to `components/**`, `main/**`, `sdkconfig.defaults`, `platformio.ini`, `partitions.csv` and `.github/workflows/*`, with `~/.platformio` plus `.pio`/`managed_components` caches, a pinned `platformio==6.2.0`, a 20 min timeout and a zero-cost `strings`/`grep` guard that the production image contains no `/debug/ntp`. `host-tests` runs the g++ prayer/scheduler/jamat suite (seconds) only when its source trees change. The old `esp-idf-build` job (duplicate `idf.py` build of the same sources) and the two-env matrix are gone, so a PR costs one cached build instead of three; nothing uploads artifacts (release images are cut locally, see `FLASH.md`). |
@@ -31,7 +32,7 @@ Components that exist today: `boot_manager`, `core_os`, `event_bus`,
 `chronolink_hal`, `hil`, `chronolink_driver_sdk`, `state_manager`,
 `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`,
 `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`,
-`svc_http`, `svc_audio`, `svc_touch`, `svc_led`, `remote_bridge`,
+`svc_http`, `svc_audio`, `svc_touch`, `svc_led`, `svc_backlight`, `remote_bridge`,
 `display_manager`, `ui_producer`, `font_engine`, `font`, `audio_test`.
 Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
 (adhan playback) is implemented as v1, and Phase 10 (night lamp) has its
