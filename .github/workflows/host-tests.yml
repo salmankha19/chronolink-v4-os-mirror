@@ -17,6 +17,11 @@
 #                            curve, the <= 5 %/s ramp, the 3 % deadband, the
 #                            AUTO <-> MANUAL handover, dead-sensor hold and
 #                            stale-ramp-on-entry.
+#   display_faces_host_tests/ the REAL components/display_faces sources (face 0
+#                            "masjidal_parchment" plus the generated lattice
+#                            asset): geometry in both orientations, the three
+#                            bake pages, the tick frame and its 16-command
+#                            budget, the split tick/bake draw keys.
 #
 # Each path filter mirrors exactly what that directory's Makefile compiles, so
 # an unrelated PR costs zero minutes here.
@@ -36,6 +41,11 @@ on:
       - 'components/svc_backlight/**'
       - 'components/hil/include/backlight_api.h'
       - 'components/hil/include/sensor_api.h'
+      - 'display_faces_host_tests/**'
+      - 'components/display_faces/**'
+      - 'components/display_manager/include/**'
+      - 'components/chronolink_hal/include/hal_gfx.h'
+      - 'scripts/gen_face_assets.py'
       - '.github/workflows/host-tests.yml'
   push:
     branches: [main]
@@ -49,6 +59,11 @@ on:
       - 'components/svc_backlight/**'
       - 'components/hil/include/backlight_api.h'
       - 'components/hil/include/sensor_api.h'
+      - 'display_faces_host_tests/**'
+      - 'components/display_faces/**'
+      - 'components/display_manager/include/**'
+      - 'components/chronolink_hal/include/hal_gfx.h'
+      - 'scripts/gen_face_assets.py'
       - '.github/workflows/host-tests.yml'
   workflow_dispatch:
 
@@ -77,3 +92,16 @@ jobs:
 
       - name: svc_backlight curve, ramp, deadband, AUTO <-> MANUAL
         run: make -C svc_backlight_host_tests test
+
+  display-faces-host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Face 0 geometry, three bake pages, tick budget, draw keys, assets
+        run: make -C display_faces_host_tests test
+
+      - name: The checked-in lattice asset is not stale
+        run: python scripts/gen_face_assets.py --check
+

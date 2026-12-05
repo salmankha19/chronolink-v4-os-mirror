@@ -1,11 +1,25 @@
 /*
  * ui_producer.c
  *
- * ChronoLink V4 OS -- live clock face (H:MM AM/PM) + on-device control page
+ * ChronoLink V4 OS -- display faces + on-device control page
  *
  * Application band (layer 6, Constitution section 11): this file owns UI and
- * display logic, uses the svc_time / svc_led / svc_backlight services, and
- * never calls the HAL directly.
+ * display logic, uses the svc_time / svc_led / svc_backlight / svc_config
+ * services, and never calls the HAL directly.
+ *
+ * TWO FACES (components/display_faces)
+ *
+ *   face 1 CLASSIC    the layouts documented below: big H:MM AM/PM, the lamp
+ *                     badge, the two date lines, the RTC-untrusted banner and
+ *                     the SET button. Owned by this file.
+ *   face 0 PARCHMENT  the masjidal parchment face, owned by display_faces. This
+ *                     file maps svc_config to display_face_style_t /
+ *                     display_face_data_t, submits the five bake pages when a
+ *                     bake-time value changes, submits one tick frame when a
+ *                     live value changes, and falls back to the classic layouts
+ *                     when display_faces_is_implemented() says no for the
+ *                     configured id or when the panel is below the face's
+ *                     minimum. A style choice never leaves the panel blank.
  *
  * Design: poll, do not subscribe. The face is a consumer of the clock, so it
  * calls svc_time_get_snapshot() from its own task -- svc_time.h licenses the
@@ -28,7 +42,9 @@
  *     erase: each scaled glyph blit paints its full rect including background,
  *     which is also why every label is padded to a fixed column count. Maximum
  *     is 1 clear + 3 + 2 + 3 = 9 commands against DM_MAX_CMDS_PER_FRAME 16; the
- *     control page uses 1 clear + 1 title + 6 rects + 6 labels = 14.
+ *     control page uses 1 clear + 1 title + 7 rects + 7 labels = 16 (exactly the
+ *     budget, asserted below), a parchment bake page is at most 15 and a
+ *     parchment tick frame at most 14 (DF_FACE0_TICK_MAX_CMDS 16).
  *
  * The submit runs in this task, never in an esp_timer callback or the kernel
  * dispatcher: display_manager_submit_frame() can block for ~10 ms worst case
@@ -37,12 +53,15 @@
  *
  * The task owns three screens: the provisioning AP screen (one unified layout
  * for both entry scenarios -- no credentials stored, and credential lockout),
- * and the two interactive pages below (clock face, control page).
+ * and the two interactive pages below (clock face, control page). The clock face
+ * is whichever face svc_config selects -- the classic layouts in this file or
+ * the parchment face in display_faces.
  * While the AP screen is up the loop submits one self-contained layout
  * (leading DM_CMD_CLEAR) and skips the page work entirely. s_last_text holds
  * the draw key of whatever is on the panel -- "AP_<ssid>_<passphrase>",
- * "FACE_..." or "CTL_..." -- so an AP re-entry, a page switch, a passphrase
- * rotation, or a time/date change always forces a re-render.
+ * "FACE_..." / "F0T|..." (the face's own tick key) or "CTL_..." -- so an AP
+ * re-entry, a page switch, a passphrase rotation, a style change or a time/date
+ * change always forces a re-render.
  *
  * Touch (Slice 2c of the night-lamp UI, see docs/night-lamp-design.md section
  * 3.1). The panel carries two pages, and both are owned by this one task:
@@ -50,12 +69,17 @@
  *   FACE     the clock above, plus a small SET button in the top-left corner
  *            (UI_SET_* geometry) that opens the control page. A tap anywhere
  *            else on the face does nothing -- the provisional whole-screen
- *            lamp-cycle control from Slice 1 is gone.
- *   CONTROL  a five-row button page (mode, brightness -/+, cycle, backlight
- *            auto, back), laid out from the live display size so it fits
- *            320x480 and 480x320 alike. Each button shows the value it acts on,
- *            read from svc_led_get_state() / svc_backlight_get_*(), so the page
- *            is a view of the services and never a second copy of the state.
+ *            lamp-cycle control from Slice 1 is gone. When the parchment face
+ *            is selected this page is drawn by display_faces instead, and the
+ *            SET button stays this file's: it is submitted as a two-command
+ *            overlay frame on the poll after a bake completes, because the face
+ *            owns the whole panel and knows nothing about touch.
+ *   CONTROL  a six-row button page (mode, brightness -/+, cycle, face,
+ *            backlight auto, back), laid out from the live display size so it
+ *            fits 320x480 and 480x320 alike. Each button shows the value it acts
+ *            on, read from svc_led_get_state() / svc_backlight_get_*() /
+ *            svc_config_get(), so the page is a view of the services and never a
+ *            second copy of the state.
  *
  * Touch arrives as EVENT_TOUCH_INPUT on an 8-deep subscriber queue that
  * ui_producer_start() creates and registers; the loop drains it non-blocking
@@ -70,9 +94,11 @@
  */
 #include "ui_producer.h"
 #include "display_manager.h"
+#include "display_faces.h"   /* face 0 (masjidal_parchment) geometry/bake/tick + assets */
 #include "svc_time.h"
 #include "svc_network.h"
 #include "svc_prayer_engine_service.h"
+#include "svc_config.h"      /* face_* keys: the face selection, style and weather chip */
 #include "svc_led.h"
 #include "svc_backlight.h"
 #include "svc_touch.h"   /* touch_event_payload_t + the HIL_TOUCH_EVENT_* codes */
@@ -125,11 +151,11 @@ typedef enum {
 #define UI_SET_W 50
 #define UI_SET_H 30
 
-/* Control page skeleton -- five rows, therefore six buttons:
-   MODE | BRI- BRI+ | CYCLE | BL AUTO | BACK. Every coordinate is derived from
-   the live display size in control_layout(), so the page fits 320x480 and
+/* Control page skeleton -- six rows, therefore seven buttons:
+   MODE | BRI- BRI+ | CYCLE | FACE | BL AUTO | BACK. Every coordinate is derived
+   from the live display size in control_layout(), so the page fits 320x480 and
    480x320 without a second table. */
-#define UI_CTL_ROWS    5
+#define UI_CTL_ROWS    6
 #define UI_MARGIN      8   /* page margin: left, right, bottom */
 #define UI_ROW_GAP     8   /* between rows, and between the two BRI buttons */
 #define UI_LABEL_PAD   4   /* between a button edge and its label */
@@ -137,8 +163,19 @@ typedef enum {
 #define UI_LABEL_MAX_H 24  /* never taller than the clock's own 24 px face */
 
 /* One label field, NUL included: 15 columns is the longest label
-   ("MODE MANUAL OFF"). */
+   ("MODE MANUAL OFF"), and "FACE PARCHMENT" fits in 14. */
 #define UI_LABEL_MAX 16
+
+/* Scratch for one unpadded label, before set_field() pads it. The widest forms
+   this file builds are "MODE MANUAL OFF" and "LAMP MANUAL OFF": 5 ("MODE ") +
+   6 ("MANUAL") + 1 + 3 ("OFF") + NUL = 16. Every other format is shorter
+   ("CYCLE LAMP OFF" 15, "FACE PARCHMENT" 15, "BL MANUAL 100%" 13,
+   "BRI+ 100%" 10), so 16 is the bound and 24 is the buffer both users declare. */
+#define UI_RAW_MAX 24
+
+_Static_assert(UI_RAW_MAX >= 5u + 6u + 1u + 3u + 1u,
+               "the label scratch buffer must hold the widest control label "
+               "and a NUL");
 
 /* Lamp brightness step of the -/+ buttons, in percent. 10 % is one visible
    notch of the 0..100 range; a tap renders exactly one frame, so the step size
@@ -150,6 +187,7 @@ typedef enum {
     UI_BTN_BRI_DOWN,     /* lamp brightness -10 % */
     UI_BTN_BRI_UP,       /* lamp brightness +10 % */
     UI_BTN_CYCLE,        /* palette cycle on/off */
+    UI_BTN_FACE,         /* cycle the display face (display_faces) */
     UI_BTN_BL_AUTO,      /* LCD backlight AUTO on/off */
     UI_BTN_BACK,         /* return to the clock face */
     UI_BTN_COUNT
@@ -159,7 +197,13 @@ typedef enum {
    including background, so a shorter value drawn over a longer one would leave
    the tail of the old value visible. Each number is the exact length of the
    longest form of that label -- see build_control_labels(). */
-static const uint8_t k_btn_cols[UI_BTN_COUNT] = { 15, 9, 9, 14, 12, 4 };
+static const uint8_t k_btn_cols[UI_BTN_COUNT] = { 15, 9, 9, 14, 14, 12, 4 };
+
+/* The whole page must fit one frame: one clear (when the page changed), one
+   title, and two commands (rect + label) per button. */
+_Static_assert(2 * UI_BTN_COUNT + 2 <= DM_MAX_CMDS_PER_FRAME,
+               "the control page (clear + title + rect+label per button) "
+               "must fit in one display_manager frame");
 
 /* Axis-aligned rectangle in display space: the frame svc_touch publishes
    (Slice 2a) and the frame HAL_GFX draws in, which is what lets one set of
@@ -221,7 +265,73 @@ static bool s_lamp_known = false;
    producer task, so there is nothing to lock. */
 static ui_page_t s_page = UI_PAGE_FACE;
 
+/* --------------------------------------------------------------------------
+ * Display faces (components/display_faces)
+ *
+ * svc_config duplicates the face counts on purpose -- a layer-5 header must not
+ * include a layer-6 one -- so the duplication is checked here, where both are in
+ * scope, instead of trusted. If a face is added or a palette grows, this stops
+ * the build rather than letting the modulo in control_action() address a face
+ * that does not exist, or a style index address a colour that is out of range
+ * (the face indexes its palette table directly, so an out-of-range value is an
+ * out-of-bounds read, not a wrong colour).
+ * -------------------------------------------------------------------------- */
+_Static_assert(SVC_CONFIG_FACE_COUNT == DISPLAY_FACE_COUNT,
+               "svc_config face count must match display_faces");
+_Static_assert(SVC_CONFIG_FACE_PAPER_COUNT == DF_PAPER_COUNT,
+               "svc_config paper count must match display_faces");
+_Static_assert(SVC_CONFIG_FACE_HIGHLIGHT_COUNT == DF_HIGHLIGHT_COUNT,
+               "svc_config highlight count must match display_faces");
+_Static_assert(SVC_CONFIG_FACE_DIAL_COUNT == DF_DIAL_COUNT,
+               "svc_config dial count must match display_faces");
+_Static_assert(SVC_CONFIG_FACE_WEATHER_MAX == DF_CHIP_MAX,
+               "the chip text svc_config accepts must be exactly what the face prints");
+_Static_assert(SVC_CONFIG_FACE_MASJID_MAX == DF_MASJID_MAX,
+               "the masjid label svc_config accepts must be exactly what the face prints");
+_Static_assert(SVC_CONFIG_PRAYER_COUNT == DF_PRAYER_COUNT,
+               "svc_config prayer count must match display_faces");
+_Static_assert(SVC_CONFIG_FACE_BRIGHTNESS_MAX <= 100u,
+               "display_face_style_t::brightness is documented as 0..100");
+_Static_assert(SVC_CONFIG_FACE_BRIGHTNESS_PCT_MIN >= 1u,
+               "the contract's floor must still be a visible paper");
+_Static_assert(SVC_CONFIG_FACE_DIAL_MODE_COUNT == 2,
+               "dial_mode is min|mmss -- the face reads exactly two forms");
+_Static_assert(DF_FACE0_TICK_MAX_CMDS <= DM_MAX_CMDS_PER_FRAME,
+               "a face tick frame must fit one display_manager frame");
+/* The composed chip and the numeric Hijri line are built into fixed buffers, so
+   their worst cases are asserted instead of trusted: an int8_t temperature
+   bottoms out at -128, a uint8_t humidity tops out at 100, and the Hijri year
+   is a uint16_t. */
+_Static_assert(DF_CHIP_MAX >= sizeof("-128C 100%"),
+               "the composed weather chip must fit the chip buffer");
+_Static_assert(DF_LINE_MAX >= sizeof("00/00/00000"),
+               "the numeric Hijri line must fit a date line");
 
+/* Configuration snapshot, re-read once per poll. s_cfg_known exists because
+   svc_config_get() can fail (ESP_ERR_INVALID_STATE before svc_config_start(),
+   ESP_ERR_TIMEOUT if the snapshot lock stalls) and because a zeroed snapshot is
+   not a usable default: brightness 0 would black the paper out. On failure the
+   last good snapshot stays in place -- flapping the panel between two styles
+   because a mutex stalled would be worse than one stale poll. main.c starts
+   svc_config before this task, so in practice the flag is set on the first poll.
+   svc_config_get() assigns *out only under the lock and only on success. */
+static svc_config_t s_cfg;
+static bool         s_cfg_known = false;
+
+/* Two-tier render state for face 0, owned by the producer task.
+     s_face0_key   the bake key of the picture on the panel ("" = none)
+     s_face0_page  the bake page to submit next; DF_FACE0_BAKE_FRAMES = no bake
+                   in flight (all pages submitted)
+     s_face0_pending  the corner SET button still has to be painted over the
+                   finished bake (it is this file's chrome, not the face's)
+   The tick tier reuses s_last_text: whatever the face last painted -- bake or
+   tick -- is what is on the panel, and its key says so. */
+/* 256 bytes: display_face0_key()'s own worst case (the style block plus eight
+   numerics and three text fields) is 182 and the bake key's is 156, so this
+   buffer is never the reason a key comes back 0. */
+static char    s_face0_key[256] = {0};
+static uint8_t s_face0_page = DF_FACE0_BAKE_FRAMES;
+static bool    s_face0_set_pending = false;
 
 /* --------------------------------------------------------------------------
  * Lamp badge text + tap handling
@@ -283,7 +393,7 @@ static void refresh_lamp_label(void)
 
     if (svc_led_get_state(&led) == ESP_OK) {
         /* Longest form is "LAMP MANUAL OFF" (15 of the 16 columns). */
-        char raw[24];
+        char raw[UI_RAW_MAX];
         snprintf(raw, sizeof raw, "LAMP %s %s",
                  lamp_mode_name(led.mode), led.commanded_on ? "ON" : "OFF");
         set_lamp_label(raw);
@@ -294,6 +404,241 @@ static void refresh_lamp_label(void)
     if (!s_lamp_known) {
         set_lamp_label("LAMP --");
     }
+}
+
+/* --------------------------------------------------------------------------
+ * Display face configuration (components/display_faces)
+ * -------------------------------------------------------------------------- */
+
+/* Re-read the configuration snapshot. svc_config_get() either fills the whole
+   struct under its lock or fails without touching it, so writing straight into
+   s_cfg is safe; a failure leaves the last good snapshot in place. */
+static void refresh_config(void)
+{
+    if (svc_config_get(&s_cfg) == ESP_OK) {
+        s_cfg_known = true;
+    }
+}
+
+/* True when the configured face is one this build draws through display_faces.
+   False for the classic face, for an unreadable config, and for an id that is
+   out of range -- svc_config rejects those on load and in its setter, but NVS
+   contents are not this file's to trust. */
+static bool face0_selected(void)
+{
+    return s_cfg_known &&
+           (uint8_t)s_cfg.face_id < (uint8_t)SVC_CONFIG_FACE_COUNT &&
+           display_faces_is_implemented(s_cfg.face_id);
+}
+
+/* Short uppercase name for the FACE button. display_faces_name() returns the
+   persisted identifier ("masjidal_parchment"), which is neither uppercase nor 14
+   columns wide, and the placeholder UI font has no lowercase glyphs -- so the
+   button gets its own table, keyed by index, with a "?" for an id that is out of
+   range (never reached through the button, which only cycles valid ids, but this
+   is also a view of what NVS holds). */
+static const char *face_short_name(uint8_t id)
+{
+    switch (id) {
+    case DISPLAY_FACE_MASJIDAL_PARCHMENT: return "PARCHMENT";
+    case DISPLAY_FACE_CLASSIC:            return "CLASSIC";
+    default:                              return "?";
+    }
+}
+
+/* Style from the snapshot. The indexes were range-checked on load and in their
+   setters, and the counts are asserted equal above, so the casts are exact and
+   the face never indexes outside its palette tables.
+
+   Every field of display_face_style_t is written: a style is a whole picture,
+   and a field left at zero would silently switch a gate off (see the struct's
+   comment in display_faces.h). memset() first so no padding byte can make two
+   otherwise-identical styles compare unequal in the face's draw key. */
+static void face_style_from_config(display_face_style_t *s)
+{
+    memset(s, 0, sizeof *s);
+
+    s->paper        = s_cfg.face_paper;
+    s->highlight    = s_cfg.face_highlight;
+    s->dial         = s_cfg.face_dial;
+    s->brightness   = s_cfg.face_brightness;   /* also brightness_pct */
+    s->hl_rgb565    = s_cfg.face_hl_rgb565;
+    s->dial_rgb565  = s_cfg.face_dial_rgb565;
+    s->clock_px     = s_cfg.face_clock_px;
+    s->card_px      = s_cfg.face_card_px;
+    s->time_24h     = (s_cfg.face_time_format == 24u);
+    s->dial_mmss    = (s_cfg.face_dial_mode == (uint8_t)SVC_CONFIG_FACE_DIAL_MODE_MMSS);
+    s->micro_labels = s_cfg.face_micro_labels;
+    s->iqamah       = s_cfg.face_iqamah_enable;
+    s->pills        = s_cfg.face_pills_enable;
+    s->jumuah       = s_cfg.face_jumuah_enable;
+    s->weather      = s_cfg.face_weather_enable;
+    s->lattice      = s_cfg.face_lattice_enable;
+    s->watermark    = s_cfg.face_watermark_enable;
+
+    /* svc_config validated the label (printable, <= 26 characters), so this
+       copy cannot truncate a legal value; the face uppercases it. */
+    snprintf(s->masjid_label, sizeof s->masjid_label, "%s", s_cfg.face_masjid_label);
+}
+
+/* Seconds since local midnight -> minutes since midnight, or DF_TIME_NONE.
+   UINT32_MAX is svc_prayer_engine_service_times_t's "no such prayer / no jamat
+   this season" sentinel; anything at or past 24:00 is not a time the face can
+   print. */
+static uint16_t face_min_or_none(uint32_t sec)
+{
+    if (sec == UINT32_MAX || sec >= 24u * 3600u) {
+        return (uint16_t)DF_TIME_NONE;
+    }
+    return (uint16_t)(sec / 60u);
+}
+
+/* Build the face's inputs from the services this task already polls: no new
+   subscription, nothing on the per-frame path. `snap` is NULL when the time
+   service cannot answer; the face then prints dashes rather than a guess, which
+   is exactly what display_face_data_t::valid is for. */
+static void face_fill_data(const svc_time_snapshot_t *snap, display_face_data_t *d)
+{
+    svc_prayer_engine_times_t times;
+    const bool have_times =
+        (svc_prayer_engine_service_get_times(&times) == ESP_OK) && times.valid;
+
+    memset(d, 0, sizeof *d);
+    d->next_idx = DF_NONE;
+    for (int i = 0; i < DF_PRAYER_COUNT; i++) {
+        d->adhan_min[i] = (uint16_t)DF_TIME_NONE;
+        d->jamat_min[i] = (uint16_t)DF_TIME_NONE;
+    }
+    /* memset() zeroed these, and 0 is a legal minute (00:00), so "no sunrise"
+       has to be written explicitly or the pill would claim midnight. */
+    d->sunrise_min = (uint16_t)DF_TIME_NONE;
+    d->sunset_min  = (uint16_t)DF_TIME_NONE;
+
+    if (snap) {
+        d->valid         = snap->valid;
+        d->rtc_untrusted = snap->rtc_untrusted;
+        d->hour24        = snap->local.hours;
+        d->minute        = snap->local.minutes;
+        d->second        = snap->local.seconds;
+    }
+
+    if (have_times) {
+        const uint32_t adhan[DF_PRAYER_COUNT] = {
+            times.fajr_sec, times.dhuhr_sec, times.asr_sec,
+            times.maghrib_sec, times.isha_sec,
+        };
+
+        for (int i = 0; i < DF_PRAYER_COUNT; i++) {
+            d->adhan_min[i] = face_min_or_none(adhan[i]);
+            d->jamat_min[i] = face_min_or_none(times.jamat_sec[i]);
+        }
+
+        /* The pills print these, so they are part of the bake key, not the
+           per-second one. */
+        d->sunrise_min = face_min_or_none(times.sunrise_sec);
+        d->sunset_min  = face_min_or_none(times.sunset_sec);
+    }
+
+    /* Both date lines need a trustworthy clock: an OSF-set RTC means the epoch
+       (and therefore the date) is meaningless, so the face draws its dashes
+       form instead -- the same rule the classic face follows. */
+    if (snap && snap->valid && !snap->rtc_untrusted) {
+        time_t    epoch = 0;
+        struct tm tm_local;
+
+        if (svc_time_get_epoch(&epoch) == ESP_OK &&
+            localtime_r(&epoch, &tm_local) != NULL) {
+            /* The same string the classic face prints; the face uppercases it
+               again before drawing. */
+            strftime(d->greg_line, sizeof d->greg_line, "%a %d %b %Y", &tm_local);
+        }
+    }
+
+    if (have_times && times.hijri_year != 0) {
+        /* DD/MM/YYYY rather than a month name: it is 10 columns, which is the
+           width the line has, and it needs no month table on this side. */
+        snprintf(d->hijri_line, sizeof d->hijri_line, "%02u/%02u/%u",
+                 (unsigned)times.hijri_day, (unsigned)times.hijri_month,
+                 (unsigned)times.hijri_year);
+    }
+
+    /* Countdown to the next adhan TODAY. After Isha there is none, so next_idx
+       stays DF_NONE and the face drops the line instead of counting across
+       midnight to tomorrow's Fajr -- for those hours the printed dates belong to
+       the wrong day. */
+    if (d->valid && !d->rtc_untrusted) {
+        const int now_min = (int)d->hour24 * 60 + (int)d->minute;
+        int       next    = -1;
+
+        for (int i = 0; i < DF_PRAYER_COUNT; i++) {
+            if (d->adhan_min[i] != (uint16_t)DF_TIME_NONE &&
+                (int)d->adhan_min[i] > now_min) {
+                next = i;
+                break;
+            }
+        }
+
+        if (next >= 0) {
+            int span = 0;
+
+            if (next > 0 && d->adhan_min[next - 1] != (uint16_t)DF_TIME_NONE) {
+                span = (int)d->adhan_min[next] - (int)d->adhan_min[next - 1];
+            } else if (next == 0 &&
+                       d->adhan_min[DF_PRAYER_COUNT - 1] != (uint16_t)DF_TIME_NONE) {
+                /* The bar has been filling since yesterday's Isha. */
+                span = 24 * 60 - (int)d->adhan_min[DF_PRAYER_COUNT - 1] +
+                       (int)d->adhan_min[0];
+            }
+
+            d->next_idx      = (uint8_t)next;
+            d->next_in_min   = (uint16_t)((int)d->adhan_min[next] - now_min);
+            d->next_span_min = (uint16_t)(span > 0 ? span : 0);
+        }
+    }
+
+    /* The chip is configuration, not a sensor: this build has no weather
+       service. Two sources, in that order of precedence:
+         1. face_weather, the free-text override ("12C CLEAR") when it is set;
+         2. temperature and humidity from the contract (temp_c / humidity_pct),
+            composed the way the preview does ("17C 93%").
+       weather_enable=false leaves the line empty, which the face paints as
+       nothing at all (the bake draws no chip pill either). A fail-closed
+       svc_config leaves the field empty, which the face paints as blanks over
+       the old reading. */
+    if (s_cfg.face_weather_enable) {
+        if (s_cfg.face_weather[0] != '\0') {
+            snprintf(d->weather_line, sizeof d->weather_line, "%s", s_cfg.face_weather);
+        } else {
+            snprintf(d->weather_line, sizeof d->weather_line, "%dC %u%%",
+                     (int)s_cfg.face_temp_c, (unsigned)s_cfg.face_humidity_pct);
+        }
+    }
+}
+
+/* The panel no longer belongs to face 0, so drop the bake key: the next
+   selection must re-bake instead of trusting a key that describes a picture the
+   panel no longer shows. Three callers, and each one is a panel the face did
+   not paint:
+     - the CONTROL page opens (a tap on the SET button). The control page always
+       begins with a clear, so returning with BACK has to re-bake.
+     - the AP screen ends (provisioning finished). The AP screen owned the panel
+       from y = 0 to y = 235 and its key never matched a face key, so the stale
+       bake key would skip the re-bake and leave the AP screen's lines in place.
+     - the face renders and does not own the panel: the classic face was
+       selected, or the panel is below face 0's minimum. A later switch back to
+       face 0 must re-bake.
+   A bake's own page 0 also wipes whatever is on the panel. That is not a
+   caller, for the opposite reason: page 0 is the start of the picture that IS
+   wanted, so it re-requests the SET overlay instead of forgetting anything (see
+   s_face0_set_pending and the completion path in render_face0()). */
+static void face0_forget(void)
+{
+    s_face0_page        = DF_FACE0_BAKE_FRAMES;
+    s_face0_key[0]      = '\0';
+    /* Whatever the next selection bakes, its page 0 clear wipes the overlay, so
+       the request has to be re-issued by that bake -- not carried over from the
+       bake that painted the picture the panel no longer shows. */
+    s_face0_set_pending = false;
 }
 
 /* --------------------------------------------------------------------------
@@ -334,13 +679,13 @@ static int control_head_h(int H)
     return h;
 }
 
-/* Lay the control page out for a W x H display. Five equal rows: row 0 full
-   width (MODE), row 1 split in two (BRI- / BRI+), rows 2..4 full width (CYCLE,
-   BL AUTO, BACK). A very short panel keeps a 24 px floor per row instead of
-   shrinking the labels into illegibility; the bottom row then runs past the
+/* Lay the control page out for a W x H display. Six equal rows: row 0 full
+   width (MODE), row 1 split in two (BRI- / BRI+), rows 2..5 full width (CYCLE,
+   FACE, BL AUTO, BACK). A very short panel keeps a 24 px floor per row instead
+   of shrinking the labels into illegibility; the bottom row then runs past the
    edge and is clipped, which is a better failure than an unreadable button.
-   320x480 gives rows at y = 48, 134, 220, 306, 392 (h = 78); 480x320 gives
-   y = 34, 91, 148, 205, 262 (h = 49). */
+   320x480 gives rows at y = 48, 120, 192, 264, 336, 408 (h = 64); 480x320 gives
+   y = 34, 81, 128, 175, 222, 269 (h = 39). */
 static void control_layout(int W, int H, ui_rect_t out[UI_BTN_COUNT])
 {
     const int m      = UI_MARGIN;
@@ -381,6 +726,12 @@ static void control_layout(int W, int H, ui_rect_t out[UI_BTN_COUNT])
                                      .h = (int16_t)row_h };
     y += row_h + UI_ROW_GAP;
 
+    out[UI_BTN_FACE] = (ui_rect_t){ .x = (int16_t)m,
+                                    .y = (int16_t)y,
+                                    .w = (int16_t)full_w,
+                                    .h = (int16_t)row_h };
+    y += row_h + UI_ROW_GAP;
+
     out[UI_BTN_BL_AUTO] = (ui_rect_t){ .x = (int16_t)m,
                                        .y = (int16_t)y,
                                        .w = (int16_t)full_w,
@@ -393,20 +744,23 @@ static void control_layout(int W, int H, ui_rect_t out[UI_BTN_COUNT])
                                     .h = (int16_t)row_h };
 }
 
-/* Build the six control labels from the services.
+/* Build the seven control labels from the services.
  *
  * Every field is padded to k_btn_cols, so a value that gets shorter can never
  * leave residue, and the draw key changes only when a displayed value changes.
  * svc_led and svc_backlight both start *after* this task in main.c, so the
  * first polls see "not answered yet" and draw dashes instead of a guess; the
  * buttons stay tappable and a tap on a value nobody can read is dropped by
- * control_action(). The whole set is re-read on every poll: svc_led decides on
- * its own tick (window open/closed, lux dwell) and svc_backlight's AUTO ramp
- * moves the live percent every second, so neither has an event to tell us.
+ * control_action(). svc_config starts *before* this task, but the same
+ * s_cfg_known rule is kept for it so a failed read has one shape everywhere.
+ * The whole set is re-read on every poll: svc_led decides on its own tick
+ * (window open/closed, lux dwell) and svc_backlight's AUTO ramp moves the live
+ * percent every second, so neither has an event to tell us -- and a face change
+ * can arrive from the web portal, i.e. from another task entirely.
  */
 static void build_control_labels(char labels[UI_BTN_COUNT][UI_LABEL_MAX])
 {
-    char raw[24];
+    char raw[UI_RAW_MAX];
     svc_led_state_t led;
 
     if (svc_led_get_state(&led) == ESP_OK) {
@@ -436,6 +790,18 @@ static void build_control_labels(char labels[UI_BTN_COUNT][UI_LABEL_MAX])
                   k_btn_cols[UI_BTN_CYCLE]);
     }
 
+    /* Face selection (components/display_faces). display_faces_name() returns
+       the persisted identifier, so the button shows a short uppercase name
+       instead -- see face_short_name(). "FACE PARCHMENT" is the longest form at
+       14 columns, which is why k_btn_cols says 14. */
+    if (s_cfg_known) {
+        snprintf(raw, sizeof raw, "FACE %s", face_short_name(s_cfg.face_id));
+        set_field(labels[UI_BTN_FACE], UI_LABEL_MAX, raw, k_btn_cols[UI_BTN_FACE]);
+    } else {
+        set_field(labels[UI_BTN_FACE], UI_LABEL_MAX, "FACE ------",
+                  k_btn_cols[UI_BTN_FACE]);
+    }
+
     /* svc_backlight fails closed with a value rather than an error: the getters
        report the persisted mode before start and 0 % until the first level is
        applied, so there is nothing to distinguish "not up yet" from "0 %". */
@@ -450,8 +816,8 @@ static void build_control_labels(char labels[UI_BTN_COUNT][UI_LABEL_MAX])
 /* One button press on the control page. The caller passes the button the
    hit-test selected, so exactly one action runs per tap.
 
-   BACK and BL AUTO commit without reading svc_led; the lamp buttons are all
-   "current value +/- one step", so they need the snapshot and a missing
+   BACK, BL AUTO and FACE commit without reading svc_led; the lamp buttons are
+   all "current value +/- one step", so they need the snapshot and a missing
    snapshot is dropped rather than guessed -- the rule Slice 1 already used for
    its mode tap. */
 static void control_action(ui_btn_t btn, uint16_t x, uint16_t y)
@@ -474,6 +840,38 @@ static void control_action(ui_btn_t btn, uint16_t x, uint16_t y)
         } else {
             ESP_LOGI(TAG, "tap (%u,%u): backlight auto -> %s",
                      (unsigned)x, (unsigned)y, next ? "on" : "off");
+        }
+        return;
+    }
+
+    case UI_BTN_FACE: {
+        /* Cycle the display face. One button instead of a menu keeps the page to
+           one row per setting; the web portal lists them all by name. The
+           modulo runs over SVC_CONFIG_FACE_COUNT, and a corrupt id (only a
+           hand-edited NVS image can produce one: svc_config validates on load
+           and in this setter) is treated as 0 rather than allowed to land
+           anywhere. */
+        if (!s_cfg_known) {
+            ESP_LOGD(TAG, "tap (%u,%u) dropped: configuration unavailable",
+                     (unsigned)x, (unsigned)y);
+            return;
+        }
+
+        const unsigned cur = ((unsigned)s_cfg.face_id < (unsigned)SVC_CONFIG_FACE_COUNT)
+                             ? (unsigned)s_cfg.face_id
+                             : 0u;
+        const uint8_t next = (uint8_t)((cur + 1u) % (unsigned)SVC_CONFIG_FACE_COUNT);
+
+        err = svc_config_set_face_id(next);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "tap (%u,%u): set_face_id(%u) failed: %s",
+                     (unsigned)x, (unsigned)y, (unsigned)next, esp_err_to_name(err));
+        } else {
+            /* Refresh now, so the label this tap causes to be drawn shows the
+               new face instead of the old one for one poll. */
+            refresh_config();
+            ESP_LOGI(TAG, "tap (%u,%u): display face %u -> %u",
+                     (unsigned)x, (unsigned)y, cur, (unsigned)next);
         }
         return;
     }
@@ -618,6 +1016,12 @@ static void poll_touch_taps(void)
             }
 
             s_page = UI_PAGE_CONTROL;
+            /* The control page repaints the whole panel (it always opens with a
+               clear), so face 0's picture -- and the SET overlay painted on it --
+               is gone. Drop the bake key here, at the transition, or the poll that
+               returns to the face would see an unchanged bake key and paint a
+               tick frame over the control page instead of re-baking. */
+            face0_forget();
             ESP_LOGI(TAG, "tap (%u,%u): open the control page",
                      (unsigned)touch.x, (unsigned)touch.y);
             continue;
@@ -666,11 +1070,12 @@ static uint16_t control_label_h(const ui_rect_t *r, int cols)
 }
 
 /* One button: outline plus a centred, fixed-width label. Two commands, so the
-   six buttons, the title and the clear come to 14 of DM_MAX_CMDS_PER_FRAME's
-   16. The outline is drawn rather than a fill because a fill would have to be
-   repainted on every value change anyway, and an outline leaves the label's own
-   (black) background alone -- which is what the space padding relies on to
-   erase the glyphs of the previous value. */
+   seven buttons, the title and the clear come to exactly DM_MAX_CMDS_PER_FRAME's
+   16 (asserted above; a clear-less repaint uses 15). The outline is drawn rather
+   than a fill because a fill would have to be repainted on every value change
+   anyway, and an outline leaves the label's own (black) background alone --
+   which is what the space padding relies on to erase the glyphs of the previous
+   value. */
 static void draw_control_button(dm_frame_t *frame, uint8_t *n,
                                 const ui_rect_t *r, const char *text)
 {
@@ -696,11 +1101,19 @@ static bool render_control_page(bool need_clear)
     char labels[UI_BTN_COUNT][UI_LABEL_MAX];
     char draw_key[160];
 
+    /* "CTL_" + seven (UI_LABEL_MAX - 1)-column labels + six separators + NUL
+       = 116, so the 160-byte buffer cannot be why a key is short. */
+    _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_CONTROL) - 1u)
+                                   + UI_BTN_COUNT * (UI_LABEL_MAX - 1)
+                                   + (UI_BTN_COUNT - 1) + 1u,
+                   "the control-page draw key must hold every padded label");
+
     build_control_labels(labels);
 
-    snprintf(draw_key, sizeof draw_key, UI_KEY_CONTROL "%s|%s|%s|%s|%s|%s",
+    snprintf(draw_key, sizeof draw_key, UI_KEY_CONTROL "%s|%s|%s|%s|%s|%s|%s",
              labels[UI_BTN_MODE], labels[UI_BTN_BRI_DOWN], labels[UI_BTN_BRI_UP],
-             labels[UI_BTN_CYCLE], labels[UI_BTN_BL_AUTO], labels[UI_BTN_BACK]);
+             labels[UI_BTN_CYCLE], labels[UI_BTN_FACE], labels[UI_BTN_BL_AUTO],
+             labels[UI_BTN_BACK]);
 
     if (strcmp(draw_key, s_last_text) == 0) {
         return false;   /* nothing the page shows has changed */
@@ -756,6 +1169,188 @@ static bool render_control_page(bool need_clear)
 }
 
 /* --------------------------------------------------------------------------
+ * Display face renderer (components/display_faces)
+ * -------------------------------------------------------------------------- */
+
+/* Paint this file's corner SET button over the face's own picture.
+ *
+ * The face owns the whole panel, so the SET button cannot be one of its commands
+ * (display_faces knows nothing about touch and must stay host-testable), and it
+ * cannot be skipped either: an invisible tap target is not an affordance. It is
+ * therefore the same two-command button the classic face draws, submitted as a
+ * frame of its own -- on an opaque black plate, because the parchment sheet is
+ * cream and the lattice band (gold, rows 0..10) runs under the top of this rect:
+ * a white outline straight onto the face would be invisible on one and busy on
+ * the other. The plate makes the button look exactly like the classic face's,
+ * which sits on the same black. draw_control_button() is reused for the outline
+ * and the label, and face_set_rect() is the rect poll_touch_taps() hit-tests --
+ * picture and target cannot disagree.
+ *
+ * The corner is the only part of the parchment layout no tick paints (every tick
+ * command lands in the hero, which starts at y = band + pad/2, or on the dial, the
+ * bar, the chip or a card accent -- all x >= 18), so one overlay survives until
+ * the next bake, whose page 0 clear wipes it and whose completion asks for it
+ * again. */
+static bool render_set_overlay(void)
+{
+    dm_frame_t frame;
+    ui_rect_t  set;
+    char       label[8];
+    uint8_t    n = 0;
+
+    memset(&frame, 0, sizeof frame);
+    frame.flags = DM_FRAME_FLAG_NONE;
+
+    face_set_rect(&set);
+    dm_cmd_fill_rect(&frame.cmds[n++], set.x, set.y, set.w, set.h, UI_COLOR_BLACK);
+    set_field(label, sizeof label, "SET", 3);
+    draw_control_button(&frame, &n, &set, label);
+    frame.cmd_count = n;
+
+    if (!display_manager_submit_frame(&frame)) {
+        ESP_LOGW(TAG, "SET overlay submit failed");
+        return false;
+    }
+    return true;
+}
+
+/* Render the configured display_faces face.
+ *
+ * Returns false when this file does not own the panel -- the classic face is
+ * selected, the configuration cannot be read yet, or the panel is below the
+ * face's minimum -- so the caller falls through to the classic layouts and a
+ * style choice never leaves the panel blank. Returns true when the face owns the
+ * panel, including when a frame could not be submitted: overdrawing it with the
+ * classic face would mix two designs.
+ *
+ * Two tiers, two keys:
+ *
+ *   bake  a changed bake key (the style, or a time PRINTED ON A CARD or a pill)
+ *         re-submits DF_FACE0_BAKE_FRAMES static pages, ONE PER POLL. One per
+ *         poll and not five back to back: the manager's queue holds three
+ *         frames, so filling it would silently drop the tick frame that
+ *         follows. 250 ms per page is invisible -- each page paints over part
+ *         of the previous picture, and page 0 (which clears) goes first. Five
+ *         pages is what the 16-command frame limit costs (see
+ *         DF_FACE0_BAKE_FRAMES): a re-bake takes ~1.2 s, and only a style or
+ *         data change starts one.
+ *
+ *   tick  a changed tick key submits exactly one frame: the clock, the dial, the
+ *         countdown, the chip and the highlight. One frame per second at worst,
+ *         nothing at all for an unchanged second.
+ *
+ *   set   the corner SET button, one frame, one poll after the last bake page.
+ *         It is this file's chrome, so it is not part of either face tier; no
+ *         tick paints over it, only a bake does.
+ *
+ * Both keys are built by display_faces (it owns the format and therefore knows
+ * which field belongs to which tier); this file only compares them. s_last_text
+ * is used as the tick key because it holds the key of whatever is on the panel.
+ */
+static bool render_face0(void)
+{
+    display_face_geom_t  g;
+    display_face_style_t style;
+    display_face_data_t  data;
+    char                 key[256];
+
+    if (!face0_selected()) {
+        return false;
+    }
+
+    if (!display_face0_geom((int16_t)HAL_GFX_GetDisplayWidth(),
+                            (int16_t)HAL_GFX_GetDisplayHeight(), &g)) {
+        return false;   /* below DF_MIN_PANEL_*: the classic face is the answer */
+    }
+
+    svc_time_snapshot_t        snap;
+    const svc_time_snapshot_t *snap_p =
+        (svc_time_get_snapshot(&snap) == ESP_OK) ? &snap : NULL;
+
+    face_style_from_config(&style);
+    face_fill_data(snap_p, &data);
+
+    /* A key that does not fit means this file and the face disagree about how
+       long a key is -- a bug in a signed-off constant rather than a runtime
+       condition. Log it and draw nothing, instead of guessing which half of the
+       picture changed. */
+    if (display_face0_bake_key(&style, &data, key, sizeof key) == 0) {
+        ESP_LOGW(TAG, "face 0 bake key does not fit %u bytes; not drawing",
+                 (unsigned)sizeof key);
+        return true;
+    }
+
+    if (s_face0_page >= DF_FACE0_BAKE_FRAMES && strcmp(key, s_face0_key) != 0) {
+        s_face0_page = 0;   /* start (or restart) the bake from page 0 */
+    }
+
+    if (s_face0_page < DF_FACE0_BAKE_FRAMES) {
+        dm_frame_t frame;
+
+        if (!display_face0_bake(&g, &style, &data, s_face0_page, &frame) ||
+            !display_manager_submit_frame(&frame)) {
+            /* Retry the SAME page next poll: a dropped frame must not leave the
+               panel half-baked, nor the key claiming a picture that never
+               arrived. */
+            ESP_LOGW(TAG, "face 0 bake page %u not submitted", (unsigned)s_face0_page);
+            return true;
+        }
+
+        if (++s_face0_page == DF_FACE0_BAKE_FRAMES) {
+            strncpy(s_face0_key, key, sizeof s_face0_key - 1);
+            s_face0_key[sizeof s_face0_key - 1] = '\0';
+            /* Page 0 cleared the panel and no tick has painted over the bake
+               yet, so forget the last tick key: otherwise the first tick after a
+               bake would be skipped as "already on the panel". */
+            s_last_text[0] = '\0';
+            /* Page 0 also wiped the SET overlay, which the face does not draw.
+               It goes out on the next poll: one frame per poll is the rule. */
+            s_face0_set_pending = true;
+        }
+        return true;
+    }
+
+    /* Corner chrome, one poll after the bake finished. Submitted before the tick
+       so a tap target is never drawn a frame late; a failed submit just retries,
+       because the flag is cleared only on success. */
+    if (s_face0_set_pending) {
+        if (render_set_overlay()) {
+            s_face0_set_pending = false;
+        }
+        return true;
+    }
+
+    if (display_face0_key(&style, &data, key, sizeof key) == 0) {
+        ESP_LOGW(TAG, "face 0 tick key does not fit %u bytes; skipping the tick",
+                 (unsigned)sizeof key);
+        return true;
+    }
+
+    if (strcmp(key, s_last_text) == 0) {
+        return true;   /* nothing the face shows has changed */
+    }
+
+    {
+        dm_frame_t frame;
+
+        if (!display_face0_tick(&g, &style, &data, &frame)) {
+            ESP_LOGW(TAG, "face 0 tick frame not built; skipping this poll");
+            return true;
+        }
+        if (!display_manager_submit_frame(&frame)) {
+            /* s_last_text is left alone, so the same tick is retried next
+               poll. */
+            ESP_LOGW(TAG, "face 0 tick submit failed");
+            return true;
+        }
+    }
+
+    strncpy(s_last_text, key, sizeof s_last_text - 1);
+    s_last_text[sizeof s_last_text - 1] = '\0';
+    return true;
+}
+
+/* --------------------------------------------------------------------------
  * Producer task (core 0)
  * -------------------------------------------------------------------------- */
 
@@ -805,7 +1400,15 @@ static void ui_producer_task(void *arg)
             }
 
             char draw_key[128];
-            snprintf(draw_key, sizeof(draw_key), UI_KEY_AP "%s_%s", ssid, pass);
+
+            /* "AP_" + a 32-character SSID + "_" + a 16-character passphrase +
+               NUL = 53; both getters are given exactly those maxima. */
+            _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_AP) - 1u)
+                                           + 32u + 1u + 16u + 1u,
+                           "the AP draw key must hold the widest SSID and "
+                           "passphrase");
+
+            snprintf(draw_key, sizeof draw_key, UI_KEY_AP "%s_%s", ssid, pass);
 
             if (strcmp(draw_key, s_last_text) != 0) {
                 dm_frame_t frame;
@@ -864,7 +1467,20 @@ static void ui_producer_task(void *arg)
             if (s_touch_q) {
                 xQueueReset(s_touch_q);
             }
+            /* A display face never painted under the AP screen, so drop its bake
+               too -- last, once the stale taps are gone, so the whole AP exit
+               leaves no state behind: the next face-0 poll re-bakes from page 0
+               (which clears) instead of trusting a key from before
+               provisioning. */
+            face0_forget();
         }
+
+        /* Configuration snapshot, once per poll: the face selection, its style
+           and the weather chip all live in svc_config, and the FACE row of the
+           control page is a view of it. Read before the tap handler (whose FACE
+           button writes it and refreshes again) and before the renderers. A face
+           change from the web portal lands here on the next poll. */
+        refresh_config();
 
         /* Touch (Slice 2c): a tap either opens the control page (the face's
            corner SET button) or activates one button on it. Drained after the
@@ -888,6 +1504,17 @@ static void ui_producer_task(void *arg)
             }
             continue;
         }
+
+        /* Display faces (components/display_faces): when svc_config selects one
+           that this build renders, the face owns the whole panel -- chrome and
+           live values alike -- so it runs before the classic layouts. A false
+           return means the classic face owns the panel (or the config is
+           unreadable, or the panel is below the face's minimum), and everything
+           below draws the classic face unchanged. */
+        if (render_face0()) {
+            continue;
+        }
+        face0_forget();   /* not face 0's panel: a later switch must re-bake */
 
         svc_time_snapshot_t snap;
         if (svc_time_get_snapshot(&snap) != ESP_OK || !snap.valid) {
@@ -956,10 +1583,36 @@ static void ui_producer_task(void *arg)
         /* Unique hash including the page, the dates, the banner state and the
            lamp badge forces redraws on transitions (page switch, midnight, RTC
            trust change, banner show/hide, svc_led switching the lamp on or
-           off). 160 bytes covers the type-level worst case: prefix[5] +
-           buf[48] + greg_date[24] + hijri_date[32] + s_lamp_label[17] +
-           separators + %d + NUL = 131, with headroom for future growth. */
+           off). Worst case, counted from the types the format string is handed
+           and not from the sizes of the arrays that hold them:
+             buf         "%d:%02d%s%s%s": 11 + 1 + 3 + 2 + 9 + 5   = 31
+                         (int %d, ':', %02d, AM/PM, " *no sync", " *upd")
+             greg_date   "%a %d %b %Y"                              = 11
+             hijri_date  "%02u/%02u/%u": 2 + 1 + 2 + 1 + 5          = 11
+             s_lamp_label  UI_LAMP_LABEL_W padded columns           = 16
+             draw_key    "FACE_" 5 + the four fields + 4 "|" + 11
+                         (the %d of a bool) + NUL                    = 138
+           so the 160-byte buffer keeps 22 bytes of headroom. (This comment
+           used to sum the array sizes and claim 131, which is not the bound the
+           format string needs.) The asserts below compare against each field's
+           CAPACITY, an upper bound on the worst case above, so they stay true
+           if a field ever grows -- and they stop this comment going stale
+           again. */
         char draw_key[160];
+
+        _Static_assert(sizeof buf >= 31u + 1u,
+                       "the 12-hour clock line must hold AM/PM, the sync "
+                       "suffix and the regeneration marker");
+        _Static_assert(sizeof greg_date >= 11u + 1u,
+                       "the Gregorian date line must hold \"%a %d %b %Y\"");
+        _Static_assert(sizeof hijri_date >= 11u + 1u,
+                       "the Hijri date line must hold a uint16_t year");
+        _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_FACE) - 1u)
+                                       + (sizeof buf - 1u)
+                                       + (sizeof greg_date - 1u)
+                                       + (sizeof hijri_date - 1u)
+                                       + 11u + UI_LAMP_LABEL_W + 4u + 1u,
+                       "the clock draw key must hold every field it hashes");
         snprintf(draw_key, sizeof(draw_key), UI_KEY_FACE "%s|%s|%s|%d|%s",
                  buf, greg_date, hijri_date, (int)show_banner, s_lamp_label);
 
@@ -1115,6 +1768,40 @@ void ui_producer_start(void)
         ESP_LOGD(TAG, "scalable font register skipped (already registered or invalid)");
     }
 
+    /* Register the parchment face's generated lattice bands before the task can
+       submit any frame, so a DM_CMD_BLIT_ICON of an unregistered id can never
+       reach the pump. The bitmaps live in flash (components/display_faces/src/
+       face_assets.c) and display_faces deliberately does not link
+       display_manager, so it exports them and this file registers them; the ids
+       are fixed in display_faces.h (DF_ICON_LATTICE_*), clear of the 1-based
+       range an icon set would use.
+
+       Both widths are registered regardless of the live panel size: only the one
+       matching the panel is ever blitted, and a registration is two pointers.
+       A width the generator was not run for returns NULL -- that is not an error,
+       the face simply draws no band at that width (see display_face0_geom()). */
+    {
+        static const int16_t k_band_w[] = { 480, 320 };
+        static const uint16_t k_band_id[] = { DF_ICON_LATTICE_LANDSCAPE,
+                                              DF_ICON_LATTICE_PORTRAIT };
+
+        for (int i = 0; i < 2; i++) {
+            int16_t w = 0;
+            int16_t h = 0;
+            const hal_gfx_color_t *band =
+                display_face_asset_lattice(k_band_w[i], &w, &h);
+
+            if (!band) {
+                ESP_LOGW(TAG, "no lattice band generated for %d px", (int)k_band_w[i]);
+                continue;
+            }
+            if (!display_manager_register_icon(k_band_id[i], band, w, h)) {
+                ESP_LOGE(TAG, "lattice band %u not registered -- the face draws no band",
+                         (unsigned)k_band_id[i]);
+            }
+        }
+    }
+
     /* Touch subscription. Created and registered here, before the task exists,
        for two reasons: only the task drains it afterwards (one writer, no
        lock), and event_bus_subscribe() is documented as init-time only -- it is
@@ -1131,14 +1818,17 @@ void ui_producer_start(void)
         s_touch_q = NULL;
     }
 
-    /* 5120 B, not the original 3072 (4096 since Slice 1, 5120 since Slice 2c):
+    /* 7168 B, not the original 3072 (4096 since Slice 1, 5120 since Slice 2c,
+       6144 since the parchment face, 7168 since the face-0 config contract):
        the task holds a whole dm_frame_t (~700 B) plus the draw key and the
-       label/date strings, drains an event_t and a svc_led_state_t snapshot, and
-       the control-page path builds a second frame (a button rect + label per
-       row) inside render_control_page() while the clock face's own frame slot is
-       still in this function's frame. Nothing measures the high-water mark and an
-       overflow here reboots the clock, so the margin is deliberate. */
-    if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 5120, NULL,
+       label/date strings, drains an event_t and a svc_led_state_t snapshot, the
+       control-page path builds a second frame (a button rect + label per row)
+       inside render_control_page(), and render_face0() adds a
+       display_face_geom_t (~400 B), a display_face_data_t, a 256-byte key, the
+       wider display_face_style_t (~50 B) and, inside the face, a
+       df_hero_layout_t with the pill rects. Nothing measures the high-water
+       mark and an overflow here reboots the clock, so the margin is deliberate. */
+    if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 7168, NULL,
                                 tskIDLE_PRIORITY + 2, &s_producer_task, 0) != pdPASS) {
         ESP_LOGE(TAG, "failed to create producer task");
         s_producer_task = NULL;

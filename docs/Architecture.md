@@ -19,7 +19,7 @@ it, through their public headers.
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
 | 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
-| 6 | Application | `ui_producer`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). |
+| 6 | Application | `ui_producer`, `display_faces`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). `display_faces` is the display-face component: geometry, bake pages and tick frame for a clock face, plus its generated assets. It fills `dm_frame_t` descriptors and links no HAL and no `display_manager`, which is what keeps it host-testable. |
 | — | Managed library | `chmorgan/esp-libhelix-mp3` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`. Not a layer and not a `components/` directory: it touches no hardware. Licence: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
 
 `boot_manager` is **not a layer**. It is the startup orchestrator that
@@ -95,6 +95,7 @@ flowchart TB
     subgraph APP["Application (6)"]
         DM[display_manager]
         UIP[ui_producer]
+        DF[display_faces]
         FE[font_engine / font]
     end
     subgraph SVC["Services (5)"]
@@ -152,6 +153,8 @@ flowchart TB
     BL --> CFG
     UIP --> EB
     UIP --> LED
+    UIP --> DF
+    UIP --> DM
     TIME --> EB
     HILC --> HALC
     HILC --> FE

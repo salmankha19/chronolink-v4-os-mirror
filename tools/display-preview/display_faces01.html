@@ -1,0 +1,729 @@
+<!doctype html>
+<html lang="en" data-theme="royal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChronoLink · Display 3 — Adhan &amp; Zawal (night-dim field)</title>
+<style>
+/* palette derived from the subject: royal-blue day field deepening to navy night, solar gold arc/clock, true-red Zawal, lunar white, cyan humidity, semantic + warm/cool neutrals */
+:root{
+  --bg:#0a0c2a; --surface:#121540; --overlay:#1c2058; --scrim:rgba(6,8,30,.86);
+  --ink:#f4f6ff; --silver:#c3c9e8; --slate:#8b96b8; --sand:#d8cdb8;
+  --royal:#2327d6; --royal-deep:#1417a8; --night:#070a24; --night-deep:#05071c;
+  --gold:#f5c518; --gold-hi:#ffd76a;
+  --red:#e11d2e; --red-hi:#ff5a67; --cyan:#39c0f0; --green:#4ade80; --lunar:#eef2fb;
+  --success:#4ade80; --warning:#f5c518; --danger:#e11d2e; --info:#39c0f0;
+  --line:rgba(245,197,24,.22); --glow:rgba(245,197,24,.3);
+  --mono:ui-monospace,"Cascadia Mono","JetBrains Mono",Consolas,monospace;
+  --sans:system-ui,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+}
+:root[data-theme="midnight"]{
+  --bg:#05070f; --surface:#0c1020; --overlay:#161c34; --scrim:rgba(3,5,12,.86);
+  --ink:#eef9ff; --silver:#bcd8cc; --slate:#8fa3ad; --sand:#c9b28c;
+  --royal:#101c3a; --royal-deep:#0a1226; --night:#04060f; --night-deep:#020409;
+  --gold:#e8b34b; --gold-hi:#f6cf7e;
+  --red:#ff4d2e; --red-hi:#ff8a70; --cyan:#67e8f9; --green:#4ade80; --lunar:#dfe9f5;
+  --success:#4ade80; --warning:#e8b34b; --danger:#ff4d2e; --info:#67e8f9;
+  --line:rgba(232,179,75,.22); --glow:rgba(232,179,75,.28);
+}
+:root[data-theme="mosque"]{
+  --bg:#04120e; --surface:#0a1f18; --overlay:#123024; --scrim:rgba(2,10,7,.86);
+  --ink:#e6f2e9; --silver:#bcd8cc; --slate:#8fb3a6; --sand:#c9a227;
+  --royal:#0e3a2c; --royal-deep:#082418; --night:#03100b; --night-deep:#020806;
+  --gold:#e8c15a; --gold-hi:#f6dc8a;
+  --red:#ef4444; --red-hi:#ff8a8a; --cyan:#2dd4bf; --green:#4ade80; --lunar:#dfe9f5;
+  --success:#4ade80; --warning:#e8c15a; --danger:#ef4444; --info:#2dd4bf;
+  --line:rgba(232,193,90,.22); --glow:rgba(232,193,90,.28);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);min-height:100vh;overflow-x:hidden}
+.ambient{position:fixed;inset:0;z-index:-1;overflow:hidden;background:
+  radial-gradient(950px 600px at 12% -12%, color-mix(in srgb,var(--royal) 42%, transparent), transparent 62%),
+  radial-gradient(820px 620px at 92% 8%, color-mix(in srgb,var(--gold) 12%, transparent), transparent 60%),
+  radial-gradient(760px 540px at 50% 116%, color-mix(in srgb,var(--red) 9%, transparent), transparent 62%),
+  linear-gradient(165deg,var(--bg),color-mix(in srgb,var(--surface) 74%, var(--bg)) 55%,var(--bg))}
+.blob{position:absolute;border-radius:50%;filter:blur(84px);opacity:.26;mix-blend-mode:screen}
+.b1{width:44vw;height:44vw;left:-13vw;top:-15vw;background:radial-gradient(circle at 40% 40%,var(--royal),transparent 66%);animation:d1 30s ease-in-out infinite alternate}
+.b2{width:36vw;height:36vw;right:-10vw;top:9vh;background:radial-gradient(circle at 60% 40%,var(--gold),transparent 66%);animation:d2 36s ease-in-out infinite alternate}
+@keyframes d1{to{transform:translate(8vw,6vh) scale(1.1)}}
+@keyframes d2{to{transform:translate(-7vw,8vh) scale(.92)}}
+.grain{position:absolute;inset:0;opacity:.045;pointer-events:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E")}
+.top{position:sticky;top:0;z-index:30;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 22px;background:var(--scrim);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:13px;min-width:0}
+.mark{width:40px;height:40px;flex:0 0 40px;display:grid;place-items:center;border-radius:50%;color:#181206;background:radial-gradient(circle at 35% 32%,var(--gold-hi),var(--gold) 62%,var(--red));box-shadow:0 0 22px var(--glow);font-size:18px}
+.brand h1{font-size:19px;font-weight:800;letter-spacing:-.01em;white-space:nowrap}
+.brand h1 em{font-style:normal;color:var(--gold-hi)}
+.brand p{font-size:11.5px;color:var(--slate);margin-top:2px}
+.top-right{display:flex;gap:8px;align-items:center}
+.readout{font-family:var(--mono);font-size:12.5px;color:var(--gold-hi);background:var(--overlay);border:1px solid var(--line);padding:8px 12px;border-radius:10px;white-space:nowrap}
+.readout.zawal{color:var(--red-hi);border-color:color-mix(in srgb,var(--red) 55%, transparent);box-shadow:0 0 14px color-mix(in srgb,var(--red) 30%, transparent)}
+#btnMute{display:flex;align-items:center;gap:7px;background:var(--overlay);border:1px solid var(--line);color:var(--ink);border-radius:10px;padding:8px 12px;font-size:12.5px;cursor:pointer}
+#btnMute.off{color:var(--slate);border-color:color-mix(in srgb,var(--danger) 45%, transparent)}
+#btnMute svg{width:15px;height:15px}
+.stage{display:grid;grid-template-columns:minmax(0,1fr) 356px;gap:22px;padding:22px;max-width:1540px;margin:0 auto;align-items:start}
+@media (max-width:1100px){.stage{grid-template-columns:1fr}}
+.bench{background:color-mix(in srgb,var(--surface) 84%, transparent);border:1px solid var(--line);border-radius:18px;padding:18px;animation:rise .5s ease both}
+.bench-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.bench-head h2{font-size:14px;font-weight:700;color:var(--gold)}
+.meters{display:flex;gap:8px;font-family:var(--mono);font-size:11.5px;flex-wrap:wrap}
+.meter{padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--overlay);color:var(--gold-hi)}
+.meter.warn{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 55%, transparent)}
+.meter.zawal{color:var(--red-hi);border-color:color-mix(in srgb,var(--red) 55%, transparent)}
+.meter.night{color:var(--silver);border-color:color-mix(in srgb,var(--silver) 40%, transparent)}
+.devices{display:flex;gap:26px;justify-content:center;align-items:flex-start;flex-wrap:wrap;padding:6px 0}
+.bezel{background:linear-gradient(180deg,#232a44,#080d1c);border-radius:22px;padding:14px;box-shadow:0 24px 56px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.12);animation:pop .55s ease both}
+.bezel.hidden{display:none}
+.screen-wrap{overflow:hidden;border-radius:12px;background:var(--night-deep);box-shadow:inset 0 0 0 1px rgba(0,0,0,.5), inset 0 0 40px rgba(0,0,0,.35)}
+.screen{position:relative;transform-origin:top left;overflow:hidden;font-family:var(--sans);color:var(--ink);transition:background .8s linear}
+.screen canvas.stars{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+.screen svg.scene{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
+.z-top{position:absolute;left:0;right:0;top:0;display:flex;justify-content:space-between;align-items:flex-start;padding:8px 12px 0;z-index:3}
+.moonbox{width:34px;height:34px;border-radius:50%;background:rgba(0,0,0,.28);display:grid;place-items:center;box-shadow:0 0 0 1px rgba(255,255,255,.14), 0 0 18px rgba(255,255,255,.12)}
+.moonbox svg{width:24px;height:24px}
+.wx{text-align:right;line-height:1.15}
+.wx .t{font-size:17px;font-weight:800;color:var(--ink);white-space:nowrap}
+.wx .h{font-size:8.5px;color:var(--silver);display:flex;align-items:center;gap:4px;justify-content:flex-end;white-space:nowrap}
+.wx .h svg{width:8px;height:8px;stroke:var(--cyan);fill:none;stroke-width:2}
+.z-glow{position:absolute;left:12%;width:76%;z-index:1;pointer-events:none;transition:background .5s ease}
+.z-clock{position:absolute;left:0;right:0;display:flex;align-items:flex-start;justify-content:center;z-index:2}
+.bigclock{font-family:var(--mono);font-weight:800;letter-spacing:-.045em;line-height:1;color:var(--gold);white-space:nowrap;cursor:pointer;font-variant-numeric:tabular-nums;transition:color .5s ease;transform-origin:50% 0}
+.bigclock .ampm{font-size:.32em;font-weight:800;margin-left:8px;letter-spacing:0}
+.bigclock.zawal{color:var(--zc)}
+.bigclock.zawal.pulse{animation:zp 1.6s ease-in-out infinite}
+@keyframes zp{0%,100%{filter:brightness(1)}50%{filter:brightness(1.3)}}
+.z-date{position:absolute;left:0;right:0;display:flex;align-items:center;justify-content:center;z-index:2;padding:0 8px}
+.dateline{font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:.12em;color:var(--gold);white-space:nowrap;text-transform:uppercase}
+.z-div{position:absolute;left:0;right:0;height:2px;z-index:2;background:linear-gradient(90deg,transparent,var(--gold) 12%,var(--gold-hi) 50%,var(--gold) 88%,transparent);opacity:.9}
+.zpill{position:absolute;left:50%;transform:translate(-50%,-50%);z-index:4;display:none;font-family:var(--mono);font-size:7.5px;font-weight:700;letter-spacing:.14em;color:#fff;background:var(--zc);border-radius:999px;padding:3px 10px;white-space:nowrap;box-shadow:0 0 16px color-mix(in srgb,var(--zc) 55%, transparent)}
+.zpill.on{display:inline-block}
+.z-row{position:absolute;left:0;right:0;display:flex;align-items:center;padding:0 8px;z-index:2}
+.acols{display:flex;width:100%;gap:2px}
+.acol{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+.acol .mi{font-size:6px;letter-spacing:.18em;color:var(--silver);opacity:.85;white-space:nowrap}
+.acol .tm{font-family:var(--mono);font-weight:800;color:var(--ink);white-space:nowrap;line-height:1.05;font-variant-numeric:tabular-nums}
+.acol .nm{font-size:8px;color:var(--silver);white-space:nowrap}
+.acol .dt{width:6px;height:6px;border-radius:50%;background:transparent}
+.acol.now .tm{color:var(--gold);text-shadow:0 0 12px var(--glow)}
+.acol.now .nm{color:var(--gold-hi)}
+.acol.now .dt{background:var(--gold);box-shadow:0 0 9px var(--glow)}
+.z-foot{position:absolute;left:0;right:0;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 12px;z-index:2;font-family:var(--mono)}
+.z-foot .since,.z-foot .next{font-size:9.5px;font-weight:700;color:var(--ink);white-space:nowrap}
+.z-foot .zwin{font-size:8.5px;font-weight:700;color:var(--zc);white-space:nowrap;opacity:.85}
+.z-foot .zwin.on{opacity:1;text-shadow:0 0 12px color-mix(in srgb,var(--zc) 55%, transparent)}
+.banner{position:absolute;left:12px;right:12px;top:8px;background:var(--danger);color:#fff;font-size:8px;padding:5px 7px;border-radius:4px;z-index:6}
+.bezel-label{margin-top:11px;text-align:center;font-family:var(--mono);font-size:10.5px;color:var(--slate)}
+.hint{margin-top:12px;font-size:12px;color:var(--slate);text-align:center;line-height:1.6}
+.hint b{color:var(--gold-hi)}
+.hint i{color:var(--red-hi);font-style:normal;font-weight:700}
+.controls{background:color-mix(in srgb,var(--surface) 90%, transparent);border:1px solid var(--line);border-radius:18px;padding:16px;max-height:calc(100vh - 108px);overflow-y:auto;position:sticky;top:84px;animation:rise .5s .06s ease both}
+@media (max-width:1100px){.controls{position:static;max-height:none}}
+.controls::-webkit-scrollbar{width:10px}
+.controls::-webkit-scrollbar-track{background:var(--surface);border-radius:8px}
+.controls::-webkit-scrollbar-thumb{background:linear-gradient(180deg,var(--royal),var(--gold),var(--red));border-radius:8px;border:2px solid var(--surface)}
+.controls::-webkit-scrollbar-thumb:hover{background:var(--gold-hi)}
+.controls{scrollbar-width:thin;scrollbar-color:var(--gold) var(--surface)}
+.controls.flash{box-shadow:0 0 0 3px var(--gold),0 0 30px var(--glow)}
+.group{padding:12px 0;border-bottom:1px solid var(--line)}
+.group h3{font-size:10.5px;text-transform:uppercase;letter-spacing:.18em;color:var(--gold-hi);margin-bottom:10px}
+.field{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}
+.field:last-child{margin-bottom:0}
+.field label{font-size:12.5px;flex:1;min-width:0}
+.field .val{font-family:var(--mono);font-size:11px;color:var(--gold-hi);min-width:46px;text-align:right}
+select,input[type=color]{background:var(--overlay);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 9px;font-size:12.5px;outline:none;max-width:160px}
+input[type=color]{padding:2px;height:32px;width:52px;cursor:pointer}
+select:focus,input:focus,button:focus-visible{outline:2px solid var(--gold);outline-offset:1px}
+input[type=range]{-webkit-appearance:none;appearance:none;width:128px;height:6px;border-radius:6px;background:linear-gradient(90deg,var(--royal),var(--gold),var(--red));outline:none;cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:var(--ink);border:3px solid var(--gold);box-shadow:0 0 10px var(--glow);cursor:grab}
+input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--ink);border:3px solid var(--gold);cursor:grab}
+.seg{display:flex;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.seg button{background:var(--overlay);color:var(--slate);border:0;padding:7px 11px;font-size:12px;cursor:pointer}
+.seg button.on{background:linear-gradient(135deg,var(--gold),var(--red));color:#180a00;font-weight:700}
+.switch{position:relative;width:44px;height:24px;flex:0 0 44px;cursor:pointer}
+.switch input{opacity:0;width:0;height:0;position:absolute}
+.switch i{position:absolute;inset:0;border-radius:24px;background:var(--overlay);border:1px solid var(--line);transition:.2s}
+.switch i:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;border-radius:50%;background:var(--slate);transition:.2s}
+.switch input:checked + i{background:color-mix(in srgb,var(--gold) 34%, var(--overlay));border-color:var(--gold)}
+.switch input:checked + i:before{transform:translateX(20px);background:var(--gold-hi);box-shadow:0 0 10px var(--glow)}
+.stepper{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+.stepper button{background:var(--overlay);border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:5px 8px;font-size:11px;font-family:var(--mono);cursor:pointer}
+.stepper button:hover{border-color:var(--gold);color:var(--gold-hi)}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:14px 0 4px}
+.actions button{border:1px solid var(--line);border-radius:10px;padding:10px 8px;font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s}
+.actions button:hover{transform:translateY(-1px)}
+#btnReset{background:var(--overlay);color:var(--ink)}
+#btnRand{background:var(--overlay);color:var(--cyan);border-color:color-mix(in srgb,var(--cyan) 45%, transparent)}
+#btnExport{background:linear-gradient(135deg,var(--gold),var(--red));color:#180a00;border:0}
+#btnPrompt{background:linear-gradient(135deg,var(--royal),var(--cyan));color:#03202c;border:0}
+.spec{margin-top:12px;background:#05070f;border:1px solid var(--line);border-radius:10px;padding:10px;font-family:var(--mono);font-size:10.5px;line-height:1.55;color:var(--slate);white-space:pre-wrap;word-break:break-word;max-height:190px;overflow-y:auto}
+.spec::-webkit-scrollbar{width:8px}
+.spec::-webkit-scrollbar-thumb{background:var(--overlay);border-radius:6px}
+.spec b{color:var(--gold-hi)}
+footer{padding:8px 22px 26px;text-align:center;font-size:11.5px;color:var(--slate)}
+footer code{font-family:var(--mono);color:var(--gold-hi)}
+.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);opacity:0;z-index:60;background:var(--overlay);border:1px solid var(--gold);color:var(--gold-hi);padding:10px 16px;border-radius:12px;font-size:12.5px;font-family:var(--mono);pointer-events:none;transition:.25s;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@keyframes rise{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+@keyframes pop{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<div class="ambient"><i class="blob b1"></i><i class="blob b2"></i><div class="grain"></div></div>
+
+<header class="top">
+  <div class="brand">
+    <span class="mark">☾</span>
+    <div>
+      <h1>ChronoLink <em>Display 3 · Adhan &amp; Zawal</em></h1>
+      <p>Crown arc · &gt;96px clock · red Zawal · field deepens to navy night exactly like your snapshot</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span class="readout" id="clockReadout">--:--:--</span>
+    <button id="btnMute" type="button" title="Mute all preview sound">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path class="wave" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+      <span id="muteLabel">Sound on</span>
+    </button>
+  </div>
+</header>
+
+<main class="stage">
+  <section class="bench">
+    <div class="bench-head">
+      <h2>Device preview — day royal, night navy</h2>
+      <div class="meters"><span class="meter" id="budgetMeter">– cmds</span><span class="meter" id="scaleReadout">1.00×</span><span class="meter" id="clockMeter">clock –</span><span class="meter night" id="fieldMeter">field –</span><span class="meter" id="zawalMeter">Zawal –</span></div>
+    </div>
+    <div class="devices" id="devices">
+      <div class="bezel">
+        <div class="screen-wrap" id="wrapA"><div class="screen" id="screenA"></div></div>
+        <div class="bezel-label" id="labelA"></div>
+      </div>
+      <div class="bezel hidden" id="bezelB">
+        <div class="screen-wrap" id="wrapB"><div class="screen" id="screenB"></div></div>
+        <div class="bezel-label" id="labelB"></div>
+      </div>
+    </div>
+    <p class="hint">After sunset the whole field sinks toward <b>deep navy</b> and the stars come up — the night look from your snapshot — while the gold clock stays readable. Force <b>Night</b> in the controls to see it instantly, or jump time with <b>+1h / Noon</b>. The <i>red Zawal dot</i> still turns the clock red inside its window. Tap the <b>clock</b> for 12/24-hour.</p>
+  </section>
+
+  <aside class="controls" id="controls">
+    <div class="group">
+      <h3>Layout</h3>
+      <div class="field"><label>Orientation</label><span class="seg" id="cOrient"><button data-v="landscape" class="on">480×320</button><button data-v="portrait">320×480</button></span></div>
+      <div class="field"><label for="cTheme">Field palette</label><select id="cTheme"><option value="royal">Royal Blue</option><option value="midnight">Midnight Navy</option><option value="mosque">Mosque Green</option></select></div>
+      <div class="field"><label for="cCompare">Compare both orientations</label><span class="switch"><input type="checkbox" id="cCompare"><i></i></span></div>
+    </div>
+    <div class="group">
+      <h3>Day / night field</h3>
+      <div class="field"><label for="cFieldMode">Field mode</label><select id="cFieldMode"><option value="auto">Auto (sun-driven)</option><option value="day">Force day</option><option value="night">Force night</option></select></div>
+      <div class="field"><label for="cNight">Night darkness</label><input type="range" id="cNight" min="30" max="100" step="2" value="82"><span class="val" id="vNight">82%</span></div>
+      <div class="field"><label for="cDimArc">Dim arc &amp; dots at night</label><span class="switch"><input type="checkbox" id="cDimArc" checked><i></i></span></div>
+      <div class="field"><label for="cNightGlow">Boost clock glow at night</label><span class="switch"><input type="checkbox" id="cNightGlow" checked><i></i></span></div>
+    </div>
+    <div class="group">
+      <h3>Clock &amp; row type</h3>
+      <div class="field"><label for="cClock">Clock size (px, &gt;96)</label><input type="range" id="cClock" min="96" max="170" step="2" value="120"><span class="val" id="vClock">120px</span></div>
+      <div class="field"><label for="cCond">Digit condense</label><input type="range" id="cCond" min="70" max="100" step="2" value="82"><span class="val" id="vCond">0.82</span></div>
+      <div class="field"><label for="cRow">Adhan row time size</label><input type="range" id="cRow" min="2" max="4" step="1" value="2"><span class="val" id="vRow">16px</span></div>
+    </div>
+    <div class="group">
+      <h3>Sun arc</h3>
+      <div class="field"><label for="cShape">Arc shape</label><select id="cShape"><option value="crown">Crown (reference)</option><option value="parabola">Parabola</option><option value="sine">Sine</option></select></div>
+      <div class="field"><label for="cArc">Arc depth</label><input type="range" id="cArc" min="60" max="150" step="2" value="134"><span class="val" id="vArc">134</span></div>
+      <div class="field"><label for="cDot">Prayer dot size</label><input type="range" id="cDot" min="2" max="6" step="1" value="3"><span class="val" id="vDot">3</span></div>
+      <div class="field"><label for="cGlow">Glow / halo</label><input type="range" id="cGlow" min="0" max="100" step="5" value="55"><span class="val" id="vGlow">55</span></div>
+      <div class="field"><label for="cStars">Stars</label><input type="range" id="cStars" min="0" max="140" step="5" value="45"><span class="val" id="vStars">45</span></div>
+      <div class="field"><label for="cMoon">Moon phase badge</label><span class="switch"><input type="checkbox" id="cMoon" checked><i></i></span></div>
+      <div class="field"><label for="cGold">Arc / clock gold</label><input type="color" id="cGold" value="#f5c518"></div>
+    </div>
+    <div class="group">
+      <h3>Zawal rule</h3>
+      <div class="field"><label for="cZmin">Zawal window (min before noon)</label><input type="range" id="cZmin" min="5" max="20" step="1" value="10"><span class="val" id="vZmin">10</span></div>
+      <div class="field"><label for="cDoff">Dhuhr = noon + (min)</label><input type="range" id="cDoff" min="0" max="15" step="1" value="6"><span class="val" id="vDoff">6</span></div>
+      <div class="field"><label for="cZc">Zawal red (dot + clock)</label><input type="color" id="cZc" value="#e11d2e"></div>
+      <div class="field"><label for="cPulse">Pulse clock during Zawal</label><span class="switch"><input type="checkbox" id="cPulse" checked><i></i></span></div>
+      <div class="field"><label for="cZseg">Burn arc segment red</label><span class="switch"><input type="checkbox" id="cZseg" checked><i></i></span></div>
+    </div>
+    <div class="group">
+      <h3>Weather badge</h3>
+      <div class="field"><label for="cWx">Show weather</label><span class="switch"><input type="checkbox" id="cWx" checked><i></i></span></div>
+      <div class="field"><label for="cTemp">Temperature</label><input type="range" id="cTemp" min="-10" max="45" step="1" value="12"><span class="val" id="vTemp">12°</span></div>
+      <div class="field"><label for="cHum">Humidity</label><input type="range" id="cHum" min="0" max="100" step="1" value="93"><span class="val" id="vHum">93%</span></div>
+    </div>
+    <div class="group">
+      <h3>Time &amp; day</h3>
+      <div class="field"><label for="cLive">Real current time</label><span class="switch"><input type="checkbox" id="cLive" checked><i></i></span></div>
+      <div class="field"><label for="cOffset">Offset</label><input type="range" id="cOffset" min="-720" max="720" step="1" value="0"><span class="val" id="vOffset">+0m</span></div>
+      <div class="field"><label>Jump</label><span class="stepper"><button data-j="-60">−1h</button><button data-j="-1">−1m</button><button data-j="1">+1m</button><button data-j="60">+1h</button><button data-j="noon">Noon</button><button data-j="night">Night</button><button data-j="now">Now</button></span></div>
+      <div class="field"><label>Day</label><span class="stepper"><button data-d="-1">‹ day</button><button data-d="0">Today</button><button data-d="1">day ›</button></span></div>
+      <div class="field"><label for="cTf">Clock format</label><select id="cTf"><option value="12">12-hour</option><option value="24">24-hour</option></select></div>
+      <div class="field"><label for="cBanner">Error banner</label><span class="switch"><input type="checkbox" id="cBanner"><i></i></span></div>
+    </div>
+    <div class="actions">
+      <button id="btnReset">Reset</button>
+      <button id="btnRand">Randomize</button>
+      <button id="btnExport">Export .json</button>
+      <button id="btnPrompt">Copy prompt</button>
+    </div>
+    <pre class="spec" id="specOut"></pre>
+  </aside>
+</main>
+
+<footer>Display-face registry index 2 · <code>adhan_zawal</code>. Adhan-only (no jamat). Crown arc edge-to-edge; clock &gt;96px condensed; Zawal = [solar noon − window, solar noon]; Dhuhr = noon + offset; field lerps royal→navy by solar altitude (night darkness config); inside Zawal the clock, pill, arc segment and footer share the Zawal red. ≤ 3 frame submits of 16 commands.</footer>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const PT=[[405,725,850,965,1055],[375,730,880,1005,1090],[330,730,910,1040,1125],[330,785,990,1140,1220],[280,780,1020,1180,1260],[250,785,1040,1210,1290],[260,790,1040,1210,1290],[290,790,1010,1180,1250],[320,780,970,1130,1190],[350,770,920,1070,1140],[380,715,860,970,1050],[365,716,820,961,1052]];
+const SR=[485,440,380,370,310,285,295,325,355,385,425,470];
+const PN=["Fajr","Dhuhr","Asr","Maghrib","Isha"];
+const COLS=["Fajr","Sunrise","Dhuhr","Asr","Maghrib","Isha"];
+const SYN=29.53058867, NEW_MOON=Date.UTC(2000,0,6,18,14);
+const $=id=>document.getElementById(id);
+const DEF={orient:"landscape",theme:"royal",fieldMode:"auto",night:82,dimArc:true,nightGlow:true,clock:120,cond:82,row:2,shape:"crown",arc:134,dot:3,glow:55,stars:45,moon:true,gold:"#f5c518",zmin:10,doff:6,zc:"#e11d2e",pulse:true,zseg:true,wx:true,temp:12,hum:93,offset:0,live:true,tf:"12",banner:false,compare:false,muted:false,day:0};
+let S=Object.assign({},DEF);
+try{const s=JSON.parse(localStorage.getItem("cl-adhan-zawal-v3")||"null"); if(s) S=Object.assign(S,s);}catch(e){}
+
+let AC=null;
+function ac(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}} if(AC&&AC.state==="suspended")AC.resume(); return AC;}
+function tone(f,t0,dur,vol,type){const c=ac(); if(!c||S.muted)return;
+  const o=c.createOscillator(),g=c.createGain(); o.type=type||"sine"; o.frequency.value=f;
+  g.gain.setValueAtTime(.0001,c.currentTime+t0);
+  g.gain.exponentialRampToValueAtTime(vol,c.currentTime+t0+.02);
+  g.gain.exponentialRampToValueAtTime(.0001,c.currentTime+t0+dur);
+  o.connect(g); g.connect(c.destination); o.start(c.currentTime+t0); o.stop(c.currentTime+t0+dur+.05);}
+function chime(){tone(660,0,.5,.09);tone(880,.16,.6,.07);}
+function zawalTone(inZ){tone(inZ?392:523,0,.35,.08,"triangle");tone(inZ?311:659,.18,.45,.07,"triangle");}
+function nightTone(){tone(220,0,.6,.06,"sine");tone(165,.2,.8,.05,"sine");}
+function click(){tone(1180,0,.06,.05);}
+
+const dayBase=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate());
+const baseNow=()=>new Date(Date.now()+(S.live?0:S.offset*60000));
+const effNow=()=>new Date(baseNow().getTime()+S.day*864e5);
+function fmtT(d,tf){let h=d.getHours(),m=d.getMinutes();
+  if(tf==="12"){const ap=h>=12?"pm":"am";h=h%12||12;return{t:h+":"+String(m).padStart(2,"0"),ap};}
+  return{t:String(h).padStart(2,"0")+":"+String(m).padStart(2,"0"),ap:""};}
+function fmtCard(d,tf){const f=fmtT(d,tf);return f.t+(f.ap?f.ap:"");}
+function compact(sec){sec=Math.max(0,Math.floor(sec));
+  const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60);
+  return h>0? h+"H "+m+"M" : m+"M";}
+function hijri(d){try{return new Intl.DateTimeFormat("en-u-ca-islamic-umalqura",{day:"numeric",month:"short",year:"numeric"}).format(d).replace(/\sAH$/,"")+"AH";}catch(e){return "HIJRI";}}
+function state(now){
+  const b=dayBase(now);
+  const sr=new Date(b.getTime()+SR[now.getMonth()]*60000);
+  const ss=new Date(b.getTime()+PT[now.getMonth()][3]*60000);
+  const noon=new Date((sr.getTime()+ss.getTime())/2);
+  const dhuhr=new Date(noon.getTime()+S.doff*60000);
+  const zStart=new Date(noon.getTime()-S.zmin*60000);
+  const zEnd=noon;
+  const row=PT[now.getMonth()];
+  const fajr=new Date(b.getTime()+row[0]*60000);
+  const asr=new Date(b.getTime()+row[2]*60000);
+  const mag=ss;
+  const isha=new Date(b.getTime()+row[4]*60000);
+  const prayers=[fajr,dhuhr,asr,mag,isha];
+  const y=new Date(b.getTime()-864e5);
+  const yIsha=new Date(y.getTime()+PT[y.getMonth()][4]*60000);
+  const tm=new Date(b.getTime()+864e5);
+  const tFajr=new Date(tm.getTime()+PT[tm.getMonth()][0]*60000);
+  let cur=-1;for(let i=0;i<5;i++)if(now>=prayers[i])cur=i;
+  let curStart,ni,nAt;
+  if(cur===-1){cur=4;curStart=yIsha;ni=0;nAt=fajr;}
+  else{curStart=prayers[cur];const n=prayers.findIndex(p=>p>now);if(n===-1){ni=0;nAt=tFajr;}else{ni=n;nAt=prayers[n];}}
+  const inZ=now>=zStart&&now<zEnd;
+  const day=now>=sr&&now<=ss;
+  const tSun=day?(now-sr)/(ss-sr):0;
+  const tZ0=Math.min(1,Math.max(0,(zStart-sr)/(ss-sr)));
+  let alt;
+  if(day)alt=Math.sin(Math.PI*tSun);
+  else{
+    const ssY=new Date(y.getTime()+PT[y.getMonth()][3]*60000);
+    const srT=new Date(tm.getTime()+SR[tm.getMonth()]*60000);
+    const tn=now>ss?(now-ss)/(srT-ss):(now-ssY)/(sr-ssY);
+    alt=-0.5*Math.sin(Math.PI*Math.min(1,Math.max(0,tn)));
+  }
+  const age=(((now-NEW_MOON)/864e5)%SYN+SYN)%SYN;
+  const illum=(1-Math.cos(2*Math.PI*age/SYN))/2;
+  const waxing=age<SYN/2;
+  const phaseName= age<1.85?"New": age<5.54?"Wax cres": age<9.23?"First qtr": age<12.92?"Wax gib": age<16.61?"Full": age<20.30?"Wan gib": age<23.99?"Last qtr": age<27.68?"Wan cres":"New";
+  const colTimes=[fajr,sr,dhuhr,asr,mag,isha];
+  const dotT=colTimes.map(x=>Math.min(0.98,Math.max(0.02,(x-sr)/(ss-sr))));
+  const curCol=cur===0?0:cur+1;
+  return{sr,ss,noon,dhuhr,zStart,zEnd,prayers,cur,curStart,ni,nAt,inZ,day,tSun,tZ0,alt,age,illum,waxing,phaseName,colTimes,dotT,curCol};
+}
+function hx(c){return [parseInt(c.slice(1,3),16),parseInt(c.slice(3,5),16),parseInt(c.slice(5,7),16)];}
+function mix(a,b,t){const A=hx(a),B=hx(b);return "#"+A.map((v,i)=>Math.round(v+(B[i]-v)*t).toString(16).padStart(2,"0")).join("");}
+function mixGold(hex){return mix(hex,"#ffffff",0.35);}
+function mulberry(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function rgb565(hex){const n=parseInt(hex.slice(1),16);const r=(n>>16)&255,g=(n>>8)&255,b=n&255;
+  return "0x"+(((r>>3)<<11)|((g>>2)<<5)|(b>>3)).toString(16).toUpperCase().padStart(4,"0");}
+function nightFactor(st){
+  if(S.fieldMode==="day")return 0;
+  if(S.fieldMode==="night")return S.night/100;
+  const nf=Math.min(1,Math.max(0,(0.12-st.alt)/0.5));
+  return nf*(S.night/100);
+}
+function fieldColors(theme,eff){
+  const day={royal:["#2a2ee0","#2327d6","#1417a8"],midnight:["#16264c","#101c3a","#0a1226"],mosque:["#155241","#0e3a2c","#082418"]}[theme];
+  const nit={royal:["#070a24","#0d1150","#05071c"],midnight:["#04060f","#080d1c","#020409"],mosque:["#03100b","#062018","#020806"]}[theme];
+  return [mix(day[0],nit[0],eff),mix(day[1],nit[1],eff),mix(day[2],nit[2],eff)];
+}
+function budget(){
+  let c=1+1+1+1+(S.zseg?1:0)+6+1+1+(S.moon?1:0)+(S.wx?2:0)+1+1+1+1+6*3+1+3+(S.banner?1:0);
+  return{cmds:c,submits:Math.ceil(c/16)};
+}
+function arcGeom(dims){
+  const endY=dims[1]*0.47;
+  const depth=S.arc*(dims[1]/320);
+  const peak=Math.max(8,endY-depth);
+  return{W:dims[0],endY,depth,peak};
+}
+function curvePoint(g,shape,t){
+  const x=t*g.W;
+  if(shape==="sine")return[x,g.endY-g.depth*Math.sin(Math.PI*t)];
+  if(shape==="parabola"){const cy=2*g.peak-g.endY;const u=1-t;
+    return[x,u*u*g.endY+2*u*t*cy+t*t*g.endY];}
+  const u=1-t;
+  const y=u*u*u*g.endY+3*u*u*t*g.peak+3*u*t*t*g.peak+t*t*t*g.endY;
+  return[x,y];
+}
+function arcPath(g,shape,t0,t1,steps){
+  let d="";
+  for(let i=0;i<=steps;i++){const t=t0+(t1-t0)*i/steps;const p=curvePoint(g,shape,t);
+    d+=(i===0?"M":"L")+p[0].toFixed(1)+" "+p[1].toFixed(1);}
+  return d;
+}
+function buildScreen(el,k){
+  el.innerHTML='<canvas class="stars" id="stars'+k+'"></canvas><svg class="scene" id="scene'+k+'" preserveAspectRatio="none"></svg>'
+   +'<div class="z-top"><span class="moonbox" id="moon'+k+'"></span><span class="wx" id="wx'+k+'"></span></div>'
+   +'<div class="z-glow" id="glow'+k+'"></div>'
+   +'<div class="z-clock" id="cw'+k+'"><div class="bigclock" id="clk'+k+'" title="Tap for 12/24h"></div></div>'
+   +'<div class="z-date" id="dz'+k+'"><span class="dateline" id="date'+k+'"></span></div>'
+   +'<div class="z-div" id="dv'+k+'"></div><span class="zpill" id="zp'+k+'"></span>'
+   +'<div class="z-row" id="rz'+k+'"><div class="acols" id="cols'+k+'"></div></div>'
+   +'<div class="z-foot" id="fz'+k+'"><span class="since" id="since'+k+'"></span><span class="zwin" id="zw'+k+'"></span><span class="next" id="next'+k+'"></span></div>'
+   +'<div class="banner" id="bn'+k+'" style="display:none">TIME NOT SYNCED — CHECK NETWORK / NTP</div>';
+}
+function sizeScreen(el,k,dims){
+  el.style.width=dims[0]+"px"; el.style.height=dims[1]+"px";
+  $("scene"+k).setAttribute("viewBox","0 0 "+dims[0]+" "+dims[1]);
+  const cv=$("stars"+k); const dpr=Math.min(window.devicePixelRatio||1,2);
+  cv.width=Math.round(dims[0]*dpr); cv.height=Math.round(dims[1]*dpr);
+  cv.getContext("2d").setTransform(dpr,0,0,dpr,0,0);
+}
+function moonSVG(id,r,illum,waxing){
+  const rxr=r*Math.abs(1-2*illum);
+  const half=waxing?'<rect x="12" y="'+(12-r)+'" width="'+r+'" height="'+(2*r)+'" fill="#fff"/>'
+                   :'<rect x="'+(12-r)+'" y="'+(12-r)+'" width="'+r+'" height="'+(2*r)+'" fill="#fff"/>';
+  return '<svg viewBox="0 0 24 24"><mask id="'+id+'">'+half+'<ellipse cx="12" cy="12" rx="'+rxr.toFixed(2)+'" ry="'+r+'" fill="'+(illum>0.5?"#fff":"#000")+'"/></mask>'
+    +'<circle cx="12" cy="12" r="'+r+'" fill="#20264a"/><circle cx="12" cy="12" r="'+r+'" fill="var(--lunar)" mask="url(#'+id+')"/></svg>';
+}
+function sceneSVG(k,st,dims,eff){
+  const g=arcGeom(dims);
+  const gl=S.glow/100;
+  const dim=S.dimArc? (1-0.45*eff) : 1;
+  let out='<path d="'+arcPath(g,S.shape,0,1,56)+'" fill="none" stroke="var(--gold)" stroke-width="1.7" opacity="'+((st.day?0.95:0.6)*dim).toFixed(2)+'"/>';
+  if(S.zseg){
+    out+='<path d="'+arcPath(g,S.shape,st.tZ0,0.5,14)+'" fill="none" stroke="var(--zc)" stroke-width="2.6" opacity="'+(st.inZ?1:0.8)+'"/>';
+  }
+  st.dotT.forEach((t,i)=>{
+    const p=curvePoint(g,S.shape,t);
+    if(i===1)out+='<circle cx="'+p[0].toFixed(1)+'" cy="'+p[1].toFixed(1)+'" r="'+(S.dot+0.6)+'" fill="var(--lunar)" opacity="'+(0.95*dim+0.05).toFixed(2)+'"/>';
+    else out+='<circle cx="'+p[0].toFixed(1)+'" cy="'+p[1].toFixed(1)+'" r="'+S.dot+'" fill="var(--gold)" opacity="'+dim.toFixed(2)+'"/>';
+  });
+  const z=curvePoint(g,S.shape,0.5);
+  out+='<circle cx="'+z[0].toFixed(1)+'" cy="'+z[1].toFixed(1)+'" r="'+(S.dot+4+6*gl)+'" fill="var(--zc)" opacity="'+(st.inZ?0.30+0.2*gl:0.14+0.12*gl)+'"/>'
+     + '<circle cx="'+z[0].toFixed(1)+'" cy="'+z[1].toFixed(1)+'" r="'+(S.dot+0.8)+'" fill="var(--zc)" stroke="#fff" stroke-width="0.7"/>';
+  if(st.day){
+    const s=curvePoint(g,S.shape,st.tSun);
+    out+='<circle cx="'+s[0].toFixed(1)+'" cy="'+s[1].toFixed(1)+'" r="'+(6+10*gl)+'" fill="var(--gold)" opacity="'+(0.14+0.2*gl)+'"/>'
+       + '<circle cx="'+s[0].toFixed(1)+'" cy="'+s[1].toFixed(1)+'" r="'+(S.dot+1.6)+'" fill="#fff" stroke="var(--gold-hi)" stroke-width="1.4"/>';
+  }
+  return out;
+}
+const screens={A:{st:null,stars:[],dims:null,eff:0},B:{st:null,stars:[],dims:null,eff:0}};
+function regenStars(k,dims){
+  const rnd=mulberry(7+(k==="A"?1:2)*77);
+  const arr=[];
+  for(let i=0;i<S.stars;i++)arr.push({x:rnd()*dims[0],y:rnd()*dims[1]*0.42,r:0.4+rnd()*1.0,p:rnd()*6.28,s:0.5+rnd()*1.4});
+  screens[k].stars=arr;
+}
+let lastSec=-1,lastCur=-1,lastZ=null,lastNightBand=null,lastStars=-1,lastClockPx=0,lastEff=0;
+function render(force){
+  const now=effNow(); const sec=Math.floor(now.getTime()/1000);
+  if(!force&&sec===lastSec)return;
+  lastSec=sec;
+  const st=state(now);
+  const eff=nightFactor(st);
+  lastEff=eff;
+  const band=eff>0.55?"night":(eff>0.12?"dusk":"day");
+  if(lastCur!==-1&&st.cur!==lastCur&&!S.muted)chime();
+  lastCur=st.cur;
+  if(lastZ!==null&&st.inZ!==lastZ&&!S.muted)zawalTone(st.inZ);
+  lastZ=st.inZ;
+  if(lastNightBand!==null&&band!==lastNightBand&&band==="night"&&!S.muted)nightTone();
+  lastNightBand=band;
+  document.documentElement.dataset.theme=S.theme;
+  const dimsA=S.orient==="landscape"?[480,320]:[320,480];
+  const dimsB=S.orient==="landscape"?[320,480]:[480,320];
+  const b=budget();
+  const greg=now.toLocaleDateString("en-US",{weekday:"short",month:"short",day:"2-digit"}).toUpperCase();
+  const hij=hijri(now).toUpperCase();
+  const f=fmtT(now,S.tf);
+  const drop='<svg viewBox="0 0 24 24"><path d="M12 2.7 6.6 9.8a6.5 6.5 0 1 0 10.8 0Z"/></svg>';
+  const condense=S.cond/100;
+  const [ft,fm,fb]=fieldColors(S.theme,eff);
+  [["A","screenA",dimsA],["B","screenB",dimsB]].forEach(([k,id,dims])=>{
+    const el=$(id);
+    if(!el.dataset.built){buildScreen(el,k);el.dataset.built="1";regenStars(k,dims);}
+    const dk=dims.join("x");
+    if(el.dataset.dk!==dk||S.stars!==lastStars){sizeScreen(el,k,dims);regenStars(k,dims);el.dataset.dk=dk;}
+    el.style.background="radial-gradient(120% 80% at 50% -10%, "+mix(ft,"#ffffff",0.06*(1-eff))+", "+fm+" 46%, "+fb+" 100%)";
+    el.style.setProperty("--gold",S.gold);
+    el.style.setProperty("--gold-hi",mixGold(S.gold));
+    el.style.setProperty("--zc",S.zc);
+    $("scene"+k).innerHTML=sceneSVG(k,st,dims,eff);
+    $("moon"+k).style.display=S.moon?"":"none";
+    $("moon"+k).innerHTML=moonSVG("mb"+k,9,st.illum,st.waxing);
+    $("moon"+k).style.boxShadow="0 0 0 1px rgba(255,255,255,.14), 0 0 "+(12+18*eff)+"px rgba(255,255,255,"+(0.10+0.16*eff).toFixed(2)+")";
+    $("wx"+k).style.display=S.wx?"":"none";
+    $("wx"+k).innerHTML='<div class="t">'+S.temp+'°C</div><div class="h">'+drop+'Humidity '+S.hum+'%</div>';
+    const H=dims[1],W=dims[0];
+    const emChars=(S.tf==="12"?3.62:3.05);
+    const px=Math.max(96,Math.min(S.clock,Math.floor(H*0.38),Math.floor((W-16)/(emChars*condense))));
+    lastClockPx=px;
+    const cw=$("cw"+k);
+    cw.style.top=(H*0.24)+"px"; cw.style.height=px+"px";
+    const glow=$("glow"+k);
+    glow.style.top=(H*0.22)+"px"; glow.style.height=(px*1.15)+"px";
+    const glowCol=st.inZ?S.zc:S.gold;
+    const glowAmt=(st.inZ?0.20:0.14)+(S.nightGlow?0.12*eff:0);
+    glow.style.background="radial-gradient(50% 60% at 50% 50%, "+mix(glowCol,"#000000",0)+""+Math.round(glowAmt*255).toString(16).padStart(2,"0")+", transparent 70%)";
+    const clk=$("clk"+k);
+    clk.style.fontSize=px+"px";
+    clk.style.transform="scaleX("+condense+")";
+    clk.classList.toggle("zawal",st.inZ);
+    clk.classList.toggle("pulse",st.inZ&&S.pulse);
+    clk.style.textShadow="0 0 "+(26+22*eff)+"px "+mix(st.inZ?S.zc:S.gold,"#000000",0)+Math.round((0.36+0.25*eff)*255).toString(16).padStart(2,"0");
+    clk.innerHTML=f.t+(f.ap?'<span class="ampm">'+f.ap.toUpperCase()+'</span>':'');
+    const dz=$("dz"+k); dz.style.top=(H*0.64)+"px"; dz.style.height=(H*0.055)+"px";
+    $("date"+k).textContent=hij+"  |  "+greg;
+    const dv=$("dv"+k); dv.style.top=(H*0.695)+"px";
+    dv.style.opacity=(0.9-0.25*eff).toFixed(2);
+    const zp=$("zp"+k);
+    zp.style.top=(H*0.695)+"px";
+    zp.classList.toggle("on",st.inZ);
+    zp.textContent="ZAWAL · PRAYER RESUMES "+fmtCard(st.zEnd,S.tf);
+    const rz=$("rz"+k); rz.style.top=(H*0.71)+"px"; rz.style.height=(H*0.19)+"px";
+    const rowPx=Math.min(8*S.row,px-10);
+    $("cols"+k).innerHTML=st.colTimes.map((t,i)=>{
+      const ft2=fmtT(t,S.tf);
+      return '<div class="acol'+(i===st.curCol?" now":"")+'"><span class="mi">ADHAN</span>'
+        +'<span class="tm" style="font-size:'+rowPx+'px">'+ft2.t+(ft2.ap?'<span style="font-size:.6em">'+ft2.ap+'</span>':'')+'</span>'
+        +'<span class="nm">'+COLS[i]+'</span><span class="dt"></span></div>';
+    }).join("");
+    const fz=$("fz"+k); fz.style.top=(H*0.90)+"px"; fz.style.height=(H*0.10)+"px";
+    $("since"+k).textContent=compact((now-st.curStart)/1000)+" Since "+PN[st.cur];
+    const zw=$("zw"+k);
+    zw.classList.toggle("on",st.inZ);
+    zw.textContent="Zawal "+fmtCard(st.zStart,S.tf)+" - "+fmtCard(st.zEnd,S.tf);
+    $("next"+k).textContent="Next "+PN[st.ni]+" "+compact((st.nAt-now)/1000);
+    $("bn"+k).style.display=S.banner?"block":"none";
+    screens[k].st=st; screens[k].dims=dims; screens[k].eff=eff;
+  });
+  lastStars=S.stars;
+  $("bezelB").classList.toggle("hidden",!S.compare);
+  $("budgetMeter").textContent=b.cmds+" cmds · "+b.submits+" submits";
+  $("budgetMeter").classList.toggle("warn",b.submits>3);
+  $("clockMeter").textContent="clock "+lastClockPx+"px";
+  const fmeter=$("fieldMeter");
+  fmeter.textContent="field "+band.toUpperCase()+" "+Math.round(eff*100)+"%";
+  fmeter.classList.toggle("night",band!=="day");
+  const zm=$("zawalMeter");
+  zm.textContent=st.inZ?"IN ZAWAL":"Zawal "+fmtCard(st.zStart,S.tf)+"–"+fmtCard(st.zEnd,S.tf);
+  zm.classList.toggle("zawal",st.inZ);
+  const ro=$("clockReadout");
+  ro.classList.toggle("zawal",st.inZ);
+  ro.textContent=now.toLocaleTimeString("en-GB")+(S.live?" · live":" · sim "+(S.offset>=0?"+":"")+S.offset+"m")+(st.inZ?" · ZAWAL":"")+" · "+band;
+  $("labelA").textContent="DISPLAY 3 · ADHAN+ZAWAL · "+dimsA[0]+"×"+dimsA[1]+" · "+S.shape+" arc · "+band+(st.inZ?" · IN ZAWAL":"");
+  $("labelB").textContent="DISPLAY 3 · "+dimsB[0]+"×"+dimsB[1];
+  $("specOut").innerHTML="<b>face spec</b>\n"+JSON.stringify(specObj(b,st,eff,band),null,1);
+  fit();
+}
+function specObj(b,st,eff,band){return{display_face:2,name:"adhan_zawal",orientation:S.orient,palette:S.theme,
+  field_mode:S.fieldMode,night_darkness:S.night,dim_arc:S.dimArc,night_glow:S.nightGlow,
+  night_factor_effective:+eff.toFixed(3),field_band:band,
+  clock_px_requested:S.clock,clock_px_effective:lastClockPx,digit_condense:S.cond/100,row_scale:S.row,
+  arc_shape:S.shape,arc_depth:S.arc,dot_size:S.dot,glow:S.glow,stars:S.stars,moon_badge:S.moon,
+  gold_rgb565:rgb565(S.gold),zawal_rgb565:rgb565(S.zc),zawal_window_min:S.zmin,dhuhr_offset_min:S.doff,
+  zawal_pulse:S.pulse,zawal_arc_segment:S.zseg,weather:{enable:S.wx,temp_c:S.temp,humidity:S.hum},
+  adhan_only:true,jamat:false,time_format:S.tf,day_offset:S.day,
+  zawal_now:st.inZ,solar_noon:st.noon.toTimeString().slice(0,5),moon_phase:st.phaseName,moon_illum:+st.illum.toFixed(3),
+  frame_cmds:b.cmds,frame_submits:b.submits,cmd_limit:16};}
+function fit(){
+  const dA=S.orient==="landscape"?[480,320]:[320,480];
+  const dB=S.orient==="landscape"?[320,480]:[480,320];
+  const bench=document.querySelector(".bench");
+  const availW=Math.max(240,bench.clientWidth-70-(S.compare?Math.min(dA[0],dB[0])*0.6+42:0));
+  const availH=Math.max(220,window.innerHeight-250);
+  const sA=Math.min(availW/dA[0],availH/dA[1],1.7);
+  const sB=Math.min(availW/dB[0],availH/dB[1],1.7);
+  $("wrapA").style.width=(dA[0]*sA)+"px";$("wrapA").style.height=(dA[1]*sA)+"px";$("screenA").style.transform="scale("+sA+")";
+  $("wrapB").style.width=(dB[0]*sB)+"px";$("wrapB").style.height=(dB[1]*sB)+"px";$("screenB").style.transform="scale("+sB+")";
+  $("scaleReadout").textContent=sA.toFixed(2)+"×";
+}
+function loop(ts){
+  ["A","B"].forEach(k=>{
+    if(k==="B"&&!S.compare)return;
+    const cv=$("stars"+k); if(!cv)return;
+    const ctx=cv.getContext("2d"); const sc=screens[k];
+    if(!sc.st||!sc.dims)return;
+    ctx.clearRect(0,0,sc.dims[0],sc.dims[1]);
+    const vis=0.22+0.72*sc.eff;
+    ctx.fillStyle="#eef2fb";
+    for(const s of sc.stars){
+      ctx.globalAlpha=vis*(0.5+0.5*Math.sin(ts/1000*s.s+s.p))*0.85;
+      ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,6.283); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+  });
+  requestAnimationFrame(loop);
+}
+function sync(){
+  $("cCompare").checked=S.compare;$("cTheme").value=S.theme;
+  $("cFieldMode").value=S.fieldMode;
+  $("cNight").value=S.night;$("vNight").textContent=S.night+"%";
+  $("cDimArc").checked=S.dimArc;$("cNightGlow").checked=S.nightGlow;
+  $("cClock").value=S.clock;$("vClock").textContent=S.clock+"px";
+  $("cCond").value=S.cond;$("vCond").textContent=(S.cond/100).toFixed(2);
+  $("cRow").value=S.row;$("vRow").textContent=(8*S.row)+"px";
+  $("cShape").value=S.shape;
+  $("cArc").value=S.arc;$("vArc").textContent=S.arc;
+  $("cDot").value=S.dot;$("vDot").textContent=S.dot;
+  $("cGlow").value=S.glow;$("vGlow").textContent=S.glow;
+  $("cStars").value=S.stars;$("vStars").textContent=S.stars;
+  $("cMoon").checked=S.moon;$("cGold").value=S.gold;
+  $("cZmin").value=S.zmin;$("vZmin").textContent=S.zmin;
+  $("cDoff").value=S.doff;$("vDoff").textContent=S.doff;
+  $("cZc").value=S.zc;$("cPulse").checked=S.pulse;$("cZseg").checked=S.zseg;
+  $("cWx").checked=S.wx;$("cTemp").value=S.temp;$("vTemp").textContent=S.temp+"°";
+  $("cHum").value=S.hum;$("vHum").textContent=S.hum+"%";
+  $("cLive").checked=S.live;$("cOffset").value=S.offset;$("vOffset").textContent=(S.offset>=0?"+":"")+S.offset+"m";
+  $("cTf").value=S.tf;$("cBanner").checked=S.banner;
+  document.querySelectorAll("#cOrient button").forEach(x=>x.classList.toggle("on",x.dataset.v===S.orient));
+  $("btnMute").classList.toggle("off",S.muted);$("muteLabel").textContent=S.muted?"Sound off":"Sound on";
+  $("btnMute").querySelector(".wave").style.display=S.muted?"none":"";
+}
+function save(){try{localStorage.setItem("cl-adhan-zawal-v3",JSON.stringify(S));}catch(e){}}
+function changed(){save();sync();render(true);}
+function stepDay(d){ if(d===0)S.day=0; else S.day=Math.max(-7,Math.min(7,S.day+d)); click(); changed(); toast(S.day===0?"Today":(S.day>0?"+":"")+S.day+" day"); }
+$("cCompare").addEventListener("change",e=>{S.compare=e.target.checked;changed();});
+$("cTheme").addEventListener("change",e=>{S.theme=e.target.value;changed();});
+$("cFieldMode").addEventListener("change",e=>{S.fieldMode=e.target.value;changed();});
+$("cNight").addEventListener("input",e=>{S.night=+e.target.value;changed();});
+$("cDimArc").addEventListener("change",e=>{S.dimArc=e.target.checked;changed();});
+$("cNightGlow").addEventListener("change",e=>{S.nightGlow=e.target.checked;changed();});
+$("cClock").addEventListener("input",e=>{S.clock=+e.target.value;changed();});
+$("cCond").addEventListener("input",e=>{S.cond=+e.target.value;changed();});
+$("cRow").addEventListener("input",e=>{S.row=+e.target.value;changed();});
+$("cShape").addEventListener("change",e=>{S.shape=e.target.value;changed();});
+$("cArc").addEventListener("input",e=>{S.arc=+e.target.value;changed();});
+$("cDot").addEventListener("input",e=>{S.dot=+e.target.value;changed();});
+$("cGlow").addEventListener("input",e=>{S.glow=+e.target.value;changed();});
+$("cStars").addEventListener("input",e=>{S.stars=+e.target.value;changed();});
+$("cMoon").addEventListener("change",e=>{S.moon=e.target.checked;changed();});
+$("cGold").addEventListener("input",e=>{S.gold=e.target.value;changed();});
+$("cZmin").addEventListener("input",e=>{S.zmin=+e.target.value;changed();});
+$("cDoff").addEventListener("input",e=>{S.doff=+e.target.value;changed();});
+$("cZc").addEventListener("input",e=>{S.zc=e.target.value;changed();});
+$("cPulse").addEventListener("change",e=>{S.pulse=e.target.checked;changed();});
+$("cZseg").addEventListener("change",e=>{S.zseg=e.target.checked;changed();});
+$("cWx").addEventListener("change",e=>{S.wx=e.target.checked;changed();});
+$("cTemp").addEventListener("input",e=>{S.temp=+e.target.value;changed();});
+$("cHum").addEventListener("input",e=>{S.hum=e.target.value;changed();});
+$("cLive").addEventListener("change",e=>{S.live=e.target.checked;changed();});
+$("cOffset").addEventListener("input",e=>{S.offset=+e.target.value;S.live=false;changed();});
+$("cTf").addEventListener("change",e=>{S.tf=e.target.value;changed();});
+$("cBanner").addEventListener("change",e=>{S.banner=e.target.checked;changed();});
+document.querySelectorAll("#cOrient button").forEach(b=>b.addEventListener("click",()=>{S.orient=b.dataset.v;changed();}));
+document.querySelectorAll(".stepper button").forEach(b=>b.addEventListener("click",()=>{
+  if(b.dataset.d!==undefined){stepDay(+b.dataset.d);return;}
+  const j=b.dataset.j;
+  if(j==="now"){S.offset=0;S.live=true;}
+  else if(j==="noon"){
+    const st=state(effNow());
+    const target=st.zStart.getTime()+(S.zmin*60000)/2;
+    S.offset=Math.max(-720,Math.min(720,Math.round((target-baseNow().getTime())/60000)));
+    S.live=false; toast("Jumped into Zawal window");
+  }
+  else if(j==="night"){
+    const st=state(effNow());
+    const target=st.ss.getTime()+90*60000;
+    S.offset=Math.max(-720,Math.min(720,Math.round((target-baseNow().getTime())/60000)));
+    S.live=false; toast("Jumped to night field");
+  }
+  else {S.offset=Math.max(-720,Math.min(720,S.offset+(+j)));S.live=false;}
+  changed();}));
+function setMuted(m){S.muted=m;if(!m){ac();click();}changed();toast(m?"Sound muted":"Sound on");}
+$("btnMute").addEventListener("click",()=>setMuted(!S.muted));
+$("devices").addEventListener("click",e=>{
+  if(e.target.closest(".bigclock")){S.tf=S.tf==="24"?"12":"24";click();changed();toast(S.tf==="24"?"24-hour clock":"12-hour clock");}
+});
+function toast(m){const t=$("toast");t.textContent=m;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),1600);}
+$("btnReset").addEventListener("click",()=>{S=Object.assign({},DEF);changed();toast("Defaults restored");});
+$("btnRand").addEventListener("click",()=>{
+  const p=a=>a[Math.floor(Math.random()*a.length)];
+  S.theme=p(["royal","midnight","mosque"]);
+  S.fieldMode=p(["auto","auto","night"]);S.night=30+Math.floor(Math.random()*36)*2;
+  S.dimArc=Math.random()<.8;S.nightGlow=Math.random()<.8;
+  S.clock=96+Math.floor(Math.random()*38)*2;S.cond=70+Math.floor(Math.random()*16)*2;
+  S.row=2+Math.floor(Math.random()*3);S.shape=p(["crown","crown","parabola","sine"]);
+  S.arc=60+Math.floor(Math.random()*46)*2;S.dot=2+Math.floor(Math.random()*5);
+  S.glow=Math.floor(Math.random()*21)*5;S.stars=Math.floor(Math.random()*29)*5;
+  S.moon=Math.random()<.85;S.gold=p(["#f5c518","#ffd76a","#e8b34b","#f6b25a"]);
+  S.zmin=5+Math.floor(Math.random()*16);S.doff=Math.floor(Math.random()*16);
+  S.zc=p(["#e11d2e","#ff4d2e","#ff2d55","#d92b1c"]);S.pulse=Math.random()<.8;S.zseg=Math.random()<.8;
+  S.temp=-5+Math.floor(Math.random()*45);S.hum=Math.floor(Math.random()*101);
+  S.tf=p(["12","24"]);S.offset=Math.floor(Math.random()*1441)-720;S.live=false;
+  click();changed();toast("Randomized");});
+$("btnExport").addEventListener("click",()=>{
+  const st=state(effNow()); const eff=nightFactor(st);
+  const spec=Object.assign(specObj(budget(),st,eff,eff>0.55?"night":(eff>0.12?"dusk":"day")),{generated:new Date().toISOString(),
+    layout:{top:"moon-phase badge left (glow rises at night), temperature + humidity right",
+      arc:"edge-to-edge crown arc, six adhan dots (sunrise white), red Zawal dot at zenith + red segment, moving white sun dot; arc dims at night",
+      clock:"condensed mono clock >96px between arc shoulders; glow boosts at night; turns Zawal red + pulse inside window",
+      date:"Hijri | Gregorian gold; red ZAWAL pill on divider inside window",
+      row:"six ADHAN columns, current prayer gold with dot",
+      foot:"'44M Since Dhuhr' | 'Zawal 11:40 - 11:50am' red | 'Next Asr 58M'",
+      field:"royal day gradient lerps to deep navy night by solar altitude × night_darkness; stars fade up with darkness"},
+    rule:"adhan-only; no jamat; Zawal colour shared by dot, clock, pill, arc segment, footer",
+    rendering:"single producer, 1 Hz render-on-change, "+budget().submits+" submits of <=16 cmds"});
+  const blob=new Blob([JSON.stringify(spec,null,2)],{type:"application/json"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="chronolink-adhan-zawal-spec.json";
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  toast("Spec downloaded");});
+$("btnPrompt").addEventListener("click",async()=>{
+  const b=budget();
+  const p=
+"Task: update Display 3 (registry index 2, adhan_zawal) in the ChronoLink display_faces library to the approved v3 preview: night-dim field matching the user's snapshot, crown arc, >96px condensed clock, Zawal colour rule. Adhan-only, no jamat.\n"+
+"- Night field (mandatory): field gradient lerps from the day palette (royal '#2a2ee0'/'#2327d6'/'#1417a8') to deep navy night ('#070a24'/'#0d1150'/'#05071c') by night_factor = clamp((0.12 − solar_altitude)/0.5, 0, 1) × config night_darkness (default "+S.night+"%). config field_mode auto|day|night overrides. Starfield bitmap opacity = 0.22 + 0.72×night_factor (sparse stars visible by day like the snapshot, full at night); moon badge halo and clock glow rise with night_factor (config night_glow); arc/dots dim by config dim_arc. Transition is a palette lerp on the 1 Hz render, not a geometry redraw.\n"+
+"- Arc geometry: edge-to-edge crown cubic from (0,0.47H) to (W,0.47H), controls (0.25W,peak)/(0.75W,peak), peak=0.47H−arc_depth*(H/320), arc_depth default "+S.arc+"; alternates parabola/sine via config arc_shape (default crown). Six adhan dots clamped t[0.02,0.98] (sunrise lunar-white); RED Zawal dot t=0.5 + halo; red segment [tZawal,0.5] via config zawal_arc_segment; moving white sun dot by day.\n"+
+"- Clock: condensed mono, config clock_px default "+S.clock+" (96..170, never below 96), digit_condense default "+(S.cond/100).toFixed(2)+", top=0.24H between arc shoulders; tap toggles 12/24h; gold outside Zawal.\n"+
+"- Zawal rule: noon=(sunrise+sunset)/2; zawalStart=noon−zawal_window_min (default "+S.zmin+"); zawalEnd=noon; Dhuhr=noon+dhuhr_offset_min (default "+S.doff+"). Inside window clock + divider pill ('ZAWAL · PRAYER RESUMES <end>') + arc segment + footer window text all use zawal_rgb565 "+rgb565(S.zc)+"; optional pulse; outside clock gold_rgb565 "+rgb565(S.gold)+".\n"+
+"- Zones: badges top; arc endpoints 0.47H; clock 0.24H..+px; date 0.64..0.695H Hijri|Gregorian gold; divider 0.695H with centred pill; adhan row 0.71..0.90H six columns (ADHAN/time/name, current gold+dot, row_scale default "+S.row+" clamped below clock); footer 0.90..1H ('<compact> Since <cur>' | 'Zawal <start> - <end>' | 'Next <prayer> <compact>').\n"+
+"- Badges: moon-phase (synodic epoch 2000-01-06 18:14 UTC, period 29.53058867 d, 8 sprites) left; weather right (weather_enable, temp_c, humidity from sensor service).\n"+
+"- Before Fajr current=previous night Isha, next=today Fajr; after Isha next=tomorrow Fajr; red NTP banner only when unsynced; day chevrons ±7 recompute table/noon/Zawal/Hijri/night factor.\n"+
+"- svc_config: field_mode, night_darkness, dim_arc, night_glow, clock_px, digit_condense, arc_shape, arc_depth, row_scale, zawal_window_min, dhuhr_offset_min, zawal_rgb565, gold_rgb565, zawal_pulse, zawal_arc_segment, dot_size ("+S.dot+"), glow, star_density ("+S.stars+"), moon_badge, weather_enable/temp/humidity; validating setters (clock_px>=96, row_scale<clock); /api/config; portal Display card; regenerate index_html.c.\n"+
+"- Rendering: single producer, render-on-change 1 Hz; budget "+b.cmds+" cmds = "+b.submits+" submits of <=16 (queue depth 3); field/stars/arc pre-baked bitmaps with palette lerp; dots/sun/moon blits; orientation tables 480x320 and 320x480; AP-mode untouched.\n"+
+"- Host-test: night_factor clamp+lerp endpoints, field_mode overrides, star opacity curve, crown/parabola/sine points, dot params, noon/zawal/dhuhr derivation, inZawal inclusivity, colour rule, clock clamp never <96, compact duration, moon phase, budget; docs STATUS/ROADMAP/Architecture; run pio run; report budget.";
+  try{await navigator.clipboard.writeText(p);toast("Firmware prompt copied");}
+  catch(e){const ta=document.createElement("textarea");ta.value=p;document.body.appendChild(ta);ta.select();document.execCommand("copy");ta.remove();toast("Firmware prompt copied");}
+});
+window.addEventListener("resize",()=>{screens.A.dims=null;screens.B.dims=null;render(true);});
+document.addEventListener("pointerdown",()=>ac(),{once:true});
+sync();render(true);
+requestAnimationFrame(loop);
+setInterval(()=>render(false),250);
+</script>
+</body>
+</html>

@@ -56,6 +56,12 @@ typedef enum {
     DM_CMD_SET_SCROLL_AREA,  /* arg.scroll_area  */
     DM_CMD_SET_SCROLL_START, /* arg.scroll_start */
     DM_CMD_SWAP,             /* no args (present)*/
+    /* Appended, not inserted: the numeric order is the ABI of every existing
+       producer's stored command. RECOLOURED text (fg on bg) for a face that is
+       not black -- the same glyph geometry as DM_CMD_DRAW_TEXT_SCALED, but each
+       glyph is tinted and painted opaquely over `bg`, which is what lets a
+       parchment/paper face repaint a value without an erase pass. */
+    DM_CMD_DRAW_TEXT_TINT,   /* arg.text_tint    */
 } dm_cmd_type_t;
 
 typedef struct {
@@ -69,6 +75,13 @@ typedef struct {
         struct { int16_t x, y; hal_gfx_color_t color; uint8_t font_id; char text[DM_MAX_TEXT_LEN]; } text;
         struct { int16_t x, y; uint8_t font_id; uint16_t target_h;
                  char text[DM_MAX_TEXT_LEN]; } text_scaled;
+        /* RECOLOURED scaled text: fg = glyph ink, bg = the rectangle behind it.
+           The glyph cell is painted opaquely, so the same x/y with a different
+           string leaves no residue as long as the caller pads fixed-width
+           fields (see df_pad_field() in display_faces). */
+        struct { int16_t x, y; uint8_t font_id; uint16_t target_h;
+                 hal_gfx_color_t fg, bg;
+                 char text[DM_MAX_TEXT_LEN]; } text_tint;
         struct { int16_t x, y; uint16_t icon_id; } icon;
         struct { int16_t x, y, w, h; } clip;
         struct { uint16_t tfa, vsa, bfa; } scroll_area;
@@ -204,6 +217,25 @@ static inline void dm_cmd_draw_text_scaled(dm_cmd_t *c, int16_t x, int16_t y,
         c->arg.text_scaled.text[i] = (text && text[i]) ? text[i] : '\0';
     }
     c->arg.text_scaled.text[DM_MAX_TEXT_LEN - 1] = '\0';
+}
+
+static inline void dm_cmd_draw_text_tint(dm_cmd_t *c, int16_t x, int16_t y,
+                                         uint8_t font_id, uint16_t target_h,
+                                         hal_gfx_color_t fg, hal_gfx_color_t bg,
+                                         const char *text) {
+    c->type = DM_CMD_DRAW_TEXT_TINT;
+    c->arg.text_tint.x = x;
+    c->arg.text_tint.y = y;
+    c->arg.text_tint.font_id = font_id;
+    c->arg.text_tint.target_h = target_h;
+    c->arg.text_tint.fg = fg;
+    c->arg.text_tint.bg = bg;
+    for (int i = 0; i < DM_MAX_TEXT_LEN - 1; i++) {
+        c->arg.text_tint.text[i] = (text && text[i]) ? text[i] : '\0';
+    }
+    /* Same rule as dm_cmd_draw_text(): stop one short so the NUL always fits
+       (DM_MAX_TEXT_LEN was 8 once, which is exactly why this loop is bounded). */
+    c->arg.text_tint.text[DM_MAX_TEXT_LEN - 1] = '\0';
 }
 
 static inline void dm_cmd_blit_icon(dm_cmd_t *c, int16_t x, int16_t y, uint16_t icon_id) {
