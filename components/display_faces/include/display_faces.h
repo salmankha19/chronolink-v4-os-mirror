@@ -102,9 +102,11 @@ bool display_faces_is_implemented(uint8_t id);
 
 /* Masjid label ("PRAYER TIMINGS FOR <label>"): 26 printable characters plus
    the NUL, which is exactly what svc_config's masjid_label accepts. The whole
-   footer line is at most 26 + 20 = 46 characters, so it is printed as TWO
-   commands (the fixed prefix and the label) -- one would overflow
-   DM_MAX_TEXT_LEN (32). */
+   footer line would be up to 19 + 26 = 45 characters, so face 0 prints it as
+   ONE command only when prefix and label fit the 31 usable characters of
+   DM_MAX_TEXT_LEN; otherwise it prints the label alone, because a truncated
+   mosque name is worse than a bare one. Its staging buffer is therefore sized
+   for the 46-byte pair (45 + NUL), not for the command. */
 #define DF_MASJID_MAX     27
 
 /* Pills in the hero: sunrise, sunset and the Jumu'ah reminder. A fixed count

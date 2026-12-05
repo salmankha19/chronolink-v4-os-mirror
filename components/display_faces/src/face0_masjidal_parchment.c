@@ -379,6 +379,16 @@ static void df_build_next(char *out, size_t cap, const display_face_data_t *d,
            the same 16-column field behind. */
         char tmp[DF_NEXT_COLS + 1];
 
+        /* 7 (padded name) + 4 (" IN ") + the 5 digits a uint16_t can need + NUL
+           = 17 == sizeof tmp, so the buffer is exactly the compiler-visible
+           worst case and this branch cannot truncate. The value is in fact
+           below 6000 (4 digits), but the buffer is sized from the type, not
+           from the guard. */
+        _Static_assert(sizeof tmp >= DF_LABEL_COLS + (sizeof(" IN ") - 1u)
+                                   + 5u + 1u,
+                       "the countdown line must hold the name, \" IN \" and a "
+                       "uint16_t minute count");
+
         if (in >= 100u * 60u) {
             snprintf(tmp, sizeof tmp, "%s IN --", name);
         } else {
@@ -902,7 +912,21 @@ bool display_face0_bake(const display_face_geom_t *g,
            truncated mosque name is worse than a bare one. */
         if (hl.has_footer) {
             static const char k_pre[] = "PRAYER TIMINGS FOR ";
-            char line[DF_CMD_TEXT_MAX + 1];
+            /* Sized from the worst case the two calls below can be handed --
+               19 prefix characters + the 26-character label svc_config accepts
+               + NUL = 46 -- and not from DF_CMD_TEXT_MAX. Sizing it from the
+               command width is what -Wformat-truncation rejects: the compiler
+               must assume the label can reach its type's maximum (26 bytes in
+               a char[DF_MASJID_MAX]), and it cannot see that the branch below
+               already refuses any prefix+label longer than 31. Behaviour is
+               unchanged: both branches still store at most 31 characters, and
+               dm_cmd_draw_text_tint() copies at most DM_MAX_TEXT_LEN - 1 = 31
+               of them, so the painted line is byte for byte the same. */
+            char line[sizeof("PRAYER TIMINGS FOR ") + 26];
+
+            _Static_assert(sizeof line >= (sizeof k_pre - 1u) + DF_MASJID_MAX,
+                           "the footer buffer must hold the prefix, the widest "
+                           "label svc_config accepts, and a NUL");
 
             if (strlen(style->masjid_label) + sizeof k_pre - 1u
                     <= (size_t)DF_CMD_TEXT_MAX) {
@@ -935,6 +959,32 @@ bool display_face0_bake(const display_face_geom_t *g,
  * -------------------------------------------------------------------------- */
 
 #define DF_KEY_CAP 224
+
+/* Worst-case lengths of the two key formats, counted from the types that feed
+   them so the numbers are checkable rather than folklore:
+     style block   six uint8 numerics (3 digits each)            18
+                   two uint16 numerics (5 digits each)           10
+                   nine flags (one digit each)                    9
+                   sixteen commas                                16
+                   the widest label (26) + NUL                   27  ->  80
+     tick key      "F0T|" 4 + style 79 + eight "|%u" (1,1,3,3,3,3,5,5 = 24)
+                   + three "|%s" (23 + 23 + 17 + 3 separators) + NUL  -> 182
+     bake key      "F0B|" 4 + style 79 + "|" + 5 x 5 digits + 4 commas   (30)
+                   + "|" + 5 x 5 digits + 4 commas (30)
+                   + "|" + 2 x 5 digits + 1 comma (12) + NUL         -> 156
+   (a printed time is a uint16_t, so DF_TIME_NONE=65535 is 5 digits, not 3).
+   The asserts are why a caller may hand DF_KEY_CAP bytes to either key
+   function and get a complete key instead of a silent 0. */
+#define DF_KEY_STYLE_MAX 80
+#define DF_KEY_FULL_MAX  182
+#define DF_KEY_BAKE_MAX  156
+
+_Static_assert(DF_KEY_CAP >= DF_KEY_STYLE_MAX,
+               "the style block of a draw key must fit the key scratch buffer");
+_Static_assert(DF_KEY_CAP >= DF_KEY_FULL_MAX,
+               "DF_KEY_CAP bytes must hold a complete tick key");
+_Static_assert(DF_KEY_CAP >= DF_KEY_BAKE_MAX,
+               "DF_KEY_CAP bytes must hold a complete bake key");
 
 /* The style half of both keys, in one place: the two keys cannot disagree about
    which fields the style has, and adding a style field is one edit here. A

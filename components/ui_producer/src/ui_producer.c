@@ -166,6 +166,17 @@ typedef enum {
    ("MODE MANUAL OFF"), and "FACE PARCHMENT" fits in 14. */
 #define UI_LABEL_MAX 16
 
+/* Scratch for one unpadded label, before set_field() pads it. The widest forms
+   this file builds are "MODE MANUAL OFF" and "LAMP MANUAL OFF": 5 ("MODE ") +
+   6 ("MANUAL") + 1 + 3 ("OFF") + NUL = 16. Every other format is shorter
+   ("CYCLE LAMP OFF" 15, "FACE PARCHMENT" 15, "BL MANUAL 100%" 13,
+   "BRI+ 100%" 10), so 16 is the bound and 24 is the buffer both users declare. */
+#define UI_RAW_MAX 24
+
+_Static_assert(UI_RAW_MAX >= 5u + 6u + 1u + 3u + 1u,
+               "the label scratch buffer must hold the widest control label "
+               "and a NUL");
+
 /* Lamp brightness step of the -/+ buttons, in percent. 10 % is one visible
    notch of the 0..100 range; a tap renders exactly one frame, so the step size
    costs nothing and never repeats. */
@@ -287,6 +298,14 @@ _Static_assert(SVC_CONFIG_FACE_DIAL_MODE_COUNT == 2,
                "dial_mode is min|mmss -- the face reads exactly two forms");
 _Static_assert(DF_FACE0_TICK_MAX_CMDS <= DM_MAX_CMDS_PER_FRAME,
                "a face tick frame must fit one display_manager frame");
+/* The composed chip and the numeric Hijri line are built into fixed buffers, so
+   their worst cases are asserted instead of trusted: an int8_t temperature
+   bottoms out at -128, a uint8_t humidity tops out at 100, and the Hijri year
+   is a uint16_t. */
+_Static_assert(DF_CHIP_MAX >= sizeof("-128C 100%"),
+               "the composed weather chip must fit the chip buffer");
+_Static_assert(DF_LINE_MAX >= sizeof("00/00/00000"),
+               "the numeric Hijri line must fit a date line");
 
 /* Configuration snapshot, re-read once per poll. s_cfg_known exists because
    svc_config_get() can fail (ESP_ERR_INVALID_STATE before svc_config_start(),
@@ -307,6 +326,9 @@ static bool         s_cfg_known = false;
                    finished bake (it is this file's chrome, not the face's)
    The tick tier reuses s_last_text: whatever the face last painted -- bake or
    tick -- is what is on the panel, and its key says so. */
+/* 256 bytes: display_face0_key()'s own worst case (the style block plus eight
+   numerics and three text fields) is 182 and the bake key's is 156, so this
+   buffer is never the reason a key comes back 0. */
 static char    s_face0_key[256] = {0};
 static uint8_t s_face0_page = DF_FACE0_BAKE_FRAMES;
 static bool    s_face0_set_pending = false;
@@ -371,7 +393,7 @@ static void refresh_lamp_label(void)
 
     if (svc_led_get_state(&led) == ESP_OK) {
         /* Longest form is "LAMP MANUAL OFF" (15 of the 16 columns). */
-        char raw[24];
+        char raw[UI_RAW_MAX];
         snprintf(raw, sizeof raw, "LAMP %s %s",
                  lamp_mode_name(led.mode), led.commanded_on ? "ON" : "OFF");
         set_lamp_label(raw);
@@ -738,7 +760,7 @@ static void control_layout(int W, int H, ui_rect_t out[UI_BTN_COUNT])
  */
 static void build_control_labels(char labels[UI_BTN_COUNT][UI_LABEL_MAX])
 {
-    char raw[24];
+    char raw[UI_RAW_MAX];
     svc_led_state_t led;
 
     if (svc_led_get_state(&led) == ESP_OK) {
@@ -1079,6 +1101,13 @@ static bool render_control_page(bool need_clear)
     char labels[UI_BTN_COUNT][UI_LABEL_MAX];
     char draw_key[160];
 
+    /* "CTL_" + seven (UI_LABEL_MAX - 1)-column labels + six separators + NUL
+       = 116, so the 160-byte buffer cannot be why a key is short. */
+    _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_CONTROL) - 1u)
+                                   + UI_BTN_COUNT * (UI_LABEL_MAX - 1)
+                                   + (UI_BTN_COUNT - 1) + 1u,
+                   "the control-page draw key must hold every padded label");
+
     build_control_labels(labels);
 
     snprintf(draw_key, sizeof draw_key, UI_KEY_CONTROL "%s|%s|%s|%s|%s|%s|%s",
@@ -1371,7 +1400,15 @@ static void ui_producer_task(void *arg)
             }
 
             char draw_key[128];
-            snprintf(draw_key, sizeof(draw_key), UI_KEY_AP "%s_%s", ssid, pass);
+
+            /* "AP_" + a 32-character SSID + "_" + a 16-character passphrase +
+               NUL = 53; both getters are given exactly those maxima. */
+            _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_AP) - 1u)
+                                           + 32u + 1u + 16u + 1u,
+                           "the AP draw key must hold the widest SSID and "
+                           "passphrase");
+
+            snprintf(draw_key, sizeof draw_key, UI_KEY_AP "%s_%s", ssid, pass);
 
             if (strcmp(draw_key, s_last_text) != 0) {
                 dm_frame_t frame;
@@ -1546,10 +1583,36 @@ static void ui_producer_task(void *arg)
         /* Unique hash including the page, the dates, the banner state and the
            lamp badge forces redraws on transitions (page switch, midnight, RTC
            trust change, banner show/hide, svc_led switching the lamp on or
-           off). 160 bytes covers the type-level worst case: prefix[5] +
-           buf[48] + greg_date[24] + hijri_date[32] + s_lamp_label[17] +
-           separators + %d + NUL = 131, with headroom for future growth. */
+           off). Worst case, counted from the types the format string is handed
+           and not from the sizes of the arrays that hold them:
+             buf         "%d:%02d%s%s%s": 11 + 1 + 3 + 2 + 9 + 5   = 31
+                         (int %d, ':', %02d, AM/PM, " *no sync", " *upd")
+             greg_date   "%a %d %b %Y"                              = 11
+             hijri_date  "%02u/%02u/%u": 2 + 1 + 2 + 1 + 5          = 11
+             s_lamp_label  UI_LAMP_LABEL_W padded columns           = 16
+             draw_key    "FACE_" 5 + the four fields + 4 "|" + 11
+                         (the %d of a bool) + NUL                    = 138
+           so the 160-byte buffer keeps 22 bytes of headroom. (This comment
+           used to sum the array sizes and claim 131, which is not the bound the
+           format string needs.) The asserts below compare against each field's
+           CAPACITY, an upper bound on the worst case above, so they stay true
+           if a field ever grows -- and they stop this comment going stale
+           again. */
         char draw_key[160];
+
+        _Static_assert(sizeof buf >= 31u + 1u,
+                       "the 12-hour clock line must hold AM/PM, the sync "
+                       "suffix and the regeneration marker");
+        _Static_assert(sizeof greg_date >= 11u + 1u,
+                       "the Gregorian date line must hold \"%a %d %b %Y\"");
+        _Static_assert(sizeof hijri_date >= 11u + 1u,
+                       "the Hijri date line must hold a uint16_t year");
+        _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_FACE) - 1u)
+                                       + (sizeof buf - 1u)
+                                       + (sizeof greg_date - 1u)
+                                       + (sizeof hijri_date - 1u)
+                                       + 11u + UI_LAMP_LABEL_W + 4u + 1u,
+                       "the clock draw key must hold every field it hashes");
         snprintf(draw_key, sizeof(draw_key), UI_KEY_FACE "%s|%s|%s|%d|%s",
                  buf, greg_date, hijri_date, (int)show_banner, s_lamp_label);
 
