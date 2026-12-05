@@ -740,17 +740,47 @@ is hardware verification only — see "Open verification" in that ledger.
     too short to hold three rows, and the footer is dropped when the hero has no
     room (480x320 shows both, 320x480 shows the pills only); the dial readout
     lives on the hero's countdown line because a 40 px dial cannot hold five
-    glyphs.
-- `display_faces_host_tests`: **156 checks, 0 failures**, `gcc`/`g++`
-  `-Wall -Wextra` clean, plus a **negative control that was actually run**: the
-  tick was mutated to emit one bake layer (the five card labels) per second, the
-  suite failed on four budget checks (`== 14` for a full data set, `== 13` for
-  the invalid-time and 24-hour frames, `== 13` for the chip-off frame), and the
-  mutation was then reverted and the suite re-run green. A saturated frame is
-  silent (the 16-slot array and `df_push_text`'s bound stop it at 16), which is
-  exactly why the composition assertions -- and the always-on
-  "14 + 5 > 16" arithmetic check -- are what carry the budget rather than the
-  `<= 16` bound alone.
+    glyphs (see the adaptive rule below).
+- **Current-interval highlight and the `+1d` tomorrow marker.** The
+  highlighted accent bar is the interval the panel is *in* -- the previous adhan
+  in the cycle, `face0_current_idx()` -- and **not** `next_idx`. After Isha the
+  next adhan is tomorrow's Fajr, but the running interval is still Isha's, so
+  highlighting Fajr would claim a prayer that has not started; before Fajr the
+  same arithmetic gives yesterday's Isha. `next_idx` keeps its old meaning (the
+  next adhan, which is what the countdown line counts to), so no caller changes.
+  Tomorrow-ness is **derived**, not a second flag
+  (`face0_next_is_tomorrow()`: `next_idx == 0`, Isha known, clock at or past
+  Isha), so a stale published Isha cannot make the face claim "tomorrow" for a
+  Fajr that is hours away. The marker rides inside the existing 7-column name
+  field (`FAJR+1d`): the line stays exactly 16 columns, the 17-byte buffer and
+  its `_Static_assert` are untouched, and the tick is still **14 commands**
+  (**13** when the time is unknown).
+- **Adaptive countdown readout.** `dial_mode=min` prints the whole minute count
+  below an hour and `hh:mm` from an hour up (`DHUHR   IN 42` -> `DHUHR   IN
+  01:15`, `FAJR+1d IN 07:19`); `dial_mode=mmss` is unchanged (`hh:mm` of the
+  remaining minutes, `DHUHR   IN 00:42`). Both branches are five columns, so an
+  overnight count can no longer read `IN 439` and the opaque repaint still
+  covers the readout it replaces. The host suite pins the 42 / 59 / 60-minute
+  boundaries.
+- `tools/face1.html` mirrors all of it: the filled card is `st().cur`, the hero
+  string comes from `nextLine()` (byte-for-byte the firmware line), and the
+  `· TOMORROW` gloss beside it is **preview-only chrome**, emitted iff the
+  firmware `+1d` marker is present. `render()` verifies that structure
+  (`structureOk()`) and paints the error banner on a mismatch, so the gloss
+  cannot drift from the line. The preview also boots **live**: `live` / `off` /
+  `day` are session state and are no longer persisted, and a
+  "SIMULATED TIME — press Now" badge appears whenever `live=false`.
+- `display_faces_host_tests`: **174 checks, 0 failures**, `gcc`/`g++`
+  `-Wall -Wextra` clean, plus two **negative controls that were actually run**.
+  (1) The tick was mutated to emit one bake layer (the five card labels) per
+  second: the suite failed on four budget checks (`== 14` for a full data set,
+  `== 13` for the invalid-time and 24-hour frames, `== 13` for the chip-off
+  frame). (2) `face0_current_idx()` was mutated to return `next_idx`: five
+  highlight/wrap checks failed and the suite exited non-zero. Both mutations
+  were reverted and the suite re-run green. A saturated frame is silent (the
+  16-slot array and `df_push_text`'s bound stop it at 16), which is exactly why
+  the composition assertions -- and the always-on "14 + 5 > 16" arithmetic
+  check -- are what carry the budget rather than the `<= 16` bound alone.
 - Panel verification pending (bringup stage 1): parchment legibility at
   brightness extremes, dial arc smoothness, SET overlay contrast on cream,
   CONTROL/AP return re-bake on glass, and the new pill row / footer / micro
@@ -1181,7 +1211,7 @@ this, and is it proven?"
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
-| 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (156 checks, both orientations, gates one at a time, proven negative control); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
+| 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |

@@ -562,10 +562,11 @@ static void face_fill_data(const svc_time_snapshot_t *snap, display_face_data_t 
                  (unsigned)times.hijri_year);
     }
 
-    /* Countdown to the next adhan TODAY. After Isha there is none, so next_idx
-       stays DF_NONE and the face drops the line instead of counting across
-       midnight to tomorrow's Fajr -- for those hours the printed dates belong to
-       the wrong day. */
+    /* Countdown to the next adhan, INCLUDING the overnight one. When every adhan
+       of today has already passed, the next one is tomorrow's Fajr: the line then
+       counts across midnight, and the face marks that case with "+1d" inside its
+       7-column name field so the hours it adds are visible instead of being a
+       quiet lie about today. Before Fajr this is simply today's first adhan. */
     if (d->valid && !d->rtc_untrusted) {
         const int now_min = (int)d->hour24 * 60 + (int)d->minute;
         int       next    = -1;
@@ -578,8 +579,13 @@ static void face_fill_data(const svc_time_snapshot_t *snap, display_face_data_t 
             }
         }
 
+        if (next < 0 && d->adhan_min[0] != (uint16_t)DF_TIME_NONE) {
+            next = 0;   /* nothing left today: the next adhan is tomorrow's Fajr */
+        }
+
         if (next >= 0) {
             int span = 0;
+            int in;
 
             if (next > 0 && d->adhan_min[next - 1] != (uint16_t)DF_TIME_NONE) {
                 span = (int)d->adhan_min[next] - (int)d->adhan_min[next - 1];
@@ -590,8 +596,15 @@ static void face_fill_data(const svc_time_snapshot_t *snap, display_face_data_t 
                        (int)d->adhan_min[0];
             }
 
+            /* Fajr behind us means tomorrow's: that is the only wrap, and it is
+               also the only case where the bar crosses midnight. */
+            in = (int)d->adhan_min[next] - now_min;
+            if (in <= 0) {
+                in += 24 * 60;
+            }
+
             d->next_idx      = (uint8_t)next;
-            d->next_in_min   = (uint16_t)((int)d->adhan_min[next] - now_min);
+            d->next_in_min   = (uint16_t)in;
             d->next_span_min = (uint16_t)(span > 0 ? span : 0);
         }
     }

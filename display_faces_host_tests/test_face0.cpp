@@ -26,8 +26,9 @@
  *                 labels/times (including the dashes form when data is NULL)
  *   tick          the command budget (one frame per second), the fixed-width
  *                 clock field, AM/PM, both date lines uppercased, the countdown
- *                 line, the stateless dial, the progress fill arithmetic, the
- *                 chip, and the accent bar that follows next_idx
+ *                 line (whole minutes / hh:mm, "+1d" on tomorrow's Fajr), the
+ *                 stateless dial, the progress fill arithmetic, the chip, and the
+ *                 accent bar that follows the CURRENT interval (not next_idx)
  *   keys          tick key changes with the clock/weather, bake key does not;
  *                 bake key changes with a printed prayer time, tick key does not
  *   assets        the generated lattice: sizes, ids, colours, periodicity
@@ -113,7 +114,55 @@ static display_face_data_t sample_data()
     return d;
 }
 
+/* 22:46 on a December night, Horsham: face1.html's own winter row
+   (06:05 / 11:56 / 13:40 / 16:01 / 17:32). Every adhan of the day has passed, so
+   the next one is TOMORROW's Fajr -- 07:19 away, across midnight -- while the
+   interval the panel is sitting in is still Isha's. This is the fixture the face
+   has to get right twice over: the highlight must stay on Isha and the countdown
+   must say "+1d" rather than pretending Fajr is 07:19 away today. */
+static display_face_data_t night_data()
+{
+    display_face_data_t d = sample_data();
+
+    d.hour24 = 22;
+    d.minute = 46;
+    d.second = 0;
+
+    d.adhan_min[0] = 6 * 60 + 5;    /* Fajr     06:05 */
+    d.adhan_min[1] = 11 * 60 + 56;  /* Dhuhr    11:56 */
+    d.adhan_min[2] = 13 * 60 + 40;  /* Asr      13:40 */
+    d.adhan_min[3] = 16 * 60 + 1;   /* Maghrib  16:01 */
+    d.adhan_min[4] = 17 * 60 + 32;  /* Isha     17:32 */
+
+    d.next_idx      = 0;            /* tomorrow's Fajr */
+    d.next_in_min   = (uint16_t)(24 * 60 - (22 * 60 + 46) + d.adhan_min[0]);
+    d.next_span_min = (uint16_t)(24 * 60 - d.adhan_min[4] + d.adhan_min[0]);
+    return d;
+}
+
 /* ---- frame helpers ----------------------------------------------------- */
+
+/* Index of the accent bar painted in the style's highlight colour, or -1. The
+   progress fill uses the same colour, so the match is on the bar's position: the
+   accents live inside the cards, the fill in the hero. This is the face's
+   "highlighted card" -- the prayer whose interval is running. */
+static int highlight_index(const dm_frame_t *f, const display_face_geom_t *g,
+                           const display_face_style_t *st)
+{
+    for (int i = 0; i < (int)f->cmd_count; i++) {
+        if (f->cmds[i].type != DM_CMD_FILL_RECT ||
+            f->cmds[i].arg.rect.color != df_highlight(st)) {
+            continue;
+        }
+        for (int k = 0; k < DF_PRAYER_COUNT; k++) {
+            if (f->cmds[i].arg.rect.x == g->accent[k].x &&
+                f->cmds[i].arg.rect.y == g->accent[k].y) {
+                return k;
+            }
+        }
+    }
+    return -1;
+}
 
 /* The n-th *text* command in the frame, not the n-th command: the tick frame
    interleaves circles, lines and rectangles between the labels, and a test
@@ -643,8 +692,9 @@ int main(void)
            "the Gregorian line is uppercased and padded to 16 columns");
     expect(strcmp(text_at(&tf, 3), "12 RABI I 1448  ") == 0,
            "the Hijri line is uppercased, 16 columns wide");
-    expect(strcmp(text_at(&tf, 4), "DHUHR   IN 75   ") == 0,
-           "the countdown names the next prayer and counts whole minutes");
+    expect(strcmp(text_at(&tf, 4), "DHUHR   IN 01:15") == 0,
+           "the countdown names the next prayer and, an hour or more out, reads"
+           " hh:mm (5 columns of the 16-column field)");
 
     const dm_cmd_t *dial_clear = nth_type(&tf, DM_CMD_FILL_CIRCLE, 0);
     const dm_cmd_t *hand       = nth_type(&tf, DM_CMD_DRAW_LINE, 0);
@@ -709,8 +759,12 @@ int main(void)
     }
     expect(accent_cmds == DF_PRAYER_COUNT && accent_ok,
            "all five accent bars are repainted each tick (highlight or muted)");
-    expect(hl_count == 1 && hl_index == (int)d.next_idx,
-           "exactly the next prayer's accent bar carries the highlight");
+    expect(hl_count == 1 && hl_index == 0,
+           "exactly the CURRENT interval's accent bar carries the highlight:"
+           " 07:05 sits inside Fajr's interval, so Fajr -- not Dhuhr, the next"
+           " adhan the line counts to");
+    expect(highlight_index(&tf, &land, &st) == 0,
+           "the highlight_index() helper agrees with the manual scan");
 
     /* ---------- tick: no time, no RTC, no weather ----------------------- */
     display_face_data_t bad = sample_data();
@@ -838,6 +892,37 @@ int main(void)
         expect(strcmp(text_at(&tf, 4), "DHUHR   IN 01:15") == 0,
                "dial_mmss=true prints the countdown as hh:mm");
 
+        /* Under an hour the two dial_mode values differ, and both still fill the
+           bottom five columns: dial_mode=min keeps the whole-minute count,
+           dial_mode=mmss prints 00:mm. From an hour up they agree, which is the
+           point of the rule -- an overnight count must never read "IN 439". */
+        display_face_data_t soon = sample_data();
+
+        soon.next_in_min = 42;
+        memset(&tf, 0, sizeof tf);
+        (void)display_face0_tick(&land, &st, &soon, &tf);
+        expect(strcmp(text_at(&tf, 4), "DHUHR   IN 42   ") == 0 &&
+               strlen(text_at(&tf, 4)) == 16,
+               "dial_mode=min under an hour keeps whole minutes, padded to 16");
+
+        memset(&tf, 0, sizeof tf);
+        (void)display_face0_tick(&land, &mmss, &soon, &tf);
+        expect(strcmp(text_at(&tf, 4), "DHUHR   IN 00:42") == 0 &&
+               strlen(text_at(&tf, 4)) == 16,
+               "dial_mode=mmss under an hour prints 00:mm in the same 5 columns");
+
+        soon.next_in_min = 59;
+        memset(&tf, 0, sizeof tf);
+        (void)display_face0_tick(&land, &st, &soon, &tf);
+        expect(strcmp(text_at(&tf, 4), "DHUHR   IN 59   ") == 0,
+               "59 minutes is still a minute count (dial_mode=min)");
+
+        soon.next_in_min = 60;
+        memset(&tf, 0, sizeof tf);
+        (void)display_face0_tick(&land, &st, &soon, &tf);
+        expect(strcmp(text_at(&tf, 4), "DHUHR   IN 01:00") == 0,
+               "the 60-minute boundary flips dial_mode=min to hh:mm");
+
         /* weather_enable = false: no chip command, and one fewer command. */
         display_face_style_t nowx = default_style();
 
@@ -897,6 +982,94 @@ int main(void)
                        "card_px caps the printed card text height (10 px)");
             }
         }
+    }
+
+    /* ---------- tick: the current interval, and the overnight next ------- */
+    printf("--- tick: current highlight, overnight next ---\n");
+    {
+        /* 22:46 -- every adhan of today has passed. The next one is TOMORROW's
+           Fajr, 439 minutes away, and the line has to say so without widening:
+           "+1d" fits inside the 7-column name field, so the frame is still 16
+           columns and still 14 commands. The highlight stays on Isha, because
+           Isha's interval is the one the panel is in. */
+        display_face_data_t night = night_data();
+        dm_frame_t           nf;
+
+        memset(&nf, 0, sizeof nf);
+        expect(display_face0_tick(&land, &st, &night, &nf),
+               "the overnight tick builds a frame");
+        expect(nf.cmd_count == 14 && nf.cmd_count <= DF_FACE0_TICK_MAX_CMDS,
+               "the +1d line costs the same 14 commands (no new command)");
+        expect(strcmp(text_at(&nf, 4), "FAJR+1d IN 07:19") == 0,
+               "22:46 prints FAJR+1d IN 07:19 -- the marker lives inside pad7");
+        expect(strlen(text_at(&nf, 4)) == 16,
+               "the +1d line is still exactly 16 columns (no widening, no spill)");
+        expect(highlight_index(&nf, &land, &st) == 4,
+               "22:46 highlights ISHA: the interval that is running, not the next"
+               " adhan (tomorrow's Fajr)");
+
+        /* The form of the number does not touch the name field: the 24-hour clock
+           only moves the text slots. */
+        {
+            display_face_style_t n24 = default_style();
+
+            n24.time_24h = true;
+            memset(&nf, 0, sizeof nf);
+            (void)display_face0_tick(&land, &n24, &night, &nf);
+            expect(strcmp(text_at(&nf, 3), "FAJR+1d IN 07:19") == 0,
+                   "24-hour mode moves the slots and keeps FAJR+1d IN 07:19");
+            expect(highlight_index(&nf, &land, &n24) == 4,
+                   "24-hour mode highlights ISHA too");
+        }
+
+        /* 05:00 -- today's Fajr is 65 minutes away, so it is NOT tomorrow and the
+           marker must be absent. The highlighted interval is still Isha's
+           (yesterday's): the same rule, seen from the other side of midnight. */
+        display_face_data_t dawn = night;
+
+        dawn.hour24        = 5;
+        dawn.minute        = 0;
+        dawn.second        = 0;
+        dawn.next_idx      = 0;
+        dawn.next_in_min   = 65;                /* 05:00 -> 06:05 */
+        memset(&nf, 0, sizeof nf);
+        (void)display_face0_tick(&land, &st, &dawn, &nf);
+        expect(strcmp(text_at(&nf, 4), "FAJR    IN 01:05") == 0,
+               "05:00 prints FAJR    IN 01:05 -- today's Fajr, no marker");
+        expect(highlight_index(&nf, &land, &st) == 4,
+               "05:00 highlights ISHA (yesterday's interval), never Fajr");
+
+        /* The marker is derived, not carried by a second flag: without an Isha
+           time there is no proof that it is night, so the face stays plain. */
+        display_face_data_t blind = night;
+
+        blind.adhan_min[DF_PRAYER_COUNT - 1] = (uint16_t)DF_TIME_NONE;
+        memset(&nf, 0, sizeof nf);
+        (void)display_face0_tick(&land, &st, &blind, &nf);
+        expect(strncmp(text_at(&nf, 4), "FAJR    IN", 10) == 0,
+               "no Isha time means no +1d claim: the line stays plain FAJR");
+
+        /* Only Fajr can be a day ahead, because only Fajr's index wraps. */
+        display_face_data_t asr = night;
+
+        asr.next_idx      = 2;
+        asr.next_in_min   = 62;
+        asr.next_span_min = 120;
+        memset(&nf, 0, sizeof nf);
+        (void)display_face0_tick(&land, &st, &asr, &nf);
+        expect(strcmp(text_at(&nf, 4), "ASR     IN 01:02") == 0,
+               "only Fajr takes the +1d marker (ASR stays ASR at the same clock)");
+
+        /* No next prayer at all: no highlight, exactly as before. */
+        display_face_data_t none = sample_data();
+
+        none.next_idx = DF_NONE;
+        memset(&nf, 0, sizeof nf);
+        (void)display_face0_tick(&land, &st, &none, &nf);
+        expect(highlight_index(&nf, &land, &st) == -1,
+               "an unknown next prayer leaves every accent bar muted");
+        expect(count_type(&nf, DM_CMD_FILL_RECT) == 6,
+               "an unknown next prayer still paints the fill and five accents");
     }
 
     expect(!display_face0_tick(NULL, &st, &d, &tf), "tick rejects a NULL geometry");
