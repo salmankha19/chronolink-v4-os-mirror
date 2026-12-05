@@ -250,6 +250,11 @@ typedef struct {
     uint16_t adhan_min[DF_PRAYER_COUNT];  /* minutes since midnight, or DF_NONE */
     uint16_t jamat_min[DF_PRAYER_COUNT];  /* minutes since midnight, or DF_NONE */
 
+    /* The NEXT adhan, which is what the countdown line prints. After Isha it is
+       TOMORROW's Fajr (index 0 with next_in_min counted across midnight); the
+       face marks that case with "+1d" inside its 7-column name field. It is NOT
+       the prayer the highlighted card shows -- that one is the interval the
+       panel is in, i.e. the previous index in the cycle. */
     uint8_t  next_idx;              /* 0..DF_PRAYER_COUNT-1, or DF_NONE      */
     uint16_t next_in_min;           /* minutes until that prayer             */
     uint16_t next_span_min;         /* minutes from the previous prayer to it;
@@ -361,9 +366,10 @@ bool display_face0_bake(const display_face_geom_t *g,
                         dm_frame_t *out);
 
 /* Build the live frame: clock, dates, countdown, dial, progress, chip and the
-   highlight that follows `data->next_idx`. At most DF_FACE0_TICK_MAX_CMDS
-   commands: 14 with a full data set, 13 when the time is unknown (no hand).
-   One frame per second at worst. */
+   highlight on the CURRENT interval's prayer (previous index in the cycle; after
+   Isha and before Fajr that is Isha). At most DF_FACE0_TICK_MAX_CMDS commands:
+   14 with a full data set, 13 when the time is unknown (no hand). One frame per
+   second at worst. */
 bool display_face0_tick(const display_face_geom_t *g,
                         const display_face_style_t *style,
                         const display_face_data_t *data,

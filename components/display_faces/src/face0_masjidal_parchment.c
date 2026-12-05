@@ -47,6 +47,12 @@
  * tick carries only live values. Both keys include the whole style, so a style
  * change re-bakes instead of leaving a ghost of a rectangle that moved.
  *
+ * TWO DIFFERENT QUESTIONS, TWO DIFFERENT ANSWERS: the highlighted accent bar
+ * marks the prayer whose INTERVAL the panel is in (after Isha and before Fajr
+ * that is Isha), while the countdown line counts to the next ADHAN (after Isha:
+ * tomorrow's Fajr, whose name carries the "+1d" marker). Highlighting the next
+ * prayer instead would claim a prayer that has not started.
+ *
  * The dial is a sweeping second hand: the ring is baked, the interior is cleared
  * and the hand redrawn. Clearing is what keeps the face stateless -- a face that
  * had to remember the previous angle to erase it could not be tested with one
@@ -334,19 +340,83 @@ static void df_build_meridiem(char *out, size_t cap, const display_face_data_t *
     memcpy(out, (d->hour24 < 12u) ? "AM" : "PM", 3);
 }
 
+/* The prayer whose interval we are in: the interval that began with the
+   previous adhan in the cycle. This is what the highlighted accent bar marks.
+
+   It is NOT `next_idx`. After Isha the next adhan is tomorrow's Fajr, yet the
+   interval the panel is sitting in is still Isha's, so highlighting Fajr would
+   claim a prayer that has not started; before Fajr the same arithmetic gives
+   yesterday's Isha, again because that is the interval that is running.
+
+   Returns -1 when there is nothing trustworthy to derive it from; the tick then
+   leaves every accent bar muted, the same picture it has always drawn for an
+   unknown next prayer. */
+static int face0_current_idx(const display_face_data_t *d)
+{
+    if (!d || !d->valid || d->rtc_untrusted) {
+        return -1;
+    }
+    if (d->next_idx >= DF_PRAYER_COUNT) {
+        return -1;
+    }
+    return (d->next_idx == 0) ? (DF_PRAYER_COUNT - 1) : ((int)d->next_idx - 1);
+}
+
+/* True when `next_idx == 0` means TOMORROW's Fajr rather than today's: the only
+   way the index can be 0 while every adhan of today has already passed. Only
+   Fajr can be a day ahead, which is why the marker needs no room of its own --
+   "+1d" fits inside the 7-column name field ("FAJR+1d") and the line stays 16
+   columns, so the 17-byte buffer and its _Static_assert are untouched.
+
+   Derived from the data instead of a second flag: there is one truth, and a
+   caller that publishes a stale Isha time cannot make the face claim "tomorrow"
+   for a Fajr that is still hours away. */
+static bool face0_next_is_tomorrow(const display_face_data_t *d)
+{
+    if (!d || !d->valid || d->rtc_untrusted) {
+        return false;
+    }
+    if (d->next_idx != 0) {
+        return false;
+    }
+    if (d->adhan_min[DF_PRAYER_COUNT - 1] == (uint16_t)DF_TIME_NONE) {
+        return false;   /* without Isha there is no proof that it is night */
+    }
+    return ((int)d->hour24 * 60 + (int)d->minute) >=
+           (int)d->adhan_min[DF_PRAYER_COUNT - 1];
+}
+
+/* The 7-column name field: "MAGHRIB", "FAJR   ", or "FAJR+1d" while the
+   countdown runs to tomorrow's Fajr. */
+static void face0_build_name(char *out, size_t cap, const display_face_data_t *d)
+{
+    df_pad_field(out, cap,
+                 face0_next_is_tomorrow(d) ? "FAJR+1d"
+                                           : k_prayer_name[d->next_idx],
+                 DF_LABEL_COLS);
+}
+
 /* "MAGHRIB IN 01:23", "NO PRAYER DATA  ", or "TIME NOT SET    " -- always
    DF_NEXT_COLS wide.
 
-   `mmss` selects the form of the number, which is what the contract's
-   dial_mode does: whole minutes ("DHUHR IN 75") or hours:minutes
-   ("DHUHR   IN 01:15"). The dial itself is 40 px across and cannot hold five
-   glyphs, so this line IS the face's dial readout. */
+   The number occupies five columns in BOTH dial_mode values once the gap is an
+   hour or more: "IN 439" for an overnight count is unreadable, and the field
+   has the room. `mmss` (dial_mode=mmss) always prints hh:mm of the remaining
+   minutes; dial_mode=min prints the whole minute count below an hour ("DHUHR
+   IN 42") and hh:mm from an hour up. The width never changes, so the opaque
+   blit always covers the readout it replaces.
+
+   After Isha the line counts to tomorrow's Fajr and the name carries the "+1d"
+   marker ("FAJR+1d IN 07:19"): 7 + 4 + 5 = 16 columns either way. The dial
+   itself is 40 px across and cannot hold five glyphs, so this line IS the
+   face's dial readout. */
 static void df_build_next(char *out, size_t cap, const display_face_data_t *d,
                           bool mmss)
 {
-    char name[DF_LABEL_COLS + 1];
-    char hhmm[6];
+    char     name[DF_LABEL_COLS + 1];
+    char     hhmm[6];
     uint16_t in;
+    bool     wide;   /* hh:mm rather than a whole-minute count */
 
     if (!out || cap < DF_NEXT_COLS + 1) {
         return;
@@ -360,9 +430,11 @@ static void df_build_next(char *out, size_t cap, const display_face_data_t *d,
         return;
     }
 
-    df_pad_field(name, sizeof name, k_prayer_name[d->next_idx], DF_LABEL_COLS);
+    face0_build_name(name, sizeof name, d);
 
-    in = d->next_in_min;
+    in   = d->next_in_min;
+    wide = mmss || in >= 60u;
+
     if (in >= 100u * 60u) {
         df_fmt_hhmm(hhmm, sizeof hhmm, DF_TIME_NONE);   /* dashes */
     } else {
@@ -374,26 +446,22 @@ static void df_build_next(char *out, size_t cap, const display_face_data_t *d,
         hhmm[5] = '\0';
     }
 
-    if (!mmss) {
-        /* Whole minutes: "DHUHR IN 75" then padded, so 1 to 4 digits all leave
-           the same 16-column field behind. */
+    if (!wide) {
+        /* Whole minutes below an hour: "DHUHR IN 42" then padded, so a 1- or
+           2-digit count leaves the same 16-column field behind. */
         char tmp[DF_NEXT_COLS + 1];
 
         /* 7 (padded name) + 4 (" IN ") + the 5 digits a uint16_t can need + NUL
            = 17 == sizeof tmp, so the buffer is exactly the compiler-visible
-           worst case and this branch cannot truncate. The value is in fact
-           below 6000 (4 digits), but the buffer is sized from the type, not
-           from the guard. */
+           worst case and this branch cannot truncate. The value printed here is
+           in fact below 60 (a wider gap takes the hh:mm branch), but the buffer
+           is sized from the type, not from the guard. */
         _Static_assert(sizeof tmp >= DF_LABEL_COLS + (sizeof(" IN ") - 1u)
                                    + 5u + 1u,
                        "the countdown line must hold the name, \" IN \" and a "
                        "uint16_t minute count");
 
-        if (in >= 100u * 60u) {
-            snprintf(tmp, sizeof tmp, "%s IN --", name);
-        } else {
-            snprintf(tmp, sizeof tmp, "%s IN %u", name, (unsigned)in);
-        }
+        snprintf(tmp, sizeof tmp, "%s IN %u", name, (unsigned)in);
         df_pad_field(out, cap, tmp, DF_NEXT_COLS);
         return;
     }
@@ -1202,11 +1270,18 @@ bool display_face0_tick(const display_face_geom_t *g,
                            (uint16_t)h, ink, card, buf);
     }
 
-    /* 10..14. the accent bars: the next prayer is highlighted, the rest stay
-       muted. */
-    for (int i = 0; i < DF_PRAYER_COUNT; i++) {
-        (void)df_push_fill_rect(&f, &n, &g->accent[i],
-                                (i == (int)data->next_idx) ? accent : muted);
+    /* 10..14. the accent bars. The highlighted bar is the prayer whose INTERVAL
+       we are in, which is the previous adhan in the cycle -- not `next_idx`:
+       after Isha the next adhan is tomorrow's Fajr, but the interval the panel
+       is sitting in is still Isha's, and before Fajr it is yesterday's Isha. The
+       countdown line above still counts to the next adhan. */
+    {
+        const int current = face0_current_idx(data);
+
+        for (int i = 0; i < DF_PRAYER_COUNT; i++) {
+            (void)df_push_fill_rect(&f, &n, &g->accent[i],
+                                    (i == current) ? accent : muted);
+        }
     }
 
     if (n > DF_FACE0_TICK_MAX_CMDS) {
