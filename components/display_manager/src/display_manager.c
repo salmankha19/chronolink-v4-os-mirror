@@ -175,6 +175,16 @@ static void dm_execute_cmd(const dm_cmd_t *cmd)
                                      NULL);
         break;
 
+    case DM_CMD_DRAW_TEXT_TINT:
+        font_engine_draw_text_scaled_tinted(cmd->arg.text_tint.x,
+                                           cmd->arg.text_tint.y,
+                                           cmd->arg.text_tint.font_id,
+                                           cmd->arg.text_tint.target_h,
+                                           cmd->arg.text_tint.fg,
+                                           cmd->arg.text_tint.bg,
+                                           cmd->arg.text_tint.text);
+        break;
+
     case DM_CMD_NOP:
     default:
         break;

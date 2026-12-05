@@ -710,6 +710,156 @@
     <button onclick="saveConfig()">Save Configuration</button>
   </div>
 
+  <!-- Display face (components/display_faces). Part of the SAME /api/config
+       form as every other card: the ids below are read by saveConfig() and
+       posted under the tools/face1.html contract's own names (paper_tone,
+       brightness_pct, hl_rgb565, clock_px, ...). svc_config validates each one
+       and persists it, and ui_producer re-reads the snapshot on its 1 Hz tick,
+       so a save re-bakes the face in about a second with no reboot.
+
+       `face_id` picks the renderer (0 = masjidal parchment, 1 = classic); the
+       controls after it configure face 0, and the classic face ignores them.
+       paper_tone and brightness_pct are the contract's names for face_paper and
+       face_brightness -- the device stores one value each, so the older form and
+       this card can never disagree. -->
+  <div class="card" data-tab="device">
+    <h2 style="color:#7d3c98;">Display</h2>
+    <p style="font-size:0.9em; color:#666;">
+      The clock face and how it looks. Changes appear on the screen within about
+      a second of saving &mdash; no restart needed. The classic face ignores
+      everything below the face selector.
+    </p>
+
+    <div class="form-group">
+      <label for="face_id">Clock face</label>
+      <select id="face_id">
+        <option value="0">Masjidal parchment</option>
+        <option value="1">Classic (big time, two date lines)</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label for="paper_tone">Paper tone</label>
+      <select id="paper_tone">
+        <option value="cream">Cream</option>
+        <option value="ivory">Ivory</option>
+        <option value="sand">Sand</option>
+        <option value="sage">Sage</option>
+        <option value="slate">Slate</option>
+      </select>
+      <p class="helper">The parchment and the cards behind the time.</p>
+    </div>
+
+    <div class="form-group">
+      <label for="brightness_pct">Paper brightness: <span id="brightness_pct_val">100</span>%</label>
+      <input type="range" id="brightness_pct" min="50" max="100" step="5" value="100"
+             oninput="updateFaceBrightnessLabel()">
+      <p class="helper">
+        Dims the paper only &mdash; the text keeps its contrast. This is not the
+        screen brightness (that is under Screen Brightness above).
+      </p>
+    </div>
+
+    <div class="form-group">
+      <label for="hl_rgb565">Highlighted prayer colour</label>
+      <input type="color" id="hl_rgb565" value="#2ec4b6">
+      <p class="helper">The bar, the countdown and the frame of the next prayer.</p>
+    </div>
+
+    <div class="form-group">
+      <label for="dial_rgb565">Countdown dial colour</label>
+      <input type="color" id="dial_rgb565" value="#d92b1c">
+    </div>
+
+    <div class="form-group">
+      <label for="dial_mode">Dial readout</label>
+      <select id="dial_mode">
+        <option value="min">Whole minutes</option>
+        <option value="mmss">Hours and minutes</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label for="time_format">Clock format</label>
+      <select id="time_format">
+        <option value="12">12-hour with AM / PM</option>
+        <option value="24">24-hour</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label for="masjid_label">Masjid name (footer)</label>
+      <input type="text" id="masjid_label" maxlength="26" value="DEMO MASJID">
+      <p class="helper">
+        Printed as &ldquo;PRAYER TIMINGS FOR &hellip;&rdquo; when the screen has
+        room for it. Clear the box to hide the line.
+      </p>
+    </div>
+
+    <div class="form-group">
+      <label for="clock_px">Clock size: <span id="clock_px_val">62</span> px</label>
+      <input type="range" id="clock_px" min="28" max="64" step="2" value="62"
+             oninput="updateFaceSizeLabels()">
+      <label for="card_px">Prayer card text: <span id="card_px_val">15</span> px</label>
+      <input type="range" id="card_px" min="10" max="22" step="1" value="15"
+             oninput="updateFaceSizeLabels()">
+      <p class="helper">
+        Upper limits, not promises: the face shrinks them to fit its frame. The
+        card text must stay smaller than the clock.
+      </p>
+    </div>
+
+    <div class="form-group">
+      <label for="temp_c">Weather chip: <span id="temp_c_val">17</span>&deg;C</label>
+      <input type="range" id="temp_c" min="-10" max="45" value="17"
+             oninput="updateFaceWeatherLabels()">
+      <label for="humidity_pct">Humidity: <span id="humidity_pct_val">93</span>%</label>
+      <input type="range" id="humidity_pct" min="0" max="100" value="93"
+             oninput="updateFaceWeatherLabels()">
+      <p class="helper">
+        The clock has no weather sensor in this firmware: these two numbers are
+        exactly what the chip shows. Switch the chip off below to hide it.
+      </p>
+    </div>
+
+    <label class="check-row" for="micro_labels">
+      <input type="checkbox" id="micro_labels">
+      ATHAN / IQAMAH captions in the prayer cards
+    </label>
+
+    <label class="check-row" for="iqamah_enable">
+      <input type="checkbox" id="iqamah_enable">
+      Show the iqamah (jamat) time
+    </label>
+
+    <label class="check-row" for="pills_enable">
+      <input type="checkbox" id="pills_enable">
+      Sunrise / sunset
+    </label>
+
+    <label class="check-row" for="jumuah_enable">
+      <input type="checkbox" id="jumuah_enable">
+      Jumu'ah reminder
+    </label>
+
+    <label class="check-row" for="weather_enable">
+      <input type="checkbox" id="weather_enable">
+      Weather chip
+    </label>
+
+    <label class="check-row" for="lattice_enable">
+      <input type="checkbox" id="lattice_enable">
+      Gold lattice bands
+    </label>
+
+    <label class="check-row" for="watermark_enable">
+      <input type="checkbox" id="watermark_enable">
+      Watermark inside the frame
+    </label>
+
+    <button onclick="saveConfig()">Save Configuration</button>
+  </div>
+
   <!-- Factory Reset -->
   <div class="card" data-tab="device">
     <h2 style="color:#c0392b;">Factory Reset</h2>
@@ -962,6 +1112,56 @@
       if (slider && out) out.innerText = slider.value;
     }
 
+    /* ---- Display face (components/display_faces) helpers -------------------
+       The card is part of the one /api/config form. These helpers translate
+       between what the browser shows and what the device stores; nothing here
+       talks to a face-specific endpoint. */
+
+    /* RGB565 <-> #rrggbb for the two face colour pickers. The device stores the
+       5/6/5 word the panel wants and <input type="color"> speaks #rrggbb; the
+       expansion is the one the preview uses, so loading a value and saving it
+       untouched re-posts the same word. */
+    function rgb565ToHex(v) {
+      const n = parseInt(v, 10);
+      if (!(n > 0 && n <= 0xFFFF)) return '#2ec4b6';   /* contract default */
+      const ex = (x, bits) => Math.round(x * 255 / ((1 << bits) - 1))
+                                    .toString(16).padStart(2, '0');
+      return '#' + ex((n >> 11) & 0x1F, 5) + ex((n >> 5) & 0x3F, 6) + ex(n & 0x1F, 5);
+    }
+
+    function hexToRgb565(str) {
+      const hex = String(str || '').replace('#', '').trim();
+      const n = parseInt(hex, 16);
+      if (!(n >= 0 && n <= 0xFFFFFF)) return 0;        /* 0 = "invalid" */
+      return (((n >> 16) & 0xFF) >> 3) << 11 |
+             (((n >> 8) & 0xFF) >> 2) << 5 |
+             ((n & 0xFF) >> 3);
+    }
+
+    function updateFaceBrightnessLabel() {
+      const slider = document.getElementById('brightness_pct');
+      const out    = document.getElementById('brightness_pct_val');
+      if (slider && out) out.innerText = slider.value;
+    }
+
+    function updateFaceSizeLabels() {
+      const clock = document.getElementById('clock_px');
+      const card  = document.getElementById('card_px');
+      const cv    = document.getElementById('clock_px_val');
+      const dv    = document.getElementById('card_px_val');
+      if (clock && cv) cv.innerText = clock.value;
+      if (card && dv)  dv.innerText = card.value;
+    }
+
+    function updateFaceWeatherLabels() {
+      const temp = document.getElementById('temp_c');
+      const hum  = document.getElementById('humidity_pct');
+      const tv   = document.getElementById('temp_c_val');
+      const hv   = document.getElementById('humidity_pct_val');
+      if (temp && tv) tv.innerText = temp.value;
+      if (hum && hv)  hv.innerText = hum.value;
+    }
+
     function loadConfig() {
       /* Returns the promise so callers can report the real outcome (see
          resetToSaved). Without the return, a caller cannot distinguish
@@ -1096,6 +1296,55 @@
           setEl('backlight_percent',
                 (data.backlight_percent !== undefined && data.backlight_percent !== null)
                   ? data.backlight_percent : 100);
+
+          /* Display face (components/display_faces): the contract's keys of
+             GET /api/config. Numeric fields go through setEl (which skips a
+             missing key, so an older firmware leaves the markup default); the
+             two colours need the 565 expansion; paper_tone and dial_mode are
+             names, and a name this form does not offer is left alone rather
+             than reset to the first option. */
+          setEl('face_id', data.face_id);
+          const toneEl = document.getElementById('paper_tone');
+          if (toneEl && typeof data.paper_tone === 'string' &&
+              Array.prototype.some.call(toneEl.options,
+                                        (o) => o.value === data.paper_tone)) {
+            toneEl.value = data.paper_tone;
+          }
+          setEl('brightness_pct',
+                (data.brightness_pct !== undefined && data.brightness_pct !== null)
+                  ? data.brightness_pct : 100);
+          const hlEl = document.getElementById('hl_rgb565');
+          if (hlEl) hlEl.value = rgb565ToHex(data.hl_rgb565);
+          const dialEl = document.getElementById('dial_rgb565');
+          if (dialEl) dialEl.value = rgb565ToHex(data.dial_rgb565);
+          const dmEl = document.getElementById('dial_mode');
+          if (dmEl && typeof data.dial_mode === 'string') dmEl.value = data.dial_mode;
+          const tfEl = document.getElementById('time_format');
+          if (tfEl && data.time_format !== undefined && data.time_format !== null) {
+            tfEl.value = String(data.time_format);
+          }
+          const masEl = document.getElementById('masjid_label');
+          if (masEl && typeof data.masjid_label === 'string') masEl.value = data.masjid_label;
+          setEl('clock_px', data.clock_px);
+          setEl('card_px', data.card_px);
+          setEl('temp_c', data.temp_c);
+          setEl('humidity_pct', data.humidity_pct);
+          const faceFlags = {
+            micro_labels:     'micro_labels',
+            iqamah_enable:    'iqamah_enable',
+            pills_enable:     'pills_enable',
+            jumuah_enable:    'jumuah_enable',
+            weather_enable:   'weather_enable',
+            lattice_enable:   'lattice_enable',
+            watermark_enable: 'watermark_enable'
+          };
+          for (const key in faceFlags) {
+            const el = document.getElementById(faceFlags[key]);
+            if (el) el.checked = !!data[key];
+          }
+          updateFaceBrightnessLabel();
+          updateFaceSizeLabels();
+          updateFaceWeatherLabels();
 
           /* Auto (room light) mode. A missing key means "this build has no such
              switch", so the checkbox stays unticked -- which posts `false` next
@@ -1232,7 +1481,33 @@
         // ride the one payload like every other field.
         touch_rotation: num('touch_rotation'),
         touch_mirror_x: document.getElementById('touch_mirror_x').checked,
-        touch_mirror_y: document.getElementById('touch_mirror_y').checked
+        touch_mirror_y: document.getElementById('touch_mirror_y').checked,
+
+        // Display face (components/display_faces), posted under the
+        // tools/face1.html contract's own names. paper_tone and brightness_pct
+        // are aliases over face_paper / face_brightness on the device, so the
+        // two forms cannot disagree. The colours are converted to the RGB565
+        // word the panel stores; the gates are JSON bools, like every other
+        // switch on this page.
+        face_id:          num('face_id'),
+        paper_tone:       val('paper_tone'),
+        brightness_pct:   num('brightness_pct'),
+        hl_rgb565:        hexToRgb565(val('hl_rgb565')),
+        dial_rgb565:      hexToRgb565(val('dial_rgb565')),
+        dial_mode:        val('dial_mode'),
+        time_format:      val('time_format'),
+        masjid_label:     val('masjid_label'),
+        clock_px:         num('clock_px'),
+        card_px:          num('card_px'),
+        temp_c:           num('temp_c'),
+        humidity_pct:     num('humidity_pct'),
+        micro_labels:     document.getElementById('micro_labels').checked,
+        iqamah_enable:    document.getElementById('iqamah_enable').checked,
+        pills_enable:     document.getElementById('pills_enable').checked,
+        jumuah_enable:    document.getElementById('jumuah_enable').checked,
+        weather_enable:   document.getElementById('weather_enable').checked,
+        lattice_enable:   document.getElementById('lattice_enable').checked,
+        watermark_enable: document.getElementById('watermark_enable').checked
       };
 
       /* Night-lamp colour: the device rejects 0x000000 because black is what
@@ -1275,6 +1550,21 @@
         }
         data.led_manual_on_min  = ledOnMin;
         data.led_manual_off_min = ledOffMin;
+      }
+
+      /* Display face typography: the device rejects a card as large as the
+         clock (it would be a layout the face never measured), and a whole-save
+         400 would leave the other fields half applied. One clear message
+         instead. The colours are already 565 words; 0 means the picker gave
+         something unparseable, which the device refuses as the "use the preset"
+         sentinel. */
+      if (data.card_px >= data.clock_px) {
+        showToast('Prayer card text must be smaller than the clock');
+        return;
+      }
+      if (!data.hl_rgb565 || !data.dial_rgb565) {
+        showToast('Pick a highlight and a dial colour');
+        return;
       }
 
       /* Optional custom POSIX timezone. The device applies it BEFORE it

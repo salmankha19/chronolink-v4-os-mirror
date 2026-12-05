@@ -67,6 +67,37 @@ static const char *TAG = "svc_config";
 /* LCD backlight level (svc_backlight), 0..100 %. Applied by svc_backlight at
    boot and on every write; see components/svc_backlight. */
 #define NVS_KEY_BACKLIGHT_PC   "backlight_pc" /* uint8, 0..100 */
+/* Display face and style (components/display_faces). One namespace entry per
+   field so a factory reset (which erases this namespace) returns the board to
+   the shipped face, and so a partial write can never leave a face id with
+   another face's palette. Counts live in svc_config.h as SVC_CONFIG_FACE_*. */
+#define NVS_KEY_FACE_ID        "face_id"      /* uint8, < SVC_CONFIG_FACE_COUNT */
+#define NVS_KEY_FACE_PAPER     "face_paper"   /* uint8, index into DF_PAPER_*   */
+#define NVS_KEY_FACE_HL        "face_hl"      /* uint8, index into DF_HIGHLIGHT_* */
+#define NVS_KEY_FACE_DIAL      "face_dial"    /* uint8, index into DF_DIAL_*    */
+#define NVS_KEY_FACE_BRIGHT    "face_bright"  /* uint8, 0..100 percent          */
+#define NVS_KEY_FACE_WEATHER   "face_wx"      /* string, <= 17 printable chars  */
+/* The tools/face1.html contract (2026-12-06). New entries, appended: nothing
+   above is renamed or rewritten, and the keys that duplicate an older one
+   (paper_tone -> face_paper, brightness_pct -> face_bright) have NO entry of
+   their own -- one storage per setting, two names. */
+#define NVS_KEY_FACE_CLOCK_PX  "face_clk_px"  /* uint8, 28..64                  */
+#define NVS_KEY_FACE_CARD_PX   "face_crd_px"  /* uint8, 10..22, < clock         */
+#define NVS_KEY_FACE_TIME_FMT  "face_t_fmt"   /* uint8, 12 or 24                */
+#define NVS_KEY_FACE_MICRO     "face_micro"   /* uint8 0/1                      */
+#define NVS_KEY_FACE_IQAMAH    "face_iqamah"  /* uint8 0/1                      */
+#define NVS_KEY_FACE_PILLS     "face_pills"   /* uint8 0/1                      */
+#define NVS_KEY_FACE_JUMUAH    "face_jumuah"  /* uint8 0/1                      */
+#define NVS_KEY_FACE_WX_EN     "face_wx_en"   /* uint8 0/1                      */
+#define NVS_KEY_FACE_TEMP      "face_temp"    /* int8, -10..45                  */
+#define NVS_KEY_FACE_HUMID     "face_humid"   /* uint8, 0..100                  */
+#define NVS_KEY_FACE_MASJID    "face_masjid"  /* string, <= 26 printable chars  */
+#define NVS_KEY_FACE_DIAL_MODE "face_d_mode"  /* uint8, 0 min / 1 mmss          */
+#define NVS_KEY_FACE_HL565     "face_hl565"   /* uint16 RGB565                  */
+#define NVS_KEY_FACE_DIAL565   "face_dial565" /* uint16 RGB565                  */
+#define NVS_KEY_FACE_LATTICE   "face_lattice" /* uint8 0/1                      */
+#define NVS_KEY_FACE_WM        "face_wm"      /* uint8 0/1                      */
+
 static const char *const k_adhan_offset_keys[SVC_CONFIG_PRAYER_COUNT] = {
     "adhan_off_0",
     "adhan_off_1",
@@ -285,6 +316,42 @@ static void set_defaults(svc_config_t *c)
        fresh board must not come up dimmed or dark. */
     c->backlight_percent = (uint8_t)SVC_CONFIG_BACKLIGHT_PERCENT_DEFAULT;
 
+    /* Display face (components/display_faces): the shipped face, on cream paper
+       with the emerald highlight and the vermilion hand -- i.e. exactly what the
+       design was drawn as. memset() above already zeroes the four index fields,
+       and every *_DEFAULT is 0, but the values are written out anyway so that
+       changing a default cannot silently disagree with this block. The weather
+       chip starts empty: there is no weather source in this build, and a face
+       must never invent a reading. */
+    c->face_id         = (uint8_t)SVC_CONFIG_FACE_DEFAULT;
+    c->face_paper      = (uint8_t)SVC_CONFIG_FACE_PAPER_DEFAULT;
+    c->face_highlight  = (uint8_t)SVC_CONFIG_FACE_HIGHLIGHT_DEFAULT;
+    c->face_dial       = (uint8_t)SVC_CONFIG_FACE_DIAL_DEFAULT;
+    c->face_brightness = (uint8_t)SVC_CONFIG_FACE_BRIGHTNESS_DEFAULT;
+    c->face_weather[0] = '\0';
+
+    /* The tools/face1.html contract (2026-12-06): the preview's own defaults,
+       so a fresh board comes up looking like the approved design. The label is
+       the preview's placeholder -- an installer is expected to name the masjid
+       in the portal, and the footer only appears when it fits the hero. */
+    c->face_clock_px         = (uint8_t)SVC_CONFIG_FACE_CLOCK_PX_DEFAULT;
+    c->face_card_px          = (uint8_t)SVC_CONFIG_FACE_CARD_PX_DEFAULT;
+    c->face_time_format      = 12u;
+    c->face_micro_labels     = true;
+    c->face_iqamah_enable    = true;
+    c->face_pills_enable     = true;
+    c->face_jumuah_enable    = true;
+    c->face_weather_enable   = true;
+    c->face_temp_c           = (int8_t)SVC_CONFIG_FACE_TEMP_DEFAULT;
+    c->face_humidity_pct     = (uint8_t)SVC_CONFIG_FACE_HUMIDITY_DEFAULT;
+    c->face_dial_mode        = (uint8_t)SVC_CONFIG_FACE_DIAL_MODE_MIN;
+    c->face_hl_rgb565        = (uint16_t)SVC_CONFIG_FACE_HL_RGB565_DEFAULT;
+    c->face_dial_rgb565      = (uint16_t)SVC_CONFIG_FACE_DIAL_RGB565_DEFAULT;
+    c->face_lattice_enable   = true;
+    c->face_watermark_enable = true;
+    memcpy(c->face_masjid_label, "DEMO MASJID", sizeof "DEMO MASJID");
+
+
     apply_preset_unlocked(c, SVC_CONFIG_PRESET_HORSHAM_UK);
 }
 
@@ -354,6 +421,69 @@ static esp_err_t persist_erase(const char *key)
     if (err == ESP_OK) err = nvs_commit(s_nvs);
     return err;
 }
+
+/* Validate a printable-ASCII string of at most cap-1 characters (cap includes
+   the NUL). 0x20..0x7E is exactly the glyph range the placeholder UI font
+   covers -- a degree sign or an emoji would render as a blank box, so it is
+   refused rather than stored. Used by both the NVS loader and the setters, so a
+   hand-edited NVS image cannot install a value the API would reject. */
+static bool printable_str_is_valid(const char *s, size_t cap)
+{
+    if (!s || cap == 0) {
+        return false;
+    }
+
+    size_t len = strlen(s);
+    if (len >= cap) {
+        return false;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < 0x20u || ch > 0x7Eu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool face_weather_is_valid(const char *s)
+{
+    return printable_str_is_valid(s, SVC_CONFIG_FACE_WEATHER_MAX);
+}
+
+static bool face_masjid_is_valid(const char *s)
+{
+    return printable_str_is_valid(s, SVC_CONFIG_FACE_MASJID_MAX);
+}
+
+/* The named presets as RGB565, in display_face_highlight_t /
+   display_face_dial_t order. Duplicated from display_faces' palette on purpose
+   (a layer-5 service must not include a layer-6 header); this table is only a
+   MIGRATION default -- once the board has written face_hl565 / face_dial565 the
+   value comes from NVS and the presets are inert. */
+static const uint16_t k_hl_preset_565[SVC_CONFIG_FACE_HIGHLIGHT_COUNT] = {
+    0x0B49u,   /* EMERALD   0F6B4F */
+    0xB1C5u,   /* VERMILION B03A2E */
+    0x2A0Au,   /* INDIGO    2E4057 */
+};
+
+static const uint16_t k_dial_preset_565[SVC_CONFIG_FACE_DIAL_COUNT] = {
+    0xC1C5u,   /* VERMILION C0392B */
+    0x1BCBu,   /* EMERALD   1E7A5A */
+    0xB467u,   /* BRASS     B08D3B */
+};
+
+/* Paper tones, indexed by the stored face_paper value: the contract's three
+   names plus the two the palette already had, so an index an older build wrote
+   still reads back as a name instead of snapping to cream. */
+static const char *const k_face_paper_names[SVC_CONFIG_FACE_PAPER_COUNT] = {
+    "cream", "sand", "sage", "slate", "ivory",
+};
+
+static const char *const k_face_dial_mode_names[SVC_CONFIG_FACE_DIAL_MODE_COUNT] = {
+    "min", "mmss",
+};
 
 /* Load all keys from NVS into s_cache. Called from svc_config_start()
    while it is still single-threaded (no lock exists yet). Non-fatal: a
@@ -643,6 +773,238 @@ static void load_from_nvs_unlocked(void)
         } else {
             ESP_LOGW(TAG, "stored backlight_percent %u out of range -- using %u",
                      v, (unsigned)SVC_CONFIG_BACKLIGHT_PERCENT_DEFAULT);
+        }
+    }
+
+    /* Display face and style (components/display_faces). Every index is checked
+       against the same count its setter checks, so a hand-edited NVS image
+       cannot select a palette entry that does not exist -- a face indexes its
+       colour tables directly, so an unchecked 200 would be an out-of-bounds
+       read, not a wrong colour. A rejected value keeps the factory default
+       rather than guessing a neighbour. */
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_ID, &v) == ESP_OK) {
+        if (v < SVC_CONFIG_FACE_COUNT) {
+            s_cache.face_id = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_id %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_DEFAULT);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_PAPER, &v) == ESP_OK) {
+        if (v < SVC_CONFIG_FACE_PAPER_COUNT) {
+            s_cache.face_paper = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_paper %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_PAPER_DEFAULT);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_HL, &v) == ESP_OK) {
+        if (v < SVC_CONFIG_FACE_HIGHLIGHT_COUNT) {
+            s_cache.face_highlight = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_highlight %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_HIGHLIGHT_DEFAULT);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_DIAL, &v) == ESP_OK) {
+        if (v < SVC_CONFIG_FACE_DIAL_COUNT) {
+            s_cache.face_dial = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_dial %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_DIAL_DEFAULT);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_BRIGHT, &v) == ESP_OK) {
+        if (v <= SVC_CONFIG_FACE_BRIGHTNESS_MAX) {
+            s_cache.face_brightness = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_brightness %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_BRIGHTNESS_DEFAULT);
+        }
+    }
+
+    /* The weather chip string. nvs_get_str() reports ESP_ERR_NVS_INVALID_LENGTH
+       when the stored value does not fit the buffer, and the character check
+       repeats the setter's rule, so an unprintable or over-long value keeps the
+       empty default (a blank chip) instead of reaching the face. */
+    {
+        char   wx[SVC_CONFIG_FACE_WEATHER_MAX];
+        size_t wx_len = sizeof(wx);
+
+        if (nvs_get_str(s_nvs, NVS_KEY_FACE_WEATHER, wx, &wx_len) == ESP_OK) {
+            if (face_weather_is_valid(wx)) {
+                memcpy(s_cache.face_weather, wx, strlen(wx) + 1);
+            } else {
+                ESP_LOGW(TAG, "stored face_weather rejected -- using an empty chip");
+            }
+        }
+    }
+
+    /* ---- the tools/face1.html contract (2026-12-06) ------------------------
+       Appended after the six keys it extends, because that is the migration
+       order: a board upgrading from a build without these keys keeps what it
+       had. Two of them are derived from a legacy key first and then overridden
+       by their own entry if it exists:
+
+         face_hl565 / face_dial565  <- the face_highlight / face_dial preset
+                                       index, when the new key is absent
+
+       Nothing is written here -- a load must never persist. */
+    {
+        uint8_t hv = 0;
+
+        if (nvs_get_u8(s_nvs, NVS_KEY_FACE_HL, &hv) == ESP_OK
+            && hv < SVC_CONFIG_FACE_HIGHLIGHT_COUNT) {
+            s_cache.face_hl_rgb565 = k_hl_preset_565[hv];
+        }
+        hv = 0;
+        if (nvs_get_u8(s_nvs, NVS_KEY_FACE_DIAL, &hv) == ESP_OK
+            && hv < SVC_CONFIG_FACE_DIAL_COUNT) {
+            s_cache.face_dial_rgb565 = k_dial_preset_565[hv];
+        }
+    }
+
+    {
+        uint16_t c565 = 0;
+
+        if (nvs_get_u16(s_nvs, NVS_KEY_FACE_HL565, &c565) == ESP_OK) {
+            if (c565 != 0u) {
+                s_cache.face_hl_rgb565 = c565;
+            } else {
+                ESP_LOGW(TAG, "stored face_hl565 is black -- using the preset");
+            }
+        }
+        c565 = 0;
+        if (nvs_get_u16(s_nvs, NVS_KEY_FACE_DIAL565, &c565) == ESP_OK) {
+            if (c565 != 0u) {
+                s_cache.face_dial_rgb565 = c565;
+            } else {
+                ESP_LOGW(TAG, "stored face_dial565 is black -- using the preset");
+            }
+        }
+    }
+
+    /* The typography caps, validated against each other exactly as the setters
+       do, so a hand-edited image cannot leave the card larger than the clock. */
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_CLOCK_PX, &v) == ESP_OK) {
+        if (v >= SVC_CONFIG_FACE_CLOCK_PX_MIN && v <= SVC_CONFIG_FACE_CLOCK_PX_MAX) {
+            s_cache.face_clock_px = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_clock_px %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_CLOCK_PX_DEFAULT);
+        }
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_CARD_PX, &v) == ESP_OK) {
+        if (v >= SVC_CONFIG_FACE_CARD_PX_MIN && v <= SVC_CONFIG_FACE_CARD_PX_MAX
+            && v < s_cache.face_clock_px) {
+            s_cache.face_card_px = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_card_px %u rejected -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_CARD_PX_DEFAULT);
+        }
+    }
+    if (s_cache.face_card_px >= s_cache.face_clock_px) {
+        /* Both keys valid on their own but not together: keep the clock (the
+           bigger number is the one a user notices) and drop the card to the
+           floor. */
+        ESP_LOGW(TAG, "face typography is inconsistent -- card clamped");
+        s_cache.face_card_px = (uint8_t)SVC_CONFIG_FACE_CARD_PX_MIN;
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_TIME_FMT, &v) == ESP_OK) {
+        if (v == 12u || v == 24u) {
+            s_cache.face_time_format = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_time_format %u -- using 12", v);
+        }
+    }
+
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_MICRO, &v) == ESP_OK) {
+        s_cache.face_micro_labels = (v != 0);
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_IQAMAH, &v) == ESP_OK) {
+        s_cache.face_iqamah_enable = (v != 0);
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_PILLS, &v) == ESP_OK) {
+        s_cache.face_pills_enable = (v != 0);
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_JUMUAH, &v) == ESP_OK) {
+        s_cache.face_jumuah_enable = (v != 0);
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_WX_EN, &v) == ESP_OK) {
+        s_cache.face_weather_enable = (v != 0);
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_LATTICE, &v) == ESP_OK) {
+        s_cache.face_lattice_enable = (v != 0);
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_WM, &v) == ESP_OK) {
+        s_cache.face_watermark_enable = (v != 0);
+    }
+
+    {
+        int8_t temp = 0;
+
+        if (nvs_get_i8(s_nvs, NVS_KEY_FACE_TEMP, &temp) == ESP_OK) {
+            if (temp >= (int8_t)SVC_CONFIG_FACE_TEMP_MIN &&
+                temp <= (int8_t)SVC_CONFIG_FACE_TEMP_MAX) {
+                s_cache.face_temp_c = temp;
+            } else {
+                ESP_LOGW(TAG, "stored face_temp_c %d out of range -- using %d",
+                         (int)temp, (int)SVC_CONFIG_FACE_TEMP_DEFAULT);
+            }
+        }
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_HUMID, &v) == ESP_OK) {
+        if (v <= 100u) {
+            s_cache.face_humidity_pct = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_humidity_pct %u out of range -- using %u",
+                     v, (unsigned)SVC_CONFIG_FACE_HUMIDITY_DEFAULT);
+        }
+    }
+    v = 0;
+    if (nvs_get_u8(s_nvs, NVS_KEY_FACE_DIAL_MODE, &v) == ESP_OK) {
+        if (v < SVC_CONFIG_FACE_DIAL_MODE_COUNT) {
+            s_cache.face_dial_mode = v;
+        } else {
+            ESP_LOGW(TAG, "stored face_dial_mode %u out of range -- using min", v);
+        }
+    }
+
+    /* The masjid label. Same rule as the weather chip: a stored value that is
+       not printable or does not fit keeps the factory label. Read into a local
+       buffer one byte longer than the cache field so nvs_get_str can report
+       "too long" instead of truncating. */
+    {
+        char   label[SVC_CONFIG_FACE_MASJID_MAX + 1];
+        size_t label_len = sizeof(label);
+
+        if (nvs_get_str(s_nvs, NVS_KEY_FACE_MASJID, label, &label_len) == ESP_OK) {
+            if (face_masjid_is_valid(label)) {
+                memcpy(s_cache.face_masjid_label, label, strlen(label) + 1);
+            } else {
+                ESP_LOGW(TAG, "stored face_masjid_label rejected -- using the default");
+            }
         }
     }
 
@@ -1127,6 +1489,394 @@ esp_err_t svc_config_set_backlight_percent(uint8_t percent)
     esp_err_t err = persist_u8(NVS_KEY_BACKLIGHT_PC, percent);
     lock_give();
     return err;
+}
+
+/* --------------------------------------------------------------------------
+ * Display face and style (components/display_faces)
+ *
+ * Storage + validation only, like the touch and backlight groups above: the face
+ * is rendered by ui_producer (layer 6), which re-reads the snapshot once a
+ * second, so a write here re-bakes the panel without a reboot. An index that
+ * does not name an existing entry is rejected rather than clamped -- a face
+ * indexes its palette tables directly, so a clamped wrong index would draw the
+ * wrong colour while reporting success.
+ * -------------------------------------------------------------------------- */
+
+esp_err_t svc_config_set_face_id(uint8_t id)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (id >= SVC_CONFIG_FACE_COUNT) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_id = id;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_ID, id);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_paper(uint8_t index)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (index >= SVC_CONFIG_FACE_PAPER_COUNT) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_paper = index;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_PAPER, index);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_highlight(uint8_t index)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (index >= SVC_CONFIG_FACE_HIGHLIGHT_COUNT) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    /* Write-through: the preset also writes the RGB565 colour the face draws
+       with, so a legacy caller (or the old portal form) cannot pick a preset
+       that never reaches the glass. face_highlight stays stored as the name. */
+    s_cache.face_highlight = index;
+    s_cache.face_hl_rgb565 = k_hl_preset_565[index];
+    esp_err_t e1 = persist_u8(NVS_KEY_FACE_HL, index);
+    esp_err_t e2 = persist_u16(NVS_KEY_FACE_HL565, k_hl_preset_565[index]);
+    lock_give();
+    return (e1 != ESP_OK) ? e1 : e2;
+}
+
+esp_err_t svc_config_set_face_dial(uint8_t index)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (index >= SVC_CONFIG_FACE_DIAL_COUNT) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_dial        = index;
+    s_cache.face_dial_rgb565 = k_dial_preset_565[index];
+    esp_err_t e1 = persist_u8(NVS_KEY_FACE_DIAL, index);
+    esp_err_t e2 = persist_u16(NVS_KEY_FACE_DIAL565, k_dial_preset_565[index]);
+    lock_give();
+    return (e1 != ESP_OK) ? e1 : e2;
+}
+
+esp_err_t svc_config_set_face_brightness(uint8_t percent)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (percent > SVC_CONFIG_FACE_BRIGHTNESS_MAX) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_brightness = percent;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_BRIGHT, percent);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_weather(const char *text)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (!face_weather_is_valid(text)) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    /* face_weather_is_valid() proved strlen(text) < SVC_CONFIG_FACE_WEATHER_MAX,
+       so text including its NUL fits the cache buffer. */
+    memcpy(s_cache.face_weather, text, strlen(text) + 1);
+
+    /* "" means "no reading", so erase the key rather than storing an empty
+       string: the cleared state and the factory state are then identical, which
+       is what the honest-stub rule asks for (nothing stored that nothing
+       reads). */
+    esp_err_t err = (text[0] == '\0')
+                        ? persist_erase(NVS_KEY_FACE_WEATHER)
+                        : persist_str(NVS_KEY_FACE_WEATHER, text);
+    lock_give();
+    return err;
+}
+
+/* --------------------------------------------------------------------------
+ * Display face -- the tools/face1.html contract (2026-12-06)
+ *
+ * Storage + validation only, exactly like the six setters above. Two of the
+ * contract's names are aliases over one storage each and are implemented as
+ * calls into the older setters, not as a second field:
+ *
+ *   paper_tone     -> face_paper      (a name over the five-tone palette)
+ *   brightness_pct -> face_brightness (the same 0..100 %, with a 50 % floor)
+ *
+ * so an existing NVS value survives and the two names can never disagree.
+ * -------------------------------------------------------------------------- */
+
+const char *svc_config_face_paper_name(uint8_t index)
+{
+    if (index >= (uint8_t)SVC_CONFIG_FACE_PAPER_COUNT) {
+        index = (uint8_t)SVC_CONFIG_FACE_PAPER_DEFAULT;
+    }
+    return k_face_paper_names[index];
+}
+
+int svc_config_face_paper_index(const char *name)
+{
+    if (!name) {
+        return -1;
+    }
+    for (int i = 0; i < (int)SVC_CONFIG_FACE_PAPER_COUNT; i++) {
+        if (strcmp(name, k_face_paper_names[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const char *svc_config_face_dial_mode_name(uint8_t mode)
+{
+    if (mode >= (uint8_t)SVC_CONFIG_FACE_DIAL_MODE_COUNT) {
+        mode = (uint8_t)SVC_CONFIG_FACE_DIAL_MODE_MIN;
+    }
+    return k_face_dial_mode_names[mode];
+}
+
+int svc_config_face_dial_mode_index(const char *name)
+{
+    if (!name) {
+        return -1;
+    }
+    for (int i = 0; i < (int)SVC_CONFIG_FACE_DIAL_MODE_COUNT; i++) {
+        if (strcmp(name, k_face_dial_mode_names[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+esp_err_t svc_config_set_face_paper_tone(const char *tone)
+{
+    int index = svc_config_face_paper_index(tone);
+
+    if (index < 0) {
+        return ESP_ERR_INVALID_ARG;   /* an unknown name is not a default */
+    }
+    return svc_config_set_face_paper((uint8_t)index);
+}
+
+esp_err_t svc_config_set_face_brightness_pct(uint8_t percent)
+{
+    /* The contract's floor. Below it the paper is barely distinguishable from
+       the dark panel, which is what face_brightness = 0 is for on a board that
+       already had it -- that path stays open, this one does not. */
+    if (percent < SVC_CONFIG_FACE_BRIGHTNESS_PCT_MIN ||
+        percent > SVC_CONFIG_FACE_BRIGHTNESS_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return svc_config_set_face_brightness(percent);
+}
+
+esp_err_t svc_config_set_face_clock_px(uint8_t px)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (px < SVC_CONFIG_FACE_CLOCK_PX_MIN || px > SVC_CONFIG_FACE_CLOCK_PX_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    /* The ranges already make "card < clock" unreachable through this API
+       (clock >= 28 > 22 >= card), so this only catches a hand-edited image. */
+    if (px <= s_cache.face_card_px) {
+        lock_give();
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    s_cache.face_clock_px = px;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_CLOCK_PX, px);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_card_px(uint8_t px)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (px < SVC_CONFIG_FACE_CARD_PX_MIN || px > SVC_CONFIG_FACE_CARD_PX_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    if (px >= s_cache.face_clock_px) {
+        lock_give();
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    s_cache.face_card_px = px;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_CARD_PX, px);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_time_format(uint8_t format_12_or_24)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (format_12_or_24 != 12u && format_12_or_24 != 24u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_time_format = format_12_or_24;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_TIME_FMT, format_12_or_24);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_temp_c(int8_t celsius)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (celsius < (int8_t)SVC_CONFIG_FACE_TEMP_MIN ||
+        celsius > (int8_t)SVC_CONFIG_FACE_TEMP_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_temp_c = celsius;
+    esp_err_t err = persist_i8(NVS_KEY_FACE_TEMP, celsius);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_humidity(uint8_t percent)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (percent > 100u) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_humidity_pct = percent;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_HUMID, percent);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_dial_mode(uint8_t mode)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (mode >= (uint8_t)SVC_CONFIG_FACE_DIAL_MODE_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_dial_mode = mode;
+    esp_err_t err = persist_u8(NVS_KEY_FACE_DIAL_MODE, mode);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_dial_mode_name(const char *name)
+{
+    int mode = svc_config_face_dial_mode_index(name);
+
+    if (mode < 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return svc_config_set_face_dial_mode((uint8_t)mode);
+}
+
+esp_err_t svc_config_set_face_hl_rgb565(uint16_t rgb565)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (rgb565 == 0u) return ESP_ERR_INVALID_ARG;   /* 0 = "use the preset" */
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_hl_rgb565 = rgb565;
+    esp_err_t err = persist_u16(NVS_KEY_FACE_HL565, rgb565);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_dial_rgb565(uint16_t rgb565)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (rgb565 == 0u) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    s_cache.face_dial_rgb565 = rgb565;
+    esp_err_t err = persist_u16(NVS_KEY_FACE_DIAL565, rgb565);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_masjid_label(const char *text)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    if (!face_masjid_is_valid(text)) return ESP_ERR_INVALID_ARG;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    /* face_masjid_is_valid() proved strlen(text) < SVC_CONFIG_FACE_MASJID_MAX,
+       so text including its NUL fits the cache buffer. */
+    memcpy(s_cache.face_masjid_label, text, strlen(text) + 1);
+
+    /* "" means "no footer", so the key is erased rather than stored empty: the
+       cleared state and the factory state are then identical. */
+    esp_err_t err = (text[0] == '\0')
+                        ? persist_erase(NVS_KEY_FACE_MASJID)
+                        : persist_str(NVS_KEY_FACE_MASJID, text);
+    lock_give();
+    return err;
+}
+
+/* The seven plain on/off gates. One shape, because they differ only in which
+   byte they store: validate nothing (a bool is a bool), persist, done. */
+static esp_err_t set_face_flag(const char *key, bool *field, bool enabled)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+
+    if (!lock_take()) return ESP_ERR_TIMEOUT;
+
+    *field = enabled;
+    esp_err_t err = persist_u8(key, enabled ? 1u : 0u);
+    lock_give();
+    return err;
+}
+
+esp_err_t svc_config_set_face_micro_labels(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_MICRO, &s_cache.face_micro_labels, enabled);
+}
+
+esp_err_t svc_config_set_face_iqamah_enable(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_IQAMAH, &s_cache.face_iqamah_enable, enabled);
+}
+
+esp_err_t svc_config_set_face_pills_enable(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_PILLS, &s_cache.face_pills_enable, enabled);
+}
+
+esp_err_t svc_config_set_face_jumuah_enable(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_JUMUAH, &s_cache.face_jumuah_enable, enabled);
+}
+
+esp_err_t svc_config_set_face_weather_enable(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_WX_EN, &s_cache.face_weather_enable, enabled);
+}
+
+esp_err_t svc_config_set_face_lattice(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_LATTICE, &s_cache.face_lattice_enable, enabled);
+}
+
+esp_err_t svc_config_set_face_watermark(bool enabled)
+{
+    return set_face_flag(NVS_KEY_FACE_WM, &s_cache.face_watermark_enable, enabled);
 }
 
 esp_err_t svc_config_set_high_lat_rule(uint8_t rule)

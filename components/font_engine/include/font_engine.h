@@ -101,6 +101,30 @@ void font_engine_draw_text_scaled(int16_t x, int16_t y,
                                   const char *text,
                                   int16_t *out_end_x);
 
+/* Render text with a scalable RGB565 font, recoloured to (fg on bg).
+   Same geometry as font_engine_draw_text_scaled(): equal glyph widths for the
+   same target_h, same advance rule. The difference is that every glyph cell is
+   painted opaquely in fg/bg, so the destination rectangle is fully erased. That
+   is what a paper/parchment face needs: DM_CMD_DRAW_TEXT_SCALED blits the font's
+   own (white on black) pixels, which is only correct on a black panel.
+
+   The glyph's luminance is used as an alpha channel, so anti-aliased edges blend
+   between bg and fg instead of turning into a hard mask.
+
+   Limits: target_h is clamped to FE_TINT_MAX_H (80) and a glyph wider than
+   FE_TINT_MAX_W (80) is clipped, because the recolour buffer is a single static
+   scratch (no heap). At 80 px the widest ASCII glyph is ~48 px, so the clamp is
+   only reachable by asking for a text size this engine does not support.
+
+   No-op if font_id is unregistered or the font is not RGB565. */
+void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
+                                        uint8_t font_id,
+                                        uint16_t target_h,
+                                        hal_gfx_color_t fg,
+                                        hal_gfx_color_t bg,
+                                        const char *text);
+
 #ifdef __cplusplus
 }
 #endif
+

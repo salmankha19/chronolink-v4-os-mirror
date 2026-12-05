@@ -478,6 +478,55 @@ static esp_err_t get_config_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "touch_mirror_x", cfg.touch_mirror_x);
     cJSON_AddBoolToObject(root, "touch_mirror_y", cfg.touch_mirror_y);
 
+    /* Display face (components/display_faces). `display_face` is the preview's
+       name for `face_id` and carries the same value, so the JSON body
+       tools/face1.html produces round-trips through this endpoint unchanged;
+       `face_id` stays for every client written before the contract.
+
+       The rest is the tools/face1.html contract (2026-12-06): the palette
+       (`paper_tone` is the NAME form of `face_paper`, `brightness_pct` the
+       contract's name for `face_brightness` -- one storage each), the
+       typography caps, the clock/dial forms, the gates, the accent pair and the
+       chip's numbers. All of them are re-read by ui_producer on its 1 Hz tick,
+       so a save here re-bakes the face with no reboot.
+
+       `temp_c` / `humidity_pct` are configuration, not a reading: no weather
+       source exists in this build, and `face_weather` is the free-text override
+       the chip prefers when it is not empty. The *_count values tell the client
+       how many options to offer without it having to hard-code the palettes. */
+    cJSON_AddNumberToObject(root, "display_face", cfg.face_id);
+    cJSON_AddNumberToObject(root, "face_id", cfg.face_id);
+    cJSON_AddNumberToObject(root, "face_paper", cfg.face_paper);
+    cJSON_AddStringToObject(root, "paper_tone",
+                            svc_config_face_paper_name(cfg.face_paper));
+    cJSON_AddNumberToObject(root, "face_highlight", cfg.face_highlight);
+    cJSON_AddNumberToObject(root, "face_dial", cfg.face_dial);
+    cJSON_AddNumberToObject(root, "face_brightness", cfg.face_brightness);
+    cJSON_AddNumberToObject(root, "brightness_pct", cfg.face_brightness);
+    cJSON_AddNumberToObject(root, "hl_rgb565", cfg.face_hl_rgb565);
+    cJSON_AddNumberToObject(root, "dial_rgb565", cfg.face_dial_rgb565);
+    cJSON_AddNumberToObject(root, "clock_px", cfg.face_clock_px);
+    cJSON_AddNumberToObject(root, "card_px", cfg.face_card_px);
+    cJSON_AddStringToObject(root, "time_format",
+                            (cfg.face_time_format == 24u) ? "24" : "12");
+    cJSON_AddStringToObject(root, "dial_mode",
+                            svc_config_face_dial_mode_name(cfg.face_dial_mode));
+    cJSON_AddBoolToObject(root, "micro_labels", cfg.face_micro_labels);
+    cJSON_AddBoolToObject(root, "iqamah_enable", cfg.face_iqamah_enable);
+    cJSON_AddBoolToObject(root, "pills_enable", cfg.face_pills_enable);
+    cJSON_AddBoolToObject(root, "jumuah_enable", cfg.face_jumuah_enable);
+    cJSON_AddBoolToObject(root, "weather_enable", cfg.face_weather_enable);
+    cJSON_AddBoolToObject(root, "lattice_enable", cfg.face_lattice_enable);
+    cJSON_AddBoolToObject(root, "watermark_enable", cfg.face_watermark_enable);
+    cJSON_AddNumberToObject(root, "temp_c", cfg.face_temp_c);
+    cJSON_AddNumberToObject(root, "humidity_pct", cfg.face_humidity_pct);
+    cJSON_AddStringToObject(root, "masjid_label", cfg.face_masjid_label);
+    cJSON_AddStringToObject(root, "face_weather", cfg.face_weather);
+    cJSON_AddNumberToObject(root, "face_count", SVC_CONFIG_FACE_COUNT);
+    cJSON_AddNumberToObject(root, "face_paper_count", SVC_CONFIG_FACE_PAPER_COUNT);
+    cJSON_AddNumberToObject(root, "face_highlight_count", SVC_CONFIG_FACE_HIGHLIGHT_COUNT);
+    cJSON_AddNumberToObject(root, "face_dial_count", SVC_CONFIG_FACE_DIAL_COUNT);
+
     cJSON *iqamah = cJSON_AddArrayToObject(root, "iqamah_offsets");
     cJSON *adhan_offsets = cJSON_AddArrayToObject(root, "adhan_offsets");
     for (int i = 0; i < SVC_CONFIG_PRAYER_COUNT; i++) {
@@ -621,6 +670,17 @@ static esp_err_t post_config_handler(httpd_req_t *req)
                          field, (double)(min), (double)(max)); \
                 if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG; \
             } \
+        } \
+    } while (0)
+
+    /* Fetch a JSON bool and apply it. A number or a string is ignored rather
+       than interpreted: a client that sends 1 instead of true has a bug, and
+       guessing would flip a gate nobody touched. */
+    #define APPLY_BOOL(field, apply_call) do { \
+        cJSON *_it = cJSON_GetObjectItem(root, field); \
+        if (cJSON_IsBool(_it)) { \
+            bool _b = cJSON_IsTrue(_it); \
+            APPLY(apply_call); \
         } \
     } while (0)
 
@@ -840,6 +900,132 @@ static esp_err_t post_config_handler(httpd_req_t *req)
         }
     }
 
+    /* Display face (components/display_faces). Five enum/index values checked
+       against their own count before the cast (face_id 999 is rejected, never
+       wrapped into some other face), plus the chip text. ui_producer re-reads
+       the snapshot on its next 1 Hz tick, so a save re-bakes the panel with no
+       reboot; there is nothing to wake because the tick is already running.
+
+       face_brightness is 0..100 and 0 is legal -- a dark paper at 02:00 is a
+       real setting, and it is unrelated to backlight_percent above. The
+       contract's brightness_pct is the same field with a 50 % floor, so an old
+       client that sends 20 still applies and a new one cannot go darker than
+       the design allows.
+
+       face_weather: "" is legal (it hides the chip) and is the factory value.
+       The length/charset rule is svc_config_set_face_weather()'s (printable
+       ASCII, < SVC_CONFIG_FACE_WEATHER_MAX); a value it refuses is reported as
+       400 rather than quietly stored truncated, because a silently shortened
+       reading is worse than a visible error. */
+    APPLY_NUM("display_face", 0, (double)(SVC_CONFIG_FACE_COUNT - 1),
+              svc_config_set_face_id((uint8_t)v));
+    APPLY_NUM("face_id", 0, (double)(SVC_CONFIG_FACE_COUNT - 1),
+              svc_config_set_face_id((uint8_t)v));
+    APPLY_NUM("face_paper", 0, (double)(SVC_CONFIG_FACE_PAPER_COUNT - 1),
+              svc_config_set_face_paper((uint8_t)v));
+    APPLY_NUM("face_highlight", 0, (double)(SVC_CONFIG_FACE_HIGHLIGHT_COUNT - 1),
+              svc_config_set_face_highlight((uint8_t)v));
+    APPLY_NUM("face_dial", 0, (double)(SVC_CONFIG_FACE_DIAL_COUNT - 1),
+              svc_config_set_face_dial((uint8_t)v));
+    APPLY_NUM("face_brightness", 0, (double)SVC_CONFIG_FACE_BRIGHTNESS_MAX,
+              svc_config_set_face_brightness((uint8_t)v));
+    APPLY_NUM("brightness_pct", (double)SVC_CONFIG_FACE_BRIGHTNESS_PCT_MIN,
+              (double)SVC_CONFIG_FACE_BRIGHTNESS_MAX,
+              svc_config_set_face_brightness_pct((uint8_t)v));
+    APPLY_NUM("clock_px", (double)SVC_CONFIG_FACE_CLOCK_PX_MIN,
+              (double)SVC_CONFIG_FACE_CLOCK_PX_MAX,
+              svc_config_set_face_clock_px((uint8_t)v));
+    APPLY_NUM("card_px", (double)SVC_CONFIG_FACE_CARD_PX_MIN,
+              (double)SVC_CONFIG_FACE_CARD_PX_MAX,
+              svc_config_set_face_card_px((uint8_t)v));
+    APPLY_NUM("temp_c", (double)SVC_CONFIG_FACE_TEMP_MIN,
+              (double)SVC_CONFIG_FACE_TEMP_MAX,
+              svc_config_set_face_temp_c((int8_t)v));
+    APPLY_NUM("humidity_pct", 0, 100,
+              svc_config_set_face_humidity((uint8_t)v));
+    /* 0 is the face's "use the named preset" sentinel, so 1..0xFFFF. */
+    APPLY_NUM("hl_rgb565", 1, 65535,
+              svc_config_set_face_hl_rgb565((uint16_t)v));
+    APPLY_NUM("dial_rgb565", 1, 65535,
+              svc_config_set_face_dial_rgb565((uint16_t)v));
+
+    APPLY_BOOL("micro_labels", svc_config_set_face_micro_labels(_b));
+    APPLY_BOOL("iqamah_enable", svc_config_set_face_iqamah_enable(_b));
+    APPLY_BOOL("pills_enable", svc_config_set_face_pills_enable(_b));
+    APPLY_BOOL("jumuah_enable", svc_config_set_face_jumuah_enable(_b));
+    APPLY_BOOL("weather_enable", svc_config_set_face_weather_enable(_b));
+    APPLY_BOOL("lattice_enable", svc_config_set_face_lattice(_b));
+    APPLY_BOOL("watermark_enable", svc_config_set_face_watermark(_b));
+
+    /* The three string-valued contract fields. Each is validated by its setter
+       (an unknown tone or dial mode is refused, not defaulted), so a typo is a
+       400 rather than a silent reset. time_format also accepts the number 12 or
+       24, because a hand-written client may not quote it. */
+    {
+        cJSON *tone = cJSON_GetObjectItem(root, "paper_tone");
+        if (tone) {
+            if (cJSON_IsString(tone) && tone->valuestring) {
+                APPLY(svc_config_set_face_paper_tone(tone->valuestring));
+            } else {
+                ESP_LOGW(TAG, "rejected paper_tone: must be a string");
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+
+        cJSON *dmode = cJSON_GetObjectItem(root, "dial_mode");
+        if (dmode) {
+            if (cJSON_IsString(dmode) && dmode->valuestring) {
+                APPLY(svc_config_set_face_dial_mode_name(dmode->valuestring));
+            } else {
+                ESP_LOGW(TAG, "rejected dial_mode: must be a string");
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+
+        cJSON *tfmt = cJSON_GetObjectItem(root, "time_format");
+        if (tfmt) {
+            double tv;
+
+            if (cJSON_IsString(tfmt) && tfmt->valuestring) {
+                if (strcmp(tfmt->valuestring, "12") == 0) {
+                    APPLY(svc_config_set_face_time_format(12));
+                } else if (strcmp(tfmt->valuestring, "24") == 0) {
+                    APPLY(svc_config_set_face_time_format(24));
+                } else {
+                    ESP_LOGW(TAG, "rejected time_format: must be \"12\" or \"24\"");
+                    if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+                }
+            } else if (json_get_uint_range(tfmt, 12, 24, &tv)) {
+                APPLY(svc_config_set_face_time_format((uint8_t)tv));
+            } else {
+                ESP_LOGW(TAG, "rejected time_format: not 12 or 24");
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+
+        cJSON *masjid = cJSON_GetObjectItem(root, "masjid_label");
+        if (masjid) {
+            if (cJSON_IsString(masjid) && masjid->valuestring) {
+                APPLY(svc_config_set_face_masjid_label(masjid->valuestring));
+            } else {
+                ESP_LOGW(TAG, "rejected masjid_label: must be a string");
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    {
+        cJSON *face_wx = cJSON_GetObjectItem(root, "face_weather");
+        if (face_wx) {
+            if (cJSON_IsString(face_wx) && face_wx->valuestring) {
+                APPLY(svc_config_set_face_weather(face_wx->valuestring));
+            } else {
+                ESP_LOGW(TAG, "rejected face_weather: must be a string");
+                if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+
     /* Custom POSIX timezone, e.g. "EST5EDT,M3.2.0,M11.1.0". svc_time owns
        both the value and its NVS key, so this is a pass-through to the same
        setter POST /api/config/preset uses -- not a new svc_config field.
@@ -1024,6 +1210,7 @@ static esp_err_t post_config_handler(httpd_req_t *req)
     }
 
     cJSON_Delete(root);
+    #undef APPLY_BOOL
     #undef APPLY_NUM
     #undef APPLY
 

@@ -45,6 +45,29 @@
  *          svc_backlight_set_percent(), which applies the PWM level and
  *          persists it in one call. This is the ONLY key that changes the
  *          panel brightness today.
+ *     face_id, face_paper, face_highlight, face_dial, face_brightness,
+ *     face_weather, plus the tools/face1.html contract added 2026-12-06:
+ *     face_clock_px, face_card_px, face_time_format, face_micro_labels,
+ *     face_iqamah_enable, face_pills_enable, face_jumuah_enable,
+ *     face_weather_enable, face_temp_c, face_humidity_pct, face_masjid_label,
+ *     face_dial_mode, face_hl_rgb565, face_dial_rgb565, face_lattice_enable,
+ *     face_watermark_enable
+ *       -> ui_producer (layer 6) feeding components/display_faces: which face
+ *          to render (0 = masjidal_parchment, 1 = classic) and every input its
+ *          bake and tick consume -- the palette, the typography caps, the
+ *          clock/dial forms, the printed captions and pills, the accent pair
+ *          and the chip text. All of them are re-read on ui_producer's 1 Hz
+ *          tick, so a web write re-bakes the face without a reboot.
+ *          face_brightness scales the PAPER surfaces only -- the panel-level
+ *          brightness is backlight_percent above, and the two are unrelated.
+ *          The JSON names paper_tone and brightness_pct are aliases over
+ *          face_paper and face_brightness (one storage each), and temperature /
+ *          humidity are configuration, not a sensor reading: no weather source
+ *          exists in this build.
+ *          The counts below (SVC_CONFIG_FACE_*) are duplicated from
+ *          display_faces.h on purpose: a service must not depend on the
+ *          application layer. ui_producer includes both headers and carries a
+ *          compile-time check that they still agree.
  *
  *   Stored only (no consumer yet -- persisted so the web UI can save
  *   them and a future component can honor them without a schema change):
@@ -171,6 +194,71 @@ typedef enum {
 #define SVC_CONFIG_BACKLIGHT_PERCENT_DEFAULT   100u
 #define SVC_CONFIG_BACKLIGHT_PERCENT_MIN       0u
 #define SVC_CONFIG_BACKLIGHT_PERCENT_MAX       100u
+
+/* Display face selection and style (components/display_faces, layer 6).
+   These are the persisted form of display_face_id_t / display_face_paper_t /
+   display_face_highlight_t / display_face_dial_t and are duplicated here
+   because a layer-5 service must not include a layer-6 header. ui_producer
+   (layer 6, the face's only consumer today) includes both headers and asserts
+   at compile time that the numbers still agree; see its static_assert block.
+
+   The defaults are the face the board shipped with (masjidal_parchment on
+   cream paper, emerald highlight, vermilion hand, full paper brightness). An
+   upgrading board looks unchanged, which is the same rule backlight_percent
+   follows. face_weather is empty by default: no weather sensor exists in this
+   build, and a face must never invent a reading. */
+#define SVC_CONFIG_FACE_COUNT                  2    /* DISPLAY_FACE_COUNT    */
+#define SVC_CONFIG_FACE_DEFAULT                0    /* masjidal_parchment    */
+#define SVC_CONFIG_FACE_PAPER_COUNT            5    /* DF_PAPER_COUNT        */
+#define SVC_CONFIG_FACE_PAPER_DEFAULT          0    /* DF_PAPER_CREAM        */
+#define SVC_CONFIG_FACE_PAPER_IVORY            4    /* DF_PAPER_IVORY        */
+#define SVC_CONFIG_FACE_HIGHLIGHT_COUNT        3    /* DF_HIGHLIGHT_COUNT    */
+#define SVC_CONFIG_FACE_HIGHLIGHT_DEFAULT      0    /* DF_HIGHLIGHT_EMERALD  */
+#define SVC_CONFIG_FACE_DIAL_COUNT             3    /* DF_DIAL_COUNT         */
+#define SVC_CONFIG_FACE_DIAL_DEFAULT           0    /* DF_DIAL_VERMILION     */
+#define SVC_CONFIG_FACE_BRIGHTNESS_DEFAULT     100u /* percent of the paper  */
+#define SVC_CONFIG_FACE_BRIGHTNESS_MAX         100u
+
+/* The tools/face1.html contract (2026-12-06). Every number here is duplicated
+   from the preview so the device and the design cannot drift; the ones that
+   mirror a display_faces constant are checked at compile time by ui_producer,
+   which includes both headers. */
+#define SVC_CONFIG_FACE_CLOCK_PX_DEFAULT       62u
+#define SVC_CONFIG_FACE_CLOCK_PX_MIN           28u
+#define SVC_CONFIG_FACE_CLOCK_PX_MAX           64u
+#define SVC_CONFIG_FACE_CARD_PX_DEFAULT        15u
+#define SVC_CONFIG_FACE_CARD_PX_MIN            10u
+#define SVC_CONFIG_FACE_CARD_PX_MAX            22u
+/* The default accent pair is the preview's own: #2ec4b6 and #d92b1c in RGB565.
+   These are NOT the EMERALD / VERMILION palette entries; the named presets stay
+   available (index 0..2) and are what a legacy face_highlight / face_dial write
+   still selects. */
+#define SVC_CONFIG_FACE_HL_RGB565_DEFAULT      0x2E36u
+#define SVC_CONFIG_FACE_DIAL_RGB565_DEFAULT    0xD943u
+/* brightness_pct is the contract's name for face_brightness. It is a RANGE, not
+   a second field: 0..100 stays legal for a legacy write (a dark paper at 02:00
+   is a real setting), while the contract's write path refuses below 50. */
+#define SVC_CONFIG_FACE_BRIGHTNESS_PCT_MIN     50u
+#define SVC_CONFIG_FACE_TEMP_DEFAULT           17
+#define SVC_CONFIG_FACE_TEMP_MIN               (-10)
+#define SVC_CONFIG_FACE_TEMP_MAX               45
+#define SVC_CONFIG_FACE_HUMIDITY_DEFAULT       93u
+/* 26 printable characters plus the NUL -- the chip font has no glyphs outside
+   0x20..0x7E, and the face prints "PRAYER TIMINGS FOR <label>". The label is
+   also the masjid's name elsewhere on the portal, which is why it is a string
+   and not a fixed 8-character code. */
+#define SVC_CONFIG_FACE_MASJID_MAX             27
+/* Buffer size in bytes including the NUL. DF_CHIP_MAX (display_faces.h) is 18,
+   the chip's own buffer; the face reserves two columns for the pill padding,
+   so 18 is the longest useful value and the two agree. */
+#define SVC_CONFIG_FACE_WEATHER_MAX            18
+
+/* Display dial readout (the contract's dial_mode): whole minutes or mm:ss. */
+typedef enum {
+    SVC_CONFIG_FACE_DIAL_MODE_MIN  = 0,   /* "min":  DHUHR   IN 75     */
+    SVC_CONFIG_FACE_DIAL_MODE_MMSS = 1,   /* "mmss": DHUHR   IN 01:15  */
+    SVC_CONFIG_FACE_DIAL_MODE_COUNT = 2,
+} svc_config_face_dial_mode_t;
 
 /* Jamat anchor: how the congregational time is derived from a base time. */
 typedef enum {
@@ -323,6 +411,58 @@ typedef struct {
        panel returns to when AUTO is switched off, not the level currently
        applied -- svc_backlight seeds it from the duty on the pad at that moment. */
     uint8_t  backlight_percent;
+
+    /* Display face and its style (components/display_faces), appended last for
+       the same reason as every field above: no existing offset moves.
+
+       face_id selects the renderer (0 = masjidal_parchment, 1 = classic); the
+       three colour fields are indexes into the face's own palettes and
+       face_brightness scales the paper surfaces (0..100 %, 100 = as designed).
+       ui_producer builds display_face_style_t from these four on every tick and
+       falls back to the classic face when face_id names a face this component
+       does not implement -- see display_faces_is_implemented().
+
+       face_weather is the chip text ("" hides the chip by drawing it blank).
+       Stored as a string, NUL-terminated, printable ASCII, at most
+       SVC_CONFIG_FACE_WEATHER_MAX-1 characters. It is configuration, not a
+       sensor reading: no weather source exists in this build. */
+    uint8_t  face_id;          /* DISPLAY_FACE_* / SVC_CONFIG_FACE_COUNT   */
+    uint8_t  face_paper;       /* DF_PAPER_*, < SVC_CONFIG_FACE_PAPER_COUNT */
+    uint8_t  face_highlight;   /* DF_HIGHLIGHT_*, < ..._HIGHLIGHT_COUNT     */
+    uint8_t  face_dial;        /* DF_DIAL_*, < ..._DIAL_COUNT               */
+    uint8_t  face_brightness;  /* 0..100 %, paper surfaces only             */
+    char     face_weather[SVC_CONFIG_FACE_WEATHER_MAX];
+
+    /* ----------------------------------------------------------------------
+     * The rest of the tools/face1.html contract, appended 2026-12-06 for the
+     * same reason as every group above: no existing offset moves.
+     *
+     * face_paper IS paper_tone and face_brightness IS brightness_pct -- the
+     * contract's names are aliases over one storage each, so the two names can
+     * never disagree and an existing NVS value survives untouched.
+     *
+     * face_hl_rgb565 / face_dial_rgb565 are the colours the face actually
+     * draws with. The legacy face_highlight / face_dial indexes remain a named
+     * preset (0..2) and are still validated and stored; a legacy write also
+     * writes the matching RGB565 value, and on load the RGB565 key falls back
+     * to the preset when it is absent. That is the whole migration.
+     * -------------------------------------------------------------------- */
+    uint8_t  face_clock_px;      /* 28..64 px glyph cap for the clock        */
+    uint8_t  face_card_px;       /* 10..22 px glyph cap, < face_clock_px     */
+    uint8_t  face_time_format;   /* 12 or 24                                 */
+    bool     face_micro_labels;  /* ATHAN / IQAMAH captions in the cards     */
+    bool     face_iqamah_enable; /* print the jamat column                  */
+    bool     face_pills_enable;  /* sunrise / sunset pills                   */
+    bool     face_jumuah_enable; /* Jumu'ah pill                            */
+    bool     face_weather_enable;/* weather chip on/off                     */
+    int8_t   face_temp_c;        /* -10..45, the chip's temperature          */
+    uint8_t  face_humidity_pct;  /* 0..100, the chip's humidity              */
+    char     face_masjid_label[SVC_CONFIG_FACE_MASJID_MAX]; /* <= 26 chars  */
+    uint8_t  face_dial_mode;     /* svc_config_face_dial_mode_t              */
+    uint16_t face_hl_rgb565;     /* highlighted-prayer accent                */
+    uint16_t face_dial_rgb565;   /* countdown dial ring / hand               */
+    bool     face_lattice_enable;   /* gold lattice bands                   */
+    bool     face_watermark_enable; /* faint watermark rule                 */
 } svc_config_t;
 
 /* --------------------------------------------------------------------------
@@ -522,6 +662,104 @@ esp_err_t svc_config_set_touch_mirror_y(bool enabled);
    directly is correct only where the hardware is not the point (a factory
    reset, a bulk import). */
 esp_err_t svc_config_set_backlight_percent(uint8_t percent);
+
+/* Display face and its style (components/display_faces, layer 6). Storage plus
+   validation only, exactly like the touch and backlight groups above: the face
+   is rendered by ui_producer, which re-reads the snapshot once a second, so a
+   write here re-bakes the panel without a reboot.
+
+   svc_config_set_face_id():        id must be < SVC_CONFIG_FACE_COUNT. An id
+                               above the last face is rejected, not clamped:
+                               the table has no entry to clamp to, and silently
+                               showing some other face would be a lie.
+   svc_config_set_face_paper():     index < SVC_CONFIG_FACE_PAPER_COUNT.
+   svc_config_set_face_highlight(): index < SVC_CONFIG_FACE_HIGHLIGHT_COUNT.
+   svc_config_set_face_dial():      index < SVC_CONFIG_FACE_DIAL_COUNT.
+   svc_config_set_face_brightness(): 0..100. 0 is a legitimate "dark paper"
+                               setting (a bedroom at 02:00) and is NOT
+                               rejected; it is unrelated to backlight_percent,
+                               which dims the panel itself.
+   svc_config_set_face_weather():   NULL is rejected; "" is legal and hides the
+                               chip. At most SVC_CONFIG_FACE_WEATHER_MAX-1
+                               characters, printable ASCII (0x20..0x7E) --
+                               the chip font has no other glyphs, so a degree
+                               sign or an emoji is refused rather than rendered
+                               as a blank box.
+
+   Every setter persists to NVS, updates the cache under the lock, and returns
+   ESP_ERR_NVS_NOT_INITIALIZED (with RAM updated) when the NVS partition is
+   unavailable, like the rest of this API. */
+esp_err_t svc_config_set_face_id(uint8_t id);
+esp_err_t svc_config_set_face_paper(uint8_t index);
+esp_err_t svc_config_set_face_highlight(uint8_t index);
+esp_err_t svc_config_set_face_dial(uint8_t index);
+esp_err_t svc_config_set_face_brightness(uint8_t percent);
+esp_err_t svc_config_set_face_weather(const char *text);
+
+/* The tools/face1.html contract (2026-12-06). Same rules as the six setters
+   above: validate, persist, update the cache under the lock, and return
+   ESP_ERR_NVS_NOT_INITIALIZED (with RAM updated) when NVS is unavailable.
+
+   svc_config_set_face_clock_px(): 28..64. Also refused when it is not greater
+                               than the stored card size -- the ranges already
+                               make that impossible through the API (28 > 22),
+                               so hitting it means a hand-written NVS image.
+   svc_config_set_face_card_px():  10..22 and strictly below the clock size.
+   svc_config_set_face_time_format(): 12 or 24, nothing else. 12 is the
+                               contract default and prints AM/PM.
+   svc_config_set_face_micro_labels() / _iqamah_enable() / _pills_enable() /
+   _jumuah_enable() / _weather_enable() / _lattice() / _watermark(): plain
+                               on/off switches for the face's gates.
+   svc_config_set_face_temp_c():   -10..45 degrees Celsius, the chip's number.
+   svc_config_set_face_humidity(): 0..100 %.
+   svc_config_set_face_masjid_label(): NULL is rejected, "" is legal and hides
+                               the footer. At most 26 printable ASCII
+                               characters (the face's command holds the prefix
+                               plus the label); anything else is refused rather
+                               than stored truncated.
+   svc_config_set_face_dial_mode(): svc_config_face_dial_mode_t (0 min,
+                               1 mmss), or the strings "min"/"mmss" through
+                               svc_config_set_face_dial_mode_name().
+   svc_config_set_face_hl_rgb565() / _dial_rgb565(): any RGB565 value except
+                               0x0000: 0 is the face's sentinel for "use the
+                               named preset", so black would silently fall back
+                               to a colour the caller did not choose.
+   svc_config_set_face_brightness_pct(): 50..100, the contract's floor. The
+                               legacy 0..100 setter above stays, so a board
+                               already dimmed to 20 % keeps rendering at 20 %.
+   svc_config_set_face_paper_tone(): "cream", "ivory", "sand" (the contract's
+                               three) plus "sage"/"slate", which the palette
+                               still carries and an existing face_paper index
+                               may point at. An unknown name is rejected, not
+                               defaulted. */
+esp_err_t svc_config_set_face_clock_px(uint8_t px);
+esp_err_t svc_config_set_face_card_px(uint8_t px);
+esp_err_t svc_config_set_face_time_format(uint8_t format_12_or_24);
+esp_err_t svc_config_set_face_micro_labels(bool enabled);
+esp_err_t svc_config_set_face_iqamah_enable(bool enabled);
+esp_err_t svc_config_set_face_pills_enable(bool enabled);
+esp_err_t svc_config_set_face_jumuah_enable(bool enabled);
+esp_err_t svc_config_set_face_weather_enable(bool enabled);
+esp_err_t svc_config_set_face_temp_c(int8_t celsius);
+esp_err_t svc_config_set_face_humidity(uint8_t percent);
+esp_err_t svc_config_set_face_masjid_label(const char *text);
+esp_err_t svc_config_set_face_dial_mode(uint8_t mode);
+esp_err_t svc_config_set_face_dial_mode_name(const char *name);
+esp_err_t svc_config_set_face_hl_rgb565(uint16_t rgb565);
+esp_err_t svc_config_set_face_dial_rgb565(uint16_t rgb565);
+esp_err_t svc_config_set_face_lattice(bool enabled);
+esp_err_t svc_config_set_face_watermark(bool enabled);
+esp_err_t svc_config_set_face_brightness_pct(uint8_t percent);
+esp_err_t svc_config_set_face_paper_tone(const char *tone);
+
+/* Name <-> index for the two enum-ish face settings, for the JSON API (which
+   speaks the contract's names, not its indexes). Both directions are total:
+   an out-of-range index yields the default's name, an unknown name yields a
+   negative index, so a caller can tell "invalid" from "index 0". */
+const char *svc_config_face_paper_name(uint8_t index);
+int         svc_config_face_paper_index(const char *name);
+const char *svc_config_face_dial_mode_name(uint8_t mode);
+int         svc_config_face_dial_mode_index(const char *name);
 
 #ifdef __cplusplus
 }
