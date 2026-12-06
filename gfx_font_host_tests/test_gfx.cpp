@@ -1,0 +1,1261 @@
+/*
+ * test_gfx.cpp
+ *
+ * Host-side checks for three hot-path defects on feat/gfx-hotpath-fixes, all
+ * without hardware, without ESP-IDF and without a panel:
+ *
+ *   1. ST7796S fill scratch  -- a fill used to repaint all 4096 words of the
+ *      shared DMA scratch (8 KB) even when 3 pixels (6 bytes) went out, and
+ *      BlitRow reused the same buffer without telling anyone. The fixes are the
+ *      min(total, chunk) write bound and the colour cache; the bound is observed
+ *      as a STORE count in the poisoned scratch (the byte capture cannot see
+ *      it), the cache through the bytes that reach the "bus", and the
+ *      free-and-replace path through a forced allocation failure.
+ *   2. Mono glyph geometry  -- a MONO_1BPP font whose glyph_w is not a multiple
+ *      of 8 is now rejected at registration, and bytes_per_glyph is 32-bit so a
+ *      32x64 glyph (256 bytes) no longer wraps to 0.
+ *   3. Tinted text          -- the per-pixel fg/bg blend became a 256-entry
+ *      table; the reference implementation from before the change is kept in
+ *      this file and every result is compared against it bit for bit.
+ *
+ * The Makefile compiles the REAL hal_display_st7796s.c, hal_gfx.c and
+ * font_engine.c (as C) and links them against the doubles below. Nothing here
+ * re-implements the code under test: the reference tint blend is the only copy
+ * of anything, and it exists precisely to prove the table is equivalent.
+ *
+ * Three doubles, at three seams:
+ *   - the display router (HAL_Display_*) is replaced by a RAM framebuffer, so
+ *     hal_gfx's own clipping can be checked pixel by pixel -- the real router
+ *     would have to be linked with a backend and a mutex to say the same thing;
+ *   - SPI / GPIO are replaced by a capture, so the ST7796S driver runs its real
+ *     init sequence and its real fill loop and this file only counts what it
+ *     transmitted;
+ *   - the heap is a registry (plus poison on allocation and a one-shot
+ *     failure), because the fix under test is a STORE COUNT, not a byte count:
+ *     a 3-pixel fill sends 6 bytes whether it stored 3 scratch words or all
+ *     4096. The capture says what reached the panel; the registry says what the
+ *     fill loop actually touched.
+ *
+ * Output: ok / FAIL lines and the summary go to stdout; the code under test
+ * logs to stderr (stubs/esp_log.h), so the result stays readable.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+
+#include "hal.h"
+#include "hal_display.h"
+#include "hal_display_st7796s.h"
+#include "hal_gfx.h"
+#include "board_pins.h"
+#include "font_engine.h"
+#include "esp_err.h"
+#include "esp_heap_caps.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "freertos/FreeRTOS.h"
+
+/* ---- harness ----------------------------------------------------------- */
+
+static int g_checks = 0;
+static int fails    = 0;
+
+static void expect(bool ok, const char *what)
+{
+    g_checks++;
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) fails++;
+}
+
+static void section(const char *title)
+{
+    printf("\n-- %s --\n", title);
+}
+
+
+/* --------------------------------------------------------------------------
+ * Double 1: the display router -> a RAM framebuffer
+ *
+ * hal_gfx calls five router entry points (GetWidth, GetHeight, DrawPixel,
+ * FillRect, BlitRow). They store RGB565 here, converting 24-bit the way the
+ * ST7796S backend does, so a pixel read back is the pixel that would have gone
+ * to the panel.
+ * -------------------------------------------------------------------------- */
+
+#define FB_W 480
+#define FB_H 320
+
+static hal_gfx_color_t g_fb[FB_W * FB_H];
+
+static long g_router_out_of_bounds = 0;   /* must stay 0: hal_gfx clips first */
+static long g_router_pixels        = 0;
+static long g_router_fills         = 0;
+static long g_router_blits         = 0;
+
+static uint16_t rgb24_to_565(uint32_t c24)
+{
+    uint8_t r = (uint8_t)((c24 >> 16) & 0xFF);
+    uint8_t g = (uint8_t)((c24 >> 8) & 0xFF);
+    uint8_t b = (uint8_t)(c24 & 0xFF);
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static void fb_clear(hal_gfx_color_t colour)
+{
+    for (int i = 0; i < FB_W * FB_H; ++i) g_fb[i] = colour;
+}
+
+/* FNV-1a over a framebuffer, printed so a regression shows up as a diffable
+   number in the CI log. */
+static uint32_t fb_hash_of(const hal_gfx_color_t *buf)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < FB_W * FB_H; ++i) {
+        uint8_t lo = (uint8_t)(buf[i] & 0xFF);
+        uint8_t hi = (uint8_t)(buf[i] >> 8);
+        h = (h ^ lo) * 16777619u;
+        h = (h ^ hi) * 16777619u;
+    }
+    return h;
+}
+
+static long fb_count_not(hal_gfx_color_t background)
+{
+    long n = 0;
+    for (int i = 0; i < FB_W * FB_H; ++i) if (g_fb[i] != background) n++;
+    return n;
+}
+
+extern "C" {
+
+hal_status_t HAL_Display_Init(void)                { return HAL_OK; }
+hal_status_t HAL_Display_Deinit(void)              { return HAL_OK; }
+hal_status_t HAL_Display_Clear(void)               { fb_clear(0); return HAL_OK; }
+hal_status_t HAL_Display_Show(void)                { return HAL_OK; }
+hal_status_t HAL_Display_WriteText(const char *t)  { (void)t; return HAL_OK; }
+hal_status_t HAL_Display_HasCapability(hal_display_cap_t c) { (void)c; return HAL_OK; }
+hal_status_t HAL_Display_SetMadctl(uint8_t m)      { (void)m; return HAL_OK; }
+hal_status_t HAL_Display_SetScrollStart(uint16_t v){ (void)v; return HAL_OK; }
+hal_display_backend_t HAL_Display_GetBackend(void) { return HAL_DISPLAY_BACKEND_CUSTOM; }
+
+hal_status_t HAL_Display_SetScrollArea(uint16_t tfa, uint16_t vsa, uint16_t bfa)
+{
+    (void)tfa; (void)vsa; (void)bfa;
+    return HAL_OK;
+}
+
+int HAL_Display_GetWidth(void)  { return FB_W; }
+int HAL_Display_GetHeight(void) { return FB_H; }
+
+hal_status_t HAL_Display_DrawPixel(uint16_t x, uint16_t y, uint32_t color)
+{
+    if (x >= FB_W || y >= FB_H) { g_router_out_of_bounds++; return HAL_ERR_DEV; }
+    g_fb[(size_t)y * FB_W + x] = rgb24_to_565(color);
+    g_router_pixels++;
+    return HAL_OK;
+}
+
+hal_status_t HAL_Display_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                  uint32_t color)
+{
+    uint16_t c = rgb24_to_565(color);
+    g_router_fills++;
+    for (uint16_t row = 0; row < h; ++row) {
+        for (uint16_t col = 0; col < w; ++col) {
+            uint32_t px = (uint32_t)x + col;
+            uint32_t py = (uint32_t)y + row;
+            if (px >= FB_W || py >= FB_H) { g_router_out_of_bounds++; continue; }
+            g_fb[(size_t)py * FB_W + px] = c;
+        }
+    }
+    return HAL_OK;
+}
+
+hal_status_t HAL_Display_BlitRow(uint16_t x, uint16_t y, const uint32_t *pixels24,
+                                 uint16_t len)
+{
+    if (y >= FB_H) { g_router_out_of_bounds++; return HAL_ERR_DEV; }
+    g_router_blits++;
+    for (uint16_t i = 0; i < len; ++i) {
+        uint32_t px = (uint32_t)x + i;
+        if (px >= FB_W) { g_router_out_of_bounds++; continue; }
+        g_fb[(size_t)y * FB_W + px] = rgb24_to_565(pixels24[i]);
+    }
+    return HAL_OK;
+}
+
+/* The ST7796S driver asks the shared bus for its maximum transfer size when
+   spi_bus_initialize() reports ESP_ERR_INVALID_STATE. The capture below answers
+   ESP_OK instead, so this is only needed to satisfy the linker; it reports the
+   driver's own chunk size, so the branch it guards would pass anyway. */
+int HAL_SPI_GetMaxTransferSize(void) { return 8 * 1024; }
+
+} /* extern "C" */
+
+/* --------------------------------------------------------------------------
+ * Double 2: SPI / GPIO / heap -> a capture of what reached the bus
+ *
+ * The ST7796S driver's fill loop is the thing under test, so it has to run for
+ * real: this lets it run its true init sequence and its true chunking, and only
+ * counts and keeps the bytes it hands to spi_device_polling_transmit().
+ *
+ * A byte counts as pixel payload only once DC is high AND a RAMWR (0x2C) has
+ * been sent, because that is the only phase where the panel interprets the bus
+ * as pixel data. Anything the driver sends to set up the address window is
+ * excluded, so "pixel_bytes" is exactly what a logic analyser would score.
+ * -------------------------------------------------------------------------- */
+
+#define CAP_MAX (24 * 1024)   /* first N payload bytes of the current fill */
+
+struct spi_capture {
+    long    commands;        /* 8-bit transfers with DC low                  */
+    long    data_transfers;  /* transfers with DC high                       */
+    long    pixel_bytes;     /* payload bytes sent while RAMWR was open      */
+    long    max_data_bytes;  /* largest single DC-high transfer              */
+    size_t  stored;          /* bytes copied into buf (CAP_MAX max)          */
+    bool    window_open;     /* last command was RAMWR (0x2C)                */
+    uint8_t buf[CAP_MAX];
+};
+
+static spi_capture g_spi;
+static int        g_dc_level       = -1;   /* -1: not driven yet            */
+static long       g_gpio_sets      = 0;
+static int        g_bl_last_level  = -1;
+
+static void capture_reset(void)
+{
+    memset(&g_spi, 0, sizeof(g_spi));
+}
+
+extern "C" {
+
+esp_err_t gpio_config(const gpio_config_t *cfg)
+{
+    (void)cfg;
+    return ESP_OK;
+}
+
+esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
+{
+    g_gpio_sets++;
+    if ((int)pin == (int)BOARD_LCD_DC) g_dc_level = (int)level;
+    if ((int)pin == (int)BOARD_LCD_BL) g_bl_last_level = (int)level;
+    return ESP_OK;
+}
+
+/* The driver tolerates finding the bus already up (normal boot: HAL_SPI_Init
+   got there first). Reporting ESP_OK takes that branch, which is the one the
+   firmware actually runs and the one where the fill path must still work. */
+esp_err_t spi_bus_initialize(spi_host_device_t host_id,
+                             const spi_bus_config_t *bus_config, int dma_chan)
+{
+    (void)host_id; (void)bus_config; (void)dma_chan;
+    return ESP_OK;
+}
+
+esp_err_t spi_bus_add_device(spi_host_device_t host_id,
+                             const spi_device_interface_config_t *dev_config,
+                             spi_device_handle_t *handle)
+{
+    (void)host_id;
+    if (!dev_config || !handle) return ESP_ERR_INVALID_ARG;
+    if (dev_config->spics_io_num != BOARD_LCD_CS) return ESP_ERR_INVALID_ARG;
+    if (dev_config->clock_speed_hz <= 0) return ESP_ERR_INVALID_ARG;
+    static int device_marker;
+    *handle = (spi_device_handle_t)&device_marker;
+    return ESP_OK;
+}
+
+esp_err_t spi_bus_remove_device(spi_device_handle_t handle)
+{
+    (void)handle;
+    return ESP_OK;
+}
+
+esp_err_t spi_device_polling_transmit(spi_device_handle_t handle,
+                                      spi_transaction_t *t)
+{
+    (void)handle;
+    if (!t) return ESP_ERR_INVALID_ARG;
+
+    size_t bytes = t->length / 8u;
+
+    if (g_dc_level == 0) {
+        /* Command phase. Only RAMWR opens the pixel window; every other
+           command (CASET/RASET included) closes it again. */
+        g_spi.commands++;
+        if (t->flags & SPI_TRANS_USE_TXDATA) {
+            g_spi.window_open = (t->tx_data[0] == 0x2C);
+        } else {
+            g_spi.window_open = false;
+        }
+        return ESP_OK;
+    }
+
+    /* Data phase. */
+    g_spi.data_transfers++;
+    if ((long)bytes > g_spi.max_data_bytes) g_spi.max_data_bytes = (long)bytes;
+
+    if (g_spi.window_open && bytes > 0) {
+        const uint8_t *src = (t->flags & SPI_TRANS_USE_TXDATA)
+                                 ? t->tx_data
+                                 : (const uint8_t *)t->tx_buffer;
+        g_spi.pixel_bytes += (long)bytes;
+        for (size_t i = 0; i < bytes && g_spi.stored < CAP_MAX; ++i) {
+            g_spi.buf[g_spi.stored++] = src[i];
+        }
+    }
+    return ESP_OK;
+}
+
+void vTaskDelay(TickType_t ticks) { (void)ticks; }
+void taskYIELD(void)              {}
+
+} /* extern "C" */
+
+
+/* --------------------------------------------------------------------------
+ * Double 3: the heap -> a registry, poison on allocation, one-shot failure
+ *
+ * The fill scratch IS the driver's heap_caps_malloc() block, and the property
+ * under test is a number of STORES into it. Three properties of a real heap
+ * make that observable, and none of them survives a transparent malloc:
+ *
+ *   - a registry of live blocks, so the scratch can be found and measured;
+ *   - poison on allocation, so a word the driver never wrote reads back as
+ *     0xA5A5 instead of whatever free() left there, which is what turns
+ *     "the store loop skipped this entry" into a deterministic FAIL;
+ *   - a one-shot allocation failure, so ensure_fill_dma_buf()'s
+ *     free-and-replace path can be reached at all: a fill always requests the
+ *     whole chunk, so the scratch can only be replaced after an allocation
+ *     that failed, never by asking for more than it already holds.
+ *
+ * Poisoning the scratch from this side is a write behind the driver's back, so
+ * the fill cache has to be dropped first -- see scratch_invalidate_and_poison().
+ * Doing it the other way round would manufacture the very stale-cache bug the
+ * store-count checks are looking for.
+ * -------------------------------------------------------------------------- */
+
+#define HEAP_MAX_BLOCKS  32
+#define HEAP_POISON_BYTE 0xA5u
+#define POISON_WORD      0xA5A5u   /* a colour no fill below uses */
+
+static void   *g_heap_block[HEAP_MAX_BLOCKS];
+static size_t  g_heap_block_size[HEAP_MAX_BLOCKS];
+static bool    g_heap_block_live[HEAP_MAX_BLOCKS];
+static long    g_heap_allocs    = 0;
+static long    g_heap_frees     = 0;
+static bool    g_heap_oom_armed = false;
+
+extern "C" {
+
+void *heap_caps_malloc(size_t size, uint32_t caps)
+{
+    (void)caps;
+
+    if (g_heap_oom_armed) {
+        g_heap_oom_armed = false;
+        return NULL;
+    }
+    if (size == 0) size = 1;
+
+    void *p = malloc(size);
+    if (!p) return NULL;
+
+    /* Uninitialised, exactly like a real heap block. */
+    memset(p, HEAP_POISON_BYTE, size);
+
+    for (int i = 0; i < HEAP_MAX_BLOCKS; ++i) {
+        if (!g_heap_block_live[i]) {
+            g_heap_block_live[i] = true;
+            g_heap_block[i]      = p;
+            g_heap_block_size[i] = size;
+            g_heap_allocs++;
+            return p;
+        }
+    }
+
+    /* Registry full: refuse like an out-of-memory heap instead of handing out
+       a block the test cannot see. */
+    free(p);
+    return NULL;
+}
+
+void heap_caps_free(void *ptr)
+{
+    if (!ptr) return;
+    for (int i = 0; i < HEAP_MAX_BLOCKS; ++i) {
+        if (g_heap_block_live[i] && g_heap_block[i] == ptr) {
+            g_heap_block_live[i] = false;
+            g_heap_frees++;
+            break;
+        }
+    }
+    free(ptr);
+}
+
+bool esp_ptr_dma_capable(const void *p) { return p != NULL; }
+
+} /* extern "C" */
+
+static void heap_fail_next_allocation(void) { g_heap_oom_armed = true; }
+static bool heap_failure_pending(void)      { return g_heap_oom_armed; }
+
+static long heap_live_blocks(void)
+{
+    long n = 0;
+    for (int i = 0; i < HEAP_MAX_BLOCKS; ++i) if (g_heap_block_live[i]) n++;
+    return n;
+}
+
+/* The driver's DMA scratch is its only long-lived block, and every helper
+   below assumes it is also the largest one -- true throughout this file: the
+   driver's other allocation (the temp copy in st7796s_send_data_raw()) is only
+   taken when a buffer is not DMA capable and is freed before it returns. */
+static uint8_t *heap_largest_block(size_t *size_out)
+{
+    uint8_t *best      = NULL;
+    size_t   best_size = 0;
+    for (int i = 0; i < HEAP_MAX_BLOCKS; ++i) {
+        if (g_heap_block_live[i] && g_heap_block_size[i] > best_size) {
+            best_size = g_heap_block_size[i];
+            best      = (uint8_t *)g_heap_block[i];
+        }
+    }
+    if (size_out) *size_out = best_size;
+    return best;
+}
+
+/* Write `word` over every entry of the scratch. The fill cache must already be
+   invalid, or the cache would be lying about a buffer this call rewrote. */
+static bool scratch_poison(uint16_t word)
+{
+    size_t n = 0;
+    uint8_t *p = heap_largest_block(&n);
+    if (!p) return false;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        p[i]     = (uint8_t)(word >> 8);
+        p[i + 1] = (uint8_t)(word & 0xFF);
+    }
+    return true;
+}
+
+/* How many entries from index 0 of the scratch hold `word`: the number of
+   stores the fill loop performed, capped at the scratch size. */
+static size_t scratch_word_run(uint16_t word)
+{
+    size_t n = 0;
+    const uint8_t *p = heap_largest_block(&n);
+    if (!p) return 0;
+    size_t i = 0;
+    for (; i + 1 < n; i += 2) {
+        uint16_t w = (uint16_t)(((uint16_t)p[i] << 8) | (uint16_t)p[i + 1]);
+        if (w != word) break;
+    }
+    return i / 2;
+}
+
+/* Drop the fill cache, THEN poison: one-pixel BlitRow is the cheapest way to
+   make the driver forget what the buffer holds, and it cannot grow it. */
+static bool scratch_invalidate_and_poison(void)
+{
+    static const uint32_t black1[1] = { 0x000000 };
+    (void)HAL_Display_ST7796S_BlitRow(0, 0, black1, 1);
+    return scratch_poison((uint16_t)POISON_WORD);
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 1: the ST7796S fill path
+ *
+ * Every check below reads g_spi.pixel_bytes, which only counts bytes sent while
+ * the RAMWR window was open. The address-window setup (CASET, RASET), the
+ * 1-byte parameter writes and the RDDID read are therefore excluded: if they
+ * leaked into the count, the 3-pixel case would show dozens of bytes instead of
+ * 6.
+ * -------------------------------------------------------------------------- */
+
+#define PANEL_PIXELS_TEST (ST7796S_WIDTH * ST7796S_HEIGHT)
+#define PANEL_BYTES_TEST  (PANEL_PIXELS_TEST * 2)
+
+static bool bytes_all(const uint8_t *buf, size_t n, uint8_t hi, uint8_t lo)
+{
+    if (n < 2) return false;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        if (buf[i] != hi || buf[i + 1] != lo) return false;
+    }
+    return true;
+}
+
+static void test_st7796s_fill(void)
+{
+    section("ST7796S fill scratch (Fix 1)");
+
+    capture_reset();
+    hal_status_t hs = HAL_Display_ST7796S_Init();
+    expect(hs == HAL_OK, "HAL_Display_ST7796S_Init() succeeds against the capture");
+
+    /* The init sequence ends with a full-panel clear; that is the driver's own
+       first fill and the baseline for everything after it. */
+    expect(g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "init clear sends exactly W*H*2 payload bytes");
+    expect(g_spi.max_data_bytes == 8 * 1024,
+           "init clear is chunked to 8 KB, not handed over as one buffer");
+
+    /* --- what a small fill puts on the wire ------------------------------ */
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(10, 20, 3, 1, 0xFFFFFF);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 6,
+           "3-pixel FillRect sends 6 payload bytes (was 8192 of scratch work "
+           "for every fill)");
+    expect(g_spi.stored >= 6 && bytes_all(g_spi.buf, 6, 0xFF, 0xFF),
+           "3-pixel white FillRect sends white");
+
+    /* --- a repeat of the same colour still transmits everything ---------- */
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(11, 21, 3, 1, 0xFFFFFF);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 6,
+           "repeat 3-pixel FillRect still sends 6 bytes (cache hit)");
+    expect(g_spi.stored >= 6 && bytes_all(g_spi.buf, 6, 0xFF, 0xFF),
+           "repeat 3-pixel FillRect still sends white");
+
+    /* --- the cache stores a COUNT, so a longer run must extend it --------
+       A cache that only remembered "the buffer holds white" would skip the
+       refill here and put whatever was left in entries 3..99 on the wire. */
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 100, 1, 0xFFFFFF);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 200,
+           "100-pixel FillRect sends 200 payload bytes");
+    expect(g_spi.stored >= 200 && bytes_all(g_spi.buf, 200, 0xFF, 0xFF),
+           "the 100-pixel run is white to the last byte (the cached prefix is "
+           "extended, not trusted)");
+
+    /* --- a colour with two distinct bytes, so a byte swap cannot hide ---- */
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 4, 1, 0xF80000);   /* red */
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 8 &&
+               g_spi.stored >= 8 && bytes_all(g_spi.buf, 8, 0xF8, 0x00),
+           "red 4-pixel FillRect sends F8 00 F8 00 F8 00 F8 00 (big-endian RGB565)");
+
+    /* --- BlitRow rewrites the shared scratch, so the cache must drop -----
+       Same colour as the run before, same length: without the invalidation the
+       driver would skip the refill and transmit the blit's green. */
+    static const uint32_t green8[8] = {
+        0x00FF00, 0x00FF00, 0x00FF00, 0x00FF00,
+        0x00FF00, 0x00FF00, 0x00FF00, 0x00FF00
+    };
+    hal_status_t bs = HAL_Display_ST7796S_BlitRow(0, 0, green8, 8);
+    expect(bs == HAL_OK, "BlitRow of 8 green pixels succeeds");
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 8, 1, 0xF80000);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 16 &&
+               g_spi.stored >= 16 && bytes_all(g_spi.buf, 16, 0xF8, 0x00),
+           "a fill after BlitRow transmits its own colour, not the blit's "
+           "(BlitRow invalidates the fill cache)");
+
+    /* --- whole-panel fill: the byte count must not depend on the cache --- */
+    capture_reset();
+    hs = HAL_Display_ST7796S_Fill(0x00FF00);                   /* green */
+    expect(hs == HAL_OK && g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "full-panel Fill sends W*H*2 payload bytes");
+    expect(g_spi.max_data_bytes == 8 * 1024,
+           "full-panel Fill still hands the bus 8 KB chunks");
+    expect(g_spi.stored >= 4 && bytes_all(g_spi.buf, 4, 0x07, 0xE0),
+           "full-panel green Fill sends 07 E0");
+
+    capture_reset();
+    hs = HAL_Display_ST7796S_Fill(0x00FF00);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "repeating the same full-panel Fill changes nothing on the wire");
+
+    /* --- FillRect clamps to the panel, so the count follows the clamp ---- */
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(300, 470, 100, 100, 0x0000FF);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 20 * 10 * 2,
+           "FillRect that runs off the panel sends only the clamped 20x10 pixels");
+
+    /* --- deinit frees the scratch, re-init rebuilds it ------------------- */
+    hal_status_t ds = HAL_Display_ST7796S_Deinit();
+    expect(ds == HAL_OK && g_bl_last_level == 0,
+           "Deinit succeeds and drives the backlight low");
+
+    capture_reset();
+    hs = HAL_Display_ST7796S_Init();
+    expect(hs == HAL_OK && g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "re-init after Deinit performs a fresh full-panel clear");
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 3, 1, 0x000000);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 6,
+           "a 3-pixel fill of the init colour is served from the rebuilt cache");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 1b: the fill loop's STORE count
+ *
+ * The byte counts in Phase 1 cannot see the defect this fixes: a 3-pixel fill
+ * transmits 6 bytes whether st7796s_fill_scratch() wrote 3 entries or all 4096,
+ * because the transfer length is the pixel count in both cases. So the scratch
+ * itself is read here. The cache is dropped, every entry is poisoned with a
+ * word no fill uses, the fill runs, and the poisoned entries that come back
+ * holding the fill colour ARE the number of stores. That count must be
+ * min(total_pixels, FILL_CHUNK_PIXELS) -- 3 for a 3-pixel HLine, one chunk for
+ * everything wider, never one chunk per chunk.
+ * -------------------------------------------------------------------------- */
+
+#define FILL_CHUNK_BYTES_TEST  ((size_t)8 * 1024)           /* ST7796S_DMA_CHUNK_BYTES */
+#define FILL_CHUNK_PIXELS_TEST (FILL_CHUNK_BYTES_TEST / 2u) /* FILL_CHUNK_PIXELS     */
+
+static void test_fill_store_count(void)
+{
+    section("ST7796S fill scratch: stores per fill (Fix 1, the loop bound)");
+
+    size_t scratch_bytes = 0;
+    (void)heap_largest_block(&scratch_bytes);
+    expect(heap_live_blocks() == 1 && scratch_bytes == FILL_CHUNK_BYTES_TEST,
+           "the driver owns exactly one DMA block and it is one fill chunk "
+           "(8 KB = 4096 words), so a word count is a store count");
+
+    /* --- 3 pixels: 3 stores, not 4096 ----------------------------------- */
+    bool poisoned = scratch_invalidate_and_poison();
+    capture_reset();
+    hal_status_t hs = HAL_Display_ST7796S_FillRect(10, 20, 3, 1, 0xFFFFFF);
+    size_t stores = scratch_word_run(0xFFFFu);
+    expect(poisoned && hs == HAL_OK && stores == 3 && g_spi.pixel_bytes == 6,
+           "a 3-pixel FillRect touches 3 scratch words (min(3, 4096)), not all "
+           "4096: 6 bytes on the wire cost 6 stores, not 8 KB of them");
+
+    /* --- a whole panel: one pass over the chunk, not one per chunk ------ */
+    poisoned = scratch_invalidate_and_poison();
+    capture_reset();
+    hs = HAL_Display_ST7796S_Fill(0x00FF00);                        /* green */
+    stores = scratch_word_run(0x07E0u);
+    expect(poisoned && hs == HAL_OK && stores == FILL_CHUNK_PIXELS_TEST &&
+               g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "a full-panel Fill touches each scratch word exactly once (4096 "
+           "stores for 37.5 chunks) and still sends W*H*2 bytes");
+
+    /* --- two full chunks plus a partial last chunk ---------------------- */
+    poisoned = scratch_invalidate_and_poison();
+    capture_reset();
+    /* 320x30 = 9600 px = 4096 + 4096 + 1408: the last chunk is served from the
+       words already in the scratch, so the store count stays at one chunk. */
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 320, 30, 0x0000FF);      /* blue */
+    stores = scratch_word_run(0x001Fu);
+    expect(poisoned && hs == HAL_OK && stores == FILL_CHUNK_PIXELS_TEST &&
+               g_spi.pixel_bytes == (long)9600 * 2,
+           "a 9600-pixel FillRect (two full chunks + a 1408-pixel last chunk) "
+           "touches 4096 scratch words, not 4096 + 1408");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 1c: a replaced scratch is an empty scratch
+ *
+ * ensure_fill_dma_buf() drops the fill cache *before* it frees and reallocates,
+ * so a scratch that is replaced can never be described by the old cache.
+ * Reaching that branch through the public HIL needs a scratch smaller than the
+ * next request, and a fill always asks for the full chunk -- so the only way in
+ * is an allocation that failed. That path is reachable, and it is also one the
+ * driver documents ("Unable to allocate fill buffer; skipping clear") and
+ * nothing covered before: Deinit, then an Init whose clear cannot allocate.
+ * -------------------------------------------------------------------------- */
+
+static uint32_t g_wide_row[ST7796S_WIDTH];
+
+static void test_fill_scratch_replacement(void)
+{
+    section("ST7796S fill scratch: a replaced buffer vs the fill cache");
+
+    hal_status_t ds = HAL_Display_ST7796S_Deinit();
+    expect(ds == HAL_OK && heap_live_blocks() == 0,
+           "Deinit frees the scratch, leaving nothing for a cache to describe");
+
+    heap_fail_next_allocation();
+    capture_reset();
+    hal_status_t hs = HAL_Display_ST7796S_Init();
+    expect(hs == HAL_OK && !heap_failure_pending() && heap_live_blocks() == 0 &&
+               g_spi.pixel_bytes == 0,
+           "a refused scratch allocation does not abort Init: the clear is "
+           "skipped and no payload is sent");
+
+    /* With no scratch, a wide BlitRow allocates exactly its own row (640 bytes
+       for 320 pixels), not a chunk -- which is what makes the next fill take
+       the free-and-reallocate branch instead of reusing what is there. */
+    for (int i = 0; i < ST7796S_WIDTH; ++i) g_wide_row[i] = 0x00FF00;  /* green */
+    capture_reset();
+    hal_status_t bs = HAL_Display_ST7796S_BlitRow(0, 0, g_wide_row,
+                                                  (uint16_t)ST7796S_WIDTH);
+    size_t scratch_bytes = 0;
+    (void)heap_largest_block(&scratch_bytes);
+    expect(bs == HAL_OK && g_spi.pixel_bytes == ST7796S_WIDTH * 2 &&
+               scratch_bytes == (size_t)ST7796S_WIDTH * 2,
+           "a wide BlitRow allocates the missing scratch at row size (640 "
+           "bytes), not a full chunk");
+
+    /* The fill now asks for 8 KB, so the 640-byte block is freed and replaced
+       with 8 KB of fresh memory whose every word is poison (A5 A5). Nothing
+       except the store loop can put red there, so a loop that does not run --
+       or a driver that trusts a cache describing the freed block -- sends
+       poison to the panel and fails here. */
+    capture_reset();
+    hs = HAL_Display_ST7796S_Fill(0xFF0000);                        /* red */
+    (void)heap_largest_block(&scratch_bytes);
+    bool fresh_block_painted = (g_spi.stored >= FILL_CHUNK_BYTES_TEST) &&
+                               bytes_all(g_spi.buf, FILL_CHUNK_BYTES_TEST,
+                                         0xF8, 0x00);
+    printf("     scratch replacement: %ld allocations, %ld frees\n",
+           g_heap_allocs, g_heap_frees);
+    expect(hs == HAL_OK && scratch_bytes == FILL_CHUNK_BYTES_TEST &&
+               g_spi.pixel_bytes == PANEL_BYTES_TEST && fresh_block_painted,
+           "a fill after the scratch is freed and re-allocated (640 -> 8192 "
+           "bytes) paints the fresh block from index 0: no word of it reaches "
+           "the panel as poison or as the old contents");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 2: the framebuffer double is an exact RGB565 store
+ *
+ * hal_gfx hands the router 24-bit values expanded by bit replication; the
+ * backend truncates them back to RGB565. If that round trip were lossy, every
+ * pixel comparison in the rest of this file would be unreliable.
+ * -------------------------------------------------------------------------- */
+
+static void test_rgb565_round_trip(void)
+{
+    section("framebuffer double fidelity");
+
+    long mismatches = 0;
+    for (uint32_t c = 0; c <= 0xFFFFu; ++c) {
+        hal_gfx_color_t back =
+            rgb24_to_565(HAL_GFX_ColorToBackend24((hal_gfx_color_t)c));
+        if (back != (hal_gfx_color_t)c) mismatches++;
+    }
+    expect(mismatches == 0,
+           "all 65536 RGB565 values survive HAL_GFX_ColorToBackend24 -> router "
+           "and back unchanged");
+}
+
+/* --------------------------------------------------------------------------
+ * Phase 3: clipping
+ *
+ * The scene is drawn twice into the RAM framebuffer, once with no clip and once
+ * with a clip rect in the middle of it. Every pixel outside the rect must still
+ * be background, and every pixel inside must be identical to the unclipped
+ * render -- that is the whole contract of HAL_GFX_SetClip, and it is what stops
+ * a face from painting over the clock face it shares the panel with.
+ * -------------------------------------------------------------------------- */
+
+#define SCENE_BG   ((hal_gfx_color_t)0x0000)
+
+/* Colours chosen so no two primitives share one: a wrong pixel is traceable. */
+#define C_FILL      ((hal_gfx_color_t)0xF800)   /* red      */
+#define C_RECT      ((hal_gfx_color_t)0x07E0)   /* green    */
+#define C_LINE      ((hal_gfx_color_t)0xFFE0)   /* yellow   */
+#define C_HLINE     ((hal_gfx_color_t)0x001F)   /* blue     */
+#define C_VLINE     ((hal_gfx_color_t)0xF81F)   /* magenta  */
+#define C_CIRCLE    ((hal_gfx_color_t)0x07FF)   /* cyan     */
+#define C_ROUND     ((hal_gfx_color_t)0x8410)   /* grey     */
+#define C_ICON      ((hal_gfx_color_t)0xFC00)   /* orange   */
+#define C_SCALED    ((hal_gfx_color_t)0x4208)   /* dark grey*/
+
+static hal_gfx_color_t g_fb_ref[FB_W * FB_H];
+
+static void draw_scene(void)
+{
+    static const hal_gfx_color_t icon[6 * 5] = {
+        C_ICON, C_ICON, C_ICON, C_ICON, C_ICON, C_ICON,
+        C_ICON, C_ICON, C_ICON, C_ICON, C_ICON, C_ICON,
+        C_ICON, C_ICON, C_ICON, C_ICON, C_ICON, C_ICON,
+        C_ICON, C_ICON, C_ICON, C_ICON, C_ICON, C_ICON,
+        C_ICON, C_ICON, C_ICON, C_ICON, C_ICON, C_ICON,
+    };
+
+    HAL_GFX_FillRect(-20, -20, 120, 120, C_FILL);          /* crosses top-left  */
+    HAL_GFX_DrawRect(100, 100, 200, 160, C_RECT);
+    HAL_GFX_DrawLine(-40, 40, 500, 260, C_LINE);           /* both side edges   */
+    HAL_GFX_DrawHLine(-10, 200, 520, C_HLINE);             /* both side edges   */
+    HAL_GFX_DrawVLine(240, -10, 400, C_VLINE);             /* both ends         */
+    HAL_GFX_FillCircle(240, 160, 90, C_CIRCLE);
+    HAL_GFX_FillRoundRect(10, 10, 120, 60, 12, C_ROUND);
+    HAL_GFX_Blit(icon, 6, 5, 462, 300, 0, 0, 6, 5);        /* off right/bottom  */
+    HAL_GFX_BlitScaled(icon, 6, 5, 430, 280, 100, 100);    /* off right/bottom  */
+    HAL_GFX_DrawPixel(-1, 5, C_RECT);                      /* off left          */
+    HAL_GFX_DrawPixel(700, 5, C_RECT);                     /* off right         */
+}
+
+static void test_clipping(void)
+{
+    section("HAL_GFX clip rect");
+
+    /* Reference: the whole screen, no clip. */
+    HAL_GFX_ResetClip();
+    fb_clear(SCENE_BG);
+    draw_scene();
+    memcpy(g_fb_ref, g_fb, sizeof(g_fb));
+
+    long painted_full = fb_count_not(SCENE_BG);
+    expect(painted_full > 0, "the scene paints something with no clip");
+
+    /* Now the same scene inside a clip rect. */
+    const int16_t cx = 60, cy = 40, cw = 200, ch = 140;
+    HAL_GFX_SetClip(cx, cy, cw, ch);
+    fb_clear(SCENE_BG);
+    draw_scene();
+
+    long outside_painted = 0;
+    long inside_diff     = 0;
+    long inside_painted  = 0;
+    for (int y = 0; y < FB_H; ++y) {
+        for (int x = 0; x < FB_W; ++x) {
+            size_t i = (size_t)y * FB_W + x;
+            bool inside = (x >= cx && x < cx + cw && y >= cy && y < cy + ch);
+            if (!inside) {
+                if (g_fb[i] != SCENE_BG) outside_painted++;
+            } else {
+                if (g_fb[i] != SCENE_BG) inside_painted++;
+                if (g_fb[i] != g_fb_ref[i]) inside_diff++;
+            }
+        }
+    }
+
+    /* The scene must want to paint outside the rect, or the test proves
+       nothing. */
+    long scene_wants_outside = 0;
+    for (int y = 0; y < FB_H; ++y) {
+        for (int x = 0; x < FB_W; ++x) {
+            bool inside = (x >= cx && x < cx + cw && y >= cy && y < cy + ch);
+            if (!inside && g_fb_ref[(size_t)y * FB_W + x] != SCENE_BG)
+                scene_wants_outside++;
+        }
+    }
+    expect(scene_wants_outside > 0,
+           "the unclipped scene does paint outside the clip rect (the clip has "
+           "something to suppress)");
+    expect(outside_painted == 0,
+           "clipped scene leaves every pixel outside the rect at background");
+    expect(inside_painted > 0, "clipped scene still paints inside the rect");
+    expect(inside_diff == 0,
+           "clipped scene is pixel-identical to the unclipped one inside the "
+           "rect");
+    printf("     unclipped %ld px, clipped %ld px inside, hash full=%08X clip=%08X\n",
+           painted_full, inside_painted, fb_hash_of(g_fb_ref), fb_hash_of(g_fb));
+}
+
+
+static void test_clip_edges(void)
+{
+    section("HAL_GFX clip rect edge cases");
+
+    /* A 1x1 clip at the origin: only (0,0) may be drawn. */
+    HAL_GFX_SetClip(0, 0, 1, 1);
+    fb_clear(SCENE_BG);
+    HAL_GFX_DrawPixel(0, 0, C_FILL);
+    HAL_GFX_DrawPixel(1, 0, C_FILL);
+    HAL_GFX_DrawPixel(0, 1, C_FILL);
+    expect(g_fb[0] == C_FILL && g_fb[1] == SCENE_BG &&
+               g_fb[(size_t)FB_W] == SCENE_BG,
+           "a 1x1 clip at the origin passes (0,0) and blocks (1,0) and (0,1)");
+
+    /* Last pixel inside a 10x10 clip is (9,9); (10,10) is the first outside. */
+    HAL_GFX_SetClip(0, 0, 10, 10);
+    fb_clear(SCENE_BG);
+    HAL_GFX_DrawPixel(9, 9, C_RECT);
+    HAL_GFX_DrawPixel(10, 10, C_RECT);
+    expect(g_fb[(size_t)9 * FB_W + 9] == C_RECT &&
+               g_fb[(size_t)10 * FB_W + 10] == SCENE_BG,
+           "clip 0,0,10,10 includes (9,9) and excludes (10,10)");
+
+    /* Zero-size and fully off-screen clips must suppress everything. */
+    HAL_GFX_SetClip(10, 10, 0, 0);
+    fb_clear(SCENE_BG);
+    draw_scene();
+    long painted_empty = fb_count_not(SCENE_BG);
+
+    HAL_GFX_SetClip(-100, -100, 50, 50);
+    fb_clear(SCENE_BG);
+    draw_scene();
+    long painted_offscreen = fb_count_not(SCENE_BG);
+
+    expect(painted_empty == 0 && painted_offscreen == 0,
+           "a zero-size clip and a fully off-screen clip both suppress the "
+           "whole scene");
+
+    /* A fill that starts outside and ends inside is clipped, not dropped. */
+    HAL_GFX_ResetClip();
+    fb_clear(SCENE_BG);
+    HAL_GFX_FillRect(-50, 10, 60, 4, C_HLINE);
+    expect(g_fb[(size_t)10 * FB_W + 0] == C_HLINE &&
+               g_fb[(size_t)13 * FB_W + 9] == C_HLINE &&
+               g_fb[(size_t)10 * FB_W + 10] == SCENE_BG,
+           "FillRect starting at x=-50 paints its first 10 visible columns only");
+
+    HAL_GFX_ResetClip();
+    expect(g_router_out_of_bounds == 0,
+           "HAL_GFX never hands the router an out-of-range coordinate");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 4: mono glyph geometry (Fix 2)
+ *
+ * Two independent defects, one test each:
+ *   - a glyph_w that is not a multiple of 8 must be refused at registration,
+ *     because draw_text() walks whole bytes per row;
+ *   - bytes_per_glyph must be 32-bit, so a 32x64 glyph (256 bytes) is indexed
+ *     correctly instead of wrapping to a 0-byte stride.
+ * -------------------------------------------------------------------------- */
+
+/* 8x8, 'A' lights only its top-left pixel, 'B' only its bottom-right: the two
+   glyphs are distinguishable by position alone, which pins the per-glyph
+   offset and the cursor advance at the same time. */
+static const uint8_t mono8_bitmap[2 * 8] = {
+    0x80, 0, 0, 0, 0, 0, 0, 0,     /* 'A' */
+    0, 0, 0, 0, 0, 0, 0, 0x01      /* 'B' */
+};
+
+static const font_desc_t font_mono8 = {
+    /*id*/ 7, /*first*/ (uint8_t)'A', /*last*/ (uint8_t)'B',
+    FONT_FORMAT_MONO_1BPP, FONT_SCRIPT_LATIN,
+    /*glyph_w*/ 8, /*glyph_h*/ 8, /*bitmap*/ mono8_bitmap,
+    /*native_h*/ 0, /*glyphs*/ NULL, /*pixels*/ NULL
+};
+
+/* 12 px wide: 1.5 bytes per row. Never valid, must be refused. */
+static const uint8_t mono12_bitmap[2 * 2 * 8] = { 0 };
+
+static const font_desc_t font_mono12 = {
+    /*id*/ 8, /*first*/ (uint8_t)'A', /*last*/ (uint8_t)'B',
+    FONT_FORMAT_MONO_1BPP, FONT_SCRIPT_LATIN,
+    /*glyph_w*/ 12, /*glyph_h*/ 8, /*bitmap*/ mono12_bitmap,
+    /*native_h*/ 0, /*glyphs*/ NULL, /*pixels*/ NULL
+};
+
+/* 32x64: 4 bytes per row, 64 rows = 256 bytes per glyph -- exactly the value a
+   uint8_t bytes_per_glyph wraps to 0. */
+#define BIG_W 32
+#define BIG_H 64
+#define BIG_GLYPH_BYTES ((BIG_W / 8) * BIG_H)
+
+static uint8_t big_bitmap[2 * BIG_GLYPH_BYTES];
+
+static const font_desc_t font_big = {
+    /*id*/ 9, /*first*/ (uint8_t)'A', /*last*/ (uint8_t)'B',
+    FONT_FORMAT_MONO_1BPP, FONT_SCRIPT_LATIN,
+    /*glyph_w*/ BIG_W, /*glyph_h*/ BIG_H, /*bitmap*/ big_bitmap,
+    /*native_h*/ 0, /*glyphs*/ NULL, /*pixels*/ NULL
+};
+
+static void test_font_glyph_geometry(void)
+{
+    section("mono glyph geometry (Fix 2)");
+
+    /* --- registration rules ---------------------------------------------- */
+    expect(font_engine_register(&font_mono12) == false,
+           "a MONO_1BPP font with glyph_w=12 is refused at registration");
+    expect(font_engine_register(&font_mono8) == true,
+           "the same font at glyph_w=8 registers (the rule is %8, not a blanket "
+           "refusal)");
+    expect(font_engine_register(&font_big) == true,
+           "a 32x64 MONO_1BPP font (256 bytes per glyph) registers");
+
+    /* The refusal must be real, not cosmetic: drawing with the rejected id
+       must reach the registry miss and paint nothing. */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text(0, 0, C_FILL, 8, "AB");
+    expect(fb_count_not(SCENE_BG) == 0,
+           "drawing with the rejected font id paints nothing");
+
+    /* --- 8x8 control: per-glyph offset and cursor advance ---------------- */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text(2, 3, C_FILL, 7, "AB");
+    long painted = fb_count_not(SCENE_BG);
+    bool a_ok = (g_fb[(size_t)3 * FB_W + 2] == C_FILL);
+    bool b_ok = (g_fb[(size_t)(3 + 7) * FB_W + (2 + 8 + 7)] == C_FILL);
+    expect(painted == 2 && a_ok && b_ok,
+           "8x8 'AB' lights exactly (2,3) from 'A' and (17,10) from 'B'");
+
+    /* An out-of-range character advances by the glyph width without drawing. */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text(0, 0, C_FILL, 7, "aA");
+    expect(fb_count_not(SCENE_BG) == 1 && g_fb[0 * FB_W + 8] == C_FILL,
+           "an unprintable character advances 8 px and draws nothing ('aA' "
+           "lights (8,0) only)");
+
+    /* --- 32x64 glyph: the 256-byte offset that used to wrap to 0 -------- */
+    memset(big_bitmap, 0x00, sizeof(big_bitmap));
+    memset(big_bitmap + BIG_GLYPH_BYTES, 0xFF, BIG_GLYPH_BYTES);   /* 'B' solid */
+
+    fb_clear(SCENE_BG);
+    font_engine_draw_text(0, 0, C_FILL, 9, "A");
+    expect(fb_count_not(SCENE_BG) == 0,
+           "the blank 32x64 glyph 'A' paints nothing");
+
+    fb_clear(SCENE_BG);
+    font_engine_draw_text(0, 0, C_FILL, 9, "B");
+    long big_painted = fb_count_not(SCENE_BG);
+    bool corner_ok = (g_fb[(size_t)(BIG_H - 1) * FB_W + (BIG_W - 1)] == C_FILL);
+    bool edge_ok   = (g_fb[(size_t)0 * FB_W + BIG_W] == SCENE_BG);
+    expect(big_painted == BIG_W * BIG_H && corner_ok && edge_ok,
+           "the solid 32x64 glyph 'B' paints exactly 2048 pixels inside its own "
+           "32x64 cell (a uint8_t bytes_per_glyph made this 0-byte stride)");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 5: tinted text (Fix 3)
+ *
+ * The per-pixel blend was replaced by a 256-entry table built once per draw
+ * call. "Bit-identical" is not a claim taken on trust here: ref_tint_pixel()
+ * below is the implementation that was deleted, and every pixel the table
+ * produces is compared against it.
+ *
+ * The glyph used for the sweep is 80x80 -- the largest the recolour scratch
+ * accepts -- so one draw checks 6400 consecutive RGB565 values. Eleven draws
+ * cover all 65536.
+ * -------------------------------------------------------------------------- */
+
+#define TINT_W 80
+#define TINT_H 80
+#define TINT_FONT_ID 2
+
+static uint16_t tint_src[TINT_W * TINT_H];
+
+static const font_glyph_t tint_glyph[1] = { { (uint16_t)TINT_W, 0u } };
+
+static const font_desc_t font_tint = {
+    /*id*/ (uint8_t)TINT_FONT_ID, /*first*/ (uint8_t)'A', /*last*/ (uint8_t)'A',
+    FONT_FORMAT_RGB565, FONT_SCRIPT_LATIN,
+    /*glyph_w*/ 0, /*glyph_h*/ 0, /*bitmap*/ NULL,
+    /*native_h*/ (uint16_t)TINT_H, tint_glyph, tint_src
+};
+
+/* ---- the oracle: the code Fix 3 deleted, verbatim ---------------------- */
+
+static void ref_unpack(hal_gfx_color_t c, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    *r = (uint8_t)(((c >> 11) & 0x1Fu) * 255u / 31u);
+    *g = (uint8_t)(((c >> 5) & 0x3Fu) * 255u / 63u);
+    *b = (uint8_t)((c & 0x1Fu) * 255u / 31u);
+}
+
+static uint32_t ref_luminance(hal_gfx_color_t c)
+{
+    uint8_t r, g, b;
+    ref_unpack(c, &r, &g, &b);
+    return (uint32_t)(r * 77u + g * 150u + b * 29u) >> 8;
+}
+
+static hal_gfx_color_t ref_tint_pixel(hal_gfx_color_t c,
+                                      hal_gfx_color_t fg, hal_gfx_color_t bg)
+{
+    uint32_t l = ref_luminance(c);
+    if (l == 0) return bg;
+    if (l >= 255) return fg;
+
+    uint8_t fr, fgc, fb, br, bgc, bb;
+    ref_unpack(fg, &fr, &fgc, &fb);
+    ref_unpack(bg, &br, &bgc, &bb);
+
+    return HAL_GFX_ColorFromRGB(
+        (uint8_t)(br + (((int32_t)fr - (int32_t)br) * (int32_t)l) / 255),
+        (uint8_t)(bgc + (((int32_t)fgc - (int32_t)bgc) * (int32_t)l) / 255),
+        (uint8_t)(bb + (((int32_t)fb - (int32_t)bb) * (int32_t)l) / 255));
+}
+
+/* ---- helper: compare one drawn 80x80 cell against the oracle ----------- */
+
+static void compare_tint_cell(hal_gfx_color_t fg, hal_gfx_color_t bg,
+                              long *compared, long *mismatches,
+                              bool *lum_seen, unsigned *lum_distinct)
+{
+    for (int y = 0; y < TINT_H; ++y) {
+        for (int x = 0; x < TINT_W; ++x) {
+            hal_gfx_color_t src  = tint_src[(size_t)y * TINT_W + x];
+            hal_gfx_color_t want = ref_tint_pixel(src, fg, bg);
+            hal_gfx_color_t got  = g_fb[(size_t)y * FB_W + x];
+
+            (*compared)++;
+            if (got != want) (*mismatches)++;
+
+            uint32_t l = ref_luminance(src);
+            if (!lum_seen[l]) { lum_seen[l] = true; (*lum_distinct)++; }
+        }
+    }
+}
+
+
+static void test_tint_lut(void)
+{
+    section("tinted text: 256-entry LUT vs the per-pixel blend (Fix 3)");
+
+    expect(font_engine_register(&font_tint) == true,
+           "the 80x80 RGB565 tint font registers");
+
+    HAL_GFX_ResetClip();
+
+    /* Endpoints first, because they are the two branches the table has to
+       reproduce without a blend: entry 0 is bg itself, entry 255 is fg. */
+    const hal_gfx_color_t fg = (hal_gfx_color_t)0xF800;   /* red  */
+    const hal_gfx_color_t bg = (hal_gfx_color_t)0x001F;   /* blue */
+    tint_src[0] = 0x0000;
+    tint_src[1] = 0xFFFF;
+    fb_clear((hal_gfx_color_t)0x1234);
+    font_engine_draw_text_scaled_tinted(0, 0, TINT_FONT_ID, TINT_H, fg, bg, "A");
+    expect(g_fb[0] == bg && g_fb[1] == fg,
+           "coverage 0 yields bg exactly and coverage 255 yields fg exactly");
+
+    /* The (fg, bg) pairs: half hand-picked, half pseudo-random from a fixed
+       seed so the run is reproducible. */
+    static const hal_gfx_color_t fixed_pairs[][2] = {
+        { 0xFFFF, 0x0000 },   /* white on black          */
+        { 0x0000, 0xFFFF },   /* black on white          */
+        { 0xF800, 0x001F },   /* red on blue             */
+        { 0x001F, 0xF800 },   /* blue on red             */
+        { 0x07E0, 0x0000 },   /* green on black          */
+        { 0x0000, 0x0000 },   /* fg == bg: identity      */
+        { 0xFFFF, 0xFFFF },   /* fg == bg: identity      */
+        { 0x8410, 0xE71C },   /* grey on cream           */
+        { 0xFFE0, 0x2104 },   /* yellow on maroon        */
+        { 0x07FF, 0x7BEF },   /* cyan on grey            */
+    };
+
+    enum { FIXED_PAIRS = (int)(sizeof(fixed_pairs) / sizeof(fixed_pairs[0])) };
+    enum { RANDOM_PAIRS = 6, TOTAL_PAIRS = FIXED_PAIRS + RANDOM_PAIRS };
+
+    hal_gfx_color_t pair_list[TOTAL_PAIRS][2];
+    for (int i = 0; i < FIXED_PAIRS; ++i) {
+        pair_list[i][0] = fixed_pairs[i][0];
+        pair_list[i][1] = fixed_pairs[i][1];
+    }
+    uint32_t seed = 0x2545F491u;
+    for (int i = FIXED_PAIRS; i < TOTAL_PAIRS; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        pair_list[i][0] = (hal_gfx_color_t)(seed >> 8);
+        seed = seed * 1664525u + 1013904223u;
+        pair_list[i][1] = (hal_gfx_color_t)(seed >> 8);
+    }
+
+    long compared = 0;
+    long mismatches = 0;
+    bool lum_seen[256] = { false };
+    unsigned lum_distinct = 0;
+
+    const uint32_t cell = (uint32_t)TINT_W * TINT_H;
+
+    for (int p = 0; p < TOTAL_PAIRS; ++p) {
+        hal_gfx_color_t pfg = pair_list[p][0];
+        hal_gfx_color_t pbg = pair_list[p][1];
+
+        /* 65536 source values / 6400 per draw = 11 draws per pair. The last
+           one runs past 0xFFFF and wraps, which just re-covers early values. */
+        for (uint32_t base = 0; base < 0x10000u; base += cell) {
+            for (uint32_t i = 0; i < cell; ++i) {
+                tint_src[i] = (uint16_t)((base + i) & 0xFFFFu);
+            }
+            fb_clear((hal_gfx_color_t)0x1234);
+            font_engine_draw_text_scaled_tinted(0, 0, TINT_FONT_ID, TINT_H,
+                                                pfg, pbg, "A");
+            compare_tint_cell(pfg, pbg, &compared, &mismatches,
+                              lum_seen, &lum_distinct);
+        }
+    }
+
+    printf("     %ld pixels compared over %d (fg,bg) pairs, %u distinct "
+           "coverage values\n", compared, (int)TOTAL_PAIRS, lum_distinct);
+
+    expect(mismatches == 0,
+           "every pixel of a tinted draw is bit-identical to the deleted "
+           "per-pixel blend, for all 65536 source values");
+    expect(compared == (long)TOTAL_PAIRS * 11L * (long)cell,
+           "the sweep covered all 65536 RGB565 source values for each pair");
+
+    /* Not every one of the 256 entries can ever be indexed: the luma formula
+       maps 65536 RGB565 values onto 255 of them (254 is unreachable). Derive
+       that set from the same oracle instead of hard-coding the number, then
+       require that every entry the table COULD serve was in fact compared. */
+    bool reachable[256] = { false };
+    unsigned reachable_count = 0;
+    for (uint32_t v = 0; v < 0x10000u; ++v) {
+        uint32_t l = ref_luminance((hal_gfx_color_t)v);
+        if (!reachable[l]) { reachable[l] = true; reachable_count++; }
+    }
+    unsigned uncovered = 0;
+    for (unsigned l = 0; l < 256u; ++l) {
+        if (reachable[l] && !lum_seen[l]) uncovered++;
+    }
+    printf("     %u of the 256 coverage values are reachable by the luma "
+           "formula; %u of those were exercised\n",
+           reachable_count, reachable_count - uncovered);
+
+    expect(uncovered == 0 && reachable[0] && reachable[255],
+           "every coverage value the luma formula can produce was compared "
+           "against the table, endpoints 0 and 255 included");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 6: the non-tinted scaled path is untouched
+ *
+ * Fix 3 added the table next to the existing nearest-neighbour blit rather than
+ * replacing it (DM_CMD_DRAW_TEXT_SCALED still uses this one), so its geometry
+ * has to keep meaning what it did.
+ * -------------------------------------------------------------------------- */
+
+static void test_scaled_path(void)
+{
+    section("scaled (non-tinted) RGB565 path");
+
+    for (int i = 0; i < TINT_W * TINT_H; ++i) {
+        tint_src[i] = (uint16_t)((uint32_t)i * 7u);
+    }
+
+    HAL_GFX_ResetClip();
+    fb_clear(SCENE_BG);
+
+    int16_t end_x = -1;
+    font_engine_draw_text_scaled(4, 6, TINT_FONT_ID, 40, "A", &end_x);
+
+    /* 80 px wide at native_h 80 becomes 40 px at target_h 40. */
+    expect(end_x == 4 + 40,
+           "draw_text_scaled advances by the scaled width (4 -> 44)");
+
+    hal_gfx_color_t want_00 = tint_src[0];
+    hal_gfx_color_t want_39 = tint_src[(size_t)((39 * TINT_H) / 40) * TINT_W +
+                                       ((39 * TINT_W) / 40)];
+    expect(g_fb[(size_t)6 * FB_W + 4] == want_00 &&
+               g_fb[(size_t)(6 + 39) * FB_W + (4 + 39)] == want_39,
+           "the 2:1 downscale samples src[(0,0)] at the first cell and "
+           "src[(78,78)] at the last");
+}
+
+/* --------------------------------------------------------------------------
+ * main
+ * -------------------------------------------------------------------------- */
+
+int main(void)
+{
+    printf("gfx/font hot-path host tests (ST7796S fill, glyph geometry, tint\n"
+           "LUT, clipping) -- no hardware, no ESP-IDF\n");
+
+    /* The GFX layer queries the router for the panel size and installs the
+       initial clip rect. */
+    HAL_GFX_Init();
+
+    test_rgb565_round_trip();
+    test_st7796s_fill();
+    test_fill_store_count();
+    test_fill_scratch_replacement();
+    test_clipping();
+    test_clip_edges();
+    test_font_glyph_geometry();
+    test_tint_lut();
+    test_scaled_path();
+
+    printf("\n%d checks, %d failed\n", g_checks, fails);
+    return fails == 0 ? 0 : 1;
+}
+

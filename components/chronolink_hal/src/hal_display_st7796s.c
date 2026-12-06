@@ -155,10 +155,76 @@ static inline void st7796s_dc_set(int level)
     }
 }
 
+/* --------------------------------------------------------------------------
+ * Fill-scratch colour cache
+ *
+ * The shared scratch is filled with one repeated RGB565 word before every
+ * fill. That is pure CPU work: a full-screen fill used to store 4096 words
+ * per chunk, and a 3-pixel HLine paid the same 8 KB of stores to put 6 bytes
+ * on the wire. The cache records what is already in the buffer so a repeat of
+ * the same colour can skip (or extend) the loop.
+ *
+ * `filled` is a count, not a flag: the buffer may already hold the colour in
+ * its first 3 entries (a small FillRect) while a later 4096-pixel fill needs
+ * the rest, so the run has to be extended rather than trusted. Anything else
+ * that writes into the buffer invalidates the cache -- BlitRow's per-pixel
+ * RGB565 and any realloc in ensure_fill_dma_buf().
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    uint16_t colour;   /* RGB565 word currently in the scratch */
+    size_t   filled;   /* entries from index 0 known to hold it */
+    bool     valid;
+} st7796s_fill_cache_t;
+
+static st7796s_fill_cache_t st7796s_fill_cache = { 0u, 0u, false };
+
+static void st7796s_fill_cache_invalidate(void)
+{
+    st7796s_fill_cache.valid  = false;
+    st7796s_fill_cache.filled = 0;
+}
+
+/* Ensure the first `pixels` entries of the scratch hold `rgb565`.
+   `pixels` is clamped to FILL_CHUNK_PIXELS. The caller must have called
+   ensure_fill_dma_buf() for at least those many pixels first. */
+static void st7796s_fill_scratch(uint16_t rgb565, size_t pixels)
+{
+    size_t start = 0;
+
+    if (pixels > FILL_CHUNK_PIXELS) pixels = FILL_CHUNK_PIXELS;
+
+    if (st7796s_fill_cache.valid && st7796s_fill_cache.colour == rgb565) {
+        if (st7796s_fill_cache.filled >= pixels) {
+            return;                                 /* already holds enough */
+        }
+        start = st7796s_fill_cache.filled;          /* extend the run       */
+    }
+
+    for (size_t i = start; i < pixels; ++i) {
+        st7796s_fill_dma_buf[2 * i]     = (uint8_t)(rgb565 >> 8);
+        st7796s_fill_dma_buf[2 * i + 1] = (uint8_t)(rgb565 & 0xFF);
+    }
+
+    st7796s_fill_cache.colour = rgb565;
+    st7796s_fill_cache.filled = pixels;
+    st7796s_fill_cache.valid  = true;
+}
+
 /* Ensure fill DMA buffer exists and is large enough */
 static bool ensure_fill_dma_buf(size_t bytes)
 {
     if (st7796s_fill_dma_bytes >= bytes && st7796s_fill_dma_buf) return true;
+
+    /* DEFENSIVE, not load-bearing today. The buffer is about to be replaced or
+       resized, so whatever the cache believed about its contents no longer
+       holds -- but nothing reaches here with a valid cache: Fill()/FillRect()
+       always request a whole chunk, and every path that frees or shrinks the
+       scratch (Deinit(), BlitRow()) already invalidates the cache itself, so a
+       reallocation can never begin while the cache is still valid. A future
+       partial-chunk fill -- one that can resize this buffer while the cache is
+       still valid -- makes this line load-bearing. Keep it. */
+    st7796s_fill_cache_invalidate();
+
     if (st7796s_fill_dma_buf) {
         heap_caps_free(st7796s_fill_dma_buf);
         st7796s_fill_dma_buf = NULL;
@@ -494,12 +560,13 @@ static hal_status_t st7796s_run_init_sequence(void)
     if (!ensure_fill_dma_buf(chunk_bytes)) {
         ESP_LOGW(TAG, "Unable to allocate fill buffer; skipping clear");
     } else {
-        for (size_t i = 0; i < chunk_pixels; ++i) {
-            st7796s_fill_dma_buf[2 * i] = 0x00;
-            st7796s_fill_dma_buf[2 * i + 1] = 0x00;
-        }
-
         int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
+
+        /* Write only the words that are actually transmitted. */
+        st7796s_fill_scratch(0x0000u,
+                             ((size_t)total_pixels < chunk_pixels)
+                                 ? (size_t)total_pixels : chunk_pixels);
+
         int remaining = total_pixels;
         int chunks_sent = 0;
         while (remaining > 0) {
@@ -608,17 +675,18 @@ hal_status_t HAL_Display_ST7796S_Fill(uint32_t color)
     size_t chunk_bytes = chunk_pixels * 2;
     if (!ensure_fill_dma_buf(chunk_bytes)) return HAL_ERR_INIT;
 
-    for (size_t i = 0; i < chunk_pixels; ++i) {
-        st7796s_fill_dma_buf[2 * i] = (uint8_t)(rgb565 >> 8);
-        st7796s_fill_dma_buf[2 * i + 1] = (uint8_t)(rgb565 & 0xFF);
-    }
+    int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
+
+    /* Write only the words that are actually transmitted. */
+    st7796s_fill_scratch(rgb565,
+                         ((size_t)total_pixels < chunk_pixels)
+                             ? (size_t)total_pixels : chunk_pixels);
 
     esp_err_t addr_err = st7796s_set_address_window(0, 0, ST7796S_WIDTH - 1, ST7796S_HEIGHT - 1);
     if (addr_err != ESP_OK) return map_esp_err(addr_err);
     addr_err = st7796s_write_memory_prepare();
     if (addr_err != ESP_OK) return map_esp_err(addr_err);
 
-    int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
     int remaining = total_pixels;
     int chunks_sent = 0;
     while (remaining > 0) {
@@ -713,6 +781,7 @@ hal_status_t HAL_Display_ST7796S_Deinit(void)
         heap_caps_free(st7796s_fill_dma_buf);
         st7796s_fill_dma_buf = NULL;
         st7796s_fill_dma_bytes = 0;
+        st7796s_fill_cache_invalidate();
     }
 
     st7796s_initialized = false;
@@ -748,17 +817,19 @@ hal_status_t HAL_Display_ST7796S_FillRect(uint16_t x, uint16_t y, uint16_t w, ui
     size_t chunk_bytes = chunk_pixels * 2;
     if (!ensure_fill_dma_buf(chunk_bytes)) return HAL_ERR_INIT;
 
-    for (size_t i = 0; i < chunk_pixels; ++i) {
-        st7796s_fill_dma_buf[2 * i]     = (uint8_t)(rgb565 >> 8);
-        st7796s_fill_dma_buf[2 * i + 1] = (uint8_t)(rgb565 & 0xFF);
-    }
+    int total_pixels = (int)((x2 - x + 1u) * (y2 - y + 1u));
+
+    /* Write only the words that are actually transmitted: a 3-pixel fill
+       used to paint all 4096 scratch entries for 6 bytes on the wire. */
+    st7796s_fill_scratch(rgb565,
+                         ((size_t)total_pixels < chunk_pixels)
+                             ? (size_t)total_pixels : chunk_pixels);
 
     esp_err_t addr_err = st7796s_set_address_window(x, y, (uint16_t)x2, (uint16_t)y2);
     if (addr_err != ESP_OK) return map_esp_err(addr_err);
     addr_err = st7796s_write_memory_prepare();
     if (addr_err != ESP_OK) return map_esp_err(addr_err);
 
-    int total_pixels = (int)((x2 - x + 1u) * (y2 - y + 1u));
     int remaining = total_pixels;
     int chunks_sent = 0;
     while (remaining > 0) {
@@ -796,6 +867,10 @@ hal_status_t HAL_Display_ST7796S_BlitRow(uint16_t x, uint16_t y, const uint32_t 
         st7796s_fill_dma_buf[2 * i]     = (uint8_t)(c >> 8);
         st7796s_fill_dma_buf[2 * i + 1] = (uint8_t)(c & 0xFF);
     }
+
+    /* The scratch no longer holds one repeated colour word, so the fill
+       cache's `colour`/`filled` are stale. */
+    st7796s_fill_cache_invalidate();
 
     esp_err_t addr_err = st7796s_set_address_window(x, y, (uint16_t)(x + len - 1u), y);
     if (addr_err != ESP_OK) return map_esp_err(addr_err);

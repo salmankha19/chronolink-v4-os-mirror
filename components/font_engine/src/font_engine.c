@@ -35,6 +35,15 @@ bool font_engine_register(const font_desc_t *desc)
             ESP_LOGE(TAG, "Invalid MONO_1BPP font descriptor");
             return false;
         }
+        /* draw_text() walks whole bytes per row (bytes_per_row = glyph_w / 8),
+           so a width that is not a multiple of 8 would read the glyph's rows
+           out of alignment -- and, past the last row, past the end of that
+           glyph into the next one. Reject it here rather than draw garbage. */
+        if ((desc->glyph_w % 8u) != 0u) {
+            ESP_LOGE(TAG, "MONO_1BPP font id=%d glyph_w=%u is not a multiple of 8",
+                     desc->id, (unsigned)desc->glyph_w);
+            return false;
+        }
     } else if (desc->format == FONT_FORMAT_RGB565) {
         if (!desc->glyphs || !desc->pixels || desc->native_h == 0) {
             ESP_LOGE(TAG, "Invalid RGB565 font descriptor");
@@ -85,8 +94,12 @@ void font_engine_draw_text(int16_t x, int16_t y, hal_gfx_color_t color,
 
     const uint8_t w             = f->glyph_w;
     const uint8_t h             = f->glyph_h;
-    const uint8_t bytes_per_row = w / 8;
-    const uint8_t bytes_per_glyph = bytes_per_row * h;
+    const uint32_t bytes_per_row = (uint32_t)w / 8u;
+
+    /* uint32_t, not uint8_t: a 32x64 mono glyph is 4 * 64 = 256 bytes, which
+       wraps to 0 in a uint8_t. Every glyph would then be read from offset 0,
+       so a whole string renders as the first glyph of the bitmap. */
+    const uint32_t bytes_per_glyph = bytes_per_row * (uint32_t)h;
 
     int16_t cursor_x = x;
 
@@ -97,16 +110,16 @@ void font_engine_draw_text(int16_t x, int16_t y, hal_gfx_color_t color,
             continue;
         }
 
-        uint8_t idx   = ch - f->first_char;
+        uint32_t idx   = (uint32_t)(ch - f->first_char);
         const uint8_t *glyph = f->bitmap + (idx * bytes_per_glyph);
 
-        for (uint8_t row = 0; row < h; row++) {
-            for (uint8_t byte_col = 0; byte_col < bytes_per_row; byte_col++) {
+        for (uint32_t row = 0; row < (uint32_t)h; row++) {
+            for (uint32_t byte_col = 0; byte_col < bytes_per_row; byte_col++) {
                 uint8_t b = glyph[row * bytes_per_row + byte_col];
                 for (uint8_t bit = 0; bit < 8; bit++) {
                     if (b & (0x80 >> bit)) {
-                        int16_t px = cursor_x + (byte_col * 8) + bit;
-                        int16_t py = y + row;
+                        int16_t px = (int16_t)(cursor_x + (int16_t)(byte_col * 8u) + (int16_t)bit);
+                        int16_t py = (int16_t)(y + (int16_t)row);
                         HAL_GFX_DrawPixel(px, py, color);
                     }
                 }
@@ -180,33 +193,43 @@ static void fe_unpack(hal_gfx_color_t c, uint8_t *r, uint8_t *g, uint8_t *b)
     *b = (uint8_t)((c & 0x1Fu) * 255u / 31u);
 }
 
-/* Recolour one source pixel: luminance acts as the alpha between bg and fg. The
-   RGB565 fonts in this project are white-on-black, so luminance is exactly the
-   coverage the glyph author drew. */
-static hal_gfx_color_t fe_tint_pixel(hal_gfx_color_t src,
-                                     hal_gfx_color_t fg, hal_gfx_color_t bg)
+/* Luminance is the alpha between bg and fg. The RGB565 fonts in this project
+   are white-on-black, so luminance is exactly the coverage the glyph author
+   drew. 77/150/29 is the usual Rec.601 weighting, scaled by 256. */
+static uint32_t fe_luminance(hal_gfx_color_t c)
 {
-    uint8_t sr, sg, sb;
-    uint8_t fr, fgg, fb;
+    uint8_t r, g, b;
+
+    fe_unpack(c, &r, &g, &b);
+    return (uint32_t)(r * 77u + g * 150u + b * 29u) >> 8;   /* 0..255 */
+}
+
+/* Build the 256-entry recolour table for one (fg, bg) pair.
+ *
+ * This is the same expression the old per-pixel helper evaluated, but once per
+ * coverage value instead of once per destination pixel: unpacking fg/bg and
+ * doing three int32 divides for every pixel of every glyph in a string was the
+ * hot part of a tinted draw (an 80x80 glyph alone is 6400 pixels). The result
+ * is bit-identical to the old per-pixel path, including both short circuits --
+ * entry 0 is `bg` itself and entry 255 is `fg` itself, not a blend that rounds
+ * to them. */
+static void fe_build_tint_lut(hal_gfx_color_t *lut,
+                              hal_gfx_color_t fg, hal_gfx_color_t bg)
+{
+    uint8_t fr, fgc, fb;
     uint8_t br, bgc, bb;
-    uint32_t l;
 
-    fe_unpack(src, &sr, &sg, &sb);
-    l = (uint32_t)(sr * 77u + sg * 150u + sb * 29u) >> 8;   /* 0..255 */
-    if (l == 0u) {
-        return bg;
-    }
-    if (l >= 255u) {
-        return fg;
-    }
-
-    fe_unpack(fg, &fr, &fgg, &fb);
+    fe_unpack(fg, &fr, &fgc, &fb);
     fe_unpack(bg, &br, &bgc, &bb);
 
-    return HAL_GFX_ColorFromRGB(
-        (uint8_t)(br + (((int32_t)fr - (int32_t)br) * (int32_t)l) / 255),
-        (uint8_t)(bgc + (((int32_t)fgg - (int32_t)bgc) * (int32_t)l) / 255),
-        (uint8_t)(bb + (((int32_t)fb - (int32_t)bb) * (int32_t)l) / 255));
+    lut[0] = bg;
+    for (uint32_t l = 1u; l < 255u; ++l) {
+        lut[l] = HAL_GFX_ColorFromRGB(
+            (uint8_t)(br + (((int32_t)fr - (int32_t)br) * (int32_t)l) / 255),
+            (uint8_t)(bgc + (((int32_t)fgc - (int32_t)bgc) * (int32_t)l) / 255),
+            (uint8_t)(bb + (((int32_t)fb - (int32_t)bb) * (int32_t)l) / 255));
+    }
+    lut[255] = fg;
 }
 
 void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
@@ -232,6 +255,11 @@ void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
     if (target_h == 0) return;
     if (target_h > FE_TINT_MAX_H) target_h = FE_TINT_MAX_H;
 
+    /* One table for the whole call: every glyph in the string shares the same
+       (fg, bg) pair. 512 B of stack; the only caller is core1_task (4096 B). */
+    hal_gfx_color_t tint_lut[256];
+    fe_build_tint_lut(tint_lut, fg, bg);
+
     int16_t cursor_x = x;
     for (const char *p = text; *p; ++p) {
         uint8_t ch = (uint8_t)*p;
@@ -253,7 +281,7 @@ void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
             hal_gfx_color_t *dst = &s_tint_buf[(uint32_t)dy * dst_w];
             for (int16_t dx = 0; dx < dst_w; dx++) {
                 uint32_t sx = ((uint32_t)dx * g->w) / dst_w;
-                dst[dx] = fe_tint_pixel(row[sx], fg, bg);
+                dst[dx] = tint_lut[fe_luminance(row[sx])];
             }
         }
 

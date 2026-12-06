@@ -22,6 +22,15 @@
 #                            asset): geometry in both orientations, the three
 #                            bake pages, the tick frame and its 16-command
 #                            budget, the split tick/bake draw keys.
+#   gfx_font_host_tests/     the REAL components/chronolink_hal display driver
+#                            (hal_display_st7796s.c) and hal_gfx.c plus
+#                            components/font_engine: fill-scratch byte counts,
+#                            its store count (read back through a poisoning
+#                            heap double) and the fill colour cache across a
+#                            realloc, clip-rect edge cases, MONO_1BPP glyph_w
+#                            % 8 rejection and 256-byte glyph offsets, and the
+#                            tint LUT proved bit-identical to the per-pixel
+#                            blend it replaced.
 #
 # Each path filter mirrors exactly what that directory's Makefile compiles, so
 # an unrelated PR costs zero minutes here.
@@ -46,6 +55,12 @@ on:
       - 'components/display_manager/include/**'
       - 'components/chronolink_hal/include/hal_gfx.h'
       - 'scripts/gen_face_assets.py'
+      - 'gfx_font_host_tests/**'
+      - 'components/chronolink_hal/src/hal_display_st7796s.c'
+      - 'components/chronolink_hal/src/hal_gfx.c'
+      - 'components/chronolink_hal/include/hal_display_st7796s.h'
+      - 'components/chronolink_hal/include/board_pins.h'
+      - 'components/font_engine/**'
       - '.github/workflows/host-tests.yml'
   push:
     branches: [main]
@@ -64,6 +79,12 @@ on:
       - 'components/display_manager/include/**'
       - 'components/chronolink_hal/include/hal_gfx.h'
       - 'scripts/gen_face_assets.py'
+      - 'gfx_font_host_tests/**'
+      - 'components/chronolink_hal/src/hal_display_st7796s.c'
+      - 'components/chronolink_hal/src/hal_gfx.c'
+      - 'components/chronolink_hal/include/hal_display_st7796s.h'
+      - 'components/chronolink_hal/include/board_pins.h'
+      - 'components/font_engine/**'
       - '.github/workflows/host-tests.yml'
   workflow_dispatch:
 
@@ -104,4 +125,13 @@ jobs:
 
       - name: The checked-in lattice asset is not stale
         run: python scripts/gen_face_assets.py --check
+
+  gfx-font-host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ST7796S fill cache, clip rects, glyph geometry, tint LUT
+        run: make -C gfx_font_host_tests test
 
