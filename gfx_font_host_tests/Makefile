@@ -26,9 +26,18 @@
 #                     See test_fill_store_count() / test_fill_scratch_replacement().
 #
 # stubs/ supplies only what ESP-IDF would: esp_err.h, esp_log.h, esp_heap_caps.h,
-# driver/gpio.h, driver/spi_master.h, freertos/{FreeRTOS,task}.h and an EMPTY
-# sdkconfig.h (so pdl_pins.h resolves the real pin map instead of this machine's
-# ESP-IDF configuration -- and so nothing can be faked with a CONFIG_* define).
+# driver/gpio.h, driver/spi_master.h, freertos/{FreeRTOS,task}.h and a
+# sdkconfig.h that mirrors Kconfig's defaults for the five CHRONOLINK_HAL_ST7796S_*
+# symbols the driver reads (so host and firmware take the same path) and defines
+# nothing else (so pdl_pins.h resolves the real pin map instead of this machine's
+# ESP-IDF configuration, and nothing can be faked with a CONFIG_* define).
+#
+# chunk4k_driver.c is a second compilation of the same driver source with
+# CONFIG_..._DMA_CHUNK_KB=4, linked next to the 8 KB one, so the suite can prove
+# the Kconfig derivation is live rather than assumed -- see
+# test_chunk_config_wiring(). It is why $(HAL)/src is on the include path: that
+# file #includes the driver by name, so `make HAL=<temp>/chronolink_hal` builds
+# the negative control out of a scratch copy of the component.
 #
 # Same shape as svc_backlight_host_tests/Makefile and
 # display_faces_host_tests/Makefile: -C <dir>, OUT=build, no scripts.
@@ -36,14 +45,15 @@ HAL ?= ../components/chronolink_hal
 FE  ?= ../components/font_engine
 CC  ?= gcc
 CXX ?= g++
-INC      = -I$(HAL)/include -I$(FE)/include -Istubs
+INC      = -I$(HAL)/include -I$(HAL)/src -I$(FE)/include -Istubs
 CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(INC)
 CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(INC)
 OUT ?= build
 
 OBJ = $(OUT)/hal_display_st7796s.o \
       $(OUT)/hal_gfx.o \
-      $(OUT)/font_engine.o
+      $(OUT)/font_engine.o \
+      $(OUT)/chunk4k_driver.o
 
 # Header dependencies: without these, editing a stub (stubs/*.h is how this
 # suite intercepts ESP-IDF) leaves the old .o in place, and the suite silently
@@ -56,6 +66,7 @@ $(OUT):; mkdir -p $(OUT)
 $(OUT)/hal_display_st7796s.o: $(HAL)/src/hal_display_st7796s.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/hal_gfx.o: $(HAL)/src/hal_gfx.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/font_engine.o: $(FE)/src/font_engine.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+$(OUT)/chunk4k_driver.o: chunk4k_driver.c chunk4k_probe.h | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/test_gfx: test_gfx.cpp $(OBJ) | $(OUT); $(CXX) $(CXXFLAGS) -MMD -MP $^ -o $@ -lm
 
 -include $(DEP)

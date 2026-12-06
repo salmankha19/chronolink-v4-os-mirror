@@ -789,7 +789,9 @@ is hardware verification only — see "Open verification" in that ledger.
 ### GFX / font hot paths — fill scratch, glyph geometry, tint LUT (2026-12-06)
 
 Three contained defects, no API changes, plus a new host suite
-`gfx_font_host_tests/` (54 checks, CI job `gfx-font-host-tests`).
+`gfx_font_host_tests/` (55 checks, CI job `gfx-font-host-tests`). A fourth item
+closes known issue 19 — the ST7796S Kconfig menu turned out not to be dead at
+all, see the last bullet in this section.
 
 - **ST7796S fill scratch (Fix 1).** Every fill repainted all 4096 words
   (`FILL_CHUNK_PIXELS`, 8 KB) of the single shared DMA scratch, so a 3-pixel
@@ -835,23 +837,32 @@ Three contained defects, no API changes, plus a new host suite
   the skip-clear branch when the init clear cannot allocate, a `BlitRow`
   allocating a row-sized scratch (640 B) rather than a chunk, the fill that
   reallocates it to 8 KB painting every word of the fresh block, the panel
-  clamp, and deinit/re-init; clip-rect edges (1x1, zero-size,
+  clamp, deinit/re-init, and — from a second, 4 KB-configured compilation of the
+  same driver linked into the binary — the chunk it allocates, the store count
+  and the `fill_scratch()` clamp following that non-default setting; clip-rect
+  edges (1x1, zero-size,
   off-screen, negative origin, and a guard that the router is never handed an
   out-of-range coordinate); the 256-byte glyph offset and the `% 8` refusal
   *with* its 8-wide control; and the tint table against the deleted per-pixel
   blend over **1 126 400 pixels** (16 `(fg, bg)` pairs x all 65 536 RGB565
-  source values, 0 mismatches). Eight **negative controls were run**, each on a
+  source values, 0 mismatches). Nine **negative controls were run**, each on a
   scratch copy of the source rather than the repository file: restoring the
-  pre-Fix-1 store loop bound, a store loop that skips alternate entries, the
-  chunk constant at 4 KB, `BlitRow` allocating a whole chunk, emptying
-  `st7796s_fill_cache_invalidate()`, replacing the `% 8` test with
-  `if (0u)`, reverting `bytes_per_glyph` to `uint8_t`, and changing the LUT's
-  blend divisor from 255 to 256. Each produced exactly the intended failure(s)
-  and nothing else. One injected fault is *not* caught and is documented as
-  such: removing the invalidation from `ensure_fill_dma_buf()` alone changes no
-  result, because every path that frees or shrinks the scratch already
-  invalidates the cache itself. The driver now says so at the line itself, so
-  the next reader does not mistake it for load-bearing.
+  pre-Fix-1 store loop bound, a store loop that skips alternate entries,
+  `BlitRow` allocating a whole chunk, emptying
+  `st7796s_fill_cache_invalidate()`, setting
+  `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` to 4 (a menuconfig change),
+  unwiring that symbol from the driver so the chunk falls back to the 8 KB
+  literal, replacing the `% 8` test with `if (0u)`, reverting `bytes_per_glyph`
+  to `uint8_t`, and changing the LUT's blend divisor from 255 to 256. Each
+  produced exactly the intended failure(s) and nothing else — the unwired-symbol
+  control fails the new chunk check *and nothing else*, with the byte counts on
+  the same run still green (8192 B, 4096 words stored, `W*H*2` bytes sent), which
+  is the point of measuring the scratch instead of the wire. One injected fault
+  is *not* caught and is documented as such: removing the invalidation from
+  `ensure_fill_dma_buf()` alone changes no result (55 checks, 0 failed), because
+  every path that frees or shrinks the scratch already invalidates the cache
+  itself. The driver now says so at the line itself, so the next reader does not
+  mistake it for load-bearing.
 - **QUEUED (coverage gap, not closed here):** the host suite's heap double
   reports every block as DMA capable, so `st7796s_send_data_raw()`'s NON-DMA
   fallback -- the `heap_caps_malloc(len)` + `memcpy` + `free` copy it performs
@@ -860,12 +871,23 @@ Three contained defects, no API changes, plus a new host suite
   path, which is the branch the firmware uses for the fill scratch, but the copy
   fallback is unverified. Closing it needs a non-DMA allocation class in the
   double plus a wide-transfer check driven from such a buffer.
-- **QUEUED (defect, not fixed here):** the five entries in the "ST7796S Driver"
-  Kconfig menu (`CHRONOLINK_HAL_ST7796S_{SPI_HOST_NUM,SPI_CLOCK_MHZ,DMA_CHUNK_KB,WIDTH,HEIGHT}`)
-  are never read. The driver only sees the `#ifndef` defaults in
-  `hal_display_st7796s.c` (`SPI2_HOST`, 20 MHz, 8 KB, 320x480), so editing them
-  in menuconfig has no effect. Either wire them (a `#ifdef CONFIG_...` per
-  define) or delete them — see known issue 19.
+- **Known issue 19 (ST7796S Kconfig) — misdiagnosed, wired and closed here.**
+  The menu is *not* dead in a firmware build:
+  `components/chronolink_hal/CMakeLists.txt` has passed all five settings as
+  private `-D` defines since 2026-11-29, so a menuconfig change does reach the
+  driver (after a reconfigure). What was missing was (a) any route from the
+  symbol to the driver in a build without that CMake — the host suite compiles
+  `hal_display_st7796s.c` directly and could only ever see the literals — and
+  (b) any check that a value arrived. The driver and
+  `hal_display_st7796s.h` now also derive each macro from its `CONFIG_*` symbol
+  (a `-D` still wins; the literal is the last fallback), the driver
+  `_Static_assert`s its DMA
+  chunk against `HAL_SPI_MAX_TRANSFER_SZ`, and the host suite compiles a second,
+  4 KB-configured copy of the driver to prove the derivation moves
+  `FILL_CHUNK_PIXELS`, the store count and the `fill_scratch()` clamp together.
+  Defaults are unchanged (SPI2, 20 MHz, 8 KB, 320x480) and a default build is
+  byte-identical; 40 MHz is a bring-up step, not a code change
+  (`docs/bringup.md` Stage 1).
 
 ### Test Harness (v1)
 
@@ -1293,7 +1315,7 @@ this, and is it proven?"
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
-| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`, 54 checks; the tint table is proven bit-identical to the per-pixel blend it replaced) |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`, 55 checks; the tint table is proven bit-identical to the per-pixel blend it replaced) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
@@ -1499,18 +1521,31 @@ Verify each against hardware or datasheet before fixing.
     could match first) but has no demonstrated real-world failure path:
     a wrong match makes the bracket lookup fail and returns
     `ESP_ERR_INVALID_RESPONSE`, rejecting the upload. No code change.
-19. **The "ST7796S Driver" Kconfig menu is dead (QUEUED, found 2026-12-06).**
+19. **ST7796S Kconfig menu — misdiagnosed, then wired (closed 2026-12-06).**
+    Filed as "the menu is dead: nothing reads
     `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM`, `_SPI_CLOCK_MHZ`, `_DMA_CHUNK_KB`,
-    `_WIDTH` and `_HEIGHT` are declared in `components/chronolink_hal/Kconfig`,
-    but nothing reads them: `hal_display_st7796s.c` keys off `#ifndef
-    ST7796S_SPI_HOST` / `ST7796S_SPI_CLOCK_HZ` / `ST7796S_DMA_CHUNK_BYTES` /
-    `ST7796S_WIDTH` / `ST7796S_HEIGHT`, and no source defines those, so the
-    defaults (SPI2_HOST, 20 MHz, 8 KB, 320x480) always win and a menuconfig
-    change silently does nothing. Not fixed here because fixing it is a
-    *behaviour* change — it would move the panel's real SPI clock — so it needs
-    its own PR: either wire each define from its `CONFIG_*` symbol or delete the
-    menu. Width/height are additionally duplicated as literals in
-    `hal_display_st7796s.h`.
+    `_WIDTH`, `_HEIGHT`". That was wrong:
+    `components/chronolink_hal/CMakeLists.txt` passes all five to the driver as
+    private `-D` defines (`ST7796S_DMA_CHUNK_BYTES=8192`, ...) whenever the
+    ST7796S backend is selected, so a menuconfig change does reach the driver
+    after a reconfigure. The real gaps were the reverse: in that build the
+    driver's own `#ifndef` literals were dead code, no build without that CMake
+    (the host suite compiles the source directly) had any route from the Kconfig
+    symbol to the driver at all, and nothing checked that a value arrived.
+    Since 2026-12-06 `hal_display_st7796s.c` and `hal_display_st7796s.h` derive
+    the same macros from `CONFIG_*` in `sdkconfig.h` (the `-D` is defined first
+    and still wins; the literal is the last fallback), the driver
+    `_Static_assert`s `ST7796S_DMA_CHUNK_BYTES <= HAL_SPI_MAX_TRANSFER_SZ`, and
+    `gfx_font_host_tests` links a second copy of the driver built with
+    `CONFIG_..._DMA_CHUNK_KB=4` and asserts the chunk it allocates, its store
+    count and the `st7796s_fill_scratch()` clamp all move with it — the control
+    that unwires the symbol fails exactly that check and nothing else. The
+    `-D` route itself is not exercised by the host suite (there is no CMake
+    there); it computes the same numbers from the same symbols. Defaults are
+    unchanged (SPI2_HOST, 20 MHz, 8 KB, 320x480), so a default build is
+    byte-identical, and raising the clock to 40 MHz is a bench step
+    (`docs/bringup.md` Stage 1, "Optional: raising the SPI clock to 40 MHz"),
+    not a code change.
 
 **Resolved**
 

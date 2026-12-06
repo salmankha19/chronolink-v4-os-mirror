@@ -5,6 +5,24 @@
 #include <stddef.h>
 #include "hal.h"
 
+/* Cap on the largest single transaction the shared bus can carry.
+
+   HAL_SPI_Init() passes this to spi_bus_initialize() as max_transfer_sz, so it
+   bounds every transaction any consumer on the bus submits. The ST7796S
+   display driver submits one whole DMA chunk per clear/fill
+   (ST7796S_DMA_CHUNK_BYTES); if that chunk were larger than this cap,
+   spi_master would reject the transfer with ESP_ERR_INVALID_ARG and the panel
+   would never clear. The display driver therefore asserts its chunk against
+   this value at compile time (hal_display_st7796s.c) and re-checks it against
+   HAL_SPI_GetMaxTransferSize() at init.
+
+   Raise this -- not a per-consumer limit -- if a future peripheral needs a
+   larger transaction, so ownership of the bus configuration stays in
+   HAL_SPI_Init(). A board may pre-define it. */
+#ifndef HAL_SPI_MAX_TRANSFER_SZ
+#define HAL_SPI_MAX_TRANSFER_SZ 8192
+#endif
+
 /* Initialize the shared SPI bus.
 
    HAL_SPI_Init() is the single owner of the bus configuration for

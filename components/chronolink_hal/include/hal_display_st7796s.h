@@ -21,18 +21,38 @@
 #include <stddef.h>
 #include "hal_display.h"
 #include "hal.h"
+#include "sdkconfig.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Panel dimensions (override via ST7796S_WIDTH/ST7796S_HEIGHT defines) */
+/* Panel dimensions.
+
+   This header is the single owner of the panel size: hal_display_st7796s.c
+   uses ST7796S_WIDTH/ST7796S_HEIGHT from here and the host suite reads them
+   too. The value comes from Kconfig (menu "ST7796S Driver",
+   components/chronolink_hal/Kconfig) and can still be pre-defined by a board
+   or a build flag, which wins; when the symbol is absent -- host builds, or a
+   build that does not select the ST7796S backend, which hides that menu -- the
+   historical literal is used, so nothing changes for a build that does not use
+   this panel. The HAL CMakeLists.txt also passes ST7796S_WIDTH/HEIGHT as -D
+   defines when the backend is selected, which wins the same way; both routes
+   read the same Kconfig symbol. */
 #ifndef ST7796S_WIDTH
-#define ST7796S_WIDTH  320
+#  ifdef CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH
+#    define ST7796S_WIDTH  CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH
+#  else
+#    define ST7796S_WIDTH  320
+#  endif
 #endif
 
 #ifndef ST7796S_HEIGHT
-#define ST7796S_HEIGHT 480
+#  ifdef CONFIG_CHRONOLINK_HAL_ST7796S_HEIGHT
+#    define ST7796S_HEIGHT CONFIG_CHRONOLINK_HAL_ST7796S_HEIGHT
+#  else
+#    define ST7796S_HEIGHT 480
+#  endif
 #endif
 
 /* --------------------------------------------------------------------------

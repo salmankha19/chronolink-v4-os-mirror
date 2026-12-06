@@ -28,9 +28,11 @@
 #                            its store count (read back through a poisoning
 #                            heap double) and the fill colour cache across a
 #                            realloc, clip-rect edge cases, MONO_1BPP glyph_w
-#                            % 8 rejection and 256-byte glyph offsets, and the
+#                            % 8 rejection and 256-byte glyph offsets, the
 #                            tint LUT proved bit-identical to the per-pixel
-#                            blend it replaced.
+#                            blend it replaced, and the Kconfig -> driver route
+#                            (a second compilation of the driver at a 4 KB DMA
+#                            chunk, to prove the derivation is live).
 #
 # Each path filter mirrors exactly what that directory's Makefile compiles, so
 # an unrelated PR costs zero minutes here.
@@ -59,6 +61,7 @@ on:
       - 'components/chronolink_hal/src/hal_display_st7796s.c'
       - 'components/chronolink_hal/src/hal_gfx.c'
       - 'components/chronolink_hal/include/hal_display_st7796s.h'
+      - 'components/chronolink_hal/include/hal_spi.h'
       - 'components/chronolink_hal/include/board_pins.h'
       - 'components/font_engine/**'
       - '.github/workflows/host-tests.yml'
@@ -83,6 +86,7 @@ on:
       - 'components/chronolink_hal/src/hal_display_st7796s.c'
       - 'components/chronolink_hal/src/hal_gfx.c'
       - 'components/chronolink_hal/include/hal_display_st7796s.h'
+      - 'components/chronolink_hal/include/hal_spi.h'
       - 'components/chronolink_hal/include/board_pins.h'
       - 'components/font_engine/**'
       - '.github/workflows/host-tests.yml'
