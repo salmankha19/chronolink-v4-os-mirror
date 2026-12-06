@@ -15,6 +15,15 @@
 #                    two calls with different (fg, bg) pairs          -> run in CI
 #                  - the cache invalidations in ensure_fill_dma_buf() and
 #                    Deinit(): individually redundant, jointly load-bearing
+#                  - the hal_gfx failure counters display_manager's recovery
+#                    policy reads (run length, lifetime count, last error),
+#                    against a router that can be told to fail          -> run in CI
+#                ... and the SAME suite a second time with
+#                -DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT, so the bench fault
+#                injection is tested where it exists and proved absent where it
+#                does not (nm symbol check on both binaries). An absent panel
+#                does not produce router errors, so without that hook the
+#                recovery path cannot be reached on a bench at all.
 #   make clean
 #
 # Three doubles, at three seams, all described at the top of test_gfx.cpp:
@@ -36,6 +45,12 @@
 # nothing else (so pdl_pins.h resolves the real pin map instead of this machine's
 # ESP-IDF configuration, and nothing can be faked with a CONFIG_* define).
 #
+# components/display_manager/include is on the path for one reason: test_gfx.cpp
+# includes display_manager.h to read DM_RECOVERY_FAIL_THRESHOLD from the same
+# macro the policy uses, instead of hard-coding 8 twice. That include is also a
+# standing check that the header compiles with no ESP-IDF and no FreeRTOS header
+# -- the property its uint32_t tick-count parameter exists to preserve.
+#
 # chunk4k_driver.c is a second compilation of the same driver source with
 # CONFIG_..._DMA_CHUNK_KB=4, linked next to the 8 KB one, so the suite can prove
 # the Kconfig derivation is live rather than assumed -- see
@@ -49,15 +64,34 @@ HAL ?= ../components/chronolink_hal
 FE  ?= ../components/font_engine
 CC  ?= gcc
 CXX ?= g++
-INC      = -I$(HAL)/include -I$(HAL)/src -I$(FE)/include -Istubs
+INC      = -I$(HAL)/include -I$(HAL)/src -I$(FE)/include -I../components/display_manager/include -Istubs
 CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(INC)
 CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(INC)
 OUT ?= build
+
+# Windows: gcc appends .exe even when -o names the file without it, and `nm`
+# (unlike the shell) will not add it. Naming the target with the real suffix
+# also stops make from relinking the suite on every run.
+EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 
 OBJ = $(OUT)/hal_display_st7796s.o \
       $(OUT)/hal_gfx.o \
       $(OUT)/font_engine.o \
       $(OUT)/chunk4k_driver.o
+
+# Bench fault-injection variant: the same suite and the same sources compiled
+# once more with -DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT, into its own subtree so a
+# default object is never linked with a different preprocessor state. It lives
+# inside $(OUT) so the existing ignore rule and `make clean` already cover it.
+# It exists because an absent panel does NOT produce router errors (the ST7796S
+# init returns HAL_OK and polled SPI transmits "succeed"), so display_manager's
+# recovery path is otherwise untestable -- on a bench or here.
+INJ_OUT   = $(OUT)/inject
+INJ_FLAGS = -DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1
+INJ_OBJ   = $(INJ_OUT)/hal_display_st7796s.o \
+            $(INJ_OUT)/hal_gfx.o \
+            $(INJ_OUT)/font_engine.o \
+            $(INJ_OUT)/chunk4k_driver.o
 
 # Header dependencies: without these, editing a stub (stubs/*.h is how this
 # suite intercepts ESP-IDF) leaves the old .o in place, and the suite silently
@@ -71,13 +105,30 @@ $(OUT)/hal_display_st7796s.o: $(HAL)/src/hal_display_st7796s.c | $(OUT); $(CC) $
 $(OUT)/hal_gfx.o: $(HAL)/src/hal_gfx.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/font_engine.o: $(FE)/src/font_engine.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/chunk4k_driver.o: chunk4k_driver.c chunk4k_probe.h | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
-$(OUT)/test_gfx: test_gfx.cpp $(OBJ) | $(OUT); $(CXX) $(CXXFLAGS) -MMD -MP $^ -o $@ -lm
+$(OUT)/test_gfx$(EXE): test_gfx.cpp $(OBJ) | $(OUT); $(CXX) $(CXXFLAGS) -MMD -MP $^ -o $@ -lm
 
--include $(DEP)
+$(INJ_OUT):; mkdir -p $(INJ_OUT)
+$(INJ_OUT)/hal_display_st7796s.o: $(HAL)/src/hal_display_st7796s.c | $(INJ_OUT); $(CC) $(CFLAGS) $(INJ_FLAGS) -MMD -MP -c $< -o $@
+$(INJ_OUT)/hal_gfx.o: $(HAL)/src/hal_gfx.c | $(INJ_OUT); $(CC) $(CFLAGS) $(INJ_FLAGS) -MMD -MP -c $< -o $@
+$(INJ_OUT)/font_engine.o: $(FE)/src/font_engine.c | $(INJ_OUT); $(CC) $(CFLAGS) $(INJ_FLAGS) -MMD -MP -c $< -o $@
+$(INJ_OUT)/chunk4k_driver.o: chunk4k_driver.c chunk4k_probe.h | $(INJ_OUT); $(CC) $(CFLAGS) $(INJ_FLAGS) -MMD -MP -c $< -o $@
+$(INJ_OUT)/test_gfx$(EXE): test_gfx.cpp $(INJ_OBJ) | $(INJ_OUT); $(CXX) $(CXXFLAGS) $(INJ_FLAGS) -MMD -MP $^ -o $@ -lm
 
-test: $(OUT)/test_gfx
+-include $(DEP) $(INJ_OBJ:.o=.d) $(INJ_OUT)/test_gfx.d
+
+test: $(OUT)/test_gfx$(EXE) $(INJ_OUT)/test_gfx$(EXE)
 	@echo "=== gfx/font hot paths (ST7796S fill, clip, glyph geometry, tint LUT) ==="
-	@$(OUT)/test_gfx
+	@$(OUT)/test_gfx$(EXE)
+	@echo ""
+	@echo "=== same suite, bench fault injection compiled in ==="
+	@$(INJ_OUT)/test_gfx$(EXE)
+	@echo ""
+	@echo "=== symbol check: HAL_GFX_InjectFailures ==="
+	@if nm $(OUT)/test_gfx$(EXE) | grep -q HAL_GFX_InjectFailures; then \
+	    echo "FAIL: the default build contains HAL_GFX_InjectFailures"; exit 1; fi
+	@if ! nm $(INJ_OUT)/test_gfx$(EXE) | grep -q HAL_GFX_InjectFailures; then \
+	    echo "FAIL: the injection build is missing HAL_GFX_InjectFailures"; exit 1; fi
+	@echo "OK: absent from the default binary, present in the -D..._FORCE_PANEL_FAULT one"
 
-clean:; rm -rf $(OUT)
+clean:; rm -rf $(OUT)   # $(INJ_OUT) lives inside $(OUT)
 .PHONY: all test clean

@@ -58,6 +58,11 @@
 #include "hal_display.h"
 #include "hal_display_st7796s.h"
 #include "hal_gfx.h"
+/* For DM_RECOVERY_FAIL_THRESHOLD only: the counters below are checked against
+   the same macro display_manager's recovery policy uses. Including this header
+   here doubles as a check that it needs no ESP-IDF and no FreeRTOS header --
+   it pulls in hal_gfx.h and the C library and nothing else. */
+#include "display_manager.h"
 #include "board_pins.h"
 #include "font_engine.h"
 #include "chunk4k_probe.h"
@@ -103,6 +108,14 @@ static long g_router_out_of_bounds = 0;   /* must stay 0: hal_gfx clips first */
 static long g_router_pixels        = 0;
 static long g_router_fills         = 0;
 static long g_router_blits         = 0;
+
+/* Failure injection, off unless a check arms it: while it is set, every drawing
+   call below returns g_router_fail_st without touching the framebuffer. That is
+   how the hal_gfx failure counters are exercised -- the panel double is a real
+   router from hal_gfx's point of view, so an error here is the only way to make
+   HAL_Display_* report one. */
+static bool         g_router_fail    = false;
+static hal_status_t g_router_fail_st = HAL_ERR_DEV;
 
 static uint16_t rgb24_to_565(uint32_t c24)
 {
@@ -161,6 +174,7 @@ int HAL_Display_GetHeight(void) { return FB_H; }
 
 hal_status_t HAL_Display_DrawPixel(uint16_t x, uint16_t y, uint32_t color)
 {
+    if (g_router_fail) return g_router_fail_st;
     if (x >= FB_W || y >= FB_H) { g_router_out_of_bounds++; return HAL_ERR_DEV; }
     g_fb[(size_t)y * FB_W + x] = rgb24_to_565(color);
     g_router_pixels++;
@@ -170,6 +184,7 @@ hal_status_t HAL_Display_DrawPixel(uint16_t x, uint16_t y, uint32_t color)
 hal_status_t HAL_Display_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                                   uint32_t color)
 {
+    if (g_router_fail) return g_router_fail_st;
     uint16_t c = rgb24_to_565(color);
     g_router_fills++;
     for (uint16_t row = 0; row < h; ++row) {
@@ -186,6 +201,7 @@ hal_status_t HAL_Display_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h
 hal_status_t HAL_Display_BlitRow(uint16_t x, uint16_t y, const uint32_t *pixels24,
                                  uint16_t len)
 {
+    if (g_router_fail) return g_router_fail_st;
     if (y >= FB_H) { g_router_out_of_bounds++; return HAL_ERR_DEV; }
     g_router_blits++;
     for (uint16_t i = 0; i < len; ++i) {
@@ -1552,6 +1568,212 @@ static void test_tint_sequential_pairs(void)
 }
 
 /* --------------------------------------------------------------------------
+ * HAL_GFX failure counters -- the evidence display_manager's recovery reads
+ *
+ * hal_gfx used to discard every hal_status_t the router returned; it now folds
+ * each one into a run length, a lifetime count and a last error. The RECOVERY
+ * POLICY is not tested here and cannot be: it lives in display_manager.c
+ * (Deinit -> Init -> HAL_GFX_Init at DM_RECOVERY_FAIL_THRESHOLD, the
+ * 1 s -> 30 s backoff ladder, and the panel-generation counter the producer
+ * watches), and that file needs FreeRTOS queues, a task to run on and a real
+ * router. This suite does not compile display_manager.c. What is checked below
+ * is only the input to that policy -- that the counters say exactly what the
+ * router said.
+ * -------------------------------------------------------------------------- */
+static void test_gfx_failure_counters(void)
+{
+    section("HAL_GFX failure counters (input to the recovery policy)");
+
+    const uint32_t k_n = DM_RECOVERY_FAIL_THRESHOLD;   /* the same 8 the policy uses */
+
+    HAL_GFX_ResetClip();
+    HAL_GFX_ClearFailureState();
+    g_router_fail = false;
+
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == 0 &&
+           HAL_GFX_GetLastError() == 0,
+           "a cleared state reads run 0, lifetime 0, last error 0");
+
+    /* One failure: all three counters move together, and the status survives as
+       an int (HAL_ERR_BUS is -2; HAL_OK is 0, which is why 0 can mean "none"). */
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_BUS;
+    HAL_GFX_DrawPixel(5, 5, HAL_GFX_ColorFromRGB(0, 0, 0));
+    expect(HAL_GFX_GetConsecutiveFailures() == 1 &&
+           HAL_GFX_GetFailureCount() == 1 &&
+           HAL_GFX_GetLastError() == (int)HAL_ERR_BUS,
+           "one failed router call moves the run, the lifetime count and the "
+           "last error together (status kept as -2, not swallowed)");
+
+    /* A success ends the run but does not rewrite history. */
+    g_router_fail = false;
+    HAL_GFX_DrawPixel(5, 5, HAL_GFX_ColorFromRGB(0, 0, 0));
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == 1,
+           "a successful router call resets the run to 0 and leaves the lifetime "
+           "count at 1");
+
+    /* N-1 failures do not reach the threshold; the Nth does. That is the whole
+       detection rule: a run of 8 with no success between them. */
+    HAL_GFX_ClearFailureState();
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_DEV;
+    for (uint32_t i = 0; i + 1 < k_n; ++i) {
+        HAL_GFX_DrawPixel(0, 0, HAL_GFX_ColorFromRGB(0, 0, 0));
+    }
+    expect(HAL_GFX_GetConsecutiveFailures() == k_n - 1 &&
+           HAL_GFX_GetConsecutiveFailures() < DM_RECOVERY_FAIL_THRESHOLD,
+           "N-1 consecutive failures stop one short of the recovery threshold");
+
+    HAL_GFX_DrawPixel(0, 0, HAL_GFX_ColorFromRGB(0, 0, 0));
+    expect(HAL_GFX_GetConsecutiveFailures() == k_n &&
+           HAL_GFX_GetConsecutiveFailures() >= DM_RECOVERY_FAIL_THRESHOLD,
+           "the Nth consecutive failure reaches it");
+
+    expect(HAL_GFX_GetLastError() == (int)HAL_ERR_DEV &&
+           HAL_GFX_GetFailureCount() == k_n,
+           "after the run the last error is the most recent status and the "
+           "lifetime count is N");
+
+    /* Capture covers fill and blit, not only the single-pixel path: one fill
+       plus a 2x2 blit (two BlitRow calls) add three more failures. */
+    HAL_GFX_FillRect(0, 0, 4, 4, HAL_GFX_ColorFromRGB(0, 0, 0));
+    const bool fill_counted = (HAL_GFX_GetConsecutiveFailures() == k_n + 1);
+    static const hal_gfx_color_t k_px[4] = { 0, 0, 0, 0 };
+    HAL_GFX_Blit(k_px, 2, 2, 0, 0, 0, 0, 2, 2);
+    expect(fill_counted && HAL_GFX_GetConsecutiveFailures() == k_n + 3,
+           "FillRect and both BlitRow chunks are captured too");
+
+    /* A different status replaces the last error without breaking the run. */
+    g_router_fail_st = HAL_ERR_INIT;
+    HAL_GFX_DrawPixel(0, 0, HAL_GFX_ColorFromRGB(0, 0, 0));
+    expect(HAL_GFX_GetLastError() == (int)HAL_ERR_INIT &&
+           HAL_GFX_GetConsecutiveFailures() == k_n + 4 &&
+           HAL_GFX_GetFailureCount() == k_n + 4,
+           "a new status replaces the last error and the run keeps counting");
+
+    /* ClearFailureState is what display_manager calls after a re-init succeeded:
+       it must zero everything, because the next frame's run is about the new
+       panel, not the one that failed. */
+    HAL_GFX_ClearFailureState();
+    g_router_fail = false;
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == 0 &&
+           HAL_GFX_GetLastError() == 0,
+           "ClearFailureState zeroes the run, the lifetime count and the last "
+           "error");
+}
+
+/* --------------------------------------------------------------------------
+ * Bench fault injection -- the two halves of the contract
+ *
+ * An absent panel does NOT produce router errors (see hal_gfx.h), which is why
+ * this hook exists: without it the recovery path cannot be reached on a bench at
+ * all. Two different properties matter, and only one of them is visible in each
+ * build:
+ *
+ *   default build -- the hook does not exist. That is a link-time property, so
+ *                    the proof is the nm check in the Makefile; what is checked
+ *                    here is the corollary: a default build never starts with a
+ *                    failure state, so nothing can fake the run the policy reads.
+ *   inject build  -- the injected state must be indistinguishable from real
+ *                    failures: same run, same lifetime count, same last error,
+ *                    same threshold crossing, same reset-on-success.
+ * -------------------------------------------------------------------------- */
+#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
+static void test_gfx_injected_failures(void)
+{
+    section("bench fault injection (CHRONOLINK_DEBUG_FORCE_PANEL_FAULT build)");
+
+    const uint32_t k_n = DM_RECOVERY_FAIL_THRESHOLD;
+    const hal_gfx_color_t k_c = HAL_GFX_ColorFromRGB(0, 0, 0);
+
+    /* Reference: N real router failures, exactly what a wedged panel produces. */
+    HAL_GFX_ClearFailureState();
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_DEV;
+    for (uint32_t i = 0; i < k_n; ++i) {
+        HAL_GFX_DrawPixel(0, 0, k_c);
+    }
+    const uint32_t real_run   = HAL_GFX_GetConsecutiveFailures();
+    const uint32_t real_total = HAL_GFX_GetFailureCount();
+    const int      real_err   = HAL_GFX_GetLastError();
+    g_router_fail = false;
+
+    expect(real_run == k_n && real_err == (int)HAL_ERR_DEV,
+           "reference: N real failures leave a run of N and the router's status");
+
+    /* Injection produces the same state with no router involved. */
+    HAL_GFX_ClearFailureState();
+    HAL_GFX_InjectFailures(k_n);
+    expect(HAL_GFX_GetConsecutiveFailures() == real_run &&
+           HAL_GFX_GetFailureCount()        == real_total &&
+           HAL_GFX_GetLastError()           == real_err,
+           "an injected run of N is identical to N real failures -- run, lifetime "
+           "count and last error all match");
+
+    expect(HAL_GFX_GetConsecutiveFailures() >= DM_RECOVERY_FAIL_THRESHOLD,
+           "the injected run reaches the threshold display_manager acts on, so its "
+           "boot hook really drives the policy");
+
+    /* The same reset-on-success rule: a working call ends the run and does not
+       rewrite the lifetime count, exactly as after a real run. */
+    HAL_GFX_DrawPixel(1, 1, k_c);
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == real_total,
+           "one successful router call resets an injected run to 0 and leaves the "
+           "lifetime count at N, as it does after real failures");
+
+    /* A simulated state, not an event log: injecting 3 over a run of 6 reads 3. */
+    HAL_GFX_InjectFailures(6);
+    HAL_GFX_InjectFailures(3);
+    expect(HAL_GFX_GetConsecutiveFailures() == 3,
+           "injection SETS the run (3 over a run of 6 reads 3) -- the caller is "
+           "simulating a state, not appending events");
+
+    /* n == 0 re-arms the policy without hiding the evidence. */
+    HAL_GFX_InjectFailures(k_n);
+    const uint32_t before_zero = HAL_GFX_GetFailureCount();
+    const int      err_before  = HAL_GFX_GetLastError();
+    HAL_GFX_InjectFailures(0);
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == before_zero &&
+           HAL_GFX_GetLastError() == err_before,
+           "InjectFailures(0) clears the run only, keeping the lifetime count and "
+           "the last error");
+
+    HAL_GFX_ClearFailureState();
+}
+#else
+static void test_gfx_injection_not_built_in(void)
+{
+    section("fault injection is absent from a default build");
+
+    HAL_GFX_ClearFailureState();
+    HAL_GFX_Init();
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == 0 &&
+           HAL_GFX_GetLastError() == 0,
+           "a default build starts with no failure state, so nothing can fake the "
+           "run the recovery policy reads");
+
+    /* The only writer of the counters is a router call, and a working router
+       cannot move them. (The stronger statement -- that HAL_GFX_InjectFailures
+       is not even in the binary -- is a link-time property: see the nm check in
+       the Makefile and the #if around the declaration in hal_gfx.h.) */
+    for (int i = 0; i < 16; ++i) {
+        HAL_GFX_DrawPixel((int16_t)i, 0, HAL_GFX_ColorFromRGB(0, 0, 0));
+    }
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+           HAL_GFX_GetFailureCount() == 0 &&
+           HAL_GFX_GetLastError() == 0,
+           "16 successful router calls leave run, lifetime count and last error "
+           "at 0");
+}
+#endif
+
+/* --------------------------------------------------------------------------
  * main
  * -------------------------------------------------------------------------- */
 
@@ -1559,6 +1781,12 @@ int main(void)
 {
     printf("gfx/font hot-path host tests (ST7796S fill, glyph geometry, tint\n"
            "LUT, clipping) -- no hardware, no ESP-IDF\n");
+
+#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
+    printf("build: CHRONOLINK_DEBUG_FORCE_PANEL_FAULT -- bench fault injection ON\n");
+#else
+    printf("build: default -- bench fault injection compiled out\n");
+#endif
 
     /* The GFX layer queries the router for the panel size and installs the
        initial clip rect. */
@@ -1577,6 +1805,13 @@ int main(void)
     test_tint_scaled_size();
     test_tint_sequential_pairs();
     test_scaled_path();
+    test_gfx_failure_counters();
+
+#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
+    test_gfx_injected_failures();
+#else
+    test_gfx_injection_not_built_in();
+#endif
 
     printf("\n%d checks, %d failed\n", g_checks, fails);
     return fails == 0 ? 0 : 1;
