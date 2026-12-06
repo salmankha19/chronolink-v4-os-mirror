@@ -789,7 +789,7 @@ is hardware verification only — see "Open verification" in that ledger.
 ### GFX / font hot paths — fill scratch, glyph geometry, tint LUT (2026-12-06)
 
 Three contained defects, no API changes, plus a new host suite
-`gfx_font_host_tests/` (55 checks, CI job `gfx-font-host-tests`). A fourth item
+`gfx_font_host_tests/` (61 checks, CI job `gfx-font-host-tests`). A fourth item
 closes known issue 19 — the ST7796S Kconfig menu turned out not to be dead at
 all, see the last bullet in this section.
 
@@ -814,11 +814,16 @@ all, see the last bullet in this section.
 - **Tinted text (Fix 3).** `font_engine_draw_text_scaled_tinted()` evaluated the
   fg/bg blend per destination pixel: an unpack plus three `int32` divides for
   each of the 6400 pixels of an 80x80 glyph, per glyph, per frame. It now builds
-  a 256-entry `hal_gfx_color_t tint_lut[256]` once per call (512 B of stack; the
-  only caller is `core1_task`, 4096 B) and indexes it with `fe_luminance()`.
+  a 256-entry table once per call and indexes it with `fe_luminance()`.
   Bit-identical by construction — entry 0 is `bg` and entry 255 is `fg`
   themselves, not blends that happen to round to them, and the other 254 are the
-  same expression evaluated once — and bit-identical *by test*, see below. The
+  same expression evaluated once — and bit-identical *by test*, see below. Two
+  follow-ups ride on the same function: the source column `sx = (dx * g->w) /
+  dst_w` depends only on `dx`, so it is built once per glyph into a
+  `uint16_t col_map[FE_TINT_MAX_W]` (160 B of stack) instead of being recomputed
+  for every row; and the 512 B table is **static** (`s_tint_lut`) rather than
+  512 B of `core1_task`'s 4096 B stack, which is only safe because it is rebuilt
+  at the top of every call — the sequential-pair check pins that. The
   non-tinted scaled path (`DM_CMD_DRAW_TEXT_SCALED`) is untouched.
 - **Host suite.** `gfx_font_host_tests/` compiles the real
   `hal_display_st7796s.c`, `hal_gfx.c` and `font_engine.c` (as C) against three
@@ -843,9 +848,13 @@ all, see the last bullet in this section.
   edges (1x1, zero-size,
   off-screen, negative origin, and a guard that the router is never handed an
   out-of-range coordinate); the 256-byte glyph offset and the `% 8` refusal
-  *with* its 8-wide control; and the tint table against the deleted per-pixel
-  blend over **1 126 400 pixels** (16 `(fg, bg)` pairs x all 65 536 RGB565
-  source values, 0 mismatches). Nine **negative controls were run**, each on a
+  *with* its 8-wide control; the tint table against the deleted per-pixel blend
+  over **1 388 800 pixels** — 1 126 400 at `dst_w == g->w` (16 `(fg, bg)` pairs x
+  all 65 536 RGB565 source values) plus 262 400 at half height, where `dst_w` is
+  40 against `g->w` 80 and the hoisted column map is the only thing deciding each
+  source column, 0 mismatches in both; the map and the static table are also
+  exercised across two calls with different `(fg, bg)` pairs; and the fill cache
+  through Deinit + Init. Fourteen **negative controls were run**, each on a
   scratch copy of the source rather than the repository file: restoring the
   pre-Fix-1 store loop bound, a store loop that skips alternate entries,
   `BlitRow` allocating a whole chunk, emptying
@@ -853,16 +862,19 @@ all, see the last bullet in this section.
   `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` to 4 (a menuconfig change),
   unwiring that symbol from the driver so the chunk falls back to the 8 KB
   literal, replacing the `% 8` test with `if (0u)`, reverting `bytes_per_glyph`
-  to `uint8_t`, and changing the LUT's blend divisor from 255 to 256. Each
-  produced exactly the intended failure(s) and nothing else — the unwired-symbol
-  control fails the new chunk check *and nothing else*, with the byte counts on
-  the same run still green (8192 B, 4096 words stored, `W*H*2` bytes sent), which
-  is the point of measuring the scratch instead of the wire. One injected fault
-  is *not* caught and is documented as such: removing the invalidation from
-  `ensure_fill_dma_buf()` alone changes no result (55 checks, 0 failed), because
-  every path that frees or shrinks the scratch already invalidates the cache
-  itself. The driver now says so at the line itself, so the next reader does not
-  mistake it for load-bearing.
+  to `uint8_t`, changing the LUT's blend divisor from 255 to 256, sampling the
+  column map as `(dx * dst_w) / g->w`, building the static table once and never
+  rebuilding it, and the invalidation pair three ways (both removed / only
+  `ensure_fill_dma_buf()`'s / only `Deinit()`'s). Each produced exactly the
+  intended failure(s) and nothing else — the unwired-symbol control fails the
+  chunk check *and nothing else*, with the byte counts on the same run still
+  green (8192 B, 4096 words stored, `W*H*2` bytes sent), which is the point of
+  measuring the scratch instead of the wire. At 61 checks: emptying
+  `st7796s_fill_cache_invalidate()` fails 2 (the `BlitRow` check and the new
+  Deinit+Init one); deleting either invalidation site alone changes no result
+  (0 failed); deleting **both** fails exactly the Deinit+Init check (1 failed),
+  which is what makes the pair individually redundant and jointly load-bearing.
+  The driver now says that at both sites.
 - **QUEUED (coverage gap, not closed here):** the host suite's heap double
   reports every block as DMA capable, so `st7796s_send_data_raw()`'s NON-DMA
   fallback -- the `heap_caps_malloc(len)` + `memcpy` + `free` copy it performs
@@ -1315,7 +1327,7 @@ this, and is it proven?"
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
-| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`, 55 checks; the tint table is proven bit-identical to the per-pixel blend it replaced) |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`, 61 checks; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
@@ -1764,7 +1776,7 @@ readers.
 The design intent is that all user configuration goes through a web UI.
 
 - **`svc_http` (PR 4.1):** HTTP server on port 80 with JSON REST APIs.
-- **AP Setup Mode (PR 4.2; #131 removed fallback; PR #157 empty-SSID):** If no WiFi credentials are saved **or the saved SSID is empty**, `svc_network` drops into Access Point mode (`ChronoLink-<MAC4>`, WPA2-PSK, IP `192.168.4.1`). An empty SSID can never associate, so it is treated as unconfigured rather than fed to the STA ladder; an empty password with a non-empty SSID stays a valid open network. `ui_producer` displays these setup instructions on the screen instead of the clock. **(CR #2, implemented — hardware verification checklist in the design doc is still open; see `docs/sessions/cr2-wifi-lockout-design.md`; CR #4 unified both APs into one)** The same provisioning AP is also entered after `SVC_NETWORK_AUTH_FAIL_THRESHOLD` (5) consecutive auth-class disconnects (reason 2/15/202/204/205) with no guard active, **or after `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` (24) consecutive disconnects of any reason** (PR #157 slow path, so a router that is off or out of range also ends in a reachable AP). Implemented in `svc_network`: the state machine, the four workers (entry, exit, bring-up retry, setup re-entry), the five timers (entry trigger, idle/absolute timeout, bring-up retry, cooldown, setup re-entry), the bring-up retry ladder, and the accessors `svc_network_is_ap_mode()`, `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`, `svc_network_touch_provisioning_idle_timeout()`. **httpd exemption implemented (step 2, widened by CR #4):** `svc_http.c` has a static `provisioning_exempt()`, called first from `require_auth()`. While the provisioning AP is up it lets `/api/wifi`, `/api/config`, `/api/timetable` and `/api/reboot` through without the `X-Chronolink-Auth` token; on those paths a non-GET request must also carry a `Content-Type` of `application/json` (strict, case-sensitive; a `<form>` cannot produce it, so form-based CSRF stays blocked), and an exempt request then touches the provisioning idle timer (either AP). GET is exempt from the content-type requirement because a GET must be side-effect free and no browser attaches one. **Reads are open, writes require auth:** no GET handler calls `require_auth()` at all, so `/`, `/api/config`, `/api/timetable`, `/api/prayers` and `/debug/ntp` answer without the token in every mode, not only in AP mode — the method guard in `provisioning_exempt()` is defensive only. Every write outside that list — `/api/ota`, `/api/factory-reset`, `/api/config/preset`, `/api/timetable/regenerate` — still requires the token (the two sub-paths are not covered: `uri_path_equals()` matches a full path only), and no AP mode means no exemption at all. **Timing (both APs, Setup-AP timeout parity):** every provisioning AP exits after 15 min idle / 30 min absolute, whichever comes first, and an exempted HTTP request restarts the idle window. A recovery exit returns to STA with the (possibly corrected) credentials and then observes a 10 min cooldown during which failures are not counted; a setup exit instead holds the link down for the same 10 min with both failure counters frozen, then re-enters the setup AP deterministically from `s_setup_reentry_timer()`, so an unconfigured clock cycles screen -> 10 min down -> screen instead of staying in setup mode until a power cycle. **Provisioning screen (step 3, unified by CR #4):** `ui_producer` has a single `svc_network_is_ap_mode()` branch — there is no second predicate any more, because both entry paths share one identity. It draws a 9-command screen (clear, then `WiFi Provisioning Mode`, `Connect to:` + SSID, `Password:` + passphrase, `Open Browser:` + `192.168.4.1`, `Auto-exits when idle`). The identity is re-read every 250 ms through `svc_network_get_ap_ssid()` / `svc_network_get_ap_passphrase()` and folded into the draw key `AP_<ssid>_<passphrase>`, so a rotation on re-entry forces a redraw; a failed getter — AP mode ended between the predicate and the read — skips the frame rather than drawing stale or partial strings, and the key is only stored after a successful submit. Leaving AP mode re-runs the full clear-and-redraw path, so none of the AP lines survive under the clock. The passphrase is still never logged and never exposed over HTTP (the single exception is the bench-only `CHRONOLINK_DEBUG_PRINT_TOKEN` build flag described above, which is absent from shipped images), and no API token has to be shown on the panel any more: the exemption covers every commissioning endpoint, so nothing now remains between a lockout and a working setup session.
+- **AP Setup Mode (PR 4.2; #131 removed fallback; PR #157 empty-SSID):** If no WiFi credentials are saved **or the saved SSID is empty**, `svc_network` drops into Access Point mode (`ChronoLink-<MAC4>`, WPA2-PSK, IP `192.168.4.1`). An empty SSID can never associate, so it is treated as unconfigured rather than fed to the STA ladder; an empty password with a non-empty SSID stays a valid open network. `ui_producer` displays these setup instructions on the screen instead of the clock. **(CR #2, implemented — hardware verification checklist in the design doc is still open; see `docs/sessions/cr2-wifi-lockout-design.md`; CR #4 unified both APs into one)** The same provisioning AP is also entered after `SVC_NETWORK_AUTH_FAIL_THRESHOLD` (5) consecutive auth-class disconnects (reason 2/15/202/204/205) with no guard active, **or after `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` (24) consecutive disconnects of any reason** (PR #157 slow path, so a router that is off or out of range also ends in a reachable AP). Implemented in `svc_network`: the state machine, the four workers (entry, exit, bring-up retry, setup re-entry), the five timers (entry trigger, idle/absolute timeout, bring-up retry, cooldown, setup re-entry), the bring-up retry ladder, and the accessors `svc_network_is_ap_mode()`, `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`, `svc_network_touch_provisioning_idle_timeout()`. **httpd exemption implemented (step 2, widened by CR #4):** `svc_http.c` has a static `provisioning_exempt()`, called first from `require_auth()`. While the provisioning AP is up it lets `/api/wifi`, `/api/config`, `/api/timetable` and `/api/reboot` through without the `X-Chronolink-Auth` token; on those paths a non-GET request must also carry a `Content-Type` of `application/json` (strict, case-sensitive; a `<form>` cannot produce it, so form-based CSRF stays blocked), and an exempt request then touches the provisioning idle timer (either AP). GET is exempt from the content-type requirement because a GET must be side-effect free and no browser attaches one. **Reads are open, writes require auth:** no GET handler calls `require_auth()` at all, so `/`, `/api/config`, `/api/timetable`, `/api/prayers` and `/debug/ntp` answer without the token in every mode, not only in AP mode — the method guard in `provisioning_exempt()` is defensive only. Every write outside that list — `/api/ota`, `/api/factory-reset`, `/api/config/preset`, `/api/timetable/regenerate` — still requires the token (the two sub-paths are not covered: `uri_path_equals()` matches a full path only), and no AP mode means no exemption at all. **Timing (both APs, Setup-AP timeout parity):** every provisioning AP exits after 15 min idle / 30 min absolute, whichever comes first, and an exempted HTTP request restarts the idle window. A recovery exit returns to STA with the (possibly corrected) credentials and then observes a 10 min cooldown during which failures are not counted; a setup exit instead holds the link down for the same 10 min with both failure counters frozen, then re-enters the setup AP deterministically from `s_setup_reentry_timer()`, so an unconfigured clock cycles screen -> 10 min down -> screen instead of staying in setup mode until a power cycle. **Provisioning screen (step 3, unified by CR #4):** `ui_producer` has a single `svc_network_is_ap_mode()` branch — there is no second predicate any more, because both entry paths share one identity. It draws a 9-command screen (clear, then `WiFi Provisioning Mode`, `Connect to:` + SSID, `Password:` + passphrase, `Open Browser:` + `192.168.4.1`, `Auto-exits when idle`). The identity is re-read every 250 ms through `svc_network_get_ap_ssid()` / `svc_network_get_ap_passphrase()` and folded into the draw key `AP_<ssid>_<8 hex digits>`, where the digits are an FNV-1a hash of the passphrase: the key records *that* the credential rotated without retaining it, so the long-lived `s_last_text` buffer never holds the passphrase, and a rotation on re-entry still forces a redraw; a failed getter — AP mode ended between the predicate and the read — skips the frame rather than drawing stale or partial strings, and the key is only stored after a successful submit. Leaving AP mode re-runs the full clear-and-redraw path, so none of the AP lines survive under the clock. The passphrase is still never logged and never exposed over HTTP (the single exception is the bench-only `CHRONOLINK_DEBUG_PRINT_TOKEN` build flag described above, which is absent from shipped images), and no API token has to be shown on the panel any more: the exemption covers every commissioning endpoint, so nothing now remains between a lockout and a working setup session.
 - **Web UI (PR 4.3, extended PR 5.1b):** Embedded HTML portal (`components/svc_http/www/index.html`) served at `GET /`. Provides forms for WiFi, Location, Calculation Method, live Prayer Times (`GET /api/prayers`), and a Factory Reset button. Includes reboot (`POST /api/reboot`) and factory-reset (`POST /api/factory-reset`) endpoints. **PR 5.1b additions:** editable jamat configuration — adhan safety margins per prayer, seasonal jamat table (5 prayers × winter/summer anchor + offset + rounding), season transition dates, and — since 2026-11-22 — a **Quick Setup: Select Your City** dropdown at the top of the card (`#quick-setup-city`) that fills latitude, longitude, method, high-lat rule, madhab and Hijri options client-side and then calls `POST /api/config/preset`, which also applies that city's POSIX timezone. Presets never touch jamat or adhan margins, so mosque times are still entered and saved separately. Full prayer-times configuration is now settable from the browser without
 recompiling. The Prayer Timetable card asks the operator to save the
 configuration **before** uploading a custom calendar and states that any

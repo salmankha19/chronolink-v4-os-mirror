@@ -58,10 +58,16 @@
  * the parchment face in display_faces.
  * While the AP screen is up the loop submits one self-contained layout
  * (leading DM_CMD_CLEAR) and skips the page work entirely. s_last_text holds
- * the draw key of whatever is on the panel -- "AP_<ssid>_<passphrase>",
+ * the draw key of whatever is on the panel -- "AP_<ssid>_<8 hex digits>",
  * "FACE_..." / "F0T|..." (the face's own tick key) or "CTL_..." -- so an AP
  * re-entry, a page switch, a passphrase rotation, a style change or a time/date
- * change always forces a re-render.
+ * change always forces a re-render. The AP key carries an FNV-1a hash of the
+ * passphrase rather than the passphrase, because s_last_text is retained for
+ * the whole run and the credential does not need to be: svc_network generates a
+ * fresh random passphrase every time the AP starts, so "the hash changed" is
+ * exactly "the passphrase rotated", and the key differs because the hash input
+ * differs. The SSID stays in clear -- it is broadcast anyway and it is what a
+ * human reads off the panel.
  *
  * Touch (Slice 2c of the night-lamp UI, see docs/night-lamp-design.md section
  * 3.1). The panel carries two pages, and both are owned by this one task:
@@ -108,6 +114,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <stdio.h>
+#include <inttypes.h>   /* PRIx32: the AP draw key's 8 hex digits */
 #include <string.h>
 #include <time.h>
 
@@ -141,6 +148,31 @@ typedef enum {
 #define UI_KEY_AP      "AP_"
 #define UI_KEY_FACE    "FACE_"
 #define UI_KEY_CONTROL "CTL_"
+
+/* FNV-1a, 32-bit. Used for ONE thing: the AP draw key records that the
+   passphrase is, never what it is, so s_last_text -- a buffer that lives for the
+   whole run and gets logged next to every other key -- no longer holds the
+   provisioning credential. The passphrase itself still reaches the frame that
+   draws it on the panel (that is the whole point of the AP screen); it just does
+   not outlive that frame in a retained string.
+
+   No host test covers this: ui_producer needs ESP-IDF headers (FreeRTOS queues,
+   esp_log, the svc_* APIs), so there is no host suite to run it in. The property
+   is therefore argued by construction, straight from the key: the key is
+   UI_KEY_AP + ssid + "_" + 8 hex digits of ui_fnv1a32(pass); svc_network
+   generates a fresh random passphrase on every AP start, so a rotation changes
+   the hash input, the hash, the key, and therefore the strcmp() against
+   s_last_text that decides whether to repaint. The only way a rotation is missed
+   is a 32-bit hash collision. */
+static uint32_t ui_fnv1a32(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) {
+        h ^= (uint8_t)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
 
 /* Corner button on the face that opens the control page. Top-LEFT on purpose:
    the lamp badge is centred at the top (x = 64..256 at 320 px wide) and the
@@ -1412,16 +1444,28 @@ static void ui_producer_task(void *arg)
                 continue;
             }
 
-            char draw_key[128];
+            char draw_key[48];
 
-            /* "AP_" + a 32-character SSID + "_" + a 16-character passphrase +
-               NUL = 53; both getters are given exactly those maxima. */
+            /* "AP_" + a 32-character SSID + "_" + 8 hex digits of the
+               passphrase hash + NUL = 45; the SSID getter is given exactly that
+               maximum. The passphrase contributes a fixed 8 characters however
+               long it is, so neither this buffer nor s_last_text has to grow
+               with the credential -- and the credential is no longer in either
+               of them. */
             _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_AP) - 1u)
-                                           + 32u + 1u + 16u + 1u,
-                           "the AP draw key must hold the widest SSID and "
-                           "passphrase");
+                                           + 32u + 1u + 8u + 1u,
+                           "the AP draw key must hold the widest SSID and the "
+                           "passphrase hash");
 
-            snprintf(draw_key, sizeof draw_key, UI_KEY_AP "%s_%s", ssid, pass);
+            /* A rotation cannot go unnoticed: svc_network gives the AP a new
+               random passphrase every time it starts, so a rotation changes the
+               bytes fed to ui_fnv1a32(), the hash changes with them, the key
+               differs, strcmp() below fails and the screen repaints. A 32-bit
+               collision (2^-32) would instead leave the previous passphrase on
+               the panel -- a one-in-four-billion miss, versus retaining the
+               plaintext in s_last_text for the whole run, which is a certainty. */
+            snprintf(draw_key, sizeof draw_key, UI_KEY_AP "%s_%08" PRIx32,
+                     ssid, ui_fnv1a32(pass));
 
             if (strcmp(draw_key, s_last_text) != 0) {
                 dm_frame_t frame;
@@ -1465,8 +1509,8 @@ static void ui_producer_task(void *arg)
            here: it is what emits the DM_CMD_CLEAR, and the AP screen paints
            outside the clock's own rects (down to y=235), so without the clear
            its lines would survive underneath the clock. The AP key is compared
-           by prefix because it embeds the SSID and passphrase. The page is left
-           alone: whatever was up before provisioning comes back, and its key
+           by prefix because it embeds the SSID and the passphrase hash. The page
+           is left alone: whatever was up before provisioning comes back, and its
            prefix (FACE_/CTL_) differs from AP_'s, so the clear happens either
            way. */
         if (strncmp(s_last_text, UI_KEY_AP, sizeof(UI_KEY_AP) - 1) == 0) {

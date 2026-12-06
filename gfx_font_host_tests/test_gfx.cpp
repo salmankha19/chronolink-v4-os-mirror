@@ -1,22 +1,31 @@
 /*
  * test_gfx.cpp
  *
- * Host-side checks for three hot-path defects on feat/gfx-hotpath-fixes, all
- * without hardware, without ESP-IDF and without a panel:
+ * Host-side checks for the display hot paths, all without hardware, without
+ * ESP-IDF and without a panel:
  *
  *   1. ST7796S fill scratch  -- a fill used to repaint all 4096 words of the
  *      shared DMA scratch (8 KB) even when 3 pixels (6 bytes) went out, and
  *      BlitRow reused the same buffer without telling anyone. The fixes are the
  *      min(total, chunk) write bound and the colour cache; the bound is observed
  *      as a STORE count in the poisoned scratch (the byte capture cannot see
- *      it), the cache through the bytes that reach the "bus", and the
- *      free-and-replace path through a forced allocation failure.
+ *      it), the cache through the bytes that reach the "bus", the
+ *      free-and-replace path through a forced allocation failure, and the
+ *      Deinit+Init sequence -- where the two remaining cache invalidations are
+ *      individually redundant but jointly load-bearing -- through a full-panel
+ *      fill that a cache surviving the free would skip.
  *   2. Mono glyph geometry  -- a MONO_1BPP font whose glyph_w is not a multiple
  *      of 8 is now rejected at registration, and bytes_per_glyph is 32-bit so a
  *      32x64 glyph (256 bytes) no longer wraps to 0.
  *   3. Tinted text          -- the per-pixel fg/bg blend became a 256-entry
- *      table; the reference implementation from before the change is kept in
- *      this file and every result is compared against it bit for bit.
+ *      table built once per call; the reference implementation from before the
+ *      change is kept in this file and every result is compared against it bit
+ *      for bit, at dst_w == g->w, at a scaled size where the hoisted column map
+ *      is what picks the source column, and across two calls with different
+ *      (fg, bg) pairs.
+ *   4. Kconfig wiring       -- the same driver compiled a second time with a
+ *      non-default DMA chunk, so a value that never reached the driver cannot
+ *      pass.
  *
  * The Makefile compiles the REAL hal_display_st7796s.c, hal_gfx.c and
  * font_engine.c (as C) and links them against the doubles below. Nothing here
@@ -718,7 +727,69 @@ static void test_fill_scratch_replacement(void)
 
 
 /* --------------------------------------------------------------------------
- * Phase 1d: the Kconfig wiring is live, not decorative
+ * Phase 1d: the two cache invalidations are individually redundant but jointly
+ * load-bearing
+ *
+ * ensure_fill_dma_buf() and Deinit() each invalidate the fill cache. Delete
+ * either one alone and this suite stays green (see README): Fill()/FillRect()
+ * always request a whole chunk and BlitRow() invalidates on its own, so the
+ * only way to reach a FRESH scratch with a VALID cache is the pair together.
+ *
+ *   Fill(black)  -> cache = {colour 0, filled 4096, valid}
+ *   Deinit()     -> frees the block (the line that stops the cache outliving it)
+ *   Init()       -> allocates a new, uninitialised block, then clears it black
+ *
+ * Init()'s clear asks fill_scratch() for a whole chunk of black, which is
+ * exactly the colour and the count the stale cache claims to hold. With both
+ * invalidation lines gone it returns early, the store loop never runs, and the
+ * heap's contents -- 0xA5A5 from the double's poison, real garbage on the
+ * device -- are what the panel receives. Remove one line and the other still
+ * runs, which is precisely why neither could be covered before.
+ * -------------------------------------------------------------------------- */
+
+static void test_fill_cache_after_deinit(void)
+{
+    section("ST7796S fill cache: Deinit + Init, the jointly load-bearing pair");
+
+    /* The previous phase leaves red in the cache, so this black fill has to
+       rewrite every entry: the state the next step must not inherit. */
+    bool poisoned = scratch_invalidate_and_poison();
+    capture_reset();
+    hal_status_t hs = HAL_Display_ST7796S_Fill(0x000000);
+    size_t stores = scratch_word_run(0x0000u);
+    expect(poisoned && hs == HAL_OK && stores == FILL_CHUNK_PIXELS_TEST &&
+               g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "setup: a full-panel black Fill leaves the cache describing all 4096 "
+           "words, which is what a surviving cache would go on to claim");
+
+    /* Deinit frees the scratch. Init allocates a NEW one -- every word 0xA5 from
+       the double's poison -- and its clear is the first thing to touch it. */
+    hal_status_t ds = HAL_Display_ST7796S_Deinit();
+    capture_reset();
+    hs = HAL_Display_ST7796S_Init();
+
+    size_t chunk_bytes = 0;
+    (void)heap_largest_block(&chunk_bytes);
+    size_t cleared = scratch_word_run(0x0000u);
+    bool blank = (g_spi.stored >= FILL_CHUNK_BYTES_TEST) &&
+                 bytes_all(g_spi.buf, FILL_CHUNK_BYTES_TEST, 0x00, 0x00);
+
+    printf("     deinit/init: %u stores into the fresh %u-byte block, first "
+           "chunk on the bus: %s\n", (unsigned)cleared, (unsigned)chunk_bytes,
+           blank ? "black" : "NOT black");
+
+    expect(ds == HAL_OK && hs == HAL_OK && chunk_bytes == FILL_CHUNK_BYTES_TEST &&
+               cleared == FILL_CHUNK_PIXELS_TEST && blank &&
+               g_spi.pixel_bytes == PANEL_BYTES_TEST,
+           "the init clear after Deinit stores all 4096 words of the fresh block "
+           "and the panel reads black, not the 0xA5 poison of a cache that "
+           "survived the free: ensure_fill_dma_buf()'s invalidation and "
+           "Deinit()'s are jointly load-bearing");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 1e: the Kconfig wiring is live, not decorative
  *
  * Everything above runs at the Kconfig defaults (8 KB chunk, 320x480), and at
  * those defaults a driver that ignored CONFIG_* entirely would behave
@@ -1313,6 +1384,174 @@ static void test_scaled_path(void)
 }
 
 /* --------------------------------------------------------------------------
+ * Phase 5b: the same table and the same sampling at a scaled glyph size
+ *
+ * The sweep above runs at target_h == native_h (80), where dst_w == g->w == 80:
+ * the column map is the identity, so nothing there can tell a map from no map.
+ * At half height dst_w is 40 while g->w stays 80, so every destination column
+ * picks a different source column and the map is the only thing deciding which.
+ *
+ * The expected pixel is built without re-deriving any formula: the NON-TINTED
+ * scaled path is drawn first at the same size (its own geometry is pinned by
+ * test_scaled_path() and is what DM_CMD_DRAW_TEXT_SCALED ships), the source it
+ * samples is read back out of the framebuffer, and that value goes through
+ * ref_tint_pixel(), the blend Fix 3 deleted.
+ * -------------------------------------------------------------------------- */
+
+#define TINT_HALF_H 40
+#define TINT_HALF_W 40
+
+static void compare_tint_cell_half(hal_gfx_color_t fg, hal_gfx_color_t bg,
+                                   long *compared, long *mismatches)
+{
+    static hal_gfx_color_t sampled[TINT_HALF_W * TINT_HALF_H];
+
+    HAL_GFX_ResetClip();
+
+    /* (a) what the non-tinted scaled path samples at this size. */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text_scaled(0, 0, TINT_FONT_ID, TINT_HALF_H, "A", NULL);
+    for (int y = 0; y < TINT_HALF_H; ++y) {
+        for (int x = 0; x < TINT_HALF_W; ++x) {
+            sampled[(size_t)y * TINT_HALF_W + x] = g_fb[(size_t)y * FB_W + x];
+        }
+    }
+
+    /* (b) the same cell, recoloured. */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text_scaled_tinted(0, 0, TINT_FONT_ID, TINT_HALF_H,
+                                        fg, bg, "A");
+    for (int y = 0; y < TINT_HALF_H; ++y) {
+        for (int x = 0; x < TINT_HALF_W; ++x) {
+            hal_gfx_color_t want =
+                ref_tint_pixel(sampled[(size_t)y * TINT_HALF_W + x], fg, bg);
+            hal_gfx_color_t got = g_fb[(size_t)y * FB_W + x];
+            (*compared)++;
+            if (got != want) (*mismatches)++;
+        }
+    }
+}
+
+static void test_tint_scaled_size(void)
+{
+    section("tinted text: the hoisted column map at dst_w != g->w");
+
+    static const hal_gfx_color_t pairs[][2] = {
+        { 0xFFFF, 0x0000 },   /* white on black */
+        { 0x0000, 0xFFFF },   /* black on white */
+        { 0xF800, 0x001F },   /* red on blue    */
+        { 0x8410, 0xE71C },   /* grey on cream  */
+    };
+    enum { PAIRS = (int)(sizeof(pairs) / sizeof(pairs[0])) };
+    enum { WINDOWS = 65536 / (TINT_HALF_W * TINT_HALF_H) + 1 };   /* 41 */
+
+    long compared = 0;
+    long mismatches = 0;
+    const uint32_t cell = (uint32_t)TINT_HALF_W * TINT_HALF_H;
+
+    for (int p = 0; p < PAIRS; ++p) {
+        for (uint32_t base = 0; base < 0x10000u; base += cell) {
+            for (uint32_t i = 0; i < cell; ++i) {
+                tint_src[i] = (uint16_t)((base + i) & 0xFFFFu);
+            }
+            compare_tint_cell_half(pairs[p][0], pairs[p][1],
+                                   &compared, &mismatches);
+        }
+    }
+
+    printf("     %ld pixels compared at %dx%d (dst_w %d vs g->w %d), %ld "
+           "mismatches\n", compared, (int)TINT_HALF_W, (int)TINT_HALF_H,
+           (int)TINT_HALF_W, (int)TINT_W, mismatches);
+
+    expect(mismatches == 0,
+           "a tinted draw at half height (dst_w 40, g->w 80) is bit-identical "
+           "to the non-tinted sampling passed through the deleted per-pixel "
+           "blend: hoisting sx into a column map changes no pixel");
+    expect(compared == (long)PAIRS * (long)WINDOWS * (long)cell,
+           "the scaled sweep ran a full 65536-value cycle for each of the 4 "
+           "(fg, bg) pairs");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 5c: the table persists between calls as storage only
+ *
+ * The 256-entry table is static (512 B) for the same reason s_tint_buf is --
+ * the engine has a no-heap contract and its only caller is core1_task -- which
+ * means it survives from one call to the next. That is only safe because it is
+ * rebuilt at the top of every call; a build that rebuilt it lazily (only when
+ * (fg, bg) happened to change, say) would leak one pair's colours into the next
+ * draw. This drives two calls with different pairs back to back, then repeats
+ * the first one, and requires every pixel of every call to match its own pair.
+ * -------------------------------------------------------------------------- */
+
+static void test_tint_sequential_pairs(void)
+{
+    section("tinted text: two calls with different (fg, bg) pairs");
+
+    const hal_gfx_color_t fg_a = (hal_gfx_color_t)0xFFFF;
+    const hal_gfx_color_t bg_a = (hal_gfx_color_t)0x0000;
+    const hal_gfx_color_t fg_b = (hal_gfx_color_t)0xF800;
+    const hal_gfx_color_t bg_b = (hal_gfx_color_t)0x001F;
+
+    static hal_gfx_color_t first[TINT_W * TINT_H];
+
+    for (int i = 0; i < TINT_W * TINT_H; ++i) {
+        tint_src[i] = (uint16_t)((uint32_t)i * 37u);
+    }
+
+    HAL_GFX_ResetClip();
+
+    /* Call 1: pair A. Keep the cell, not the framebuffer (it has a row stride). */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text_scaled_tinted(0, 0, TINT_FONT_ID, TINT_H,
+                                        fg_a, bg_a, "A");
+    for (int y = 0; y < TINT_H; ++y) {
+        for (int x = 0; x < TINT_W; ++x) {
+            first[(size_t)y * TINT_W + x] = g_fb[(size_t)y * FB_W + x];
+        }
+    }
+
+    /* Call 2: pair B. Every pixel must be B's, none of it A's. */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text_scaled_tinted(0, 0, TINT_FONT_ID, TINT_H,
+                                        fg_b, bg_b, "A");
+    long b_bad = 0;
+    for (int y = 0; y < TINT_H; ++y) {
+        for (int x = 0; x < TINT_W; ++x) {
+            hal_gfx_color_t want =
+                ref_tint_pixel(tint_src[(size_t)y * TINT_W + x], fg_b, bg_b);
+            if (g_fb[(size_t)y * FB_W + x] != want) b_bad++;
+        }
+    }
+
+    /* Call 3: pair A again. Same pixels as call 1, and still A's. */
+    fb_clear(SCENE_BG);
+    font_engine_draw_text_scaled_tinted(0, 0, TINT_FONT_ID, TINT_H,
+                                        fg_a, bg_a, "A");
+    long a_bad_ref = 0;
+    long a_diff_first = 0;
+    for (int y = 0; y < TINT_H; ++y) {
+        for (int x = 0; x < TINT_W; ++x) {
+            size_t i = (size_t)y * TINT_W + x;
+            hal_gfx_color_t got = g_fb[(size_t)y * FB_W + x];
+            if (got != ref_tint_pixel(tint_src[i], fg_a, bg_a)) a_bad_ref++;
+            if (got != first[i]) a_diff_first++;
+        }
+    }
+
+    printf("     call2 mismatches %ld, call3 vs pair A %ld, call3 vs call1 "
+           "%ld\n", b_bad, a_bad_ref, a_diff_first);
+
+    expect(b_bad == 0,
+           "a call with a different (fg, bg) pair is that pair's blend exactly: "
+           "the static table, rebuilt per call, leaks nothing");
+    expect(a_bad_ref == 0 && a_diff_first == 0,
+           "repeating the first pair after a different one reproduces it pixel "
+           "for pixel");
+}
+
+/* --------------------------------------------------------------------------
  * main
  * -------------------------------------------------------------------------- */
 
@@ -1329,11 +1568,14 @@ int main(void)
     test_st7796s_fill();
     test_fill_store_count();
     test_fill_scratch_replacement();
+    test_fill_cache_after_deinit();
     test_chunk_config_wiring();
     test_clipping();
     test_clip_edges();
     test_font_glyph_geometry();
     test_tint_lut();
+    test_tint_scaled_size();
+    test_tint_sequential_pairs();
     test_scaled_path();
 
     printf("\n%d checks, %d failed\n", g_checks, fails);
