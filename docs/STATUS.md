@@ -786,6 +786,87 @@ is hardware verification only — see "Open verification" in that ledger.
   CONTROL/AP return re-bake on glass, and the new pill row / footer / micro
   captions at both orientations.
 
+### GFX / font hot paths — fill scratch, glyph geometry, tint LUT (2026-12-06)
+
+Three contained defects, no API changes, plus a new host suite
+`gfx_font_host_tests/` (54 checks, CI job `gfx-font-host-tests`).
+
+- **ST7796S fill scratch (Fix 1).** Every fill repainted all 4096 words
+  (`FILL_CHUNK_PIXELS`, 8 KB) of the single shared DMA scratch, so a 3-pixel
+  `FillRect` — 6 bytes on the wire — paid the same 8 KB of stores as a
+  full-screen clear; and `BlitRow()` wrote per-pixel RGB565 into that same
+  buffer, leaving the scratch holding something other than one repeated colour
+  word while the retry path assumed otherwise. Now `st7796s_fill_scratch()`
+  writes only `min(pixels, chunk)` entries, a small cache
+  (`{colour, filled, valid}`) skips a repeat and **extends** a longer run from
+  the cached prefix — `filled` is a count, not a flag — and `BlitRow()` plus
+  every realloc in `ensure_fill_dma_buf()` invalidate it. Wire output is
+  unchanged: the same bytes, in the same order, as before.
+- **Mono glyph geometry (Fix 2).** `font_engine_register()` now rejects a
+  `FONT_FORMAT_MONO_1BPP` descriptor whose `glyph_w % 8 != 0`: `draw_text()`
+  walks `glyph_w / 8` whole bytes per row, so a 12-px glyph steps its rows out
+  of alignment and, past the last row, reads into the next glyph. Separately,
+  `bytes_per_glyph` is `uint32_t` — a 32x64 glyph is 4 x 64 = **256** bytes,
+  which wraps to 0 in a `uint8_t`, so every glyph of a string rendered from
+  offset 0 (i.e. as the first glyph of the bitmap).
+- **Tinted text (Fix 3).** `font_engine_draw_text_scaled_tinted()` evaluated the
+  fg/bg blend per destination pixel: an unpack plus three `int32` divides for
+  each of the 6400 pixels of an 80x80 glyph, per glyph, per frame. It now builds
+  a 256-entry `hal_gfx_color_t tint_lut[256]` once per call (512 B of stack; the
+  only caller is `core1_task`, 4096 B) and indexes it with `fe_luminance()`.
+  Bit-identical by construction — entry 0 is `bg` and entry 255 is `fg`
+  themselves, not blends that happen to round to them, and the other 254 are the
+  same expression evaluated once — and bit-identical *by test*, see below. The
+  non-tinted scaled path (`DM_CMD_DRAW_TEXT_SCALED`) is untouched.
+- **Host suite.** `gfx_font_host_tests/` compiles the real
+  `hal_display_st7796s.c`, `hal_gfx.c` and `font_engine.c` (as C) against three
+  doubles at three seams: `HAL_Display_*` becomes a RAM framebuffer (so `hal_gfx`
+  clipping is compared pixel by pixel with the same scene unclipped), SPI/GPIO
+  become a capture (so the driver's own init sequence and fill loop run, and
+  only the bytes that cross the "bus" are counted — `pixel_bytes` counts a
+  transfer only while DC is high *and* the last command was `RAMWR`), and the
+  heap becomes a registry that poisons every block on allocation (so the fill
+  scratch can be read back and its **store count** asserted — the byte capture
+  cannot see that a 3-pixel fill paid 4096 stores — and a one-shot allocation
+  failure can drive `ensure_fill_dma_buf()`'s free-and-replace branch).
+  It pins fill payload bytes for 3 / 100 / full-panel fills, stores for 3 px /
+  full panel / 9600 px (two full chunks plus a partial), the cache hit, the
+  extending prefix, big-endian order, the `BlitRow` invalidation, 8 KB chunking,
+  the skip-clear branch when the init clear cannot allocate, a `BlitRow`
+  allocating a row-sized scratch (640 B) rather than a chunk, the fill that
+  reallocates it to 8 KB painting every word of the fresh block, the panel
+  clamp, and deinit/re-init; clip-rect edges (1x1, zero-size,
+  off-screen, negative origin, and a guard that the router is never handed an
+  out-of-range coordinate); the 256-byte glyph offset and the `% 8` refusal
+  *with* its 8-wide control; and the tint table against the deleted per-pixel
+  blend over **1 126 400 pixels** (16 `(fg, bg)` pairs x all 65 536 RGB565
+  source values, 0 mismatches). Eight **negative controls were run**, each on a
+  scratch copy of the source rather than the repository file: restoring the
+  pre-Fix-1 store loop bound, a store loop that skips alternate entries, the
+  chunk constant at 4 KB, `BlitRow` allocating a whole chunk, emptying
+  `st7796s_fill_cache_invalidate()`, replacing the `% 8` test with
+  `if (0u)`, reverting `bytes_per_glyph` to `uint8_t`, and changing the LUT's
+  blend divisor from 255 to 256. Each produced exactly the intended failure(s)
+  and nothing else. One injected fault is *not* caught and is documented as
+  such: removing the invalidation from `ensure_fill_dma_buf()` alone changes no
+  result, because every path that frees or shrinks the scratch already
+  invalidates the cache itself. The driver now says so at the line itself, so
+  the next reader does not mistake it for load-bearing.
+- **QUEUED (coverage gap, not closed here):** the host suite's heap double
+  reports every block as DMA capable, so `st7796s_send_data_raw()`'s NON-DMA
+  fallback -- the `heap_caps_malloc(len)` + `memcpy` + `free` copy it performs
+  once per transfer when the caller's buffer is not DMA capable -- never runs.
+  Everything the suite transmits today takes the `esp_ptr_dma_capable()` fast
+  path, which is the branch the firmware uses for the fill scratch, but the copy
+  fallback is unverified. Closing it needs a non-DMA allocation class in the
+  double plus a wide-transfer check driven from such a buffer.
+- **QUEUED (defect, not fixed here):** the five entries in the "ST7796S Driver"
+  Kconfig menu (`CHRONOLINK_HAL_ST7796S_{SPI_HOST_NUM,SPI_CLOCK_MHZ,DMA_CHUNK_KB,WIDTH,HEIGHT}`)
+  are never read. The driver only sees the `#ifndef` defaults in
+  `hal_display_st7796s.c` (`SPI2_HOST`, 20 MHz, 8 KB, 320x480), so editing them
+  in menuconfig has no effect. Either wire them (a `#ifdef CONFIG_...` per
+  define) or delete them — see known issue 19.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -1185,7 +1266,7 @@ this, and is it proven?"
 | 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
-| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal) |
+| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache and clip rects are host-tested (`gfx_font_host_tests`) |
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
@@ -1212,7 +1293,7 @@ this, and is it proven?"
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
-| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending) |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`, 54 checks; the tint table is proven bit-identical to the per-pixel blend it replaced) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
@@ -1418,6 +1499,18 @@ Verify each against hardware or datasheet before fixing.
     could match first) but has no demonstrated real-world failure path:
     a wrong match makes the bracket lookup fail and returns
     `ESP_ERR_INVALID_RESPONSE`, rejecting the upload. No code change.
+19. **The "ST7796S Driver" Kconfig menu is dead (QUEUED, found 2026-12-06).**
+    `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM`, `_SPI_CLOCK_MHZ`, `_DMA_CHUNK_KB`,
+    `_WIDTH` and `_HEIGHT` are declared in `components/chronolink_hal/Kconfig`,
+    but nothing reads them: `hal_display_st7796s.c` keys off `#ifndef
+    ST7796S_SPI_HOST` / `ST7796S_SPI_CLOCK_HZ` / `ST7796S_DMA_CHUNK_BYTES` /
+    `ST7796S_WIDTH` / `ST7796S_HEIGHT`, and no source defines those, so the
+    defaults (SPI2_HOST, 20 MHz, 8 KB, 320x480) always win and a menuconfig
+    change silently does nothing. Not fixed here because fixing it is a
+    *behaviour* change — it would move the panel's real SPI clock — so it needs
+    its own PR: either wire each define from its `CONFIG_*` symbol or delete the
+    menu. Width/height are additionally duplicated as literals in
+    `hal_display_st7796s.h`.
 
 **Resolved**
 
