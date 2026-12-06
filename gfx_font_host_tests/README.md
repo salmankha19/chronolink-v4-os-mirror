@@ -67,16 +67,28 @@ Three seams, so both halves of the pipeline run for real:
   `ensure_fill_dma_buf()`'s free-and-replace branch, which is otherwise
   unreachable through the public API (a fill always asks for the whole chunk).
 
+`chunk4k_driver.c` is not a fourth seam: it is the *same* driver source compiled
+a second time with `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB=4` and linked into
+the same binary (its public symbols are renamed, everything else is `static`, so
+each copy has its own scratch, cache and SPI handle). It exists so
+`test_chunk_config_wiring()` can measure the Kconfig route through
+`hal_display_st7796s.c` instead of trusting it — at the Kconfig defaults a driver
+that ignored `CONFIG_*` would behave identically, so only a disagreeing pair of
+builds can tell the two apart.
+
 `stubs/` holds only what ESP-IDF would supply: `esp_err.h`, `esp_log.h`,
 `esp_heap_caps.h`, `driver/gpio.h`, `driver/spi_master.h`,
-`freertos/{FreeRTOS,task}.h`, and an **empty** `sdkconfig.h`. The empty one is
-deliberate: it keeps `pdl_pins.h` resolving the real pin map instead of this
-machine's ESP-IDF configuration, so no `CONFIG_*` value can be faked to make a
-test pass.
+`freertos/{FreeRTOS,task}.h`, and a `sdkconfig.h` that mirrors
+`components/chronolink_hal/Kconfig` for the five `CHRONOLINK_HAL_ST7796S_*`
+symbols the driver reads (so the host build takes the same path as the firmware)
+and defines nothing else — which keeps `pdl_pins.h` resolving the real pin map
+instead of this machine's ESP-IDF configuration, so no other `CONFIG_*` value can
+be faked to make a test pass. Every one of the five is behind `#ifndef` so
+`chunk4k_driver.c` can deliberately disagree with it.
 
 ## Coverage
 
-- **54 checks**, `gcc`/`g++` `-Wall -Wextra` clean, well under a second.
+- **55 checks**, `gcc`/`g++` `-Wall -Wextra` clean, well under a second.
 - Fill, bytes on the wire: payload bytes for 3 / 100 / full-panel fills, the
   cache hit, the count-extending prefix, big-endian byte order, `BlitRow`
   invalidation, the 8 KB chunking, the panel clamp, and deinit/re-init.
@@ -91,6 +103,14 @@ test pass.
   a row (640 B), not a chunk; and the fill that follows reallocates 8 KB and
   paints every word of the fresh block, so neither poison nor the freed
   buffer's contents can reach the panel.
+- Kconfig, chunk size: the whole suite runs at the Kconfig defaults, where a
+  driver that ignored `CONFIG_*` would look identical — so a second copy of the
+  driver is built with `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB=4` and one
+  check requires three things to move with it: the scratch it allocates is 4096
+  B (not the 8 KB literal), a full-panel `Fill` stores 2048 words (not 4096),
+  and a 9600-pixel `FillRect` stores the same 2048 — `FILL_CHUNK_PIXELS` and the
+  `st7796s_fill_scratch()` clamp follow the symbol, and the byte counts stay
+  `W*H*2` and 19200 respectively.
 - Clip: a multi-primitive scene hashed against the same scene unclipped, 1x1
   clips, zero-size and off-screen clips, a negative-origin `FillRect`, and a
   guard that the router is never handed an out-of-range coordinate.
@@ -108,27 +128,30 @@ test pass.
 
 ## Negative controls (each was run)
 
-Each fault was injected into a **scratch copy** of the source, compiled and
-linked in place of the real object, and the suite re-run. No repository file was
-modified for these:
+Each fault was injected into a **scratch copy** of the source (`HAL=<dir>` /
+`FE=<dir>` on the make line), compiled and linked in place of the real object,
+and the suite re-run. No repository file was modified for these. The menuconfig
+row is the one exception: it is a `-D` on the build command, which is exactly
+what Kconfig turns into.
 
 | Injected fault | Result |
 |---|---|
-| `st7796s_fill_scratch()` stores all `FILL_CHUNK_PIXELS` again (the pre-Fix-1 loop bound) | `FAIL a 3-pixel FillRect touches 3 scratch words (min(3, 4096)), not all 4096: 6 bytes on the wire cost 6 stores, not 8 KB of them` — 54 checks, 1 failed, exit 1. The byte counts in the same section stay green, which is why they could not catch this |
-| `st7796s_fill_scratch()` writes every other entry (`i += 2`) | `FAIL a 3-pixel FillRect touches 3 scratch words …`, `FAIL a full-panel Fill touches each scratch word exactly once …`, `FAIL a 9600-pixel FillRect (two full chunks + a 1408-pixel last chunk) touches 4096 scratch words, not 4096 + 1408`, plus the colour checks and the scratch-replacement check that read the poisoned words back — 54 checks, 9 failed, exit 1 |
-| `ST7796S_DMA_CHUNK_BYTES` 8 KB -> 4 KB | `FAIL the driver owns exactly one DMA block and it is one fill chunk (8 KB = 4096 words), so a word count is a store count` (and the two 8 KB chunking checks, and the two 4096-store checks) — 54 checks, 6 failed, exit 1 |
-| `BlitRow()` allocates a whole chunk instead of its row | `FAIL a wide BlitRow allocates the missing scratch at row size (640 bytes), not a full chunk` — 54 checks, 1 failed, exit 1 |
-| `st7796s_fill_cache_invalidate()` emptied (no invalidation anywhere) | `FAIL a fill after BlitRow transmits its own colour, not the blit's (BlitRow invalidates the fill cache)` — 54 checks, 1 failed, exit 1 |
-| `glyph_w % 8` check replaced by `if (0u)` | `FAIL a MONO_1BPP font with glyph_w=12 is refused at registration` — 54 checks, 1 failed, exit 1 |
-| `bytes_per_glyph` reverted to `uint8_t` | `FAIL the solid 32x64 glyph 'B' paints exactly 2048 pixels inside its own 32x64 cell (a uint8_t bytes_per_glyph made this 0-byte stride)` — 54 checks, 1 failed, exit 1 |
-| LUT blend divisor 255 -> 256 (two of the three channels) | `FAIL every pixel of a tinted draw is bit-identical to the deleted per-pixel blend, for all 65536 source values` — 54 checks, 1 failed, exit 1 |
+| `st7796s_fill_scratch()` stores all `FILL_CHUNK_PIXELS` again (the pre-Fix-1 loop bound) | `FAIL a 3-pixel FillRect touches 3 scratch words (min(3, 4096)), not all 4096: 6 bytes on the wire cost 6 stores, not 8 KB of them` — 55 checks, 1 failed, exit 1. The byte counts in the same section stay green, which is why they could not catch this |
+| `st7796s_fill_scratch()` writes every other entry (`i += 2`) | `FAIL a 3-pixel FillRect touches 3 scratch words …`, `FAIL a full-panel Fill touches each scratch word exactly once …`, `FAIL a 9600-pixel FillRect (two full chunks + a 1408-pixel last chunk) touches 4096 scratch words, not 4096 + 1408`, plus the colour checks, the scratch-replacement check and the new chunk check (a half-written scratch never holds a run of one colour) — 55 checks, 10 failed, exit 1 |
+| `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` = 4 (a menuconfig change) | `FAIL init clear is chunked to 8 KB, not handed over as one buffer`, `FAIL full-panel Fill still hands the bus 8 KB chunks`, `FAIL the driver owns exactly one DMA block and it is one fill chunk (8 KB = 4096 words) …`, the two 4096-store checks and the scratch-replacement check — 55 checks, 6 failed, exit 1. The new chunk check *passes*: the 4 KB copy is 4 KB whichever route supplies the value |
+| The chunk symbol unwired from the driver, so the macro falls back to the 8 KB literal | `FAIL CONFIG_..._DMA_CHUNK_KB=4 reaches the driver: the scratch is 4096 bytes (not the 8 KB fallback), a full-panel Fill stores 2048 words and a 9600-pixel FillRect stores the same 2048 -- FILL_CHUNK_PIXELS and the fill_scratch clamp follow Kconfig, they are not literals` — 55 checks, 1 failed, exit 1. The same run prints `4 KB copy: chunk 8192 B, Fill stored 4096 words (307200 bytes), 9600-px FillRect stored 4096 words (19200 bytes)`: every byte count is still correct, which is exactly why the chunk and the store count are the things asserted |
+| `BlitRow()` allocates a whole chunk instead of its row | `FAIL a wide BlitRow allocates the missing scratch at row size (640 bytes), not a full chunk` — 55 checks, 1 failed, exit 1 |
+| `st7796s_fill_cache_invalidate()` emptied (no invalidation anywhere) | `FAIL a fill after BlitRow transmits its own colour, not the blit's (BlitRow invalidates the fill cache)` — 55 checks, 1 failed, exit 1 |
+| `glyph_w % 8` check replaced by `if (0u)` | `FAIL a MONO_1BPP font with glyph_w=12 is refused at registration` — 55 checks, 1 failed, exit 1 |
+| `bytes_per_glyph` reverted to `uint8_t` | `FAIL the solid 32x64 glyph 'B' paints exactly 2048 pixels inside its own 32x64 cell (a uint8_t bytes_per_glyph made this 0-byte stride)` — 55 checks, 1 failed, exit 1 |
+| LUT blend divisor 255 -> 256 (two of the three channels) | `FAIL every pixel of a tinted draw is bit-identical to the deleted per-pixel blend, for all 65536 source values` — 55 checks, 1 failed, exit 1 |
 
-Every fault produced exactly the intended failure and nothing else, which is
+Every fault produced exactly the intended failures and nothing else, which is
 what makes the surrounding checks trustworthy rather than merely green.
 
 One more fault was injected that the suite does **not** catch, and that is worth
 writing down: deleting `st7796s_fill_cache_invalidate()` from
-`ensure_fill_dma_buf()` gives 54 checks, 0 failed. Every path that frees or
+`ensure_fill_dma_buf()` gives 55 checks, 0 failed. Every path that frees or
 shrinks that buffer already invalidates the cache on its own (`Deinit()` and
 `BlitRow()`), and both `Fill`/`FillRect` always request a whole chunk, so a
 reallocation can never happen while the cache is still valid. The line stays —
@@ -156,3 +179,8 @@ fill ever stops requesting a whole chunk.
   the copy on the error path. Closing it needs a second allocation class in the
   double — a block that reports itself non-capable — plus a wide-transfer check
   driven from such a buffer.
+- The HAL `CMakeLists.txt` route is not exercised here: the firmware also gets
+  these five settings as private `-D` defines computed from the same Kconfig
+  symbols, and this suite has no CMake. What is pinned is the driver's own
+  `CONFIG_*` derivation — the route any build without that CMake takes — and
+  both read the same symbols, so the numbers cannot diverge.

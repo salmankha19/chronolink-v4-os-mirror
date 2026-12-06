@@ -408,12 +408,49 @@ Failure shapes and what they mean:
 - `backlight_percent: 101` is rejected with 400 `partial_apply`.
 - No audible whine at 5 kHz, or a recorded "yes, audible, acceptable/rejected".
 
+### Optional: raising the SPI clock to 40 MHz
+
+The shipped value is **20 MHz**
+(`CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ`, Kconfig default `20`). 40 MHz
+halves the time a full-panel fill spends on the wire. It is **not** part of this
+stage's pass criteria and it is not a code change: the default stays 20 until a
+PR flips it *with* a record from this procedure attached.
+
+1. Set `CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ=40` — either in
+   `sdkconfig.defaults`, or in menuconfig → *ChronoLink HAL options* →
+   *ST7796S Driver* → *SPI Clock Speed (MHz)*.
+2. **Delete `sdkconfig.single_mcu`** before rebuilding (and ideally
+   `.pio/build/single_mcu`). The persisted `sdkconfig` wins over
+   `sdkconfig.defaults`, so without the delete the old 20 is silently kept and
+   the experiment measures nothing — the same trap as
+   `CONFIG_LWIP_SNTP_MAX_SERVERS` (known issue 13).
+3. Rebuild, flash, and confirm the driver logged the new value:
+   `I (...) HAL_ST7796S: SPI initialized host=1 clk=40000000`. A log that still
+   says `clk=20000000` means the persisted config won.
+4. **Panel ID** still reads what this stage recorded (`Panel ID (RDDID): 00 80
+   96 96`, or the clone's value). A read that turns to zeros or garbage is the
+   first sign of a marginal clock — MISO samples late, and RDDID is the only
+   read on the bus.
+5. **Full-screen fill.** A power-cycle is enough: the init sequence ends with a
+   full-panel clear, so one boot is one whole-panel fill at 40 MHz. Look at the
+   panel for a torn or shifted band, a single wrong-colour line at a tile
+   boundary, a stuck row, or a fill that stops short. Those are
+   signal-integrity failures, not driver bugs.
+6. Record the outcome in the block below either way.
+
+Do **not** raise `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` past 8 KB without
+raising `HAL_SPI_MAX_TRANSFER_SZ` in `hal_spi.h` in the same change: the driver
+`_Static_assert`s its chunk against that cap, so a mismatched pair fails the
+build instead of the transfer. That assert is the only thing standing between a
+menuconfig experiment and a fill that dies inside `spi_master`.
+
 ### Known risk points
 
 - **SPI clock 20 MHz by default** (`CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ`), with
   an 8 KB DMA chunk. Long or unshielded flex cables at 20 MHz give sporadic
   corruption; drop to 10 MHz to prove a wiring hypothesis, then record whether
-  the shipped value works.
+  the shipped value works. Both settings reach the driver from Kconfig — see
+  *Optional: raising the SPI clock to 40 MHz* above before changing either.
 - **Shared SPI bus** — `HAL_SPI_Init()` owns SPI2 and the SD chip-select
   (GPIO9) is allocated in the pin map although nothing drives it. Do not add an
   SD device on the bench without reading [hal.md](hal.md) §"SPI".

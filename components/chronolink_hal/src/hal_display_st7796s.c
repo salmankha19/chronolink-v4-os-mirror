@@ -27,6 +27,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_err.h"
+#include "sdkconfig.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -34,22 +35,71 @@
 static const char *TAG = "HAL_ST7796S";
 
 /* --------------------------------------------------------------------------
- * Configurable defaults (override in project headers or Kconfig)
+ * Configurable defaults
+ *
+ * Each macro below is derived from its Kconfig symbol (menu "ST7796S Driver",
+ * components/chronolink_hal/Kconfig) and can still be pre-defined by a board
+ * header or a build flag, which wins. When the symbol is absent -- a build that
+ * does not select CHRONOLINK_HAL_DISPLAY_BACKEND_ST7796S, which hides that menu
+ * -- the historical literal is used, so a build that does not use this panel is
+ * unaffected.
+ *
+ * Two routes reach this file, and both read the same Kconfig symbol:
+ *
+ *   - the HAL CMakeLists.txt passes these five settings as private -D defines
+ *     when the ST7796S backend is selected (ST7796S_DMA_CHUNK_BYTES=8192, ...).
+ *     A -D is defined before this file is preprocessed, so the #ifndef below
+ *     sees it and the -D wins. That is the firmware route, and this wiring does
+ *     not change it.
+ *   - the derivation below, for a build with no such CMake -- this source is
+ *     compiled directly by the host suite -- and so that the Kconfig -> driver
+ *     route is visible in the code instead of only in the build system.
+ *
+ * The literal is the last fallback for a build with neither. Known issue 19 was
+ * reported as "the Kconfig menu is dead": it is not (the CMake route works), but
+ * nothing outside the firmware build could take that route, and nothing checked
+ * that a value actually arrived. The host suite now does -- see
+ * test_chunk_config_wiring() in gfx_font_host_tests.
  * -------------------------------------------------------------------------- */
+
+/* 1 = SPI1, 2 = SPI2 (HSPI), 3 = SPI3 (VSPI); anything else keeps SPI2. */
 #ifndef ST7796S_SPI_HOST
-#define ST7796S_SPI_HOST SPI2_HOST
+#  if defined(CONFIG_CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM) && \
+      (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM == 1)
+#    define ST7796S_SPI_HOST SPI1_HOST
+#  elif defined(CONFIG_CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM) && \
+        (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM == 3)
+#    define ST7796S_SPI_HOST SPI3_HOST
+#  else
+#    define ST7796S_SPI_HOST SPI2_HOST
+#  endif
 #endif
 
 #ifndef ST7796S_SPI_CLOCK_HZ
-#define ST7796S_SPI_CLOCK_HZ (20 * 1000 * 1000) /* 20 MHz default */
+#  ifdef CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ
+#    define ST7796S_SPI_CLOCK_HZ (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ * 1000000)
+#  else
+#    define ST7796S_SPI_CLOCK_HZ (20 * 1000 * 1000) /* 20 MHz default */
+#  endif
 #endif
 
 #ifndef ST7796S_DMA_CHUNK_BYTES
-#define ST7796S_DMA_CHUNK_BYTES (8 * 1024) /* 8 KB chunk */
+#  ifdef CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB
+#    define ST7796S_DMA_CHUNK_BYTES (CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB * 1024)
+#  else
+#    define ST7796S_DMA_CHUNK_BYTES (8 * 1024) /* 8 KB chunk */
+#  endif
 #endif
 
+/* Pixels one full DMA chunk carries (RGB565: 2 bytes per pixel). Follows the
+   chunk macro, so raising CONFIG_..._DMA_CHUNK_KB moves the fill loop's write
+   bound and its clamp with it -- nothing here is special-cased. */
 #define FILL_CHUNK_PIXELS (ST7796S_DMA_CHUNK_BYTES / 2)
 
+/* Panel size: hal_display_st7796s.h owns ST7796S_WIDTH/ST7796S_HEIGHT (it
+   derives them from CONFIG_..._WIDTH/_HEIGHT and is included above), so these
+   are only a last-resort fallback for a translation unit that somehow got here
+   without that header. */
 #ifndef ST7796S_WIDTH
 #define ST7796S_WIDTH 320
 #endif
@@ -57,6 +107,18 @@ static const char *TAG = "HAL_ST7796S";
 #ifndef ST7796S_HEIGHT
 #define ST7796S_HEIGHT 480
 #endif
+
+/* One whole chunk goes to the bus per transfer, and the shared bus is created
+   with HAL_SPI_MAX_TRANSFER_SZ (hal_spi.h). A chunk above that cap would be
+   rejected at transfer time with a confusing ESP_ERR_INVALID_ARG deep in
+   spi_master, so refuse to compile instead of shipping that pair. The runtime
+   check in st7796s_spi_init() stays as well: it covers a bus created by
+   someone else with a smaller cap than the header says. */
+_Static_assert(ST7796S_DMA_CHUNK_BYTES <= HAL_SPI_MAX_TRANSFER_SZ,
+               "ST7796S_DMA_CHUNK_BYTES exceeds HAL_SPI_MAX_TRANSFER_SZ: raise "
+               "HAL_SPI_MAX_TRANSFER_SZ in hal_spi.h, or lower "
+               "CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB");
+
 
 #define ST7796S_COLMOD_RGB565 0x55
 #define ST7796S_DEFAULT_MADCTL (0x40 | 0x08) /* MX | BGR */
@@ -381,7 +443,7 @@ static hal_status_t st7796s_spi_init(void)
         int bus_max = HAL_SPI_GetMaxTransferSize();
         if (bus_max < (int)ST7796S_DMA_CHUNK_BYTES) {
             ESP_LOGE(TAG, "Shared SPI bus max_transfer_sz (%d) < ST7796S needs (%d). "
-                          "Raise HAL_SPI_MAX_TRANSFER_SZ in hal_spi_esp32.c.",
+                          "Raise HAL_SPI_MAX_TRANSFER_SZ in hal_spi.h.",
                      bus_max, (int)ST7796S_DMA_CHUNK_BYTES);
             return HAL_ERR_INIT;
         }

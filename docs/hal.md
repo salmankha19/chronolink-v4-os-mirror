@@ -391,7 +391,16 @@ the HAL Kconfig.)
 - Kconfig: `components/chronolink_hal/Kconfig` (display backend choice,
   mutex, ST7796S parameters, I2C pins/frequency) and
   `main/Kconfig.projbuild` (`CONFIG_BOARD_*` pins).
-- ST7796S Kconfig values are passed to the driver as compile
-  definitions by the HAL `CMakeLists.txt`.
+- The ST7796S settings reach the driver two ways, both from the same Kconfig
+  symbol: the HAL `CMakeLists.txt` passes them as private `-D` defines
+  (`ST7796S_DMA_CHUNK_BYTES=8192`, ...), and `hal_display_st7796s.c` /
+  `hal_display_st7796s.h` derive the same macros from `CONFIG_*` in
+  `sdkconfig.h` for a build that has no such CMake (the host suite). A `-D` is
+  defined before the source is preprocessed, so it wins; a board header that
+  pre-defines `ST7796S_*` wins over the derivation and the literal below it (but
+  not over a `-D`, which is defined before every include). The driver
+  `_Static_assert`s its DMA
+  chunk against `HAL_SPI_MAX_TRANSFER_SZ` (`hal_spi.h`), so a chunk larger than
+  the shared bus can carry fails the build instead of the transfer.
 - Default (`sdkconfig.defaults`): ST7796S backend, mock disabled,
   16 MB flash.

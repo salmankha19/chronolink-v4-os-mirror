@@ -51,6 +51,7 @@
 #include "hal_gfx.h"
 #include "board_pins.h"
 #include "font_engine.h"
+#include "chunk4k_probe.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
@@ -717,6 +718,85 @@ static void test_fill_scratch_replacement(void)
 
 
 /* --------------------------------------------------------------------------
+ * Phase 1d: the Kconfig wiring is live, not decorative
+ *
+ * Everything above runs at the Kconfig defaults (8 KB chunk, 320x480), and at
+ * those defaults a driver that ignored CONFIG_* entirely would behave
+ * identically: the literals it used to carry are exactly the values Kconfig
+ * publishes. So the defaults can never tell "derived" from "hard-coded".
+ *
+ * chunk4k_driver.c is the same driver source compiled a second time with
+ * CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB=4 and linked into this binary, so
+ * the derivation has to show up in three places at once:
+ *
+ *   - the scratch it allocates: 4096 bytes, not the 8 KB fallback;
+ *   - the store count of a fill: FILL_CHUNK_PIXELS follows the chunk (2048
+ *     words, not 4096), which is what Phase 1b's assertions rest on;
+ *   - the clamp in st7796s_fill_scratch(): a 9600-pixel rect still stores one
+ *     chunk, so raising the config changes the loop bound everywhere or nowhere.
+ *
+ * The measured chunk comes from the heap double and the store counts from the
+ * poison, so all three are observed behaviour, not macro arithmetic.
+ * -------------------------------------------------------------------------- */
+
+#define C4K_BYTES  ((size_t)4 * 1024)       /* CONFIG_..._DMA_CHUNK_KB = 4 */
+#define C4K_PIXELS (C4K_BYTES / 2u)         /* FILL_CHUNK_PIXELS    = 2048 */
+
+static void test_chunk_config_wiring(void)
+{
+    section("ST7796S chunk size: Kconfig -> FILL_CHUNK_PIXELS, stores and clamp");
+
+    static const uint32_t one_black[1] = { 0x000000 };
+
+    /* Free the 8 KB copy's scratch first: heap_largest_block() has to be able
+       to see the 4 KB copy's block and nothing else. Nothing after this section
+       uses the 8 KB backend. */
+    bool heaps_clear = HAL_Display_ST7796S_Deinit() == HAL_OK &&
+                       heap_live_blocks() == 0;
+
+    capture_reset();
+    hal_status_t hs = chunk4k_init();
+
+    size_t chunk_bytes = 0;
+    (void)heap_largest_block(&chunk_bytes);
+
+    /* --- a full-panel fill stores one chunk's worth of words ------------ */
+    (void)chunk4k_blit_row(0, 0, one_black, 1);      /* drop this copy's cache */
+    scratch_poison((uint16_t)POISON_WORD);
+    capture_reset();
+    hal_status_t fill_status = chunk4k_fill(0xFF0000);          /* red  = F800 */
+    long   fill_bytes  = g_spi.pixel_bytes;
+    size_t fill_stores = scratch_word_run(0xF800u);
+
+    /* --- 9600 pixels: the clamp is the chunk, not the request ----------- */
+    (void)chunk4k_blit_row(0, 0, one_black, 1);
+    scratch_poison((uint16_t)POISON_WORD);
+    capture_reset();
+    hal_status_t rect_status = chunk4k_fill_rect(0, 0, (uint16_t)ST7796S_WIDTH,
+                                                 30, 0x00FF00);  /* green = 07E0 */
+    long   rect_bytes  = g_spi.pixel_bytes;
+    size_t rect_stores = scratch_word_run(0x07E0u);
+
+    bool cleaned = chunk4k_deinit() == HAL_OK && heap_live_blocks() == 0;
+
+    printf("     4 KB copy: chunk %u B, Fill stored %u words (%ld bytes), "
+           "9600-px FillRect stored %u words (%ld bytes)\n",
+           (unsigned)chunk_bytes, (unsigned)fill_stores, fill_bytes,
+           (unsigned)rect_stores, rect_bytes);
+
+    expect(heaps_clear && hs == HAL_OK && chunk_bytes == C4K_BYTES &&
+               fill_status == HAL_OK && fill_bytes == PANEL_BYTES_TEST &&
+               fill_stores == C4K_PIXELS &&
+               rect_status == HAL_OK && rect_bytes == (long)9600 * 2 &&
+               rect_stores == C4K_PIXELS && cleaned,
+           "CONFIG_..._DMA_CHUNK_KB=4 reaches the driver: the scratch is 4096 "
+           "bytes (not the 8 KB fallback), a full-panel Fill stores 2048 words "
+           "and a 9600-pixel FillRect stores the same 2048 -- FILL_CHUNK_PIXELS "
+           "and the fill_scratch clamp follow Kconfig, they are not literals");
+}
+
+
+/* --------------------------------------------------------------------------
  * Phase 2: the framebuffer double is an exact RGB565 store
  *
  * hal_gfx hands the router 24-bit values expanded by bit replication; the
@@ -1249,6 +1329,7 @@ int main(void)
     test_st7796s_fill();
     test_fill_store_count();
     test_fill_scratch_replacement();
+    test_chunk_config_wiring();
     test_clipping();
     test_clip_edges();
     test_font_glyph_geometry();

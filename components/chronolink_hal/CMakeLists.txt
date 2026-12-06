@@ -59,10 +59,11 @@ idf_component_register(
         chronolink_driver_sdk
 )
 
-# Pass Kconfig ST7796S settings as compile defines so the driver can use
-# them without including sdkconfig.h directly. The driver uses #ifndef
-# guards, so these only apply when the user has NOT overridden them in
-# board_pins.h or project headers.
+# Pass Kconfig ST7796S settings as compile defines. The driver derives the same
+# values from its CONFIG_ symbols in sdkconfig.h; a -D is defined before the
+# source is preprocessed, so these win, which is what keeps the build-level
+# override working. Both routes read the same Kconfig symbol, so they cannot
+# disagree -- do not edit these numbers by hand.
 if(CONFIG_CHRONOLINK_HAL_DISPLAY_BACKEND_ST7796S)
     # Compute numeric values to avoid expression strings in defines
     math(EXPR ST7796S_SPI_CLOCK_HZ "${CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ} * 1000000")
