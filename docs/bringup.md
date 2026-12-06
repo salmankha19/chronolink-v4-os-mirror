@@ -61,13 +61,18 @@ Three environments matter here (from `platformio.ini` /
 | Env | Extra flags | Use it for |
 |---|---|---|
 | `single_mcu` | none | every stage unless noted; this is what ships |
-| `single_mcu_debug` | `-DCHRONOLINK_DEBUG_PRINT_TOKEN=1`, `-DCHRONOLINK_TEST_HOOKS=1` | stage 0 on a board with no panel, stage 6 (AP passphrase + `GET /debug/ntp`) |
+| `single_mcu_debug` | `-DCHRONOLINK_DEBUG_PRINT_TOKEN=1`, `-DCHRONOLINK_TEST_HOOKS=1`, `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` | stage 0 on a board with no panel, stage 6 (AP passphrase + `GET /debug/ntp`), and the panel-recovery bench run (see `docs/STATUS.md`, "An absent panel is not a fault") |
 | `single_mcu_test` | `-DCHRONOLINK_TEST_HOOKS=1` | `GET /debug/ntp` without the passphrase print |
 
 `platformio.local.ini` is **git-ignored**, so `env:single_mcu_debug` exists only
 on a developer machine. `CHRONOLINK_DEBUG_PRINT_TOKEN` makes `svc_http` print
 the API token and `svc_network` print the AP passphrase on the serial line; it is
-compiled out entirely when undefined. Never ship an image built from that env.
+compiled out entirely when undefined. `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` adds
+the panel-failure injector (`HAL_GFX_InjectFailures()` plus one automatic
+injection after the first frame), because an unplugged panel produces **no**
+router errors and so cannot drive `display_manager`'s recovery cycle on its own;
+it is compiled out the same way — no declaration, no definition, no symbol.
+Never ship an image built from that env.
 
 Console ports:
 

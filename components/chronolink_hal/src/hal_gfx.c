@@ -21,6 +21,55 @@ static int s_disp_h = HAL_GFX_DISPLAY_HEIGHT;
 /* Row buffer of uint32_t pixels (0xRRGGBB) to match router/backends */
 static uint32_t s_row_buf[HAL_GFX_MAX_ROW_BUF];
 
+/* --------------------------------------------------------------------------
+ * Router failure counters
+ *
+ * Every HAL_Display_* call below is capture-first: the router returns
+ * hal_status_t for all of them, and this layer used to throw that away, which
+ * made a wedged panel indistinguishable from a working one.
+ *
+ * Cost on the hot path: one compare against HAL_OK and, when a call fails, two
+ * stores. Deliberately no logging -- hal_gfx.h promises no logging in hot paths,
+ * and a dead panel fails every command of every frame, so a log here would be a
+ * flood rather than a diagnosis. display_manager logs, once per recovery
+ * attempt, on the cold path.
+ * -------------------------------------------------------------------------- */
+static uint32_t s_fail_run   = 0;   /* consecutive failed router calls        */
+static uint32_t s_fail_total = 0;   /* failed router calls since the last clear */
+static int      s_last_err   = 0;   /* hal_status_t of the last failure       */
+
+static inline void gfx_note_status(hal_status_t st)
+{
+    if (st == HAL_OK) {
+        s_fail_run = 0;             /* any success ends the run */
+        return;
+    }
+
+    s_fail_total++;
+    s_last_err = (int)st;
+    if (s_fail_run != UINT32_MAX) {
+        s_fail_run++;               /* saturate: only the threshold matters */
+    }
+}
+
+/* One capture point per router entry point, so no drawing site can forget. */
+static inline void gfx_route_pixel(uint16_t x, uint16_t y, uint32_t c24)
+{
+    gfx_note_status(HAL_Display_DrawPixel(x, y, c24));
+}
+
+static inline void gfx_route_fill_rect(uint16_t x, uint16_t y, uint16_t w,
+                                       uint16_t h, uint32_t c24)
+{
+    gfx_note_status(HAL_Display_FillRect(x, y, w, h, c24));
+}
+
+static inline void gfx_route_blit_row(uint16_t x, uint16_t y,
+                                      const uint32_t *pixels24, uint16_t len)
+{
+    gfx_note_status(HAL_Display_BlitRow(x, y, pixels24, len));
+}
+
 /* Helpers */
 static inline int16_t gfx_abs_i16(int16_t v) { return v < 0 ? -v : v; }
 
@@ -127,7 +176,7 @@ void HAL_GFX_DrawPixel(int16_t x, int16_t y, hal_gfx_color_t color)
     if (x < s_clip.x || y < s_clip.y) return;
     if (x >= s_clip.x + s_clip.w || y >= s_clip.y + s_clip.h) return;
     uint32_t c24 = HAL_GFX_ColorToBackend24(color);
-    HAL_Display_DrawPixel((uint16_t)x, (uint16_t)y, c24);
+    gfx_route_pixel((uint16_t)x, (uint16_t)y, c24);
 }
 
 void HAL_GFX_FillRect(int16_t x, int16_t y, int16_t w, int16_t h, hal_gfx_color_t color)
@@ -135,7 +184,7 @@ void HAL_GFX_FillRect(int16_t x, int16_t y, int16_t w, int16_t h, hal_gfx_color_
     hal_gfx_rect_t cr;
     if (!rect_intersect(x, y, w, h, &cr)) return;
     uint32_t c24 = HAL_GFX_ColorToBackend24(color);
-    HAL_Display_FillRect((uint16_t)cr.x, (uint16_t)cr.y, (uint16_t)cr.w, (uint16_t)cr.h, c24);
+    gfx_route_fill_rect((uint16_t)cr.x, (uint16_t)cr.y, (uint16_t)cr.w, (uint16_t)cr.h, c24);
 }
 
 /* Fast H/V lines */
@@ -145,7 +194,7 @@ void HAL_GFX_DrawHLine(int16_t x, int16_t y, int16_t w, hal_gfx_color_t color)
     hal_gfx_rect_t cr;
     if (!rect_intersect(x, y, w, 1, &cr)) return;
     uint32_t c24 = HAL_GFX_ColorToBackend24(color);
-    HAL_Display_FillRect((uint16_t)cr.x, (uint16_t)cr.y, (uint16_t)cr.w, 1, c24);
+    gfx_route_fill_rect((uint16_t)cr.x, (uint16_t)cr.y, (uint16_t)cr.w, 1, c24);
 }
 
 void HAL_GFX_DrawVLine(int16_t x, int16_t y, int16_t h, hal_gfx_color_t color)
@@ -154,7 +203,7 @@ void HAL_GFX_DrawVLine(int16_t x, int16_t y, int16_t h, hal_gfx_color_t color)
     hal_gfx_rect_t cr;
     if (!rect_intersect(x, y, 1, h, &cr)) return;
     uint32_t c24 = HAL_GFX_ColorToBackend24(color);
-    HAL_Display_FillRect((uint16_t)cr.x, (uint16_t)cr.y, 1, (uint16_t)cr.h, c24);
+    gfx_route_fill_rect((uint16_t)cr.x, (uint16_t)cr.y, 1, (uint16_t)cr.h, c24);
 }
 
 /* Bresenham for general lines (per-pixel clipped) */
@@ -180,7 +229,7 @@ void HAL_GFX_DrawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, hal_gfx_co
 
     for (;;) {
         if (x0 >= s_clip.x && y0 >= s_clip.y && x0 < s_clip.x + s_clip.w && y0 < s_clip.y + s_clip.h) {
-            HAL_Display_DrawPixel((uint16_t)x0, (uint16_t)y0, c24);
+            gfx_route_pixel((uint16_t)x0, (uint16_t)y0, c24);
         }
         if (x0 == x1 && y0 == y1) break;
         int16_t e2 = err;
@@ -219,7 +268,7 @@ void HAL_GFX_DrawCircle(int16_t cx, int16_t cy, int16_t r, hal_gfx_color_t color
         for (int i = 0; i < 8; ++i) {
             int16_t px = pts[i][0], py = pts[i][1];
             if (px >= s_clip.x && py >= s_clip.y && px < s_clip.x + s_clip.w && py < s_clip.y + s_clip.h) {
-                HAL_Display_DrawPixel((uint16_t)px, (uint16_t)py, c24);
+                gfx_route_pixel((uint16_t)px, (uint16_t)py, c24);
             }
         }
         x++;
@@ -267,7 +316,7 @@ static void gfx_draw_circle_quarter(int16_t cx, int16_t cy, int16_t r, hal_gfx_c
         for (int i = 0; i < cnt; ++i) {
             int16_t px = pts[i][0], py = pts[i][1];
             if (px >= s_clip.x && py >= s_clip.y && px < s_clip.x + s_clip.w && py < s_clip.y + s_clip.h) {
-                HAL_Display_DrawPixel((uint16_t)px, (uint16_t)py, c24);
+                gfx_route_pixel((uint16_t)px, (uint16_t)py, c24);
             }
         }
 
@@ -386,7 +435,7 @@ void HAL_GFX_Blit(const hal_gfx_color_t *src,
                 s_row_buf[i] = HAL_GFX_ColorToBackend24(src_row[col_offset + i]);
             }
 
-            HAL_Display_BlitRow((uint16_t)blit_x, (uint16_t)(dst_y1 + row), s_row_buf, (uint16_t)chunk);
+            gfx_route_blit_row((uint16_t)blit_x, (uint16_t)(dst_y1 + row), s_row_buf, (uint16_t)chunk);
 
             remaining -= chunk;
             col_offset += chunk;
@@ -430,10 +479,54 @@ void HAL_GFX_BlitScaled(const hal_gfx_color_t *src,
                 if (src_col >= src_w) src_col = src_w - 1;
                 s_row_buf[i] = HAL_GFX_ColorToBackend24(src_line[src_col]);
             }
-            HAL_Display_BlitRow((uint16_t)blit_x, (uint16_t)dst_row,
-                                s_row_buf, (uint16_t)chunk);
+            gfx_route_blit_row((uint16_t)blit_x, (uint16_t)dst_row,
+                               s_row_buf, (uint16_t)chunk);
             remaining -= chunk;
             blit_x    += chunk;
         }
     }
 }
+
+/* --------------------------------------------------------------------------
+ * Failure readout (cold path)
+ *
+ * Read by display_manager once per executed frame -- not per command -- and by
+ * diagnostics. The run length is the signal the recovery policy acts on; the
+ * lifetime count and last error exist so a single recovery event can be logged
+ * with the evidence that produced it.
+ * -------------------------------------------------------------------------- */
+
+uint32_t HAL_GFX_GetConsecutiveFailures(void) { return s_fail_run; }
+int      HAL_GFX_GetLastError(void)           { return s_last_err; }
+uint32_t HAL_GFX_GetFailureCount(void)        { return s_fail_total; }
+
+void HAL_GFX_ClearFailureState(void)
+{
+    s_fail_run   = 0;
+    s_fail_total = 0;
+    s_last_err   = 0;
+}
+
+#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
+/* Bench-only -- see hal_gfx.h for why an absent panel cannot produce a failure
+ * and therefore why this exists. Compiled out unless the macro is defined; a
+ * default build has no such symbol, so nothing can call it by accident. */
+void HAL_GFX_InjectFailures(uint32_t n)
+{
+    if (n == 0) {
+        /* Re-arm the policy, keep the lifetime evidence. */
+        s_fail_run = 0;
+        return;
+    }
+
+    s_fail_run = n;
+    s_last_err = (int)HAL_ERR_DEV;
+
+    if (UINT32_MAX - s_fail_total < n) {
+        s_fail_total = UINT32_MAX;
+    } else {
+        s_fail_total += n;
+    }
+}
+#endif /* CHRONOLINK_DEBUG_FORCE_PANEL_FAULT */
+

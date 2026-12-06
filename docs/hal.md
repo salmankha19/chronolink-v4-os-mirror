@@ -308,7 +308,7 @@ the flag controls whether the driver is *registered* at boot.
 | SPI | `hal_spi.h` | One shared bus (SPI2), mutex-guarded, 4 device slots, 8192-byte max transfer. `HAL_SPI_Transfer` is chip-select-addressed |
 | RTC | `hal_rtc.h` | DS3231M: get/set time, oscillator-stop (battery loss) detection and clear. Soft-fails at init if absent |
 | Display | `hal_display.h` | Router + backends - see below |
-| Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. Lives here for now; planned to move out |
+| Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`. Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
 | Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
@@ -378,7 +378,7 @@ the HAL Kconfig.)
 | SPI (`HAL_SPI_*`) | bus mutex |
 | Display | router recursive mutex |
 | ST7796S backend | **not** on the `HAL_SPI` mutex: it adds its own device to the bus and toggles DC itself |
-| `hal_gfx` | none; clip state and row buffer are global |
+| `hal_gfx` | none; clip state, row buffer and the failure counters are global (single consumer: `core1_task`) |
 | Sensors, RTC | via the I2C mutex only |
 | Night lamp (`HAL_WS2812B_*`) | channel mutex created in `HAL_WS2812B_Init()`; a frame plus its latch pulse is one critical section, so two tasks cannot interleave frames |
 | Touch (`HAL_TOUCH_*`) | via the I2C bus mutex only. The two GPIOs are configured once in `HAL_TOUCH_Init()` and no interrupt handler exists, so a transfer can only ever run in task context |

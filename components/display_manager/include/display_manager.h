@@ -44,6 +44,17 @@ extern "C" {
    backend -- they only matter to a backend with an off-screen buffer. */
 #define DM_FRAME_QUEUE_DEPTH  3
 
+/* How many consecutive failed router calls -- counted in hal_gfx, see
+ * HAL_GFX_GetConsecutiveFailures() -- trigger a panel re-initialisation.
+ *
+ * 8 because a frame is at most DM_MAX_CMDS_PER_FRAME (16) commands and a wedged
+ * panel fails every one of them, so a genuinely dead panel crosses the threshold
+ * inside a single frame; a single transient error cannot reach it, and any
+ * successful router call resets the run to 0, so a run of 8 means eight failures
+ * with no success between them. Detection is therefore per frame, not per
+ * command, and it costs one compare in the hot path. */
+#define DM_RECOVERY_FAIL_THRESHOLD 8
+
 /* Frame flags */
 #define DM_FRAME_FLAG_NONE      0x00
 #define DM_FRAME_FLAG_DISABLE_SWAP 0x01
@@ -142,6 +153,33 @@ bool display_manager_process_frame_wait(uint32_t ticks);
 /* Empty the queue. Like display_manager_process_frame(), it has no caller today;
  * kept as part of the API. */
 void display_manager_clear_queue(void);
+
+/* --------------------------------------------------------------------------
+ * Panel failure recovery
+ *
+ * The consumer checks the run of consecutive router failures after each frame
+ * it executes (DM_RECOVERY_FAIL_THRESHOLD, see above). At the threshold it runs
+ * a Deinit -> Init -> HAL_GFX_Init cycle on core 1 and, on success, bumps the
+ * generation counter below.
+ *
+ * What that costs: the ST7796S init sequence is ~300 ms of vTaskDelay plus a
+ * full-screen clear (both inside HAL_Display_ST7796S_Init()), on the consumer's
+ * task. That is why this is a rare path -- it runs only after 8 consecutive
+ * failures with no success between them -- and why the producer must react to
+ * the generation bump: the panel comes back cleared, with nothing on it.
+ * -------------------------------------------------------------------------- */
+
+/* Incremented once per successful panel re-initialisation (never on a failed
+ * attempt). Zero at boot. Written on core 1, read on core 0; a 32-bit aligned
+ * load or store is atomic on both cores, and the producer only compares it
+ * against the value it saw on its previous poll, so a torn read is not possible
+ * and no lock is needed.
+ *
+ * THE PRODUCER MUST INVALIDATE ITS DRAW KEY WHEN THIS CHANGES. Recovery leaves
+ * the panel cleared, so the key describing the picture that was on the old panel
+ * still matches, no frame would be submitted, and the clock would stay blank for
+ * ever. ui_producer does exactly that once per 250 ms poll. */
+uint32_t display_manager_get_panel_generation(void);
 
 /* --------------------------------------------------------------------------
  * Producer API (callable from any task; the queue is the only shared state)

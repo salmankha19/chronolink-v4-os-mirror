@@ -278,6 +278,11 @@ _Static_assert(sizeof(touch_event_payload_t) <= sizeof(((event_t *)0)->data),
 static TaskHandle_t s_producer_task = NULL;
 static char s_last_text[160] = {0};   /* draw_key[160]; see the clock path */
 
+/* The panel generation this task last acted on (display_manager's recovery
+   counter). A change means the panel was re-initialised, which leaves it
+   cleared -- see the poll in ui_producer_task(). */
+static uint32_t s_panel_generation_seen = 0;
+
 /* Touch subscription. Created and registered by ui_producer_start() before the
    task exists; only the producer task reads it afterwards. */
 static QueueHandle_t s_touch_q = NULL;
@@ -1407,6 +1412,7 @@ static void ui_producer_task(void *arg)
     bool first_frame = true;
     bool was_valid = false;
     TickType_t boot_tick = xTaskGetTickCount();
+    s_panel_generation_seen = display_manager_get_panel_generation();
 
     /* Startup splash: immediate feedback before time is ready. */
     {
@@ -1422,6 +1428,26 @@ static void ui_producer_task(void *arg)
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(UI_POLL_PERIOD_MS));
+
+        /* Panel recovery invalidation. display_manager re-initialises the panel
+           after DM_RECOVERY_FAIL_THRESHOLD consecutive router failures, and the
+           ST7796S init sequence it runs ends with a full-screen clear: the panel
+           comes back blank. Its generation counter is how this task learns that.
+           THIS IS REQUIRED, not tidiness -- without it s_last_text still holds
+           the key of the picture that was on the panel before the re-init, every
+           render path below sees "already drawn", submits nothing, and the clock
+           stays blank for ever. Dropping the key makes the next poll repaint
+           from scratch; face0_forget() drops the bake key for the same reason
+           (its key describes a picture the re-init erased, and a stale key would
+           skip the re-bake); first_frame makes the clock path emit the
+           DM_CMD_CLEAR that wipes whatever the init sequence left. */
+        uint32_t panel_gen = display_manager_get_panel_generation();
+        if (panel_gen != s_panel_generation_seen) {
+            s_panel_generation_seen = panel_gen;
+            s_last_text[0] = '\0';
+            face0_forget();
+            first_frame = true;
+        }
 
         /* CR #4: single provisioning AP screen. svc_network_is_ap_mode() covers
            both entry scenarios -- no credentials stored at boot, and credential

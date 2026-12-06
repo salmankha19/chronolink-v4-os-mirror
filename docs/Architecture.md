@@ -256,6 +256,54 @@ flowchart TB
   first 64 frames the task logs its own `uxTaskGetStackHighWaterMark()` once.
   `display_manager_process_frame()`, the non-blocking variant, is retained but
   has no caller.
+- **Panel failure detection and recovery (2026-12-06).** Every status the display
+  router returns used to be discarded by `hal_gfx`, so a wedged panel looked
+  exactly like a working one. `hal_gfx.c` now folds each `HAL_Display_*` return
+  into three counters (`HAL_GFX_GetConsecutiveFailures()`,
+  `HAL_GFX_GetLastError()`, `HAL_GFX_GetFailureCount()`); the hot-path cost is
+  one compare against `HAL_OK` and, on a failure, two stores, and there is no
+  logging there by design. `display_manager` reads the **run length** once per
+  executed frame, after its last command: at `DM_RECOVERY_FAIL_THRESHOLD` (8) it
+  runs `HAL_Display_Deinit()` -> `HAL_Display_Init()` -> `HAL_GFX_Init()`
+  (re-query the panel size, reset the clip rect) -> `HAL_GFX_ClearFailureState()`.
+  8 is one frame's worth of failure: a frame is at most 16 commands and a dead
+  panel fails every one of them, so a genuinely wedged panel crosses the
+  threshold inside a single frame, while a single transient error cannot reach it
+  and any successful call resets the run. A successful cycle bumps
+  `display_manager_get_panel_generation()`. (A headless build -- no backend
+  selected -- is skipped before the attempt: there the router fails every call by
+  design, so a re-init could neither fail nor help.) A failed one backs off
+  1 s -> 2 s -> 4 s -> ... capped at 30 s, with one `W` log per attempt, an `E`
+  on failure and an `I` on success (the tick comparison is a signed difference,
+  so a wrap cannot turn the wait into 49 days). Cost of one cycle, on core 1, on
+  this rare path: ~300 ms of `vTaskDelay` inside the ST7796S init sequence plus
+  its full-screen clear (~300 KB, ~123 ms at the default 20 MHz polled SPI).
+  **The generation contract with the producer:** that init sequence ends with a
+  clear, so recovery leaves the panel blank. `ui_producer` polls
+  `display_manager_get_panel_generation()` once per 250 ms poll and, when it
+  changes, clears `s_last_text`, calls `face0_forget()` and sets `first_frame`.
+  Without that, every render path would see "already drawn", submit nothing, and
+  the clock would stay blank for ever -- the invalidation is load-bearing, not
+  tidiness.
+  Scope: the `HAL_GFX_*` drawing signatures are deliberately still `void`; the
+  counters are new API beside them, not a return-code conversion of the drawing
+  path. **An absent panel is not a fault:** with nothing connected the ST7796S
+  init returns `HAL_OK` (its writes need no acknowledgement and a failed RDDID
+  read is non-fatal) and polled SPI transmits "succeed", so no router call ever
+  fails and recovery cannot be triggered by unplugging the rib. The path is
+  therefore driven by a build-only injector, opt-in exactly like
+  `CHRONOLINK_DEBUG_PRINT_TOKEN`: `HAL_GFX_InjectFailures(n)` (declared and
+  compiled only under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT`, so a shipped image
+  has no such symbol) sets the counters as if the last n calls had failed, and
+  `display_manager` calls it once after the first frame that carried a command --
+  the real policy then runs, only its input is faked. **Expected bench log**
+  (build `env:single_mcu_debug` with the flag, then monitor):
+  `DEBUG: injecting 8 panel failures (bench build)`, then
+  `panel: 8 consecutive failures (last err -3, 8 total), re-initialising`, then
+  `panel: re-initialised (320x480), generation 1`, and the clock repaints within
+  one 250 ms poll with no further `panel:` line. Only the counters and the
+  injection have host coverage (`gfx_font_host_tests`); the policy needs FreeRTOS
+  queues and a task, so the **hardware run is PENDING BENCH**.
 - `ui_producer` runs **one** task on core 0 (`ui_prod`, `tskIDLE_PRIORITY + 2`,
   7168 B stack) that wakes every 250 ms, reads `svc_time_get_snapshot()`,
   and submits a clock frame through `display_manager_submit_frame()` only

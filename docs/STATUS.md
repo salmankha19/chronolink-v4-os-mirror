@@ -789,7 +789,9 @@ is hardware verification only — see "Open verification" in that ledger.
 ### GFX / font hot paths — fill scratch, glyph geometry, tint LUT (2026-12-06)
 
 Three contained defects, no API changes, plus a new host suite
-`gfx_font_host_tests/` (61 checks, CI job `gfx-font-host-tests`). A fourth item
+`gfx_font_host_tests/` (61 checks then, 72 now — the failure-detection delta below
+added nine and the panel-fault injector two; CI job `gfx-font-host-tests`). A
+fourth item
 closes known issue 19 — the ST7796S Kconfig menu turned out not to be dead at
 all, see the last bullet in this section.
 
@@ -869,7 +871,7 @@ all, see the last bullet in this section.
   intended failure(s) and nothing else — the unwired-symbol control fails the
   chunk check *and nothing else*, with the byte counts on the same run still
   green (8192 B, 4096 words stored, `W*H*2` bytes sent), which is the point of
-  measuring the scratch instead of the wire. At 61 checks: emptying
+  measuring the scratch instead of the wire. At 61 checks (the count then): emptying
   `st7796s_fill_cache_invalidate()` fails 2 (the `BlitRow` check and the new
   Deinit+Init one); deleting either invalidation site alone changes no result
   (0 failed); deleting **both** fails exactly the Deinit+Init check (1 failed),
@@ -945,7 +947,9 @@ Branch `feat/dm-event-driven-pump`. Two changes to the `ui_producer` ->
   hardware.
 - **Not covered by any host suite.** These paths need FreeRTOS (queues, task
   scheduling), and `core_os.c`/`display_manager.c` are not compiled by
-  `gfx_font_host_tests`; that suite is unchanged at 61 checks / 0 failed and
+  `gfx_font_host_tests`; that suite was unchanged at 61 checks / 0 failed when
+  this delta landed (72 since the failure-detection delta added nine and the
+  panel-fault injector two) and
   says nothing about this delta. What *was* checked before handover is a real
   `xtensa-esp32s3-elf-gcc -c` of both files with the exact defines, include set
   and flags `build.ninja` records for their objects (`-Wall -Werror -Wextra -Og
@@ -961,6 +965,150 @@ Branch `feat/dm-event-driven-pump`. Two changes to the `ui_producer` ->
   core, a copy-by-value queue, and FIFO dequeue mean the drawn order is the
   submission order; the only shared state between producer and consumer is the
   queue itself.
+
+### Panel failure detection + recovery — dropped HAL status codes (2026-12-06)
+
+Branch `feat/gfx-failure-detection-recovery`, review finding #9. The router has
+always returned `hal_status_t` from every drawing call; `hal_gfx.c` threw all of
+them away, so a wedged panel was indistinguishable from a working one. Nothing
+in the `HAL_GFX_*` drawing signatures changed -- the counters are new API beside
+them.
+
+- **`hal_gfx` captures every router return.** Three static counters (`s_fail_run`,
+  `s_fail_total`, `s_last_err`) plus one capture point per router entry point
+  (`gfx_route_pixel`, `gfx_route_fill_rect`, `gfx_route_blit_row`), so no drawing
+  site can forget. A success zeroes the run, a failure increments the run and the
+  lifetime count and stores the status. Hot-path cost: one compare against
+  `HAL_OK`, and two stores when a call fails. **No logging in the hot path** --
+  the header's contract says so, and a dead panel fails every command of every
+  frame, so a log there would be a flood. New cold-path API in `hal_gfx.h`:
+  `HAL_GFX_GetConsecutiveFailures()`, `HAL_GFX_GetLastError()`,
+  `HAL_GFX_GetFailureCount()`, `HAL_GFX_ClearFailureState()`, all with **plain
+  integer types**. `hal_gfx.h` deliberately does not include `hal.h`: it is
+  reached from `display_faces.h` through `display_manager.h`, and
+  `display_faces_host_tests` compiles that chain with no ESP-IDF header at all,
+  so the last error comes back as an `int` (`HAL_OK` 0, `HAL_ERR_INIT` -1,
+  `HAL_ERR_BUS` -2, `HAL_ERR_DEV` -3). The reason is written at the declarations
+  so nobody "fixes" the type later.
+- **`display_manager` recovers the panel.** After a frame has been executed (once
+  per frame, never per command) the consumer checks the run length. At
+  `DM_RECOVERY_FAIL_THRESHOLD` (8, in `display_manager.h`) it runs
+  `HAL_Display_Deinit()` -> `HAL_Display_Init()` -> `HAL_GFX_Init()` (re-query the
+  panel size, reset the clip rect) -> `HAL_GFX_ClearFailureState()`, then bumps
+  `display_manager_get_panel_generation()`. A headless build (no backend
+  selected) returns before the attempt: `HAL_Display_GetBackend()` reports
+  `HAL_DISPLAY_BACKEND_NONE`, the router then fails every call by design, and a
+  re-init would bump the generation once per frame for ever. **Why 8:** a frame
+  is at most `DM_MAX_CMDS_PER_FRAME` (16) commands and a wedged panel fails every one, so a
+  genuinely dead panel reaches 8 inside a single frame; a single transient error
+  cannot reach it, and any success resets the run, so the trigger is "eight
+  failures in a row with no success between them". **Ladder on failure:** one
+  attempt, then wait **1 s**, retry, **2 s**, then **4, 8, 16 s, capped at 30 s**,
+  forever; any success resets it to 1 s. One `W` line per attempt, an `E` when the
+  attempt fails (with the next wait), an `I` when it succeeds. The wait is compared
+  with a signed tick difference, so a tick-counter wrap cannot turn it into 49
+  days. **Cost of one cycle**, on core 1, on this rare path: ~300 ms of
+  `vTaskDelay` inside the ST7796S init sequence (10 + 120 + 10 + 20 ms in the
+  sequence, 20 + 120 ms in the hardware reset) plus its full-screen clear
+  (153 600 pixels, ~300 KB, ~123 ms at the default 20 MHz polled SPI).
+- **The producer must react, and does.** That init sequence ends with a clear, so
+  a recovered panel is **blank**. `ui_producer` polls
+  `display_manager_get_panel_generation()` once per 250 ms poll; when it changes it
+  clears `s_last_text`, calls `face0_forget()` and sets `first_frame`. This is
+  required, not tidiness: without it the clock's draw key still matches, no frame
+  is submitted, and the clock stays blank for ever. The comment in
+  `ui_producer_task()` says exactly that.
+- **Host coverage: the counters, not the policy.** `gfx_font_host_tests` now
+  drives the router double through an injected-failure flag (`g_router_fail` +
+  `g_router_fail_st`) and checks that a success resets the run, that N-1 = 7
+  consecutive failures stop one short of the threshold, that the 8th reaches it,
+  that the last error is the most recent status (`-2`, `-3`, `-1` each observed),
+  that the lifetime count is exact, that `FillRect` and both `BlitRow` chunks are
+  captured too, and that `ClearFailureState()` zeroes all three. The suite reads
+  `DM_RECOVERY_FAIL_THRESHOLD` from `display_manager.h`, so 8 is not hard-coded
+  twice -- and including that header in a pure host TU is itself a standing check
+  that it needs no ESP-IDF or FreeRTOS header. **Suite: 72 checks, 0 failed** in the
+  default build (was 61; the counters added nine, the injector's absence check two)
+  and **76 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build -- both builds
+  are run by the same `make test`, and both are described in the two injection
+  bullets below. `display_faces_host_tests` unchanged at **174 checks, 0
+  failures**. **Five negative controls**, each on a scratch copy of
+  `chronolink_hal` (`make HAL=<scratch>/chronolink_hal`), all run and reverted:
+  no-reset-on-success fails 1 (the reset check); a run that saturates at 7 fails 3
+  (the Nth, the fill/blit capture, the new-status check); a last error that is not
+  recorded fails 3; a lifetime count that is not incremented fails 4; a
+  `ClearFailureState()` that leaves the run set fails 1 -- that check and nothing
+  else. The unmodified scratch copy passed 70/0 (70 was the suite size then;
+  72/76 now), so the reds are the edits.
+- **Not covered:** the recovery policy itself. `display_manager.c` is not compiled
+  by any host suite -- it needs FreeRTOS queues, a task to run on and a real
+  router. What the host suites do cover is the input the policy reads, and the
+  bench hook that drives it (the next two bullets).
+- **An absent panel is not a fault** -- bench recipe, 2026-12-06. The earlier
+  bench step said "unplug / wedge the panel", which cannot work: with nothing
+  connected the ST7796S init sequence still returns `HAL_OK` (panel writes need no
+  acknowledgement and a failed RDDID read is non-fatal) and polled SPI transmits
+  "succeed" whether or not anything is listening, so the run never leaves 0. The
+  path is reachable on demand instead, with a build-only injector, opt-in exactly
+  like `CHRONOLINK_DEBUG_PRINT_TOKEN`:
+  - `HAL_GFX_InjectFailures(n)` (`hal_gfx.c`) sets the counters as if the last n
+    router calls had failed with `HAL_ERR_DEV` -- run **set** to n (not appended),
+    lifetime `+= n`, last error `HAL_ERR_DEV`; `n == 0` clears the run only, so the
+    policy can be re-armed without losing the evidence.
+  - `display_manager` injects `DM_RECOVERY_FAIL_THRESHOLD` once, after the first
+    frame that carried a command, under the same macro. Nothing in the policy is
+    bypassed -- only its input is faked -- so the bench exercises the real
+    `Deinit -> Init -> HAL_GFX_Init -> ClearFailureState` cycle, the real
+    generation bump and the real producer repaint.
+  - Both sit inside `#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)`. With the
+    macro undefined there is no declaration, no definition and no call, so a
+    shipped image has no such symbol (proved by `nm` -- next bullet).
+  - Recipe: `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` in `build_flags` of
+    `env:single_mcu_debug` in the git-ignored `platformio.local.ini` (the flag is
+    already there on this machine), build and monitor that env. Expected serial
+    lines, in order:
+    1. `W (…) display_manager: DEBUG: injecting 8 panel failures (bench build)`
+    2. `W (…) display_manager: panel: 8 consecutive failures (last err -3, 8 total), re-initialising`
+    3. `I (…) display_manager: panel: re-initialised (320x480), generation 1`
+    4. the clock repaints within one 250 ms poll, unaided -- and no further
+       `panel:` line follows, because the counters were cleared and the panel is
+       fine.
+  - **PENDING BENCH:** none of that has run on hardware here. The genuinely
+    physical case -- a panel that really wedges (SPI error, brown-out, ESD) --
+    stays a secondary, harder-to-produce scenario: brown out the panel supply,
+    do not pull its ribbon, which is invisible to the router.
+- **Host coverage of the injection.** `make -C gfx_font_host_tests test` builds
+  the suite twice -- default (**72 checks**) and with
+  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (**76 checks**) -- then asserts with `nm`
+  that `HAL_GFX_InjectFailures` is absent from the default binary and present in
+  the injection one. The injection build checks that an injected run of N leaves
+  exactly the state N real router failures leave (run, lifetime count, last
+  error), that it crosses the same threshold, and that a success resets it the
+  same way; the default build checks the corollary, that no failure state can
+  appear without a router call. **Three negative controls**, run on a scratch copy
+  of `chronolink_hal` and all reverted: an unconditionally compiled definition
+  fails the `nm` check (`FAIL: the default build contains
+  HAL_GFX_InjectFailures`, exit 2); a dropped `s_last_err` fails 1 check;
+  `s_fail_run += n` instead of `= n` fails 1 (the set-vs-append check).
+- **Compile evidence (three files, project flags).** A real
+  `xtensa-esp32s3-elf-gcc -c` of `display_manager.c`, `ui_producer.c` and
+  `hal_gfx.c` with the exact `DEFINES`, `INCLUDES` and `FLAGS` `build.ninja`
+  records for their objects (`-Wall -Werror -Wextra`, the toolchain `cflags`
+  response file inlined): exit 0, **0 diagnostics**, objects produced --
+  44 376 B, 175 340 B and 91 164 B. **Those three sizes did not move when the
+  injector was added**, which is the point: every new line sits inside
+  `#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)`, and `nm` on the compiled
+  `hal_gfx.obj` reports no `HAL_GFX_InjectFailures`. The same two files compiled
+  with the macro defined (same flags, still `-Werror`) also exit 0 with 0
+  diagnostics and grow to 45 640 B / 92 568 B, with `T HAL_GFX_InjectFailures`
+  present -- that is the bench build, and the only one that carries the hook.
+  That is a per-object compile of three files, not a build: `pio run` (every
+  other translation unit, the link step) plus a bench log remain the authority.
+- **Scope, stated plainly:** detection plus a recovery ladder were added; the
+  `HAL_GFX_*` drawing signatures were deliberately left `void`. Converting them to
+  `hal_status_t` would touch every face, every call site and the host suites, and
+  the counters already carry the information a policy needs. No SPI clock change,
+  no `CMakeLists.txt` change, no `blit_rect`, no task watchdog in this delta.
 
 ### Test Harness (v1)
 
@@ -1361,7 +1509,7 @@ this, and is it proven?"
 | 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
-| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache and clip rects are host-tested (`gfx_font_host_tests`) |
+| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache and clip rects are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too |
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
@@ -1385,10 +1533,10 @@ this, and is it proven?"
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
-| 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired |
+| 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter): counters host-tested, path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
-| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`, 61 checks; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 72 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |

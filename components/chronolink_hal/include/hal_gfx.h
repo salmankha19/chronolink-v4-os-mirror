@@ -207,6 +207,71 @@ void HAL_GFX_BlitScaled(const hal_gfx_color_t *src,
                         int16_t dst_x, int16_t dst_y,
                         int16_t dst_w, int16_t dst_h);
 
+/* --------------------------------------------------------------------------
+ * Failure counters (cold path: diagnostics, and the input to the recovery
+ * policy in display_manager)
+ *
+ * The router below this layer returns hal_status_t for every call. This layer
+ * used to discard all of them; it now folds each one into three counters, so a
+ * wedged panel is observable instead of silent. Nothing here is called from a
+ * drawing path: display_manager reads the run length once per executed frame.
+ *
+ * PLAIN INTEGER TYPES, NOT hal_status_t, and this header must not include hal.h.
+ * The include chain is hal_gfx.h -> display_manager.h -> display_faces.h, and
+ * display_faces_host_tests compiles that chain with no ESP-IDF and no HAL header
+ * at all (its Makefile has no stubs directory), so pulling hal.h in here would
+ * break a pure component's host build. HAL_GFX_GetLastError() therefore returns
+ * the same value as an int -- HAL_OK is 0, HAL_ERR_INIT -1, HAL_ERR_BUS -2,
+ * HAL_ERR_DEV -3 -- and 0 means "no failure recorded". Do not "fix" the type.
+ * -------------------------------------------------------------------------- */
+
+/* Length of the current run of consecutive failed router calls. Reset to 0 by
+ * any successful call, incremented by each failure, saturating at UINT32_MAX.
+ * This is what a recovery policy reads: a run length, not a rate. */
+uint32_t HAL_GFX_GetConsecutiveFailures(void);
+
+/* The hal_status_t of the most recent failed router call, as an int
+ * (HAL_OK / 0 until the first failure). */
+int HAL_GFX_GetLastError(void);
+
+/* Failed router calls since boot, or since the last HAL_GFX_ClearFailureState(). */
+uint32_t HAL_GFX_GetFailureCount(void);
+
+/* Zero the run length, the lifetime count and the last error. display_manager
+ * calls this once a panel re-initialisation has succeeded, so the next frame's
+ * verdict is about the new panel, not the one that failed. */
+void HAL_GFX_ClearFailureState(void);
+
+/* --------------------------------------------------------------------------
+ * Bench-only fault injection -- NOT COMPILED INTO A SHIPPED IMAGE
+ *
+ * AN ABSENT PANEL DOES NOT GENERATE ROUTER ERRORS. The ST7796S init sequence
+ * returns HAL_OK with nothing connected (panel writes need no acknowledgement
+ * and a failed RDDID read is non-fatal), and polled SPI transmits "succeed"
+ * whether or not anything is listening. So unplugging the panel cannot reach
+ * DM_RECOVERY_FAIL_THRESHOLD, and recovery cannot be exercised that way. This
+ * hook makes it exercisable; display_manager also injects once at boot when it
+ * is built in, so the whole chain (threshold -> re-init -> generation bump ->
+ * producer repaint) runs on a board whose panel is fine. See the bench recipe
+ * in docs/STATUS.md.
+ *
+ * Opt-in exactly like CHRONOLINK_DEBUG_PRINT_TOKEN: define
+ * CHRONOLINK_DEBUG_FORCE_PANEL_FAULT (in the git-ignored platformio.local.ini,
+ * env:single_mcu_debug). With the macro undefined this declaration and its
+ * definition are removed by the preprocessor -- there is no stub and no runtime
+ * switch, so the symbol does not exist in a release build and a call to it
+ * cannot even be linked.
+ *
+ * HAL_GFX_InjectFailures(n) makes the counters read as if the last n router
+ * calls had all failed with HAL_ERR_DEV: the run becomes n (it is SET, not
+ * appended -- the caller is simulating a state), the lifetime count grows by n,
+ * and the last error becomes HAL_ERR_DEV. n == 0 only clears the run, so the
+ * policy can be re-armed without wiping the lifetime evidence.
+ * -------------------------------------------------------------------------- */
+#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
+void HAL_GFX_InjectFailures(uint32_t n);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -51,6 +51,16 @@ it exists solely so the table can be proved equivalent to it.
    instead of being recomputed for every row, and the table itself is now static
    (512 B) instead of 512 B of `core1_task`'s stack — safe only because it is
    rebuilt at the top of every call, which the sequential-pair check pins.
+4. **Dropped router status codes** (2026-12-06). `hal_gfx` discarded every
+   `hal_status_t` the display router returned, so a wedged panel looked like a
+   working one. It now keeps a consecutive-failure run, a lifetime count and the
+   last error, and `display_manager` re-initialises the panel at
+   `DM_RECOVERY_FAIL_THRESHOLD`. This suite checks the counters — the evidence
+   the policy reads — against a router double that can be told to fail. The
+   recovery policy itself needs FreeRTOS and is not covered here (see Limits),
+   and an absent panel cannot drive it either: it produces no router errors at
+   all. A build-only injector (`CHRONOLINK_DEBUG_FORCE_PANEL_FAULT`) is what makes
+   the path reachable, on a bench and in the second build below.
 
 ## How the doubles are split
 
@@ -59,7 +69,10 @@ Three seams, so both halves of the pipeline run for real:
 - **`HAL_Display_*` → a RAM framebuffer** (`FB_W` x `FB_H`, RGB565). The router
   is exercised for its geometry and its clamp, and `hal_gfx`'s clipping can be
   compared *pixel by pixel* against the same scene drawn unclipped. Linking the
-  real router would need a backend plus a mutex to say the same thing.
+  real router would need a backend plus a mutex to say the same thing. The double
+  can also be armed to fail every drawing call (`g_router_fail`,
+  `g_router_fail_st`) — that is the only way to make the router report an error,
+  and therefore the only way to drive `hal_gfx`'s failure counters.
 - **SPI / GPIO → a capture.** The ST7796S driver runs its real init sequence
   and its real fill loop; this file only counts what crossed the
   "bus". `pixel_bytes` counts a transfer only while DC is high **and** the last
@@ -98,7 +111,10 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
 
 ## Coverage
 
-- **61 checks**, `gcc`/`g++` `-Wall -Wextra` clean, well under a second.
+- **72 checks** in the default build, **76** in the second build described below
+  (`-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`), `gcc`/`g++` `-Wall -Wextra` clean,
+  well under a second. `make test` runs both and then checks both binaries with
+  `nm`.
 - Fill, bytes on the wire: payload bytes for 3 / 100 / full-panel fills, the
   cache hit, the count-extending prefix, big-endian byte order, `BlitRow`
   invalidation, the 8 KB chunking, the panel clamp, and deinit/re-init.
@@ -152,6 +168,40 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
   static 512 B table carries no state from one call to the next.
 - The non-tinted scaled path is pinned too, since `DM_CMD_DRAW_TEXT_SCALED`
   still uses it.
+- **Bench fault injection (6 checks, second build only).** An absent panel produces
+  no router errors at all — the ST7796S init returns `HAL_OK` with nothing
+  connected and polled SPI transmits "succeed" — so `display_manager`'s recovery
+  path cannot be reached by unplugging anything, on a bench or here. Hence the
+  opt-in `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build: `HAL_GFX_InjectFailures(n)`
+  sets the counters as if the last n router calls had failed, and
+  `display_manager` calls it once after the first command-carrying frame. This
+  suite is built twice, and the second build (76 checks) proves the injected state
+  is the state real failures leave: an injected run of N matches N real failures
+  on run, lifetime count **and** last error; it crosses the same
+  `DM_RECOVERY_FAIL_THRESHOLD`; a success resets it the same way; `n` **sets** the
+  run instead of appending (3 over a run of 6 reads 3); and `n == 0` clears the
+  run while keeping the lifetime count and the last error. The default build (72
+  checks) checks the corollary — no failure state without a router call — and
+  `make test` then runs `nm` on both binaries: `HAL_GFX_InjectFailures` must be
+  **absent** from the default one and **present** in the injection one. That pair
+  is the only proof the hook is compiled out of a shipped image: it is a
+  link-time property, so no check inside the program can state it.
+- **Failure counters (9 checks).** `hal_gfx` now captures every `hal_status_t`
+  the router returns. Against the doubling router armed to fail: a cleared state
+  reads 0 / 0 / 0; one failed call moves the run, the lifetime count and the last
+  error together and keeps the status as a negative int (`HAL_ERR_BUS` -> -2, so
+  the `int` return the header documents is really carrying the code); a success
+  resets the run to 0 and leaves the lifetime count alone; **7** consecutive
+  failures stop one short of `DM_RECOVERY_FAIL_THRESHOLD` and the **8th** reaches
+  it; the last error tracks the most recent status (`-2`, `-3`, `-1` all
+  observed) while the run keeps counting; `FillRect` and both `BlitRow` chunks of
+  a 2x2 blit are captured too, so the counters are not a `DrawPixel`-only
+  side-channel; and `ClearFailureState()` zeroes all three. The threshold comes
+  from `display_manager.h` (`DM_RECOVERY_FAIL_THRESHOLD`), not from a literal
+  here — so the test cannot drift from the policy — and including that header in
+  a pure host translation unit is itself a check that it needs no ESP-IDF or
+  FreeRTOS header, which is the property its `uint32_t` tick-count parameter
+  exists to preserve.
 
 ## Negative controls (each was run)
 
@@ -160,6 +210,13 @@ Each fault was injected into a **scratch copy** of the source (`HAL=<dir>` /
 and the suite re-run. No repository file was modified for these. The menuconfig
 row is the one exception: it is a `-D` on the build command, which is exactly
 what Kconfig turns into.
+
+Counts are the suite size on the day the control was run: the rows recorded
+before 2026-12-06 say **61 checks**, the failure-counter rows say **70**, and the
+three injection rows after them say **72** (default build) and **76** (the
+`-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build). Each run starts from an unmodified
+scratch copy that passes 72 / 0 and 76 / 0, so every red below is the injected
+edit and not the copy.
 
 | Injected fault | Result |
 |---|---|
@@ -177,25 +234,60 @@ what Kconfig turns into.
 | Only `Deinit()`'s invalidation removed | 61 checks, 0 failed. The same the other way round |
 | The column map samples `(dx * dst_w) / g->w` instead of `(dx * g->w) / dst_w` | `FAIL a tinted draw at half height (dst_w 40, g->w 80) is bit-identical to the non-tinted sampling passed through the deleted per-pixel blend: hoisting sx into a column map changes no pixel` — 61 checks, 1 failed, exit 1, and the run prints `262400 pixels compared at 40x40 …, 201382 mismatches`. The 1 126 400-pixel sweep at `dst_w == g->w` stays green, which is exactly why the scaled sweep had to be added |
 | The static LUT built once and never rebuilt | `FAIL repeating the first pair after a different one reproduces it pixel for pixel`, with the unscaled and scaled blend sweeps — 61 checks, 3 failed, exit 1 |
+| `gfx_note_status()` no longer resets the run on `HAL_OK` | `FAIL a successful router call resets the run to 0 and leaves the lifetime count at 1` — 70 checks, 1 failed, non-zero exit. Nothing else moves: the failures-only checks never relied on the reset |
+| The run saturates at 7 instead of `UINT32_MAX` | `FAIL the Nth consecutive failure reaches it`, `FAIL FillRect and both BlitRow chunks are captured too`, `FAIL a new status replaces the last error and the run keeps counting` — 70 checks, 3 failed. The N-1 check still passes, which is exactly why the pair is needed: a counter that never crosses the threshold would look correct one short of it |
+| `s_last_err = (int)st;` removed (the status is dropped again) | `FAIL one failed router call moves the run, the lifetime count and the last error together (status kept as -2, not swallowed)`, `FAIL after the run the last error is the most recent status and the lifetime count is N`, `FAIL a new status replaces the last error and the run keeps counting` — 70 checks, 3 failed |
+| `s_fail_total++` removed (no lifetime count) | The three above plus `FAIL a successful router call resets the run to 0 and leaves the lifetime count at 1` — 70 checks, 4 failed |
+| `HAL_GFX_ClearFailureState()` no longer zeroes the run | `FAIL ClearFailureState zeroes the run, the lifetime count and the last error` — 70 checks, 1 failed, and that check only |
+| `HAL_GFX_InjectFailures`'s definition compiled unconditionally (the `#if` around it deleted, header untouched) | `FAIL: the default build contains HAL_GFX_InjectFailures` from the `nm` check, and `make` exits 2. **Both suites stayed green** (72 / 0, 76 / 0): the extra code is unreachable, so only the binary can say whether it is in the image — which is why the symbol check exists |
+| The injected run records no `s_last_err` (one line deleted) | `FAIL an injected run of N is identical to N real failures -- run, lifetime count and last error all match` — 76 checks, 1 failed. The other five injection checks stay green, so the equivalence check is the one carrying the last error |
+| `s_fail_run += n` instead of `s_fail_run = n` | `FAIL injection SETS the run (3 over a run of 6 reads 3) -- the caller is simulating a state, not appending events` — 76 checks, 1 failed |
 
 Every fault produced exactly the intended failures and nothing else, which is
 what makes the surrounding checks trustworthy rather than merely green.
 
-The last five rows are the ones this delta added, and they say what the pair of
-cache invalidations means. Delete either site on its own and the suite stays
-green, because a fill always requests a whole chunk and `BlitRow()` invalidates
-on its own — so the only way to reach a *fresh* scratch with a *valid* cache is
-`Deinit()` (frees the block, invalidates) followed by `Init()` (allocates an
-uninitialised block and clears it black). Delete both sites and the cache
-survives the free, still claims "colour 0, filled 4096", the init clear's store
-loop is skipped and the panel receives the heap's contents. The two lines are
-therefore **individually redundant and jointly load-bearing**;
-`test_fill_cache_after_deinit()` is the check that pins it, and the driver now
-says so at both sites instead of calling the one under
+The five rows above the failure-counter block are the ones the cache-invalidation
+delta added, and they say what the pair of invalidations means. Delete either
+site on its own and the suite stays green, because a fill always requests a whole
+chunk and `BlitRow()` invalidates on its own — so the only way to reach a *fresh*
+scratch with a *valid* cache is `Deinit()` (frees the block, invalidates)
+followed by `Init()` (allocates an uninitialised block and clears it black).
+Delete both sites and the cache survives the free, still claims "colour 0, filled
+4096", the init clear's store loop is skipped and the panel receives the heap's
+contents. The two lines are therefore **individually redundant and jointly
+load-bearing**; `test_fill_cache_after_deinit()` is the check that pins it, and
+the driver now says so at both sites instead of calling the one under
 `ensure_fill_dma_buf()` defensive.
+
+The five failure-counter rows are the 2026-12-06 delta's. They are
+what makes the counters a signal rather than a decoration: each injected fault
+removes *one* of the three things the policy needs (the reset, the run crossing
+the threshold, the status itself, the lifetime count, the clear) and each one is
+visible in a check. The policy that reads them — the `Deinit` / `Init` cycle, the
+1 s -> 30 s ladder, the generation bump — is not in this suite at all; see
+Limits.
+
+The three injection rows are the same delta's bench addendum, and they sit where
+they do because the hook's two properties are visible in different places: *does
+it behave like a real failure* is a runtime property, so it is checked in the
+injection build; *is it absent from a shipped image* is a link-time property, so
+it is the `nm` pair at the end of `make test`. The first of the three rows is the
+proof that the pair is load-bearing — with the `#if` deleted, every suite check
+still passed (72 / 0 and 76 / 0) and only the symbol check went red.
 
 ## Limits
 
+- The recovery policy in `display_manager.c` is **not covered here**, and cannot
+  be without stub queues and a fake task: `Deinit -> Init -> HAL_GFX_Init` at
+  `DM_RECOVERY_FAIL_THRESHOLD`, the 1 s -> 30 s backoff ladder, the generation
+  bump, and the producer's reaction to it. What is covered is the evidence that
+  policy reads (the counters above), against a double that is told to fail. The
+  policy itself is verified on the bench, not on the host — and the bench path is
+  the `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build, where the boot hook fakes the
+  *input* (a run of 8) so the real threshold, the real re-init, the real
+  generation bump and the real producer repaint all run on a healthy panel.
+  Unplugging the panel cannot do that: it produces no router errors at all (see
+  `docs/STATUS.md`, "An absent panel is not a fault").
 - Host-only. The ST7796S init sequence is *executed* but not compared against
   the datasheet, and nothing here can tell you whether the panel is wired
   correctly. Panel behaviour (flicker, tearing, colour depth) still needs

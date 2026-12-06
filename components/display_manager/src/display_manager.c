@@ -26,6 +26,26 @@ _Static_assert(sizeof(TickType_t) == sizeof(uint32_t),
 static QueueHandle_t s_frame_queue = NULL;
 static bool s_initialized = false;
 
+/* --------------------------------------------------------------------------
+ * Panel failure recovery state (core 1 only, except s_panel_generation)
+ * -------------------------------------------------------------------------- */
+
+/* Bumped once per successful re-init. Written here, read by ui_producer on core
+ * 0 -- one aligned 32-bit word, so a plain load/store is enough and no lock is
+ * needed (see the contract in the header). volatile because the reader's loop
+ * would otherwise be free to cache it. */
+static volatile uint32_t s_panel_generation = 0;
+
+/* 0 while a re-init has never failed; otherwise the wait that was applied before
+ * the most recent failed attempt (1 s, then doubling, capped at 30 s). */
+static uint32_t   s_recovery_backoff_ms = 0;
+static TickType_t s_recovery_retry_at   = 0;
+
+/* Recovery ladder bounds. Not in the header: the producer's contract is the
+ * generation counter, not the schedule. */
+#define DM_RECOVERY_BACKOFF_MIN_MS 1000u
+#define DM_RECOVERY_BACKOFF_MAX_MS 30000u
+
 /* Icon registry — populated at init time, read-only in hot path */
 static struct {
     uint16_t id;
@@ -201,6 +221,106 @@ static void dm_execute_cmd(const dm_cmd_t *cmd)
 }
 
 /* --------------------------------------------------------------------------
+ * Panel failure recovery (Core 1, cold path)
+ *
+ * Called after a frame has been executed, never per command. Reads the run of
+ * consecutive router failures that hal_gfx now keeps and, at
+ * DM_RECOVERY_FAIL_THRESHOLD, runs
+ * HAL_Display_Deinit -> HAL_Display_Init -> HAL_GFX_Init -> ClearFailureState.
+ *
+ * Why the threshold is per frame and why 8: a frame is at most
+ * DM_MAX_CMDS_PER_FRAME (16) commands, and a wedged panel fails every one, so a
+ * dead panel crosses 8 inside one frame. A single transient error cannot reach
+ * it, and any successful router call resets the run, so what this reacts to is
+ * "eight failures in a row with no success between them" -- a panel that has
+ * stopped accepting commands, not a blip.
+ *
+ * What a successful re-init costs: HAL_Display_ST7796S_Init() spends ~300 ms in
+ * vTaskDelay (10 + 120 inside the init sequence, 10 + 20 after it, plus 20 + 120
+ * in the hardware reset) and then pushes a full-screen clear -- 153 600 pixels,
+ * ~300 KB, ~123 ms at the default 20 MHz polled SPI. That is well inside one
+ * second, on the consumer task, on a path that runs only when the alternative is
+ * a permanently frozen picture.
+ *
+ * The ladder on failure: attempt, fail, wait 1 s; fail again, wait 2 s; then 4,
+ * 8, 16, capped at 30 s, retried forever. The wait is compared with a signed
+ * tick difference so a tick-counter wrap cannot turn it into a 49-day one. Any
+ * success resets the ladder, so a panel that recovers is not left with a 30 s
+ * delay on its next hiccup.
+ */
+static void dm_recover_panel_if_needed(void)
+{
+    if (HAL_GFX_GetConsecutiveFailures() < DM_RECOVERY_FAIL_THRESHOLD) {
+        return;
+    }
+
+    /* A headless build selects no backend, and then the router answers
+       HAL_ERR_INIT for every drawing call whatever happens -- a re-init would
+       "succeed" (the router soft-fails by design) and the generation would bump
+       once per frame for ever. There is nothing here to recover, so do not try.
+       With a real backend this cannot be NONE after a successful init. */
+    if (HAL_Display_GetBackend() == HAL_DISPLAY_BACKEND_NONE) {
+        return;
+    }
+
+    TickType_t now = xTaskGetTickCount();
+    if (s_recovery_backoff_ms != 0 && (int32_t)(now - s_recovery_retry_at) < 0) {
+        return;   /* still inside the backoff window */
+    }
+
+    /* One log line per attempt, not per failing command: the counters say how
+     * bad it is, so the line only has to say "attempting". */
+    ESP_LOGW(TAG, "panel: %u consecutive failures (last err %d, %u total), re-initialising",
+             (unsigned)HAL_GFX_GetConsecutiveFailures(),
+             HAL_GFX_GetLastError(),
+             (unsigned)HAL_GFX_GetFailureCount());
+
+    /* The router keeps its mutex across Deinit, so re-init is safe; the backend
+     * releases the SPI device, the panel state and the fill scratch. A failed
+     * deinit is logged and Init is still attempted: the router clears its
+     * "initialized" flag either way, so Init cannot answer "already initialized"
+     * and report a false success. */
+    hal_status_t st = HAL_Display_Deinit();
+    if (st != HAL_OK) {
+        ESP_LOGW(TAG, "panel: deinit reported %d, re-initialising anyway", (int)st);
+    }
+
+    st = HAL_Display_Init();
+    if (st == HAL_OK) {
+        /* Re-query the runtime size and reset the clip rect: the panel that just
+         * came back is the source of truth again, and a stale clip would silently
+         * crop every frame. */
+        HAL_GFX_Init();
+        HAL_GFX_ClearFailureState();
+        s_panel_generation++;
+        s_recovery_backoff_ms = 0;
+        ESP_LOGI(TAG, "panel: re-initialised (%dx%d), generation %u",
+                 HAL_GFX_GetDisplayWidth(), HAL_GFX_GetDisplayHeight(),
+                 (unsigned)s_panel_generation);
+        return;
+    }
+
+    /* Failed: climb the ladder 1 s -> 2 s -> 4 s -> ... -> 30 s. */
+    if (s_recovery_backoff_ms == 0) {
+        s_recovery_backoff_ms = DM_RECOVERY_BACKOFF_MIN_MS;
+    } else if (s_recovery_backoff_ms < DM_RECOVERY_BACKOFF_MAX_MS) {
+        s_recovery_backoff_ms *= 2u;
+        if (s_recovery_backoff_ms > DM_RECOVERY_BACKOFF_MAX_MS) {
+            s_recovery_backoff_ms = DM_RECOVERY_BACKOFF_MAX_MS;
+        }
+    }
+    s_recovery_retry_at = now + pdMS_TO_TICKS(s_recovery_backoff_ms);
+
+    ESP_LOGE(TAG, "panel: re-init failed (%d), next attempt in %u ms",
+             (int)st, (unsigned)s_recovery_backoff_ms);
+}
+
+uint32_t display_manager_get_panel_generation(void)
+{
+    return s_panel_generation;
+}
+
+/* --------------------------------------------------------------------------
  * Public API
  * -------------------------------------------------------------------------- */
 
@@ -333,6 +453,31 @@ static bool dm_pump(TickType_t wait_ticks)
     if ((frame.flags & DM_FRAME_FLAG_FORCE_SWAP) && !swap_executed && !disable_swap) {
         HAL_Display_Show();
     }
+
+#if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
+    /* Bench-only, one shot. An absent panel does NOT generate router errors --
+     * the ST7796S init returns HAL_OK with nothing connected and polled SPI
+     * transmits "succeed" (see hal_gfx.h) -- so the recovery path below is
+     * unreachable on a bench with the panel unplugged. This makes the first
+     * frame that carried a command look like a panel that has just failed
+     * DM_RECOVERY_FAIL_THRESHOLD calls in a row, so the real policy runs:
+     * threshold -> Deinit/Init -> generation bump -> producer repaint.
+     * Compiled out unless the build defines CHRONOLINK_DEBUG_FORCE_PANEL_FAULT
+     * (set in the git-ignored platformio.local.ini). */
+    static bool s_fault_injected = false;
+    if (!s_fault_injected && n > 0) {
+        s_fault_injected = true;
+        ESP_LOGW(TAG, "DEBUG: injecting %d panel failures (bench build)",
+                 DM_RECOVERY_FAIL_THRESHOLD);
+        HAL_GFX_InjectFailures(DM_RECOVERY_FAIL_THRESHOLD);
+    }
+#endif
+
+    /* Every command in the frame was offered to the HAL, so the failure run
+     * hal_gfx kept now describes this frame. Checked once per frame -- see
+     * dm_recover_panel_if_needed() for why 8 is reached inside one frame when
+     * the panel is wedged and why a transient error cannot reach it. */
+    dm_recover_panel_if_needed();
 
     /* Every command in the frame was offered to the HAL, so reaching here
      * proves the producer -> queue -> core1_task -> driver chain even with
