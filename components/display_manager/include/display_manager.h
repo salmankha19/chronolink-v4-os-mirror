@@ -24,14 +24,19 @@ extern "C" {
  * -------------------------------------------------------------------------- */
 
 #define DM_MAX_CMDS_PER_FRAME 16
-/* Room for "HH:MM:SS" (8 chars) plus the terminating NUL = 9 bytes minimum;
-   16 leaves headroom for a longer face (date, AM/PM). Bumped to 32 in
-   PR 5.5b to accommodate the time-invalid banner text. Must stay > 8: at 8
-   an 8-char text has no room for the NUL, and font_engine_draw_text()
-   walks the string until it finds one. */
+/* Room for "HH:MM:SS" (8 chars) plus the terminating NUL = 9 bytes minimum.
+   Bumped to 32 in PR 5.5b to accommodate the time-invalid banner text. Must
+   stay > 8: at 8 an 8-char text has no room for the NUL, and
+   font_engine_draw_text() walks the string until it finds one. */
 #define DM_MAX_TEXT_LEN       32
 #define DM_MAX_ICONS          16
-#define DM_FRAME_QUEUE_DEPTH  3   /* triple-buffer + 1 spare */
+/* How many whole dm_frame_t values the FreeRTOS queue holds. Each one is copied
+   by value on submit (4 + 16 x sizeof(dm_cmd_t) bytes) and there is no pixel
+   framebuffer anywhere in this path: drawing goes straight to panel memory.
+   DM_CMD_SWAP maps to HAL_Display_Show(), which the ST7796S backend implements
+   as a no-op, so DM_FRAME_FLAG_DISABLE_SWAP / FORCE_SWAP change nothing on this
+   backend -- they only matter to a backend with an off-screen buffer. */
+#define DM_FRAME_QUEUE_DEPTH  3
 
 /* Frame flags */
 #define DM_FRAME_FLAG_NONE      0x00

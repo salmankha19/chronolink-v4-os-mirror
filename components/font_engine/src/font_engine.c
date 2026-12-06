@@ -186,6 +186,15 @@ void font_engine_draw_text_scaled(int16_t x, int16_t y,
 
 static hal_gfx_color_t s_tint_buf[FE_TINT_MAX_W * FE_TINT_MAX_H];
 
+/* The recolour table for the (fg, bg) pair of the call in progress. Static for
+   the same two reasons as s_tint_buf above -- the engine has a no-heap
+   contract, and the stack it would otherwise come out of is core1_task's
+   4096 B, not an arbitrary amount. It is rebuilt at the top of every call, so
+   nothing an earlier call wrote can be read by a later one; two calls with
+   different pairs back to back are what test_tint_sequential_pairs() in
+   gfx_font_host_tests pins. 512 B, one consumer (core1_task), no lock. */
+static hal_gfx_color_t s_tint_lut[256];
+
 static void fe_unpack(hal_gfx_color_t c, uint8_t *r, uint8_t *g, uint8_t *b)
 {
     *r = (uint8_t)(((c >> 11) & 0x1Fu) * 255u / 31u);
@@ -256,9 +265,9 @@ void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
     if (target_h > FE_TINT_MAX_H) target_h = FE_TINT_MAX_H;
 
     /* One table for the whole call: every glyph in the string shares the same
-       (fg, bg) pair. 512 B of stack; the only caller is core1_task (4096 B). */
-    hal_gfx_color_t tint_lut[256];
-    fe_build_tint_lut(tint_lut, fg, bg);
+       (fg, bg) pair. Rebuilt here on every call, so the static storage holds no
+       state -- see s_tint_lut. */
+    fe_build_tint_lut(s_tint_lut, fg, bg);
 
     int16_t cursor_x = x;
     for (const char *p = text; *p; ++p) {
@@ -273,6 +282,17 @@ void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
         if (dst_w <= 0) dst_w = 1;
         if (dst_w > FE_TINT_MAX_W) dst_w = FE_TINT_MAX_W;
 
+        /* sx = (dx * g->w) / dst_w depends only on dx, so it is built once per
+           glyph here instead of twice per destination pixel (once for every
+           row). An 80x80 cell paid that divide 6400 times; a half-height one
+           pays it for 1600. Same operands, same integer divide, same index --
+           which is why the host suite can require the output to stay
+           bit-identical, at dst_w == g->w and at dst_w != g->w alike. */
+        uint16_t col_map[FE_TINT_MAX_W];
+        for (int16_t dx = 0; dx < dst_w; dx++) {
+            col_map[dx] = (uint16_t)(((uint32_t)dx * g->w) / (uint32_t)dst_w);
+        }
+
         /* Resample straight into a densely packed scratch of exactly
            dst_w x target_h, so the blit needs no row stride juggling. */
         for (int16_t dy = 0; dy < (int16_t)target_h; dy++) {
@@ -280,8 +300,7 @@ void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
             const hal_gfx_color_t *row = &f->pixels[g->offset + sy * g->w];
             hal_gfx_color_t *dst = &s_tint_buf[(uint32_t)dy * dst_w];
             for (int16_t dx = 0; dx < dst_w; dx++) {
-                uint32_t sx = ((uint32_t)dx * g->w) / dst_w;
-                dst[dx] = tint_lut[fe_luminance(row[sx])];
+                dst[dx] = s_tint_lut[fe_luminance(row[col_map[dx]])];
             }
         }
 

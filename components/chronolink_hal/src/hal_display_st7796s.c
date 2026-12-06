@@ -277,14 +277,22 @@ static bool ensure_fill_dma_buf(size_t bytes)
 {
     if (st7796s_fill_dma_bytes >= bytes && st7796s_fill_dma_buf) return true;
 
-    /* DEFENSIVE, not load-bearing today. The buffer is about to be replaced or
-       resized, so whatever the cache believed about its contents no longer
-       holds -- but nothing reaches here with a valid cache: Fill()/FillRect()
-       always request a whole chunk, and every path that frees or shrinks the
-       scratch (Deinit(), BlitRow()) already invalidates the cache itself, so a
-       reallocation can never begin while the cache is still valid. A future
-       partial-chunk fill -- one that can resize this buffer while the cache is
-       still valid -- makes this line load-bearing. Keep it. */
+    /* Individually redundant, jointly load-bearing with the invalidation in
+       Deinit() -- neither line can be deleted alone, but deleting BOTH is a
+       real bug. The buffer is about to be replaced, so whatever the cache
+       believed about its contents no longer holds.
+
+       Why one line alone looks sufficient: Fill()/FillRect() always request a
+       whole chunk, and BlitRow() invalidates the cache itself, so the only way
+       to reach a reallocation while the cache is still valid is
+       Deinit() + Init(). Deinit() frees the scratch (and invalidates), then
+       Init() allocates a fresh, uninitialised block and its first act is a
+       full-panel black clear that asks fill_scratch() for a whole chunk. With
+       only Deinit()'s line gone this one catches it; with only this one gone
+       Deinit()'s catches it; with BOTH gone the stale cache answers "colour 0,
+       filled 4096", the store loop is skipped, and the heap's contents go to
+       the panel. gfx_font_host_tests pins exactly that sequence -- see
+       test_fill_cache_after_deinit(). Keep both lines. */
     st7796s_fill_cache_invalidate();
 
     if (st7796s_fill_dma_buf) {
@@ -843,6 +851,12 @@ hal_status_t HAL_Display_ST7796S_Deinit(void)
         heap_caps_free(st7796s_fill_dma_buf);
         st7796s_fill_dma_buf = NULL;
         st7796s_fill_dma_bytes = 0;
+        /* Half of a pair: individually redundant, jointly load-bearing with the
+           same call in ensure_fill_dma_buf(). This is the line that stops the
+           cache outliving the block it describes; that one is the line that
+           stops a fresh block inheriting the cache. test_fill_cache_after_deinit()
+           in gfx_font_host_tests fails when both are removed, and passes when
+           either one is. Keep both. */
         st7796s_fill_cache_invalidate();
     }
 

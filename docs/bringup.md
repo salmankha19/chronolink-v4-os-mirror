@@ -426,7 +426,11 @@ PR flips it *with* a record from this procedure attached.
    `CONFIG_LWIP_SNTP_MAX_SERVERS` (known issue 13).
 3. Rebuild, flash, and confirm the driver logged the new value:
    `I (...) HAL_ST7796S: SPI initialized host=1 clk=40000000`. A log that still
-   says `clk=20000000` means the persisted config won.
+   says `clk=20000000` means the persisted config won. **`host=1` is correct for
+   `CONFIG_..._SPI_HOST_NUM=2`**: the driver prints `(int)SPI2_HOST`, and IDF's
+   `spi_host_device_t` is `SPI1_HOST = 0, SPI2_HOST = 1, SPI3_HOST = 2`
+   (`esp_hal_gpspi/include/hal/spi_types.h`). `host=2` would mean the driver had
+   bound to SPI3.
 4. **Panel ID** still reads what this stage recorded (`Panel ID (RDDID): 00 80
    96 96`, or the clone's value). A read that turns to zeros or garbage is the
    first sign of a marginal clock — MISO samples late, and RDDID is the only

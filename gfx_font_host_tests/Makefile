@@ -10,7 +10,11 @@
 #                  - MONO_1BPP glyph_w % 8 rejection and 256-byte glyph
 #                    offsets (32x64), 8x8 control
 #                  - the tint LUT against the per-pixel blend it replaced,
-#                    bit for bit, for all 65536 source values           -> run in CI
+#                    bit for bit, for all 65536 source values, at dst_w == g->w
+#                    and at dst_w != g->w (the hoisted column map), and across
+#                    two calls with different (fg, bg) pairs          -> run in CI
+#                  - the cache invalidations in ensure_fill_dma_buf() and
+#                    Deinit(): individually redundant, jointly load-bearing
 #   make clean
 #
 # Three doubles, at three seams, all described at the top of test_gfx.cpp:
