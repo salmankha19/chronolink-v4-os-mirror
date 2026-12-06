@@ -12,10 +12,16 @@ extern "C" {
 /* --------------------------------------------------------------------------
  * Display Manager — ChronoLink V4 OS
  *
- * Declarative frame executor. Producers (Core 0 / services) build lightweight
- * dm_frame_t descriptors and submit them to a mutex-guarded queue. The consumer
- * (Core 1 / core1_task) calls display_manager_process_frame() at ~60 Hz to
- * dequeue and execute commands via HAL_GFX.
+ * Declarative frame executor. Producers build lightweight dm_frame_t
+ * descriptors and hand them to a FreeRTOS queue; the consumer (Core 1 /
+ * core1_task) blocks on that queue and executes one frame per wake via HAL_GFX.
+ *
+ * There is no lock on the submit path. xQueueSend() is safe to call from any
+ * task on its own, the frame is copied into the queue by value, and the project
+ * has exactly one producer (ui_producer, one task on core 0, at most one frame
+ * per 250 ms poll), so queue order is submission order. A second concurrent
+ * producer would still be safe -- it would only make the interleaving of its
+ * frames with the first producer's unspecified between two sends.
  *
  * Design constraints:
  *   - Zero heap allocation after init.
@@ -105,11 +111,40 @@ typedef struct {
  * -------------------------------------------------------------------------- */
 
 void display_manager_init(void);
+
+/* NON-BLOCKING variant, retained with no live caller: dequeues and executes at
+ * most one frame and returns at once whether or not one was waiting. core1_task
+ * -- the only consumer in the tree -- uses the wait variant below, so this is
+ * not the display pump; it is kept for a future poll consumer or a host test
+ * that owns its own timing. */
 void display_manager_process_frame(void);
+
+/* BLOCKING variant -- this is the display pump. Parks in xQueueReceive() for up
+ * to `ticks` and executes one frame if one arrives, then returns. One frame per
+ * call either way, in FIFO order. The send itself unblocks the receive: the
+ * producer's send dispatches this task, so a submitted frame is drawn on that
+ * wake-up, not after a fixed sleep and not a tick later. The timeout is only the
+ * idle backstop. Returns true when a frame was dequeued and executed, false on
+ * timeout (or when the queue does not exist yet). core1_task calls this with a
+ * bounded timeout -- pdMS_TO_TICKS(1000), never portMAX_DELAY -- so a lost frame
+ * costs one wake instead of a permanently asleep display pump.
+ *
+ * `ticks` is a TICK COUNT: callers pass the same value they would hand the
+ * FreeRTOS API (pdMS_TO_TICKS(...)). It is deliberately a plain uint32_t and NOT
+ * TickType_t, because this header is included by display_faces.h and
+ * display_faces_host_tests compiles that with no ESP-IDF header at all (its
+ * Makefile says so; it has no stubs directory). Do not "fix" it to TickType_t:
+ * that would drag a FreeRTOS include into a pure component. display_manager.c
+ * static-asserts that a TickType_t is 32 bits, so a 16-bit-tick build fails at
+ * compile time instead of truncating the timeout. */
+bool display_manager_process_frame_wait(uint32_t ticks);
+
+/* Empty the queue. Like display_manager_process_frame(), it has no caller today;
+ * kept as part of the API. */
 void display_manager_clear_queue(void);
 
 /* --------------------------------------------------------------------------
- * Producer API (safe from any task / core)
+ * Producer API (callable from any task; the queue is the only shared state)
  * -------------------------------------------------------------------------- */
 
 bool display_manager_submit_frame(const dm_frame_t *frame);

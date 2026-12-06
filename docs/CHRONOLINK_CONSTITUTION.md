@@ -108,7 +108,7 @@ touching hardware directly.
 
 **Known violation (to be fixed, not a precedent):** `core_os`
 currently calls `display_manager_init()` and
-`display_manager_process_frame()`, which is a kernel-to-service call.
+`display_manager_process_frame_wait()`, which is a kernel-to-service call.
 See [STATUS.md](STATUS.md).
 
 ---

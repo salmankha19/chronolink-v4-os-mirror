@@ -3,18 +3,27 @@
 #include "hal_display.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include <string.h>
 
 static const char *TAG = "display_manager";
+
+/* display_manager_process_frame_wait() takes its timeout as a plain uint32_t
+ * because display_manager.h has to stay includable by pure components
+ * (display_faces.h, which display_faces_host_tests compiles with no ESP-IDF
+ * header at all). Handing a uint32_t to xQueueReceive() is only sound while a
+ * TickType_t is 32 bits wide, which holds for every ESP-IDF target; a
+ * configUSE_16_BIT_TICKS build must fail here rather than silently truncate a
+ * 1000-tick timeout to 1000 & 0xFFFF. */
+_Static_assert(sizeof(TickType_t) == sizeof(uint32_t),
+               "dm wait ticks assume 32-bit FreeRTOS ticks");
 
 /* --------------------------------------------------------------------------
  * Internal state
  * -------------------------------------------------------------------------- */
 
 static QueueHandle_t s_frame_queue = NULL;
-static SemaphoreHandle_t s_submit_mutex = NULL;
 static bool s_initialized = false;
 
 /* Icon registry — populated at init time, read-only in hot path */
@@ -211,14 +220,6 @@ void display_manager_init(void)
         return;
     }
 
-    s_submit_mutex = xSemaphoreCreateMutex();
-    if (!s_submit_mutex) {
-        ESP_LOGE(TAG, "Failed to create submit mutex");
-        vQueueDelete(s_frame_queue);
-        s_frame_queue = NULL;
-        return;
-    }
-
     memset(s_icons, 0, sizeof(s_icons));
 
     s_initialized = true;
@@ -231,7 +232,17 @@ void display_manager_init(void)
 
 bool display_manager_submit_frame(const dm_frame_t *frame)
 {
-    if (!s_initialized || !frame || !s_submit_mutex) {
+    /* No lock around xQueueSend(): a FreeRTOS queue is already safe to write
+       from any number of tasks, and the frame is copied into the queue by value,
+       so nothing else has to be serialised. The submit mutex that used to live
+       here could only ever be uncontended -- ui_producer is the project's single
+       producer (one task, core 0, at most one frame per 250 ms poll) -- and its
+       5 ms timeout was a second way to drop a frame. One drop reason is left: a
+       full queue. Ordering is unchanged for one producer (FIFO follows program
+       order); with two concurrent producers the send order between them would be
+       interleaved, which is why the single-producer fact is stated in the header
+       rather than relying on the queue alone. */
+    if (!s_initialized || !frame) {
         return false;
     }
 
@@ -239,31 +250,55 @@ bool display_manager_submit_frame(const dm_frame_t *frame)
         return true; /* Nothing to do */
     }
 
-    bool ok = false;
-
-    if (xSemaphoreTake(s_submit_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-        if (xQueueSend(s_frame_queue, frame, pdMS_TO_TICKS(5)) == pdPASS) {
-            ok = true;
-        } else {
-            ESP_LOGW(TAG, "Frame queue full, dropping frame");
-        }
-        xSemaphoreGive(s_submit_mutex);
-    } else {
-        ESP_LOGW(TAG, "Failed to acquire submit mutex, frame dropped");
+    if (xQueueSend(s_frame_queue, frame, pdMS_TO_TICKS(5)) != pdPASS) {
+        ESP_LOGW(TAG, "Frame queue full, dropping frame");
+        return false;
     }
 
-    return ok;
+    return true;
 }
 
-void display_manager_process_frame(void)
+/* --------------------------------------------------------------------------
+ * Frame pump (consumer side — Core 1)
+ * -------------------------------------------------------------------------- */
+
+/* Dequeue at most one frame and execute it.
+ *
+ * wait_ticks is how long the caller is prepared to block for a frame:
+ *
+ *   0            -- the historical poll. Never blocks; returns false at once
+ *                   when the queue is empty.
+ *   pdMS_TO_TICKS(1000) -- core1_task. Parks in xQueueReceive() until a frame
+ *                   is queued. The send itself is what unblocks it: the
+ *                   producer's core-0 send dispatches this core-1 task, so the
+ *                   frame is drawn on that cross-core wake-up -- not one tick
+ *                   later and not after a sleep. The old loop slept a fixed
+ *                   16 ms between polls, so a frame could wait that long; this
+ *                   one waits for no timer at all while frames keep arriving,
+ *                   and an idle system wakes once a second instead of 62 times
+ *                   to find nothing.
+ *
+ * One frame per call, in FIFO order, so a burst queued while the consumer was
+ * busy is drawn in the order the producer submitted it.
+ *
+ * Returns true when a frame was dequeued and executed.
+ */
+static bool dm_pump(TickType_t wait_ticks)
 {
     if (!s_initialized || !s_frame_queue) {
-        return;
+        /* Nothing to wait on. Still honour the wait the caller asked for, so a
+           caller that passes a timeout cannot turn into a spin: the contract is
+           "wait up to wait_ticks", and with no queue there is nothing to return
+           early for. */
+        if (wait_ticks != 0) {
+            vTaskDelay(wait_ticks);
+        }
+        return false;
     }
 
     dm_frame_t frame;
-    if (xQueueReceive(s_frame_queue, &frame, 0) != pdPASS) {
-        return;
+    if (xQueueReceive(s_frame_queue, &frame, wait_ticks) != pdPASS) {
+        return false;
     }
 
     /* ------------------------------------------------------------------
@@ -302,6 +337,22 @@ void display_manager_process_frame(void)
     /* Every command in the frame was offered to the HAL, so reaching here
      * proves the producer -> queue -> core1_task -> driver chain even with
      * no panel attached. See docs/pr6-preflight.md section 6. */
+    return true;
+}
+
+/* Retained NON-BLOCKING variant: drains at most one queued frame and returns
+ * immediately. It has no caller in the tree today -- core1_task is the only
+ * consumer and it uses the wait variant below -- and is kept for a future poll
+ * consumer or a host test that owns its own timing. Do not mistake it for the
+ * display pump. */
+void display_manager_process_frame(void)
+{
+    (void)dm_pump(0);
+}
+
+bool display_manager_process_frame_wait(uint32_t ticks)
+{
+    return dm_pump((TickType_t)ticks);
 }
 
 void display_manager_clear_queue(void)

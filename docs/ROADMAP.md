@@ -207,7 +207,7 @@ Not scheduled; listed for completeness.
 - Health / diagnostics registry surfaced as events.
 - Retry / recovery for sensor probes (`STATUS.md` known issues).
 - Kernel boundary cleanup: `core_os` still calls
-  `display_manager_init()` and `display_manager_process_frame()`, which
+  `display_manager_init()` and `display_manager_process_frame_wait()`, which
   Constitution §7 records as a known violation (kernel calling into the
   layer above).
 - HIL graphics adapter, so the application band stops calling `hal_gfx`

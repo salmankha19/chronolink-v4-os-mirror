@@ -901,6 +901,67 @@ all, see the last bullet in this section.
   byte-identical; 40 MHz is a bring-up step, not a code change
   (`docs/bringup.md` Stage 1).
 
+### Producer -> consumer path — event-driven core1 pump, no submit lock (2026-12-06)
+
+Branch `feat/dm-event-driven-pump`. Two changes to the `ui_producer` ->
+`display_manager` -> `core1_task` chain, plus one measurement.
+
+- **`s_submit_mutex` is gone.** It wrapped only `xQueueSend()`, which FreeRTOS
+  already serialises on its own, and the frame is copied into the queue by
+  value, so it protected nothing. Removing it deletes one allocation-failure
+  path at init and one drop reason at submit: `display_manager_submit_frame()`
+  now has exactly one way to fail short of an uninitialised manager, a full
+  queue (5 ms wait, `ESP_LOGW`, `false`). Worst-case blocking on the producer
+  drops from 10 ms (5 ms mutex + 5 ms queue) to 5 ms. **The backend's display
+  mutex is untouched** -- it serialises the shared DMA scratch buffer and is
+  load-bearing. Honest scope note: with one producer the lock was uncontended,
+  so this is a simplification, not a latency fix; the latency gain came from the
+  next item.
+- **The pump is event-driven.** New
+  `display_manager_process_frame_wait(uint32_t ticks)` does an `xQueueReceive()`
+  with the caller's timeout and executes one frame if one arrives;
+  `display_manager_process_frame()` stays as the retained non-blocking variant
+  (no caller in the tree today) and is now a one-line wrapper around the same
+  internal `dm_pump()`. `core1_task` calls the
+  wait variant with `CORE1_WAIT_TICKS` = `pdMS_TO_TICKS(1000)` -- bounded on
+  purpose, never `portMAX_DELAY` -- and the `vTaskDelay(16)` is gone.
+  - Wake behaviour now: a blocked `xQueueReceive()` is unblocked **by the send
+    itself** -- the producer's core-0 send dispatches `core1_task` on core 1 --
+    so a submitted frame is drawn on that cross-core wake-up. It is not drawn
+    "on the next tick", and no timer is involved while frames keep arriving; what
+    remains is the dispatch latency, not a tick period. Previously the frame
+    waited for the next poll, so up to 16 ms. An idle pump drops from ~62 wakes a
+    second to ~1. One frame per wake, unchanged; a burst is still drained one
+    frame at a time in FIFO order.
+  - Failure paths: an empty queue blocks up to 1 s and returns `false`; a lost
+    frame therefore costs one wake, not a hung pump. If the queue does not exist
+    (manager not initialised) the wait returns `false` after honouring the delay
+    so a caller with a timeout cannot spin.
+- **Stack high-water mark is now measured, not estimated.** `core1_task` logs
+  `uxTaskGetStackHighWaterMark(NULL)` once, after the first 64 frames, against
+  `CORE1_TASK_STACK_BYTES` (4096 B -- the same macro the task is created with).
+  The review's figure for this task was an estimate; the log line is the
+  measurement. **The value itself is PENDING BENCH** -- nothing here has run on
+  hardware.
+- **Not covered by any host suite.** These paths need FreeRTOS (queues, task
+  scheduling), and `core_os.c`/`display_manager.c` are not compiled by
+  `gfx_font_host_tests`; that suite is unchanged at 61 checks / 0 failed and
+  says nothing about this delta. What *was* checked before handover is a real
+  `xtensa-esp32s3-elf-gcc -c` of both files with the exact defines, include set
+  and flags `build.ninja` records for their objects (`-Wall -Werror -Wextra -Og
+  -std=gnu23`), plus a second pass at `-O2` with `-Wformat-truncation=2
+  -Wformat-overflow=2 -Wstringop-overflow=4` so the new `ESP_LOGI`'s format
+  arguments face middle-end analysis too: 0 diagnostics, real objects produced.
+  That is a per-object compile of two files, not a build -- `pio run` (every
+  other translation unit, same `-Werror` set, and the link step) plus a bench
+  log read by the human remain the authority. `-fsyntax-only` was not used for
+  this claim: it skips the middle end and cannot see `-Wformat-truncation` or
+  `-Wstringop-overflow`.
+- Ordering argument, stated because there is no lock: one producer task on one
+  core, a copy-by-value queue, and FIFO dequeue mean the drawn order is the
+  submission order; the only shared state between producer and consumer is the
+  queue itself.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -1308,7 +1369,7 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — PWM path is now driven by `svc_backlight` at boot and from `POST /api/config`; 5 kHz whine and the curve below 10 % unverified (`bringup.md` Stage 1 item 7) |
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
-| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, 16 ms frame pump |
+| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake) |
 | 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
@@ -1523,9 +1584,12 @@ Verify each against hardware or datasheet before fixing.
     guaranteed (`dm_cmd_draw_text()` caps the copy at `DM_MAX_TEXT_LEN - 1`
     and always writes the NUL).
 17. **`display_manager/README.md` was stale** -- it claimed a lock-free
-    queue and "8 slots x 512 bytes"; the code has a submit mutex and
+    queue and "8 slots x 512 bytes"; the code has
     `DM_FRAME_QUEUE_DEPTH` 3 slots of `sizeof(dm_frame_t)`. Corrected in
-    PR 6.
+    PR 6. (It also had a submit mutex at the time; that is gone again as of
+    `feat/dm-event-driven-pump` -- the queue is already thread-safe and there
+    is one producer, so the lock bought nothing. The README now says so, and
+    says why, which is the difference from the original wrong claim.)
 18. **S1 ❌ WON'T FIX** -- `parse_file_at()`
     (`components/svc_timetable/src/svc_timetable.c:222`) uses an
     unbounded `strstr(buf, "\"days\"")` to find the day array. It is

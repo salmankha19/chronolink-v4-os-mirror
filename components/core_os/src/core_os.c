@@ -5,6 +5,7 @@
 #include "state_manager.h"
 #include "display_manager.h"
 #include "boot_events.h"
+#include <stdbool.h>
 #include <string.h>
 
 static const char *TAG = "core_os";
@@ -148,6 +149,40 @@ static void state_queue_task(void *arg)
 /* --------------------------------------------------------------------------
  * Core tasks (placeholders)
  * -------------------------------------------------------------------------- */
+
+/* core1_task is the display pump. Its configured stack is spelled once here so
+ * the stack high-water log below reports against the same number the task was
+ * created with. */
+#define CORE1_TASK_STACK_BYTES 4096
+
+/* How long the pump is prepared to sleep with nothing to draw. Bounded on
+ * purpose: portMAX_DELAY would make a lost frame a silently frozen display,
+ * and a wake every second gives a future watchdog / housekeeping hook a
+ * periodic point to hang off without costing anything when a frame arrives
+ * sooner (xQueueReceive returns the moment one is queued). */
+#define CORE1_WAIT_TICKS pdMS_TO_TICKS(1000)
+
+/* Frames to execute before the stack is sampled. One shot: after 64 frames the
+ * deepest path (a 772 B frame on the stack, log formatting, the SPI call chain)
+ * has certainly run. An estimate was all the review could offer; this is the
+ * number for the bench to read off the log. */
+#define CORE1_STACK_LOG_FRAMES 64u
+
+static void core1_maybe_log_stack(uint32_t frames)
+{
+    static bool logged = false;
+
+    if (logged || frames < CORE1_STACK_LOG_FRAMES) {
+        return;
+    }
+    logged = true;
+
+    ESP_LOGI(TAG, "core1_task stack high-water mark: %u B free of %u B after %u frames",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)CORE1_TASK_STACK_BYTES,
+             (unsigned)frames);
+}
+
 static void core0_task(void *arg)
 {
     ESP_LOGI(TAG, "Core0 task started (system/network)");
@@ -164,10 +199,22 @@ static void core1_task(void *arg)
     ESP_LOGI(TAG, "Core1 task started (UI/display)");
     (void)arg;
 
+    uint32_t frames = 0;
+
     for (;;) {
-        /* Display Manager integration point: execute one queued frame command per loop. */
-        display_manager_process_frame();
-        vTaskDelay(pdMS_TO_TICKS(16)); /* ~60 FPS loop */
+        /* Event-driven: block until a frame is queued, then execute exactly one
+           and go back to sleep. The send itself unblocks the receive -- the
+           producer's core-0 send dispatches this core-1 task -- so a submitted
+           frame is drawn on that wake-up, not one tick later. The old loop slept
+           a fixed 16 ms between polls, so a frame could sit that long; this one
+           waits for no timer at all while frames keep arriving, and an idle
+           system drops from about 62 wakes a second to one. The wait is bounded
+           (CORE1_WAIT_TICKS, not portMAX_DELAY) so the pump cannot sleep forever
+           if a frame is ever lost, and so there is a periodic wake point to hang
+           a watchdog or housekeeping hook off later. */
+        if (display_manager_process_frame_wait(CORE1_WAIT_TICKS)) {
+            core1_maybe_log_stack(++frames);
+        }
     }
 }
 
@@ -223,7 +270,7 @@ void core_os_start(void)
 
     BaseType_t res1 = xTaskCreatePinnedToCore(core1_task,
                                               "core1_task",
-                                              4096,
+                                              CORE1_TASK_STACK_BYTES,
                                               NULL,
                                               5,
                                               NULL,
