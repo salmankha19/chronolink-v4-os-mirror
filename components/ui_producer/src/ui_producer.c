@@ -47,9 +47,10 @@
  *     parchment tick frame at most 14 (DF_FACE0_TICK_MAX_CMDS 16).
  *
  * The submit runs in this task, never in an esp_timer callback or the kernel
- * dispatcher: display_manager_submit_frame() can block for ~10 ms worst case
- * (5 ms mutex + 5 ms queue). The task is pinned to core 0, leaving core 1 to
- * the 60 Hz display pump in core1_task.
+ * dispatcher: display_manager_submit_frame() can block for up to 5 ms waiting
+ * for queue space (one drop reason, a full queue). The task is pinned to core 0,
+ * leaving core 1 to the display pump in core1_task, which blocks on the frame
+ * queue and draws each frame as soon as it lands.
  *
  * The task owns three screens: the provisioning AP screen (one unified layout
  * for both entry scenarios -- no credentials stored, and credential lockout),

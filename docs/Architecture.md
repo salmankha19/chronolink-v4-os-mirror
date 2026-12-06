@@ -243,12 +243,27 @@ flowchart TB
   asset is logged and skipped with no event. Details in `STATUS.md`
   (`svc_audio`) and `docs/audio-adhan-design.md`.
 - `core_os_start()` then starts a state-queue task, a `core0_task`
-  (system / network) and a `core1_task` (UI / clock). `core1_task`
-  calls `display_manager_process_frame()` about every 16 ms.
-- `ui_producer` runs one task on core 0 (`ui_prod`, `tskIDLE_PRIORITY + 2`,
-  5120 B stack) that wakes every 250 ms, reads `svc_time_get_snapshot()`,
+  (system / network) and a `core1_task` (UI / clock, `CORE1_TASK_STACK_BYTES`
+  = 4096 B). `core1_task` is **event-driven**, not a 60 Hz poll: it calls
+  `display_manager_process_frame_wait(pdMS_TO_TICKS(1000))`, which parks in
+  `xQueueReceive()` and is unblocked **by the send itself** — the producer's
+  core-0 `xQueueSend()` dispatches the core-1 consumer, so a submitted frame is
+  drawn on that wake-up, not one tick later. The old loop slept a fixed 16 ms
+  between polls, so a frame could wait that long; the new one waits for no timer
+  at all while frames keep arriving, and an idle pump wakes about once a second
+  (the bounded timeout is the safety net that keeps a lost frame from freezing
+  the pump for ever) instead of 62 times a second. One frame per wake. After the
+  first 64 frames the task logs its own `uxTaskGetStackHighWaterMark()` once.
+  `display_manager_process_frame()`, the non-blocking variant, is retained but
+  has no caller.
+- `ui_producer` runs **one** task on core 0 (`ui_prod`, `tskIDLE_PRIORITY + 2`,
+  7168 B stack) that wakes every 250 ms, reads `svc_time_get_snapshot()`,
   and submits a clock frame through `display_manager_submit_frame()` only
-  when the formatted local string changes. Each frame carries one
+  when the formatted local string changes. It is the project's only frame
+  producer, which is why the submit path needs no lock: the frame is copied by
+  value into a 3-slot FreeRTOS queue and the only way a submit fails is a full
+  queue (5 ms wait, then a warning and `false`, and the producer retries the same
+  content on its next poll). Each frame carries one
   `DM_CMD_DRAW_TEXT_SCALED` command for the clock string, one for the lamp
   badge, one rect + one scaled-text pair for the face's SET button, one or two
   for the date lines, plus (when the RTC is untrusted) a fill_rect and two
