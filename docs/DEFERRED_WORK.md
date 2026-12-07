@@ -103,11 +103,16 @@ framebuffer-less panel.
 
 ## C. Found during review, queued
 
-1. **Recovery guard:** only attempt panel re-init if at least one draw has EVER
-   succeeded. One rule covering `BACKEND_NONE`, both refusing stubs, and any
-   future refusing backend, instead of per-backend special cases. A backend that
-   never drew anything is a capability/build problem, not a wedge; re-init
-   cannot help it.
+1. ~~**Recovery guard:** only attempt panel re-init if at least one draw has EVER
+   succeeded.~~ — **done, 2026-12-07** (branch `feat/recovery-requires-success`).
+   `hal_gfx` keeps the bit (`HAL_GFX_EverDrawn()`), `display_manager` refuses to
+   recover a panel that has never drawn, one rule instead of per-backend special
+   cases -- and a re-init that succeeds is one shot per successful-draw epoch
+   (a re-init's own clear is backend-internal and does not re-arm recovery; the
+   repaint that follows does). What it does not do, and why a backend that never
+   drew is a capability/build problem rather than a wedge, is recorded in
+   [STATUS.md](STATUS.md), "Recovery requires a panel that has drawn". Kept
+   struck through only so it is not re-proposed; there is nothing left to unblock.
 2. **`HAL_GFX_BlitScaled` stays on the row path:** it streams rows from a const
    font page and cannot become one rect without a dense `dst_w*out_h` stage.
    Revisit only if measured.
@@ -214,6 +219,6 @@ LEDRGB_DIN (R26 100R). Verify against the physical board before any soldering.
 
 ## F. Order when unblocked
 
-A1 (correctness) -> C1 (recovery guard) -> B1..B4 (kernel hardening) -> A2
-(Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if the board is
-un-ordered). Font pipeline (B10, B11) is its own effort.
+A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) -> B1..B4 (kernel
+hardening) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if
+the board is un-ordered). Font pipeline (B10, B11) is its own effort.

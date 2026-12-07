@@ -52,9 +52,35 @@ static uint32_t s_fail_run   = 0;   /* consecutive failed router calls        */
 static uint32_t s_fail_total = 0;   /* failed router calls since the last clear */
 static int      s_last_err   = 0;   /* hal_status_t of the last failure       */
 
+/* Has THIS INCARNATION of the panel ever drawn? Set by the first routed call
+ * that returns HAL_OK; cleared only by HAL_GFX_ClearFailureState(), i.e. by the
+ * function display_manager calls after a successful panel re-initialisation.
+ * So the question it answers is "the panel in front of me now has answered a
+ * drawing call at least once", not "any panel has ever drawn since boot".
+ *
+ * display_manager's recovery policy reads it as a precondition. A backend that
+ * has never drawn anything is a capability or build answer -- a stub that
+ * refuses every op, no backend selected at all, a driver whose bus never came
+ * up -- and re-initialising it cannot change any of those. Recovery on such a
+ * backend "succeeds" (its init is happy to answer HAL_OK), every draw still
+ * fails, and before this bit existed the cycle repeated for ever: ~300 ms of
+ * init delays plus a full-screen clear per attempt, at the 30 s ladder cap. This
+ * bit is what tells that case apart from a wedged panel, which by definition drew
+ * before.
+ *
+ * Nothing re-arms it by accident. A backend's init clear is its own business --
+ * the ST7796S one writes RAMWR inside st7796s_run_init_sequence() and never comes
+ * through this layer -- so an incarnation has to draw a real frame before it
+ * counts as working again.
+ *
+ * A run of failures never clears it: losing the panel does not un-draw the
+ * frames that already reached it. */
+static bool     s_ever_ok    = false;
+
 static inline void gfx_note_status(hal_status_t st)
 {
     if (st == HAL_OK) {
+        s_ever_ok  = true;          /* this panel has drawn at least once */
         s_fail_run = 0;             /* any success ends the run */
         return;
     }
@@ -583,12 +609,19 @@ void HAL_GFX_BlitScaled(const hal_gfx_color_t *src,
 uint32_t HAL_GFX_GetConsecutiveFailures(void) { return s_fail_run; }
 int      HAL_GFX_GetLastError(void)           { return s_last_err; }
 uint32_t HAL_GFX_GetFailureCount(void)        { return s_fail_total; }
+bool     HAL_GFX_EverDrawn(void)              { return s_ever_ok; }
 
 void HAL_GFX_ClearFailureState(void)
 {
     s_fail_run   = 0;
     s_fail_total = 0;
     s_last_err   = 0;
+    /* Also a claim about the panel: this call marks the start of a new
+     * incarnation (display_manager makes it right after a re-init that returned
+     * HAL_OK), and nothing is known about that incarnation until one of its
+     * routed calls actually succeeds -- which the repaint that follows does on a
+     * working panel, and cannot do on a backend that never draws. */
+    s_ever_ok    = false;
 }
 
 #if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)

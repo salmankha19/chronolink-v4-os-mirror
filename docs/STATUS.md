@@ -998,19 +998,27 @@ them.
   `display_manager_get_panel_generation()`. A headless build (no backend
   selected) returns before the attempt: `HAL_Display_GetBackend()` reports
   `HAL_DISPLAY_BACKEND_NONE`, the router then fails every call by design, and a
-  re-init would bump the generation once per frame for ever. **Why 8:** a frame
+  re-init would bump the generation once per frame for ever. (A backend that has
+  never drawn at all is refused too, since 2026-12-07 -- see the section below;
+  the rule there subsumes this special case.) **Why 8:** a frame
   is at most `DM_MAX_CMDS_PER_FRAME` (16) commands and a wedged panel fails every one, so a
   genuinely dead panel reaches 8 inside a single frame; a single transient error
   cannot reach it, and any success resets the run, so the trigger is "eight
   failures in a row with no success between them". **Ladder on failure:** one
   attempt, then wait **1 s**, retry, **2 s**, then **4, 8, 16 s, capped at 30 s**,
-  forever; any success resets it to 1 s. One `W` line per attempt, an `E` when the
-  attempt fails (with the next wait), an `I` when it succeeds. The wait is compared
-  with a signed tick difference, so a tick-counter wrap cannot turn it into 49
-  days. **Cost of one cycle**, on core 1, on this rare path: ~300 ms of
-  `vTaskDelay` inside the ST7796S init sequence (10 + 120 + 10 + 20 ms in the
-  sequence, 20 + 120 ms in the hardware reset) plus its full-screen clear
-  (153 600 pixels, ~300 KB, ~123 ms at the default 20 MHz polled SPI).
+  retried for ever *while the re-init itself keeps failing* -- a failed init never
+  reaches `ClearFailureState()`, so both the bit and the run stand. Any success
+  resets it to 1 s. A re-init that returns `HAL_OK` is **one shot per
+  successful-draw epoch** (2026-12-07 section below). One `W` line per attempt, an
+  `E` when the attempt fails (with the next wait), an `I` when it succeeds. The
+  wait is compared with a signed tick difference, so a tick-counter wrap cannot
+  turn it into 49 days. **Cost of one cycle**, on core 1, on this rare path:
+  ~300 ms of `vTaskDelay` inside the ST7796S init sequence (10 + 120 + 10 + 20 ms
+  in the sequence, 20 + 120 ms in the hardware reset) plus its full-screen clear
+  (153 600 pixels, ~300 KB, ~123 ms at the default 20 MHz polled SPI). That clear
+  is written by `st7796s_run_init_sequence()` itself -- a backend-internal RAMWR,
+  not a routed `hal_gfx` call -- so it does **not** count as the panel having
+  drawn.
 - **The producer must react, and does.** That init sequence ends with a clear, so
   a recovered panel is **blank**. `ui_producer` polls
   `display_manager_get_panel_generation()` once per 250 ms poll; when it changes it
@@ -1028,9 +1036,10 @@ them.
   row), and that `ClearFailureState()` zeroes all three. The suite reads
   `DM_RECOVERY_FAIL_THRESHOLD` from `display_manager.h`, so 8 is not hard-coded
   twice -- and including that header in a pure host TU is itself a standing check
-  that it needs no ESP-IDF or FreeRTOS header. **Suite: 91 checks, 0 failed** in the
+  that it needs no ESP-IDF or FreeRTOS header. **Suite: 97 checks, 0 failed** in the
   default build (was 61; the counters added nine, the injector's absence check two,
-  the rect op sixteen, the rect-op presence gate three) and **95 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`
+  the rect op sixteen, the rect-op presence gate three, the has-drawn bit six) and
+  **101 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`
   build -- both builds are run by the same `make test`, and both are described in
   the two injection bullets below. `display_faces_host_tests` unchanged at **174 checks, 0
   failures**. **Five negative controls**, each on a scratch copy of
@@ -1079,8 +1088,8 @@ them.
     stays a secondary, harder-to-produce scenario: brown out the panel supply,
     do not pull its ribbon, which is invisible to the router.
 - **Host coverage of the injection.** `make -C gfx_font_host_tests test` builds
-  the suite twice -- default (**91 checks**) and with
-  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (**95 checks**) -- then asserts with `nm`
+  the suite twice -- default (**97 checks**) and with
+  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (**101 checks**) -- then asserts with `nm`
   that `HAL_GFX_InjectFailures` is absent from the default binary and present in
   the injection one. The injection build checks that an injected run of N leaves
   exactly the state N real router failures leave (run, lifetime count, last
@@ -1250,6 +1259,117 @@ second conversion.
   are not colour panels and refuse `BlitRow` too, so the row path would have
   failed them harder. A v2 driver struct that appends the member would let the
   custom SDK path take the rect op.
+
+---
+
+### Recovery requires a panel that has drawn (2026-12-07)
+
+Branch `feat/recovery-requires-success`, section C1 of
+[DEFERRED_WORK.md](DEFERRED_WORK.md) (now closed there). The recovery ladder of
+the section above reacted to a run of 8 failures without asking whether the panel
+had **ever** drawn anything. A refusing backend -- `MAX7219`, `remote`, a custom
+driver whose bus never came up -- answers `HAL_ERR_DEV` to every op including the
+dense blit, so `HAL_Display_HasBlitRect()` is true, the run marches to 8, the
+re-init "succeeds" (every refusing stub's init returns `HAL_OK`, exactly as the
+ST7796S one does with nothing connected), the next frame fails again, and the
+cycle repeated for ever at the 30 s cap until this rule existed: ~300 ms of
+`vTaskDelay` plus a full-screen clear per attempt, on the consumer task, for a
+fault a re-init cannot touch. The earlier `HAL_DISPLAY_BACKEND_NONE` guard covered
+exactly one backend; this is one rule that covers every backend, present and
+future. Do not read the `NONE` guard as the reason the loop stops: it never fires
+for a refusing stub, which reports a real backend.
+
+- **`hal_gfx` records whether this panel has drawn at all.** New static
+  `s_ever_ok`, set inside `gfx_note_status()` on `HAL_OK` -- the single capture
+  point all four router entry points (pixel, fill, row, rect) already go through,
+  so no drawing site can forget it -- and cleared **only** by
+  `HAL_GFX_ClearFailureState()`. Readout: `bool HAL_GFX_EverDrawn(void)`, a
+  cold-path getter with a plain `bool`; `hal_gfx.h` still does not include
+  `hal.h`. Hot-path cost: one store on the success branch that already existed.
+  **Per incarnation, not per boot.** `display_manager` calls
+  `ClearFailureState()` right after a re-init that returned `HAL_OK`, so the bit
+  answers "the panel in front of me now has answered a drawing call at least
+  once". A run of failures never clears it: losing the panel does not un-draw the
+  frames that already reached it, and a wedged panel is exactly the case that
+  must stay recoverable.
+- **The re-arm path is the repaint, not the re-init.** `HAL_Display_Init()`
+  (`hal_display.c:290-344`) calls only `s_ops->init()`; the ST7796S init sequence
+  clears the panel by writing RAMWR data itself
+  (`hal_display_st7796s.c:623+`, inside `st7796s_run_init_sequence()`, reached at
+  line 682). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
+  clear does not set the bit** -- by design, or a re-init could certify its own
+  success. The bit is cleared by `ClearFailureState()`
+  (`display_manager.c:339`), then `s_panel_generation++` (line 340) makes
+  `ui_producer` force a repaint on its next 250 ms poll, and the first routed draw
+  that succeeds sets it. Until that happens the panel counts as "has not drawn".
+- **One shot per successful-draw epoch** -- a real semantic change, not a detail.
+  The ladder is no longer unbounded in every case. Two paths remain:
+  *re-init keeps failing* -> `ClearFailureState()` never runs, the bit and the
+  run stand, and the 1/2/4/8/16/30 s ladder retries for ever (unchanged);
+  *re-init succeeds but the panel still cannot draw* -> the bit is cleared, the
+  run climbs back to 8, and the guard declines: **one attempt, then silence**
+  until some draw succeeds, which sets the bit and re-arms recovery. Intended: a
+  panel that re-initialises `HAL_OK` and still cannot draw is not helped by
+  re-initialising it again, and each attempt costs ~300 ms of delays plus the
+  full-screen clear. **The trade, recorded:** a panel that would have needed two
+  consecutive re-inits to come back now gets one. It gets a second only if some
+  draw succeeds in between -- and a panel that draws is not the case this rule is
+  for.
+- **`display_manager` uses it as a precondition.**
+  `dm_recover_panel_if_needed()` returns before the attempt when
+  `!HAL_GFX_EverDrawn()`, and logs **once** (`static bool`, at `W`, not per frame
+  and not at `E`): a backend that has never drawn is a capability/build answer,
+  nothing is being retried, so there is nothing to escalate. The failure run is
+  deliberately **not** cleared -- if a draw later succeeds the bit sets, and
+  recovery is available again on the next 8-failure run. The existing
+  `HAL_DISPLAY_BACKEND_NONE` early return stays as an explicit fast path, with a
+  comment saying the new rule already subsumes it (a NONE backend never sets the
+  bit).
+- **Honest scope.** With `CHRONOLINK_HAL_ALLOW_STUB_BACKENDS=n` (the default, in
+  `components/chronolink_hal/Kconfig`) the backend choice does not offer
+  `MAX7219` or `remote` at all, so **no shipped image can select a refusing
+  stub**: the stub loop this closes is reachable only in an
+  `ALLOW_STUB_BACKENDS=y` development build. That is why the fix is a general
+  rule and not a stub special case -- the same
+  eight-failures-with-no-life-ever loop exists for any backend that answers
+  errors from boot, and each of those is now the same one guard rather than one
+  special case per backend.
+- **Host coverage: the bit, not the guard.** `test_gfx_ever_drawn()` in
+  `gfx_font_host_tests` checks six properties against the router double: a
+  cleared state reads false; one successful `DrawPixel` sets it; a following
+  failure leaves it set (run at 1); a successful `FillRect` sets it too, so the
+  bit belongs to routed success and not to one drawing call;
+  `ClearFailureState()` clears it again; and N consecutive failures with no prior
+  success leave it false while the run crosses `DM_RECOVERY_FAIL_THRESHOLD` --
+  the policy input says "do not recover". Suite: **97 checks, 0 failed** in the
+  default build (was 91) and **101 / 0** in the
+  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build (was 95).
+  `display_faces_host_tests` unaffected (174).
+- **Two negative controls**, each on a fresh scratch copy of `chronolink_hal`
+  (`make HAL=<scratch>/chronolink_hal OUT=build_a`), run and reverted:
+  (a) the `s_ever_ok = true` line deleted from the success branch ->
+  `FAIL one successful routed draw sets EverDrawn: the panel has answered`,
+  `FAIL a following failure leaves it set: losing the panel does not un-draw the
+  frames that already reached it`,
+  `FAIL a successful FillRect sets it too -- the bit is per routed success, not
+  per DrawPixel` -- 97 checks, 3 failed;
+  (b) the `s_ever_ok = false` line deleted from `HAL_GFX_ClearFailureState()` ->
+  `FAIL a cleared state reads EverDrawn false -- a fresh incarnation of the panel
+  has not drawn yet`,
+  `FAIL ClearFailureState clears it again: the next verdict is about the new
+  panel, not the one that failed`,
+  `FAIL N consecutive failures with no prior success leave it false: the
+  threshold is crossed but the policy input says do not recover` -- 97 checks,
+  3 failed. The suite exits 1 and `make` exits 2 on both; the unmodified tree is
+  97 / 0, so the reds are the edits. Each control leaves the other side's three
+  checks green, which is why both directions needed their own checks.
+- **Not covered: the guard itself.** `display_manager.c` is not compiled by any
+  host suite (FreeRTOS queues, a task to run on, a real router), so the early
+  return, the once-only `W` line and the untouched run have **no host coverage**
+  -- code reading plus a bench observation, not a test. The bench hook is
+  unaffected: `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` injects its run after a frame
+  that already drew on a healthy panel, so the bit is set and the expected log
+  sequence in the section above is unchanged. **PENDING BENCH** as before.
 
 ### Test Harness (v1)
 
@@ -1650,7 +1770,7 @@ this, and is it proven?"
 | 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
-| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them |
+| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them, and the has-drawn bit that gates recovery (`HAL_GFX_EverDrawn()`) |
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
@@ -1674,10 +1794,10 @@ this, and is it proven?"
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
-| 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter): counters host-tested, path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
+| 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter), now gated on `HAL_GFX_EverDrawn()` so a backend that has never drawn is refused with one `W` line instead of an endless re-init cycle; a re-init that succeeds is one shot per successful-draw epoch (the re-init's own clear is backend-internal, so only a subsequent routed draw re-arms recovery). Counters and the has-drawn bit host-tested, the guard itself host-untested (see the 2026-12-07 section), path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
-| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 91 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
