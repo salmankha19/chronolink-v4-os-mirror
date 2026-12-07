@@ -94,6 +94,16 @@ hal_status_t HAL_Display_Remote_BlitRow(uint16_t x, uint16_t y,
     return HAL_ERR_DEV;
 }
 
+/* No transport means no rect path: refuse rather than accept pixels that go
+   nowhere (Constitution section 12). The router reports it as unsupported. */
+hal_status_t HAL_Display_Remote_BlitRect(uint16_t x, uint16_t y,
+                                         uint16_t w, uint16_t h,
+                                         const uint16_t *pixels16_native)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)pixels16_native;
+    return HAL_ERR_DEV;
+}
+
 /* --------------------------------------------------------------------------
  * Runtime panel dimensions
  *
@@ -127,4 +137,5 @@ const display_backend_ops_t HAL_DISPLAY_REMOTE_OPS = {
     .set_scroll_start  = NULL,
     .get_width         = HAL_Display_Remote_GetWidth,
     .get_height        = HAL_Display_Remote_GetHeight,
+    .blit_rect         = HAL_Display_Remote_BlitRect,
 };

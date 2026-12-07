@@ -5,6 +5,12 @@
 #                the doubles in test_gfx.cpp:
 #                  - the ST7796S fill scratch: payload bytes per fill, the
 #                    colour cache, the BlitRow invalidation, chunking
+#                  - the rect blit: ONE address window per rectangle (CASET,
+#                    RASET and RAMWR counted on their own), native RGB565 high
+#                    byte first, a column clamp that keeps the row stride, and
+#                    the fill-cache invalidation; plus the hal_gfx routing (the
+#                    rect path only when the source rows are dense, one BlitRow
+#                    per row otherwise)
 #                  - HAL_GFX clip rects, checked pixel by pixel against an
 #                    unclipped render
 #                  - MONO_1BPP glyph_w % 8 rejection and 256-byte glyph
@@ -117,7 +123,7 @@ $(INJ_OUT)/test_gfx$(EXE): test_gfx.cpp $(INJ_OBJ) | $(INJ_OUT); $(CXX) $(CXXFLA
 -include $(DEP) $(INJ_OBJ:.o=.d) $(INJ_OUT)/test_gfx.d
 
 test: $(OUT)/test_gfx$(EXE) $(INJ_OUT)/test_gfx$(EXE)
-	@echo "=== gfx/font hot paths (ST7796S fill, clip, glyph geometry, tint LUT) ==="
+	@echo "=== gfx/font hot paths (ST7796S fill + rect blit, clip, glyph geometry, tint LUT) ==="
 	@$(OUT)/test_gfx$(EXE)
 	@echo ""
 	@echo "=== same suite, bench fault injection compiled in ==="

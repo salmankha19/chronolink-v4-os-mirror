@@ -22,6 +22,8 @@ hal_status_t HAL_Display_MAX7219_HasCapability(hal_display_cap_t cap);
 hal_status_t HAL_Display_MAX7219_Deinit(void);
 hal_status_t HAL_Display_MAX7219_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t color);
 hal_status_t HAL_Display_MAX7219_BlitRow(uint16_t x, uint16_t y, const uint32_t *pixels24, uint16_t len);
+hal_status_t HAL_Display_MAX7219_BlitRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                          const uint16_t *pixels16_native);
 
 /* Panel dimensions (single-module default; override at app layer if known) */
 int HAL_Display_MAX7219_GetWidth(void);

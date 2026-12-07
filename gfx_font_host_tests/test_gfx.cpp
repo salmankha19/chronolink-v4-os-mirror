@@ -26,6 +26,19 @@
  *   4. Kconfig wiring       -- the same driver compiled a second time with a
  *      non-default DMA chunk, so a value that never reached the driver cannot
  *      pass.
+ *   5. Rect blit             -- a whole-bitmap blit used to be one BlitRow per
+ *      row, i.e. h address windows and two colour conversions per pixel. The
+ *      new display_backend_ops_t.blit_rect takes native RGB565 and sends one
+ *      address window per rectangle, converting once (hi byte first, the order
+ *      BlitRow already produced). Checked as claims, not vibes: CASET / RASET /
+ *      RAMWR are counted separately and must each be 1 per rect (including a
+ *      rect that needs two chunks), the payload is compared byte for byte
+ *      against src[i] >> 8 / src[i] & 0xFF, a panel-edge clamp must keep the
+ *      source stride w so rows cannot shear, and the fill cache must be
+ *      invalidated. The hal_gfx side is checked against the framebuffer double:
+ *      one rect call and zero BlitRow calls when the rows are dense, the row
+ *      fallback when they are not (horizontal clip, src_x != 0), vertical clip
+ *      still on the fast path, and one failed blit = one failure in the run.
  *
  * The Makefile compiles the REAL hal_display_st7796s.c, hal_gfx.c and
  * font_engine.c (as C) and links them against the doubles below. Nothing here
@@ -93,10 +106,13 @@ static void section(const char *title)
 /* --------------------------------------------------------------------------
  * Double 1: the display router -> a RAM framebuffer
  *
- * hal_gfx calls five router entry points (GetWidth, GetHeight, DrawPixel,
- * FillRect, BlitRow). They store RGB565 here, converting 24-bit the way the
- * ST7796S backend does, so a pixel read back is the pixel that would have gone
- * to the panel.
+ * hal_gfx calls seven router entry points (GetWidth, GetHeight, DrawPixel,
+ * FillRect, BlitRow, BlitRect, and HasBlitRect -- the last only from
+ * HAL_GFX_Init). They store RGB565 here -- the three legacy
+ * drawing calls convert 24-bit the way the ST7796S backend does, BlitRect takes
+ * native RGB565 -- so a pixel read back is the pixel that would have gone to
+ * the panel. HasBlitRect draws nothing: it reports whether this double claims
+ * the rect op at all, which is how the row-path fallback is exercised.
  * -------------------------------------------------------------------------- */
 
 #define FB_W 480
@@ -107,7 +123,9 @@ static hal_gfx_color_t g_fb[FB_W * FB_H];
 static long g_router_out_of_bounds = 0;   /* must stay 0: hal_gfx clips first */
 static long g_router_pixels        = 0;
 static long g_router_fills         = 0;
-static long g_router_blits         = 0;
+static long g_router_blits         = 0;   /* BlitRow calls: one per row chunk  */
+static long g_router_rects         = 0;   /* BlitRect calls: one per bitmap    */
+static long g_router_rect_pixels   = 0;   /* pixels accepted by BlitRect       */
 
 /* Failure injection, off unless a check arms it: while it is set, every drawing
    call below returns g_router_fail_st without touching the framebuffer. That is
@@ -116,6 +134,14 @@ static long g_router_blits         = 0;
    HAL_Display_* report one. */
 static bool         g_router_fail    = false;
 static hal_status_t g_router_fail_st = HAL_ERR_DEV;
+
+/* Emulates an ops table whose blit_rect member is NULL (a legacy custom SDK
+   driver). The reference router answers HAL_ERR_DEV for such a member, so the
+   double does too, and HAL_Display_HasBlitRect() reports the absence. hal_gfx
+   resolves that ONCE in HAL_GFX_Init(), so a check that flips this must call
+   HAL_GFX_Init() again -- which is exactly what display_manager does after a
+   panel re-init. */
+static bool g_router_has_blit_rect = true;
 
 static uint16_t rgb24_to_565(uint32_t c24)
 {
@@ -212,6 +238,34 @@ hal_status_t HAL_Display_BlitRow(uint16_t x, uint16_t y, const uint32_t *pixels2
     return HAL_OK;
 }
 
+/* The rect op: the source is native RGB565 and already clipped by hal_gfx, so
+   there is no conversion here and any out-of-range coordinate is a hal_gfx
+   bug, exactly as for the calls above. */
+hal_status_t HAL_Display_BlitRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                  const uint16_t *pixels16)
+{
+    /* ops->blit_rect == NULL. The router refuses before touching the panel and
+       without locking; see HAL_Display_BlitRect in hal_display.c. */
+    if (!g_router_has_blit_rect) return HAL_ERR_DEV;
+    if (g_router_fail) return g_router_fail_st;
+    if (!pixels16 || w == 0 || h == 0) return HAL_ERR_DEV;
+    g_router_rects++;
+    for (uint16_t row = 0; row < h; ++row) {
+        for (uint16_t col = 0; col < w; ++col) {
+            uint32_t px = (uint32_t)x + col;
+            uint32_t py = (uint32_t)y + row;
+            if (px >= FB_W || py >= FB_H) { g_router_out_of_bounds++; continue; }
+            g_fb[(size_t)py * FB_W + px] = pixels16[(size_t)row * w + col];
+            g_router_rect_pixels++;
+        }
+    }
+    return HAL_OK;
+}
+
+/* Same shape as the router's answer: the ops table's own member, nothing else.
+   hal_gfx asks this once per HAL_GFX_Init() and never on a drawing path. */
+bool HAL_Display_HasBlitRect(void) { return g_router_has_blit_rect; }
+
 /* The ST7796S driver asks the shared bus for its maximum transfer size when
    spi_bus_initialize() reports ESP_ERR_INVALID_STATE. The capture below answers
    ESP_OK instead, so this is only needed to satisfy the linker; it reports the
@@ -240,6 +294,9 @@ struct spi_capture {
     long    data_transfers;  /* transfers with DC high                       */
     long    pixel_bytes;     /* payload bytes sent while RAMWR was open      */
     long    max_data_bytes;  /* largest single DC-high transfer              */
+    long    caset;           /* 0x2A writes: one per address window          */
+    long    raset;           /* 0x2B writes                                  */
+    long    ramwr;           /* 0x2C writes: one per pixel-write phase       */
     size_t  stored;          /* bytes copied into buf (CAP_MAX max)          */
     bool    window_open;     /* last command was RAMWR (0x2C)                */
     uint8_t buf[CAP_MAX];
@@ -310,10 +367,17 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t handle,
 
     if (g_dc_level == 0) {
         /* Command phase. Only RAMWR opens the pixel window; every other
-           command (CASET/RASET included) closes it again. */
+           command (CASET/RASET included) closes it again. CASET, RASET and
+           RAMWR are counted separately: "one address window per rectangle"
+           is a statement about these three numbers, and nothing else in the
+           capture can express it. */
         g_spi.commands++;
         if (t->flags & SPI_TRANS_USE_TXDATA) {
-            g_spi.window_open = (t->tx_data[0] == 0x2C);
+            const uint8_t cmd = t->tx_data[0];
+            if (cmd == 0x2A)      g_spi.caset++;
+            else if (cmd == 0x2B) g_spi.raset++;
+            else if (cmd == 0x2C) g_spi.ramwr++;
+            g_spi.window_open = (cmd == 0x2C);
         } else {
             g_spi.window_open = false;
         }
@@ -508,11 +572,25 @@ static bool scratch_invalidate_and_poison(void)
 
 static bool bytes_all(const uint8_t *buf, size_t n, uint8_t hi, uint8_t lo)
 {
-    if (n < 2) return false;
+    if (n < 2 || (n % 2) != 0) return false;   /* half a pixel is never "all" */
     for (size_t i = 0; i + 1 < n; i += 2) {
         if (buf[i] != hi || buf[i + 1] != lo) return false;
     }
     return true;
+}
+
+/* "The capture holds at least n payload bytes and all n of them are hi/lo."
+ *
+ * The count is written ONCE, on purpose. Spelled as two literals -- `stored >=
+ * n && bytes_all(buf, n, hi, lo)` -- the guard and the compared length are two
+ * copies of one number, and an edit that raises the guard or lowers the
+ * comparison compares FEWER bytes than the check's name claims while still
+ * passing: the silent direction of the same sizing bug that, in the loud
+ * direction, made the rect payload check unable to pass at all (the RECT_WANT
+ * note below). Both directions are pinned by construction here. */
+static bool payload_is(size_t n, uint8_t hi, uint8_t lo)
+{
+    return g_spi.stored >= n && bytes_all(g_spi.buf, n, hi, lo);
 }
 
 static void test_st7796s_fill(void)
@@ -536,7 +614,7 @@ static void test_st7796s_fill(void)
     expect(hs == HAL_OK && g_spi.pixel_bytes == 6,
            "3-pixel FillRect sends 6 payload bytes (was 8192 of scratch work "
            "for every fill)");
-    expect(g_spi.stored >= 6 && bytes_all(g_spi.buf, 6, 0xFF, 0xFF),
+    expect(payload_is(6, 0xFF, 0xFF),
            "3-pixel white FillRect sends white");
 
     /* --- a repeat of the same colour still transmits everything ---------- */
@@ -544,7 +622,7 @@ static void test_st7796s_fill(void)
     hs = HAL_Display_ST7796S_FillRect(11, 21, 3, 1, 0xFFFFFF);
     expect(hs == HAL_OK && g_spi.pixel_bytes == 6,
            "repeat 3-pixel FillRect still sends 6 bytes (cache hit)");
-    expect(g_spi.stored >= 6 && bytes_all(g_spi.buf, 6, 0xFF, 0xFF),
+    expect(payload_is(6, 0xFF, 0xFF),
            "repeat 3-pixel FillRect still sends white");
 
     /* --- the cache stores a COUNT, so a longer run must extend it --------
@@ -554,7 +632,7 @@ static void test_st7796s_fill(void)
     hs = HAL_Display_ST7796S_FillRect(0, 0, 100, 1, 0xFFFFFF);
     expect(hs == HAL_OK && g_spi.pixel_bytes == 200,
            "100-pixel FillRect sends 200 payload bytes");
-    expect(g_spi.stored >= 200 && bytes_all(g_spi.buf, 200, 0xFF, 0xFF),
+    expect(payload_is(200, 0xFF, 0xFF),
            "the 100-pixel run is white to the last byte (the cached prefix is "
            "extended, not trusted)");
 
@@ -562,7 +640,7 @@ static void test_st7796s_fill(void)
     capture_reset();
     hs = HAL_Display_ST7796S_FillRect(0, 0, 4, 1, 0xF80000);   /* red */
     expect(hs == HAL_OK && g_spi.pixel_bytes == 8 &&
-               g_spi.stored >= 8 && bytes_all(g_spi.buf, 8, 0xF8, 0x00),
+               payload_is(8, 0xF8, 0x00),
            "red 4-pixel FillRect sends F8 00 F8 00 F8 00 F8 00 (big-endian RGB565)");
 
     /* --- BlitRow rewrites the shared scratch, so the cache must drop -----
@@ -577,7 +655,7 @@ static void test_st7796s_fill(void)
     capture_reset();
     hs = HAL_Display_ST7796S_FillRect(0, 0, 8, 1, 0xF80000);
     expect(hs == HAL_OK && g_spi.pixel_bytes == 16 &&
-               g_spi.stored >= 16 && bytes_all(g_spi.buf, 16, 0xF8, 0x00),
+               payload_is(16, 0xF8, 0x00),
            "a fill after BlitRow transmits its own colour, not the blit's "
            "(BlitRow invalidates the fill cache)");
 
@@ -588,7 +666,10 @@ static void test_st7796s_fill(void)
            "full-panel Fill sends W*H*2 payload bytes");
     expect(g_spi.max_data_bytes == 8 * 1024,
            "full-panel Fill still hands the bus 8 KB chunks");
-    expect(g_spi.stored >= 4 && bytes_all(g_spi.buf, 4, 0x07, 0xE0),
+    /* A spot check of the first two pixels, not the whole 614 400-byte payload:
+       the length is what the check above asserts, this one says the colour is
+       right at the start of the stream (a stale cached prefix shows here). */
+    expect(payload_is(4, 0x07, 0xE0),
            "full-panel green Fill sends 07 E0");
 
     capture_reset();
@@ -615,6 +696,159 @@ static void test_st7796s_fill(void)
     hs = HAL_Display_ST7796S_FillRect(0, 0, 3, 1, 0x000000);
     expect(hs == HAL_OK && g_spi.pixel_bytes == 6,
            "a 3-pixel fill of the init colour is served from the rebuilt cache");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 1e: BlitRect -- one address window per rectangle, native RGB565
+ *
+ * The op's contract, in three parts, each of which the bytes can prove:
+ *
+ *   - ONE window per rectangle. CASET + RASET + RAMWR are counted, so a rect
+ *     drawn as N rows would show N of each. This is the whole reason the op
+ *     exists: the row path needs one window per row for the same pixels.
+ *   - The source is native RGB565 and goes out high byte first, the same order
+ *     BlitRow writes (the "F8 00" assertion above pins that order for the row
+ *     path; this pins it for the rect path), in row-major order, with no
+ *     RGB565 -> RGB888 -> RGB565 round trip anywhere.
+ *   - A rect clamped by the panel edge must drop COLUMNS without shearing the
+ *     rows below, which is why the source row stride stays `w`.
+ * -------------------------------------------------------------------------- */
+
+/* Distinct in every byte, so a byte swap, a wrong row stride, or a shifted row
+   all change the payload. */
+static const uint16_t g_rect_px[4 * 3] = {
+    0x1234, 0x5678, 0x9ABC, 0xDEF0,
+    0x0F1E, 0x2D3C, 0x4B5A, 0x6978,
+    0xFFFF, 0x8000, 0x07FF, 0x001F,
+};
+
+/* 320 columns x 20 rows: 6400 pixels, i.e. two fills' worth of chunks, so the
+   "one window" claim is tested across a chunk boundary, not just inside one. */
+static uint16_t g_rect_big[ST7796S_WIDTH * 20];
+
+static void test_st7796s_blit_rect(void)
+{
+    section("ST7796S BlitRect: one address window, native RGB565 on the wire");
+
+    /* --- the window: one CASET + one RASET + one RAMWR ------------------- */
+    capture_reset();
+    hal_status_t hs = HAL_Display_ST7796S_BlitRect(10, 20, 4, 3, g_rect_px);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 12 * 2,
+           "a 4x3 BlitRect sends exactly W*H*2 payload bytes");
+    expect(g_spi.caset == 1 && g_spi.raset == 1 && g_spi.ramwr == 1,
+           "a 4x3 BlitRect opens ONE address window (1 CASET, 1 RASET, 1 RAMWR) "
+           "-- the row path sets one per row, three here");
+
+    /* --- the bytes: row-major, high byte first, no conversion -------------
+       The expectation is sized from the pixel count, ONCE: 12 pixels x 2 bytes
+       = 24. The earlier form was `uint8_t want[sizeof(g_rect_px) * 2]`, and
+       sizeof() of a uint16_t array is already a count of BYTES, so it declared
+       48, filled only the first 24 and then compared 48 against a 24-byte
+       payload. `stored >= sizeof(want)` short-circuited, so the check could
+       never pass however correct the driver was -- the DIAG dump below shows
+       all 24 payload bytes matching while it failed. */
+    static_assert(sizeof(g_rect_px) == 4u * 3u * sizeof(uint16_t),
+                  "the rect under test is 4x3 native RGB565 pixels");
+    constexpr size_t RECT_PX   = sizeof(g_rect_px) / sizeof(g_rect_px[0]);  /* 12 */
+    constexpr size_t RECT_WANT = RECT_PX * 2u;                              /* 24 */
+    /* Pin BOTH directions from the geometry: declared bytes == W*H*2 payload
+       bytes. Too large is the bug this check had (short-circuit, always FAIL);
+       too small would compare fewer bytes than the name claims and pass. */
+    static_assert(RECT_WANT == 4u * 3u * 2u,
+                  "the expectation covers the rect's full W*H*2 payload");
+    uint8_t want[RECT_WANT];
+    for (size_t i = 0; i < RECT_PX; ++i) {
+        want[2 * i]     = (uint8_t)(g_rect_px[i] >> 8);
+        want[2 * i + 1] = (uint8_t)(g_rect_px[i] & 0xFF);
+    }
+    bool same = g_spi.stored >= sizeof(want);
+    for (size_t i = 0; same && i < sizeof(want); ++i) {
+        if (g_spi.buf[i] != want[i]) same = false;
+    }
+    if (!same) {
+        /* Diagnostic: both sides of the comparison, offset by offset with the
+           lengths that produced the verdict. A short payload and a wrong byte
+           look identical in a FAIL line, and they are different bugs. */
+        const size_t show = RECT_WANT;   /* 24 */
+        printf("      DIAG rect payload: pixel_bytes=%ld captured=%u expected_buf=%u\n",
+               g_spi.pixel_bytes, (unsigned)g_spi.stored, (unsigned)sizeof(want));
+        printf("      off  want  got\n");
+        for (size_t i = 0; i < show; ++i) {
+            char got[8];
+            if (i < g_spi.stored) snprintf(got, sizeof(got), "%02X", g_spi.buf[i]);
+            else                  snprintf(got, sizeof(got), "--");
+            const bool differs = (i < g_spi.stored) && (want[i] != g_spi.buf[i]);
+            printf("      [%2u] %02X    %s%s\n", (unsigned)i, want[i], got,
+                   differs ? "   <-- DIFFERS" : "");
+        }
+        if (g_spi.stored < sizeof(want)) {
+            printf("      DIAG: capture holds %u of the %u bytes compared -> "
+                   "short-circuit, not one byte was examined\n",
+                   (unsigned)g_spi.stored, (unsigned)sizeof(want));
+        }
+    }
+    expect(same,
+           "the payload is the source in row-major order, each pixel high byte "
+           "then low (12 34 56 78 9A BC DE F0 ...), with no RGB888 round trip");
+
+    /* --- still one window when the payload needs two chunks -------------- */
+    for (size_t i = 0; i < sizeof(g_rect_big) / sizeof(g_rect_big[0]); ++i) {
+        g_rect_big[i] = (uint16_t)(0x1000u + (uint32_t)i * 7u);
+    }
+    capture_reset();
+    hs = HAL_Display_ST7796S_BlitRect(0, 0, ST7796S_WIDTH, 20, g_rect_big);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == (long)ST7796S_WIDTH * 20 * 2 &&
+               g_spi.caset == 1 && g_spi.raset == 1 && g_spi.ramwr == 1,
+           "a 320x20 BlitRect (6400 px, two 8 KB chunks) still uses ONE window "
+           "-- chunking continues the open RAMWR write, it does not restart it");
+    expect(g_spi.max_data_bytes == 8 * 1024,
+           "each chunk of the rect stream is a full DMA transfer, not a row");
+
+    /* --- clamped by the panel edge: columns dropped, rows not sheared ---- */
+    capture_reset();
+    hs = HAL_Display_ST7796S_BlitRect(ST7796S_WIDTH - 2, 10, 4, 2, g_rect_px);
+    uint8_t want_clip[2 * 2 * 2] = {
+        0x12, 0x34, 0x56, 0x78,     /* row 0, columns 0..1 */
+        0x0F, 0x1E, 0x2D, 0x3C,     /* row 1 columns 0..1: NOT 0x4B 0x5A */
+    };
+    /* Declared bytes == the clipped rect's W*H*2 payload, written as the same
+       three factors the pixel_bytes assertion below uses. */
+    static_assert(sizeof(want_clip) == 2u * 2u * sizeof(uint16_t),
+                  "2x2 clipped rect = 2 * 2 * 2 payload bytes");
+    bool same_clip = g_spi.stored >= sizeof(want_clip);
+    for (size_t i = 0; same_clip && i < sizeof(want_clip); ++i) {
+        if (g_spi.buf[i] != want_clip[i]) same_clip = false;
+    }
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 2 * 2 * 2 && same_clip,
+           "a rect clamped to the last two columns sends 2x2 pixels read with "
+           "stride 4: row 1 starts at its own column 0, so the rows are not "
+           "sheared by the clamp");
+
+    /* --- guards ---------------------------------------------------------- */
+    capture_reset();
+    hs = HAL_Display_ST7796S_BlitRect(10, 20, 0, 3, g_rect_px);
+    hal_status_t hs_null = HAL_Display_ST7796S_BlitRect(10, 20, 4, 3, NULL);
+    hal_status_t hs_off  = HAL_Display_ST7796S_BlitRect(ST7796S_WIDTH, 0, 4, 3,
+                                                       g_rect_px);
+    expect(hs == HAL_OK && g_spi.pixel_bytes == 0,
+           "a zero-width BlitRect is a successful no-op with nothing on the bus");
+    expect(hs_null == HAL_ERR_DEV && hs_off == HAL_ERR_DEV,
+           "a NULL source and a rect starting off-panel are refused, not "
+           "clipped into a wrong window");
+
+    /* --- the shared scratch, so the fill cache must drop ------------------
+       Same colour and length as the fill before it: without the invalidation
+       the fill would skip the refill and transmit the rect's words instead. */
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 12, 1, 0xF80000);       /* red */
+    hal_status_t rs = HAL_Display_ST7796S_BlitRect(0, 0, 4, 3, g_rect_px);
+    capture_reset();
+    hs = HAL_Display_ST7796S_FillRect(0, 0, 12, 1, 0xF80000);
+    expect(hs == HAL_OK && rs == HAL_OK && g_spi.pixel_bytes == 24 &&
+               payload_is(24, 0xF8, 0x00),
+           "a fill after BlitRect transmits its own colour, not the rect's "
+           "(BlitRect invalidates the fill cache, as BlitRow does)");
 }
 
 
@@ -729,9 +963,7 @@ static void test_fill_scratch_replacement(void)
     capture_reset();
     hs = HAL_Display_ST7796S_Fill(0xFF0000);                        /* red */
     (void)heap_largest_block(&scratch_bytes);
-    bool fresh_block_painted = (g_spi.stored >= FILL_CHUNK_BYTES_TEST) &&
-                               bytes_all(g_spi.buf, FILL_CHUNK_BYTES_TEST,
-                                         0xF8, 0x00);
+    bool fresh_block_painted = payload_is(FILL_CHUNK_BYTES_TEST, 0xF8, 0x00);
     printf("     scratch replacement: %ld allocations, %ld frees\n",
            g_heap_allocs, g_heap_frees);
     expect(hs == HAL_OK && scratch_bytes == FILL_CHUNK_BYTES_TEST &&
@@ -787,8 +1019,7 @@ static void test_fill_cache_after_deinit(void)
     size_t chunk_bytes = 0;
     (void)heap_largest_block(&chunk_bytes);
     size_t cleared = scratch_word_run(0x0000u);
-    bool blank = (g_spi.stored >= FILL_CHUNK_BYTES_TEST) &&
-                 bytes_all(g_spi.buf, FILL_CHUNK_BYTES_TEST, 0x00, 0x00);
+    bool blank = payload_is(FILL_CHUNK_BYTES_TEST, 0x00, 0x00);
 
     printf("     deinit/init: %u stores into the fresh %u-byte block, first "
            "chunk on the bus: %s\n", (unsigned)cleared, (unsigned)chunk_bytes,
@@ -1063,6 +1294,183 @@ static void test_clip_edges(void)
     HAL_GFX_ResetClip();
     expect(g_router_out_of_bounds == 0,
            "HAL_GFX never hands the router an out-of-range coordinate");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Phase 3b: HAL_GFX_BlitRect -- when the rect op is used, and when it is not
+ *
+ * The rect op carries no source stride, so hal_gfx may only take it when the
+ * bitmap's rows reach the panel whole. The gradient block below makes that
+ * observable: every pixel differs from its neighbours, so a lost row offset, a
+ * kept row stride across a horizontal clamp, or a one-column shift all change
+ * which framebuffer cell holds which value.
+ * -------------------------------------------------------------------------- */
+
+#define BLK_W 6
+#define BLK_H 5
+
+static hal_gfx_color_t g_blk[BLK_W * BLK_H];
+
+static void blk_init(void)
+{
+    for (int y = 0; y < BLK_H; ++y) {
+        for (int x = 0; x < BLK_W; ++x) {
+            g_blk[y * BLK_W + x] = (hal_gfx_color_t)(0x0821u + (uint32_t)y * 0x40u +
+                                                    (uint32_t)x);
+        }
+    }
+}
+
+/* The framebuffer region at (dx,dy) must equal the source sub-rectangle at
+   (sx,sy) pixel for pixel, and nothing else may be painted. */
+static bool fb_matches_block(int dx, int dy, int sx, int sy, int w, int h)
+{
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t i = (size_t)(dy + y) * FB_W + (size_t)(dx + x);
+            if (g_fb[i] != g_blk[(sy + y) * BLK_W + (sx + x)]) return false;
+        }
+    }
+    return fb_count_not(SCENE_BG) == (long)w * (long)h;
+}
+
+static void test_gfx_blit_rect(void)
+{
+    section("HAL_GFX_BlitRect: one router rect call per unclipped bitmap");
+
+    blk_init();
+    HAL_GFX_ResetClip();
+
+    /* --- unclipped: one rect call, no row calls -------------------------- */
+    fb_clear(SCENE_BG);
+    long rects0 = g_router_rects, rows0 = g_router_blits;
+    long px0    = g_router_rect_pixels;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 100, 100, 0, 0, BLK_W, BLK_H);
+    expect(g_router_rects - rects0 == 1 && g_router_blits == rows0 &&
+               g_router_rect_pixels - px0 == BLK_W * BLK_H &&
+               fb_matches_block(100, 100, 0, 0, BLK_W, BLK_H),
+           "an unclipped 6x5 blit is ONE router rect call (zero BlitRow calls) "
+           "and lands pixel for pixel");
+
+    /* --- HAL_GFX_Blit takes the same path -------------------------------- */
+    fb_clear(SCENE_BG);
+    rects0 = g_router_rects; rows0 = g_router_blits;
+    HAL_GFX_Blit(g_blk, BLK_W, BLK_H, 200, 20, 0, 0, BLK_W, BLK_H);
+    expect(g_router_rects - rects0 == 1 && g_router_blits == rows0 &&
+               fb_matches_block(200, 20, 0, 0, BLK_W, BLK_H),
+           "HAL_GFX_Blit is the same implementation, so existing callers get "
+           "the rect path without being changed");
+
+    /* --- vertical clipping is free: still one rect call ------------------ */
+    fb_clear(SCENE_BG);
+    rects0 = g_router_rects; rows0 = g_router_blits;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 100, -2, 0, 0, BLK_W, BLK_H);
+    expect(g_router_rects - rects0 == 1 && g_router_blits == rows0 &&
+               fb_matches_block(100, 0, 0, 2, BLK_W, 3),
+           "a vertically clipped blit stays on the rect path: one call, the "
+           "top two source rows dropped, the rest still aligned");
+
+    /* --- horizontal clipping is not: the rows stop being dense ----------- */
+    fb_clear(SCENE_BG);
+    rects0 = g_router_rects; rows0 = g_router_blits;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, -2, 40, 0, 0, BLK_W, BLK_H);
+    expect(g_router_rects == rects0 && g_router_blits - rows0 == BLK_H &&
+               fb_matches_block(0, 40, 2, 0, 4, BLK_H),
+           "a horizontally clipped blit falls back to one BlitRow per row and "
+           "is not sheared (every row still starts at source column 2)");
+
+    /* --- a source sub-rectangle has a stride, so the op cannot take it --- */
+    fb_clear(SCENE_BG);
+    rects0 = g_router_rects; rows0 = g_router_blits;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 300, 40, 2, 1, 3, 2);
+    expect(g_router_rects == rects0 && g_router_blits - rows0 == 2 &&
+               fb_matches_block(300, 40, 2, 1, 3, 2),
+           "a source sub-rectangle (src_x != 0) stays on the row path: 3 "
+           "columns of a 6-wide block are not contiguous in memory");
+
+    /* --- the clip rect, not only the panel edge -------------------------- */
+    HAL_GFX_SetClip(120, 120, 3, 2);
+    fb_clear(SCENE_BG);
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 118, 119, 0, 0, BLK_W, BLK_H);
+    bool clip_ok = fb_matches_block(120, 120, 2, 1, 3, 2);
+    HAL_GFX_ResetClip();
+    expect(clip_ok,
+           "the clip rect is honoured: a blit crossing it paints only the 3x2 "
+           "intersection, from the right source pixels, and clips in both axes");
+
+    /* --- one failed rect call moves the recovery run by one -------------- */
+    HAL_GFX_ClearFailureState();
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_BUS;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 0, 0, 0, 0, BLK_W, BLK_H);
+    bool one = (HAL_GFX_GetConsecutiveFailures() == 1);
+    g_router_fail = false;
+    HAL_GFX_ClearFailureState();
+    expect(one && g_router_out_of_bounds == 0,
+           "a failed blit is ONE failure in the recovery counters (it used to "
+           "be one per row), and hal_gfx still never hands the router an "
+           "out-of-range coordinate");
+}
+
+
+/* --------------------------------------------------------------------------
+ * Capability absence vs. bus fault
+ *
+ * The dense path has two reasons to fall back to rows. The geometric one is
+ * covered above; this is the capability one. It has to be a gate, not a failed
+ * call: HAL_ERR_DEV from a missing op is indistinguishable from HAL_ERR_DEV from
+ * a wedged bus at the counter, so counting it would march s_fail_run towards
+ * DM_RECOVERY_FAIL_THRESHOLD and re-init a panel that is merely missing an
+ * optimisation. Three checks: the pixels, the counters, and the fact that the
+ * gate does not swallow a real error.
+ * -------------------------------------------------------------------------- */
+
+static void test_gfx_blit_rect_absent(void)
+{
+    section("HAL_GFX_BlitRect: a backend without the rect op is not a fault");
+
+    blk_init();
+
+    /* Nail the capability to "absent" and re-run the one function that asks.
+       HAL_GFX_Init() is also what display_manager calls after a panel re-init,
+       so this is the production path, not a test-only hook. */
+    g_router_has_blit_rect = false;
+    HAL_GFX_Init();
+    HAL_GFX_ClearFailureState();
+
+    fb_clear(SCENE_BG);
+    long rects0 = g_router_rects, rows0 = g_router_blits;
+    long oob0   = g_router_out_of_bounds;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 100, 100, 0, 0, BLK_W, BLK_H);
+    expect(g_router_rects == rects0 && g_router_blits - rows0 == BLK_H &&
+               fb_matches_block(100, 100, 0, 0, BLK_W, BLK_H) &&
+               g_router_out_of_bounds == oob0,
+           "with no rect op the same dense blit takes the row path: zero rect "
+           "calls, one BlitRow per row, and the same pixels the fast path "
+           "paints (byte for byte -- the RGB565 round trip is lossless)");
+
+    expect(HAL_GFX_GetConsecutiveFailures() == 0 &&
+               HAL_GFX_GetFailureCount() == 0 &&
+               HAL_GFX_GetLastError() == 0 &&
+               HAL_GFX_GetConsecutiveFailures() < DM_RECOVERY_FAIL_THRESHOLD,
+           "capability absence is not a bus fault: zero failure ticks, the "
+           "consecutive run stays 0, so the panel re-init threshold is never "
+           "approached");
+
+    /* And the gate must only suppress absence: with the op present, the very
+       same blit that fails still counts, once. */
+    g_router_has_blit_rect = true;
+    HAL_GFX_Init();
+    HAL_GFX_ClearFailureState();
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_BUS;
+    HAL_GFX_BlitRect(g_blk, BLK_W, BLK_H, 0, 0, 0, 0, BLK_W, BLK_H);
+    bool one = (HAL_GFX_GetConsecutiveFailures() == 1);
+    g_router_fail = false;
+    HAL_GFX_ClearFailureState();
+    expect(one, "restoring the op restores the counting: one failed dense blit "
+                "with an implemented blit_rect is still exactly one failure");
 }
 
 
@@ -1637,20 +2045,22 @@ static void test_gfx_failure_counters(void)
            "lifetime count is N");
 
     /* Capture covers fill and blit, not only the single-pixel path: one fill
-       plus a 2x2 blit (two BlitRow calls) add three more failures. */
+       plus a 2x2 blit. The blit is now ONE rect call rather than two BlitRow
+       calls, so the run grows by two in total, not by three. */
     HAL_GFX_FillRect(0, 0, 4, 4, HAL_GFX_ColorFromRGB(0, 0, 0));
     const bool fill_counted = (HAL_GFX_GetConsecutiveFailures() == k_n + 1);
     static const hal_gfx_color_t k_px[4] = { 0, 0, 0, 0 };
     HAL_GFX_Blit(k_px, 2, 2, 0, 0, 0, 0, 2, 2);
-    expect(fill_counted && HAL_GFX_GetConsecutiveFailures() == k_n + 3,
-           "FillRect and both BlitRow chunks are captured too");
+    expect(fill_counted && HAL_GFX_GetConsecutiveFailures() == k_n + 2,
+           "FillRect and the blit are captured too: the 2x2 blit is one router "
+           "call, so the run grows by one, not by one per row");
 
     /* A different status replaces the last error without breaking the run. */
     g_router_fail_st = HAL_ERR_INIT;
     HAL_GFX_DrawPixel(0, 0, HAL_GFX_ColorFromRGB(0, 0, 0));
     expect(HAL_GFX_GetLastError() == (int)HAL_ERR_INIT &&
-           HAL_GFX_GetConsecutiveFailures() == k_n + 4 &&
-           HAL_GFX_GetFailureCount() == k_n + 4,
+           HAL_GFX_GetConsecutiveFailures() == k_n + 3 &&
+           HAL_GFX_GetFailureCount() == k_n + 3,
            "a new status replaces the last error and the run keeps counting");
 
     /* ClearFailureState is what display_manager calls after a re-init succeeded:
@@ -1794,12 +2204,15 @@ int main(void)
 
     test_rgb565_round_trip();
     test_st7796s_fill();
+    test_st7796s_blit_rect();
     test_fill_store_count();
     test_fill_scratch_replacement();
     test_fill_cache_after_deinit();
     test_chunk_config_wiring();
     test_clipping();
     test_clip_edges();
+    test_gfx_blit_rect();
+    test_gfx_blit_rect_absent();
     test_font_glyph_geometry();
     test_tint_lut();
     test_tint_scaled_size();

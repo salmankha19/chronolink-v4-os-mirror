@@ -1,10 +1,11 @@
 # `gfx_font_host_tests`
 
 Host-side checks for the display hot paths fixed on `feat/gfx-hotpath-fixes`
-and its follow-up: the ST7796S fill scratch and its colour cache (including the
-Deinit + Init invalidation pair), mono glyph geometry, the tint table, the
-hoisted column map, and the live Kconfig route into the driver's DMA chunk. No
-ESP-IDF, no hardware, no panel — `gcc` and `g++` are the only requirements.
+and its follow-ups: the ST7796S fill scratch and its colour cache (including the
+Deinit + Init invalidation pair), the rect blit and its one-address-window
+contract, mono glyph geometry, the tint table, the hoisted column map, and the
+live Kconfig route into the driver's DMA chunk. No ESP-IDF, no hardware, no
+panel — `gcc` and `g++` are the only requirements.
 
 ```
 make test     # build and run (CI job: gfx-font-host-tests)
@@ -18,8 +19,8 @@ doubles in `test_gfx.cpp`:
 
 | Source | Why it is compiled here |
 |---|---|
-| `components/chronolink_hal/src/hal_display_st7796s.c` | the fill scratch, the fill cache, and the driver's own init sequence |
-| `components/chronolink_hal/src/hal_gfx.c` | clip-rect arithmetic and the draw primitives |
+| `components/chronolink_hal/src/hal_display_st7796s.c` | the fill scratch, the fill cache, the rect blit (one window, native RGB565), and the driver's own init sequence |
+| `components/chronolink_hal/src/hal_gfx.c` | clip-rect arithmetic, the draw primitives, and the blit routing (rect op vs per-row fallback) |
 | `components/font_engine/src/font_engine.c` | registration rules, mono glyph indexing, the tint LUT |
 
 Nothing in this directory re-implements the code under test. The one exception
@@ -61,6 +62,26 @@ it exists solely so the table can be proved equivalent to it.
    and an absent panel cannot drive it either: it produces no router errors at
    all. A build-only injector (`CHRONOLINK_DEBUG_FORCE_PANEL_FAULT`) is what makes
    the path reachable, on a bench and in the second build below.
+5. **Rect blit** (2026-12-07). `HAL_GFX_Blit()` sent a whole bitmap as one
+   `HAL_Display_BlitRow()` per row: `h` address windows (`CASET` + `RASET` each,
+   twice the bus traffic for the instructions alone) and, per pixel, RGB565 ->
+   RGB888 -> RGB565 followed by the byte split. The new, appended
+   `display_backend_ops_t.blit_rect` takes **native RGB565** and sets **one**
+   address window for the whole rectangle, so the cost is one shift and one mask
+   per pixel and no second conversion. Behaviour (`HAL_GFX_BlitRect()`,
+   `HAL_GFX_Blit()`, the tint path in `font_engine`, `DM_CMD_BLIT_ICON`) is
+   unchanged. A backend answers the op in one of three ways: implement it
+   (`st7796s`), export a stub that returns `HAL_ERR_DEV` without drawing
+   (`max7219`, `remote`), or leave the member `NULL` (the frozen third-party
+   driver table, which has no rect member). The last two are capability
+   answers, not faults, and `hal_gfx` must not learn about them by calling:
+   it resolves `HAL_Display_HasBlitRect()` **once** in `HAL_GFX_Init()` and,
+   when the answer is false, draws the bitmap on its row path — identical
+   pixels, one address window per row, and **zero** failure ticks, so a backend
+   that merely lacks the op never marches the recovery run towards
+   `DM_RECOVERY_FAIL_THRESHOLD` and re-initialises a healthy panel. A genuine
+   `HAL_ERR_DEV` from an implemented op is still counted, once per bitmap.
+   That distinction is what `test_gfx_blit_rect_absent` pins.
 
 ## How the doubles are split
 
@@ -111,7 +132,7 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
 
 ## Coverage
 
-- **72 checks** in the default build, **76** in the second build described below
+- **91 checks** in the default build, **95** in the second build described below
   (`-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`), `gcc`/`g++` `-Wall -Wextra` clean,
   well under a second. `make test` runs both and then checks both binaries with
   `nm`.
@@ -135,6 +156,40 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
   a row (640 B), not a chunk; and the fill that follows reallocates 8 KB and
   paints every word of the fresh block, so neither poison nor the freed
   buffer's contents can reach the panel.
+- Rect blit, the op's three claims (`test_st7796s_blit_rect`). `CASET`, `RASET`
+  and `RAMWR` are counted on their own, so **one address window per rectangle**
+  is a number and not a promise: 1 / 1 / 1 for a 4x3 rect, and 1 / 1 / 1 again
+  for a 320x20 rect whose 6400 pixels need two 8 KB chunks (chunking continues
+  the open `RAMWR`, it does not restart it), with the largest transfer still
+  8 KB. The payload is compared byte for byte against `src[i] >> 8` then
+  `src[i] & 0xFF`, in row-major order — a byte swap, a lost row stride or an
+  RGB565 -> RGB888 -> RGB565 round trip all change it. And a rect clamped by the
+  panel edge must drop **columns** without shearing: the source is still read
+  with `w` as its stride, so row 1 starts at its own column 0 (the check
+  asserts the second row's bytes are `0F 1E 2D 3C`, not `4B 5A`). Guards too: a
+  zero-width rect is a successful no-op with nothing on the bus, a NULL source
+  and a rect starting off-panel are refused. Finally the scratch invalidation:
+  a fill after a blit transmits its own colour, not the rect's words.
+- Rect blit, the routing (`test_gfx_blit_rect`), against a framebuffer double
+  whose every neighbour differs, so a lost row offset, a kept stride across a
+  horizontal clamp or a one-column shift cannot hide. An unclipped bitmap is
+  **one** rect call and **zero** `BlitRow` calls; `HAL_GFX_Blit()` behaves
+  identically (it *is* `HAL_GFX_BlitRect()` now, so existing callers were not
+  touched); a vertically clipped blit stays on the fast path (one call, top
+  rows dropped, the rest still aligned); a horizontally clipped blit and a
+  `src_x != 0` sub-rectangle fall back to one `BlitRow` per row and neither
+  shears; the clip rect is honoured in both axes, not only the panel edge; and
+  one failed blit is **one** failure in the recovery counters, not one per row.
+- Rect blit, the capability gate (`test_gfx_blit_rect_absent`), against the same
+  double told to answer "no rect op" the way the reference router does for a
+  NULL `blit_rect` (the capability query says false, the call itself refuses).
+  `HAL_GFX_Init()` is re-run, because that is the one place `hal_gfx` asks: the
+  same dense bitmap then produces `BLK_H` `BlitRow` calls, **zero** rect calls
+  and the same pixels the fast path paints, byte for byte. The counters are the
+  point — run, lifetime count and last error all stay **0**, so a backend
+  without the op cannot approach `DM_RECOVERY_FAIL_THRESHOLD`. And the gate
+  suppresses only absence: with the op restored, one failing dense blit counts
+  exactly one again.
 - Kconfig, chunk size: the whole suite runs at the Kconfig defaults, where a
   driver that ignored `CONFIG_*` would look identical — so a second copy of the
   driver is built with `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB=4` and one
@@ -175,12 +230,12 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
   opt-in `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build: `HAL_GFX_InjectFailures(n)`
   sets the counters as if the last n router calls had failed, and
   `display_manager` calls it once after the first command-carrying frame. This
-  suite is built twice, and the second build (76 checks) proves the injected state
+  suite is built twice, and the second build (95 checks) proves the injected state
   is the state real failures leave: an injected run of N matches N real failures
   on run, lifetime count **and** last error; it crosses the same
   `DM_RECOVERY_FAIL_THRESHOLD`; a success resets it the same way; `n` **sets** the
   run instead of appending (3 over a run of 6 reads 3); and `n == 0` clears the
-  run while keeping the lifetime count and the last error. The default build (72
+  run while keeping the lifetime count and the last error. The default build (91
   checks) checks the corollary — no failure state without a router call — and
   `make test` then runs `nm` on both binaries: `HAL_GFX_InjectFailures` must be
   **absent** from the default one and **present** in the injection one. That pair
@@ -194,9 +249,10 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
   resets the run to 0 and leaves the lifetime count alone; **7** consecutive
   failures stop one short of `DM_RECOVERY_FAIL_THRESHOLD` and the **8th** reaches
   it; the last error tracks the most recent status (`-2`, `-3`, `-1` all
-  observed) while the run keeps counting; `FillRect` and both `BlitRow` chunks of
-  a 2x2 blit are captured too, so the counters are not a `DrawPixel`-only
-  side-channel; and `ClearFailureState()` zeroes all three. The threshold comes
+  observed) while the run keeps counting; `FillRect` and a 2x2 blit are captured
+  too (the blit is **one** rect call now, so the run grows by one rather than one
+  per row), so the counters are not a `DrawPixel`-only side-channel; and
+  `ClearFailureState()` zeroes all three. The threshold comes
   from `display_manager.h` (`DM_RECOVERY_FAIL_THRESHOLD`), not from a literal
   here — so the test cannot drift from the policy — and including that header in
   a pure host translation unit is itself a check that it needs no ESP-IDF or
@@ -215,8 +271,13 @@ Counts are the suite size on the day the control was run: the rows recorded
 before 2026-12-06 say **61 checks**, the failure-counter rows say **70**, and the
 three injection rows after them say **72** (default build) and **76** (the
 `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build). Each run starts from an unmodified
-scratch copy that passes 72 / 0 and 76 / 0, so every red below is the injected
-edit and not the copy.
+scratch copy that passed 72 / 0 and 76 / 0 on those days — so every red below is
+the injected edit and not the copy. The suite has since grown (the rect blit
+delta added sixteen checks and the rect-op presence gate three more: **91 / 0**
+and **95 / 0** today), so an unmodified scratch copy now passes 91 / 0 and
+95 / 0; the quoted reds are unchanged, only the green total around them is
+larger. The rect delta's own controls are listed in the section after this one,
+which is explicitly **not** a record of runs.
 
 | Injected fault | Result |
 |---|---|
@@ -235,7 +296,7 @@ edit and not the copy.
 | The column map samples `(dx * dst_w) / g->w` instead of `(dx * g->w) / dst_w` | `FAIL a tinted draw at half height (dst_w 40, g->w 80) is bit-identical to the non-tinted sampling passed through the deleted per-pixel blend: hoisting sx into a column map changes no pixel` — 61 checks, 1 failed, exit 1, and the run prints `262400 pixels compared at 40x40 …, 201382 mismatches`. The 1 126 400-pixel sweep at `dst_w == g->w` stays green, which is exactly why the scaled sweep had to be added |
 | The static LUT built once and never rebuilt | `FAIL repeating the first pair after a different one reproduces it pixel for pixel`, with the unscaled and scaled blend sweeps — 61 checks, 3 failed, exit 1 |
 | `gfx_note_status()` no longer resets the run on `HAL_OK` | `FAIL a successful router call resets the run to 0 and leaves the lifetime count at 1` — 70 checks, 1 failed, non-zero exit. Nothing else moves: the failures-only checks never relied on the reset |
-| The run saturates at 7 instead of `UINT32_MAX` | `FAIL the Nth consecutive failure reaches it`, `FAIL FillRect and both BlitRow chunks are captured too`, `FAIL a new status replaces the last error and the run keeps counting` — 70 checks, 3 failed. The N-1 check still passes, which is exactly why the pair is needed: a counter that never crosses the threshold would look correct one short of it |
+| The run saturates at 7 instead of `UINT32_MAX` | `FAIL the Nth consecutive failure reaches it`, `FAIL FillRect and both BlitRow chunks are captured too` (the check's wording since the rect op: `FAIL FillRect and the blit are captured too: the 2x2 blit is one router call, so the run grows by one, not by one per row`), `FAIL a new status replaces the last error and the run keeps counting` — 70 checks, 3 failed. The N-1 check still passes, which is exactly why the pair is needed: a counter that never crosses the threshold would look correct one short of it |
 | `s_last_err = (int)st;` removed (the status is dropped again) | `FAIL one failed router call moves the run, the lifetime count and the last error together (status kept as -2, not swallowed)`, `FAIL after the run the last error is the most recent status and the lifetime count is N`, `FAIL a new status replaces the last error and the run keeps counting` — 70 checks, 3 failed |
 | `s_fail_total++` removed (no lifetime count) | The three above plus `FAIL a successful router call resets the run to 0 and leaves the lifetime count at 1` — 70 checks, 4 failed |
 | `HAL_GFX_ClearFailureState()` no longer zeroes the run | `FAIL ClearFailureState zeroes the run, the lifetime count and the last error` — 70 checks, 1 failed, and that check only |
@@ -274,6 +335,58 @@ injection build; *is it absent from a shipped image* is a link-time property, so
 it is the `nm` pair at the end of `make test`. The first of the three rows is the
 proof that the pair is load-bearing — with the `#if` deleted, every suite check
 still passed (72 / 0 and 76 / 0) and only the symbol check went red.
+
+## Rect-blit controls (each was run)
+
+The table above records runs. The six below are the rect delta's controls: the
+edit, the check that caught it and the count it produced. Each was executed on
+this machine against a scratch copy of `components/chronolink_hal`
+(`make HAL=<scratch>/chronolink_hal OUT=<scratch>/build test`), on a tree whose
+unmodified copy passes **91 / 0**, and **95 / 0** with the injection build. The
+counts below are the default suite's; `make` stops at the first non-zero suite.
+
+| # | Injected fault | Measured |
+|---|---|---|
+| A | `HAL_Display_ST7796S_BlitRect()` re-opens the address window inside its chunk loop (one `CASET` + `RASET` + `RAMWR` per row instead of one for the rect) | 91 checks, 2 failed: `FAIL a 4x3 BlitRect opens ONE address window (1 CASET, 1 RASET, 1 RAMWR) -- the row path sets one per row, three here` and `FAIL a 320x20 BlitRect (6400 px, two 8 KB chunks) still uses ONE window -- chunking continues the open RAMWR write, it does not restart it`. The payload and clamp checks stay green: re-opening a window moves the window count, not the bytes |
+| B | the two stores in `st7796s_scratch_from_rgb565()` swapped (low byte first) | 91 checks, 2 failed: `FAIL the payload is the source in row-major order, each pixel high byte then low (12 34 56 78 9A BC DE F0 ...), with no RGB888 round trip` and `FAIL a rect clamped to the last two columns sends 2x2 pixels read with stride 4: row 1 starts at its own column 0, so the rows are not sheared by the clamp`. The DIAG dump prints `expected_buf=24` with `[ 0] 12 34 <-- DIFFERS`, `[ 1] 34 12 <-- DIFFERS`, so the swap lands exactly on the bytes the check reads |
+| C | `const bool rows_contiguous = (vis_w == w);` forced to `true` in the driver's rect loop | 91 checks, 1 failed: `FAIL a rect clamped to the last two columns sends 2x2 pixels read with stride 4: row 1 starts at its own column 0, so the rows are not sheared by the clamp`. The count check beside it still passes (8 payload bytes either way), so only the byte comparison can see a shear |
+| D | `st7796s_fill_cache_invalidate()` deleted at the end of the rect blit | 91 checks, 1 failed: `FAIL a fill after BlitRect transmits its own colour, not the rect's (BlitRect invalidates the fill cache, as BlitRow does)` |
+| E | the geometry guard loosened to `if (s_blit_rect_op && src_w_clip == src_w)` (both `out_w == src_w` and `src_x == 0` dropped) | 91 checks, 2 failed: `FAIL a horizontally clipped blit falls back to one BlitRow per row and is not sheared (every row still starts at source column 2)` and `FAIL the clip rect is honoured: a blit crossing it paints only the 3x2 intersection, from the right source pixels, and clips in both axes`. **Not** the `src_x != 0` sub-rectangle check: `src_w_clip == src_w` still blocks it, and `src_x == 0` is unreachable-redundant — `hal_gfx.c:475` clamps `src_w_clip` to `src_w - src_x`, so `src_w_clip == src_w` already implies `src_x == 0`. The term documents intent; no injected fault can make it load-bearing |
+| F | **the presence gate removed** — `s_blit_rect_op &&` dropped from the fast-path condition in `HAL_GFX_BlitRect()` | 91 checks, 2 failed: `FAIL with no rect op the same dense blit takes the row path: zero rect calls, one BlitRow per row, and the same pixels the fast path paints (byte for byte -- the RGB565 round trip is lossless)` and `FAIL capability absence is not a bus fault: zero failure ticks, the consecutive run stays 0, so the panel re-init threshold is never approached`. The third check (`restoring the op restores the counting ...`) stays green, so the gate is doing the work rather than masking every counter |
+
+Row F is the one that matters for the gate: delete it and the suite stops
+distinguishing "this backend has no rect op" from "the bus just died", which is
+the whole reason `HAL_Display_HasBlitRect()` exists.
+
+These runs also found a bug in the harness, which is why B and the payload check
+are worth quoting together. The expectation was declared
+`uint8_t want[sizeof(g_rect_px) * 2]`; `sizeof` of a `uint16_t[12]` is already 24
+*bytes*, so `* 2` declared 48 while the payload is 24. `stored (24) >=
+sizeof(want) (48)` short-circuited, so the check compared no bytes at all and
+could never pass, however correct the driver was — it failed on a green tree and
+its `FAIL` text was indistinguishable from a real byte swap. The dump added for
+the diagnosis printed `pixel_bytes=24 captured=24 expected_buf=48` with all 24
+payload bytes matching. The buffer is now sized `RECT_PX * 2` once, guarded by a
+`static_assert` on the 4x3 shape, and B is the run that proves the check bites.
+`FAIL`s from this check now print that side-by-side dump (offset, wanted byte,
+captured byte, and the two lengths), so a short payload and a wrong byte can be
+told apart without a rebuild.
+
+The class was then swept through every host suite for both directions. It was
+the only instance: `test_face0.cpp` and the other suites compare with
+`memset`/`memcmp` against `sizeof <same object>`, which cannot double-count, and
+no other `sizeof(...) * 2` exists on an expectation buffer. The silent direction
+was closed at the same time. Seven checks spelled the count twice --
+`g_spi.stored >= n && bytes_all(g_spi.buf, n, ...)` -- so raising the guard or
+lowering the comparison on a later edit would compare fewer bytes than the
+check's name claims and still pass; they now call `payload_is(n, hi, lo)`, which
+writes the count once, and `bytes_all` refuses an odd count instead of ignoring a
+trailing byte. (The fill-after-`BlitRect` check had no capture guard at all: a
+short payload there would have compared stale bytes left by the previous
+capture.) Both rect expectations are pinned by `static_assert`:
+`RECT_WANT == 4 * 3 * 2` and `sizeof(want_clip) == 2 * 2 * sizeof(uint16_t)`.
+Control B was re-run after the refactor and still gives **91 checks, 2 failed**
+on the same two checks, so collapsing the pairs did not blunt the comparison.
 
 ## Limits
 

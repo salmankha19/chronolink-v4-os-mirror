@@ -961,6 +961,99 @@ hal_status_t HAL_Display_ST7796S_BlitRow(uint16_t x, uint16_t y, const uint32_t 
     return HAL_OK;
 }
 
+/* Serialize `count` native RGB565 pixels into the scratch in the order the
+   panel expects: high byte first, low byte second -- the same big-endian word
+   order BlitRow writes (pinned by gfx_font_host_tests' "F8 00" assertion).
+   This is one shift and one mask per pixel; the BlitRow path paid RGB565 ->
+   RGB888 -> RGB565 plus this split for the same pixels. */
+static void st7796s_scratch_from_rgb565(const uint16_t *src, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t c = src[i];
+        st7796s_fill_dma_buf[2 * i]     = (uint8_t)(c >> 8);
+        st7796s_fill_dma_buf[2 * i + 1] = (uint8_t)(c & 0xFF);
+    }
+}
+
+hal_status_t HAL_Display_ST7796S_BlitRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                          const uint16_t *pixels16_native)
+{
+    if (!st7796s_initialized) return HAL_ERR_INIT;
+    if (w == 0 || h == 0) return HAL_OK;
+    if (!pixels16_native) return HAL_ERR_DEV;
+    if (x >= ST7796S_WIDTH || y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
+
+    /* Clip the destination window to the panel, exactly as FillRect does. The
+       source is always read with `w` as its row stride, so clipping columns
+       drops pixels without shearing the rows below them. */
+    uint32_t x2 = (uint32_t)x + (uint32_t)w - 1u;
+    uint32_t y2 = (uint32_t)y + (uint32_t)h - 1u;
+    if (x2 >= (uint32_t)ST7796S_WIDTH)  x2 = (uint32_t)ST7796S_WIDTH - 1u;
+    if (y2 >= (uint32_t)ST7796S_HEIGHT) y2 = (uint32_t)ST7796S_HEIGHT - 1u;
+
+    uint16_t vis_w = (uint16_t)(x2 - (uint32_t)x + 1u);
+    uint16_t vis_h = (uint16_t)(y2 - (uint32_t)y + 1u);
+
+    size_t chunk_pixels = FILL_CHUNK_PIXELS;
+    if (!ensure_fill_dma_buf(chunk_pixels * 2u)) return HAL_ERR_INIT;
+
+    /* ONE address window for the whole rectangle, one RAMWR. Every transmit
+       below continues that write -- the panel's address counter walks the rows
+       for us. This is the entire point of the op: the row path needs `vis_h`
+       windows (CASET + RASET each) for the same pixels. */
+    esp_err_t addr_err = st7796s_set_address_window(x, y, (uint16_t)x2, (uint16_t)y2);
+    if (addr_err != ESP_OK) return map_esp_err(addr_err);
+    addr_err = st7796s_write_memory_prepare();
+    if (addr_err != ESP_OK) return map_esp_err(addr_err);
+
+    /* The scratch no longer holds one repeated colour word, so the fill
+       cache's colour/filled are stale -- the same invalidation BlitRow does,
+       and jointly load-bearing with Deinit's for the realloc path. */
+    st7796s_fill_cache_invalidate();
+
+    /* Unclipped columns mean the rows are contiguous in the source, so the
+       whole rect can stream as a few full-chunk transfers. A horizontally
+       clipped rect must not let a chunk cross a row end: the next row's first
+       visible pixel would land one column early. */
+    const bool rows_contiguous = (vis_w == w);
+    const size_t total = (size_t)vis_w * (size_t)vis_h;
+    size_t done = 0;
+    uint16_t row = 0;
+    uint16_t row_done = 0;
+    unsigned chunks_sent = 0;
+
+    while (done < total) {
+        size_t to_send;
+        const uint16_t *src;
+
+        if (rows_contiguous) {
+            to_send = total - done;
+            if (to_send > chunk_pixels) to_send = chunk_pixels;
+            src = pixels16_native + done;
+        } else {
+            if (row_done == vis_w) { ++row; row_done = 0; }
+            to_send = (size_t)vis_w - (size_t)row_done;
+            if (to_send > chunk_pixels) to_send = chunk_pixels;
+            src = pixels16_native + (size_t)row * (size_t)w + (size_t)row_done;
+            row_done = (uint16_t)(row_done + to_send);
+        }
+
+        st7796s_scratch_from_rgb565(src, to_send);
+
+        esp_err_t e = st7796s_send_data_raw(st7796s_fill_dma_buf, to_send * 2u);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "BlitRect chunk failed: %s", esp_err_to_name(e));
+            return map_esp_err(e);
+        }
+
+        done += to_send;
+        ++chunks_sent;
+        if ((chunks_sent & 0x7) == 0) taskYIELD();
+    }
+
+    return HAL_OK;
+}
+
 /* --------------------------------------------------------------------------
  * Runtime panel dimensions
  * -------------------------------------------------------------------------- */
@@ -994,4 +1087,5 @@ const display_backend_ops_t HAL_DISPLAY_ST7796S_OPS = {
     .set_scroll_start  = HAL_Display_ST7796S_SetScrollStart,
     .get_width         = HAL_Display_ST7796S_GetWidth,
     .get_height        = HAL_Display_ST7796S_GetHeight,
+    .blit_rect         = HAL_Display_ST7796S_BlitRect,
 };

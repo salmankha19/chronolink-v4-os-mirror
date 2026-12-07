@@ -163,11 +163,11 @@ static void dm_execute_cmd(const dm_cmd_t *cmd)
             }
         }
         if (idx >= 0) {
-            HAL_GFX_Blit(s_icons[idx].data,
-                         s_icons[idx].w, s_icons[idx].h,
-                         cmd->arg.icon.x, cmd->arg.icon.y,
-                         0, 0,
-                         s_icons[idx].w, s_icons[idx].h);
+            HAL_GFX_BlitRect(s_icons[idx].data,
+                             s_icons[idx].w, s_icons[idx].h,
+                             cmd->arg.icon.x, cmd->arg.icon.y,
+                             0, 0,
+                             s_icons[idx].w, s_icons[idx].h);
         } else {
             ESP_LOGW(TAG, "Icon id=%d not found", cmd->arg.icon.icon_id);
         }

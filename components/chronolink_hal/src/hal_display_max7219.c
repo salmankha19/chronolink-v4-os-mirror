@@ -108,6 +108,17 @@ hal_status_t HAL_Display_MAX7219_BlitRow(uint16_t x, uint16_t y,
     return HAL_ERR_DEV;
 }
 
+/* No rect path exists on a MAX7219 matrix, so the stub refuses instead of
+   accepting pixels it cannot show (Constitution section 12). The router turns
+   a HAL_ERR_DEV here into "unsupported", and hal_gfx keeps its row path. */
+hal_status_t HAL_Display_MAX7219_BlitRect(uint16_t x, uint16_t y,
+                                          uint16_t w, uint16_t h,
+                                          const uint16_t *pixels16_native)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)pixels16_native;
+    return HAL_ERR_DEV;
+}
+
 /* --------------------------------------------------------------------------
  * Runtime panel dimensions
  *
@@ -148,4 +159,5 @@ const display_backend_ops_t HAL_DISPLAY_MAX7219_OPS = {
     .set_scroll_start  = NULL,
     .get_width         = HAL_Display_MAX7219_GetWidth,
     .get_height        = HAL_Display_MAX7219_GetHeight,
+    .blit_rect         = HAL_Display_MAX7219_BlitRect,
 };
