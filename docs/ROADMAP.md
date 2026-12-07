@@ -9,6 +9,11 @@ reader (or a fresh session) can orient without reading the whole history or
 inferring intent from `STATUS.md` fragments. Phases are ordered by
 dependency, not by promise of a date.
 
+This document is the forward plan. Work that was consciously **postponed** --
+with the reason, the evidence and what would unblock it -- is registered in
+[DEFERRED_WORK.md](DEFERRED_WORK.md); the roadmap plans, that register records
+what was set aside and why.
+
 ---
 
 ## Current state (2026-12-01)
@@ -393,6 +398,9 @@ and hardware verification.
 
 - Before starting a PR, check which phase it belongs to and whether that
   phase's prerequisites are met.
+- Before re-planning anything, check [DEFERRED_WORK.md](DEFERRED_WORK.md): the
+  item may already be decided, measured-out of scope, or gated on hardware (its
+  section F gives the order to take them in when unblocked).
 - If a phase is blocked -- Phase 1 needs the panel -- pick an unblocked
   item from a later phase or from the `STATUS.md` known-issues list.
 - Anything not listed here is either already implemented
