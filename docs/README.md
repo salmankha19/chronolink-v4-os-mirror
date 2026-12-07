@@ -40,6 +40,8 @@ commits, so a single place stays authoritative.
 | [CHRONOLINK_CONSTITUTION.md](CHRONOLINK_CONSTITUTION.md) | Mandatory rules, including documented exceptions |
 | [rules.md](rules.md) | Short rule summary for AI coding agents |
 | [STATUS.md](STATUS.md) | Implemented vs stubbed vs planned; known issues; open decisions; reviewed commit |
+| [ROADMAP.md](ROADMAP.md) | The forward plan: phases, what each depends on, current state per area |
+| [DEFERRED_WORK.md](DEFERRED_WORK.md) | Register of consciously postponed work: why each item is deferred, the evidence, and what unblocks it |
 
 ---
 

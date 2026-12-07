@@ -1,0 +1,219 @@
+# Deferred work register
+
+Companion to [ROADMAP.md](ROADMAP.md): the roadmap is the forward plan, this is
+the register of work we consciously postponed — each entry says **why** it was
+deferred and **what unblocks it**. [STATUS.md](STATUS.md) remains authoritative
+for what is implemented, stubbed or planned at the current commit.
+
+Nothing here is a known bug in shipped behaviour unless marked as such.
+
+---
+
+## A. Postponed by explicit decision
+
+### A1. Prayer active windows (correctness — do this first when unblocked)
+
+Today `face0_current_idx()` returns the previous adhan, so Fajr stays
+highlighted AFTER SUNRISE, when its time has ended. Agreed rule, half-open
+`[start, end)` in minutes so "end - 1 min" is exact by construction:
+
+| Prayer | Active window (minutes) |
+|---|---|
+| Fajr | `[fajr, sunrise)` |
+| Dhuhr | `[dhuhr, asr)` |
+| Asr | `[asr, maghrib)` |
+| Maghrib | `[maghrib, isha)` |
+| Isha | `[isha, Islamic midnight)` — **DECIDED: Option 1, NOT until Fajr** |
+
+**DECISION:** Isha un-highlights at Islamic midnight. From midnight to Fajr no
+card is lit.
+
+**CONSEQUENCE TO RECONCILE WHEN BUILT:** the countdown dial already fills
+Isha->Fajr across midnight (`next_span_min` for Fajr is `24*60 - isha + fajr`,
+and the code comment says "the bar has been filling since yesterday's Isha").
+Highlight and dial will therefore disagree after midnight. Decide then whether
+the dial keeps counting to Fajr while no card is lit, or changes. Also pin the
+Islamic-midnight definition (sunset->Fajr midpoint vs Maghrib->Fajr) and where
+tomorrow's Fajr comes from.
+
+The sunrise->Dhuhr gap (Duha) highlights nothing; countdown points at Dhuhr.
+Data already available: `display_face_data_t` carries `sunrise_min` and
+`sunset_min`. No new config key.
+
+### A2. Kconfig audit — keep / wire / delete
+
+Principle: a knob nothing reads is worse than no knob, because someone will turn
+it and believe it worked. Method: enumerate every config symbol in every
+Kconfig, then grep each `CONFIG_<name>` across SOURCES **and CMakeLists**
+(missing the CMake half is what produced the false "dead Kconfig" finding).
+Classify with the grep as evidence.
+
+- **CONFIRMED REDUNDANT:** the ST7796S `target_compile_definitions` block now
+  duplicates the source-level `#ifndef CONFIG_*` derivation added in `30f8c54`.
+  Collapse to one route; the 4 KB probe already proves the source route works.
+- **UNVERIFIED, CHECK FIRST:** `CHRONOLINK_HAL_DISPLAY_MUTEX` (default y). If the
+  router creates the mutex unconditionally this knob is dead AND dangerous —
+  turning it off would look like it saved bytes while the shared DMA scratch
+  silently lost its protection. Wire it or delete it; do not leave it.
+- **SUSPECTED DEAD:** `PDL_PIN_I2C_SCL` / `SDA` / `PDL_I2C_FREQ_HZ`
+  (`board_pins.h` hardcodes pins).
+- **DELETE CANDIDATES:** MAX7219 + REMOTE stub backends (every op returns
+  `HAL_ERR_DEV`), gated behind `ALLOW_STUB_BACKENDS=n`. Confirm that gating in
+  the same pass.
+- **UNVERIFIED:** `CHRONOLINK_USE_MOCK_DISPLAY` — the gfx host suite uses its own
+  double.
+- **KEEP:** ST7796S clock / chunk / width / height / host — proven live by the
+  probe and the `chunk <= HAL_SPI_MAX_TRANSFER_SZ` assert.
+
+For each survivor add a line to [hal.md](hal.md): what it changes and how it was
+proven to reach code. Negative control: flip one kept symbol, show a build or
+behaviour change.
+
+### A3. SPI IOMUX pin move (hardware) — see section D
+
+Paused. Do it only if the PCB is still un-ordered AND the layout stays clean.
+
+---
+
+## B. Remaining review items, in priority order
+
+1. `core_os_init` returns void and carries on after failure -> `esp_err_t`,
+   `boot_manager` decides.
+2. 32-bit ms heartbeat wraps at ~49.7 days -> `esp_timer_get_time` (64-bit). This
+   is a clock; it is meant to run for years.
+3. Event bus: failed subscribe is unnoticed at boot -> make it fatal.
+4. Task WDT on the UI tasks — a frozen clock should reboot, not hang.
+5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check.
+6. `FillCircle` overdraws when `x == y` (cost only; paint is idempotent).
+7. Single-consumer scratch: add the debug assert on the calling task.
+8. `ui_producer`: enum + hash screen state instead of string keys, and split the
+   file.
+9. `DrawPixel` is still 6 polling SPI transactions; mono 1bpp text is still
+   per-pixel. Dense blits are fixed; these two paths are not.
+10. Digit-glyph cache per (size, fg, bg) — the review's "better" suggestion
+    beyond the LUT that shipped.
+11. Fonts at final sizes / alpha atlas (TTF pipeline). Nearest-neighbour scaling
+    is jagged by design today.
+
+**DELIBERATELY NOT DOING:** the strip-buffer / framebuffer rework. `blit_rect`
+removed most of its rationale and the bake-page design already suits a
+framebuffer-less panel.
+
+---
+
+## C. Found during review, queued
+
+1. **Recovery guard:** only attempt panel re-init if at least one draw has EVER
+   succeeded. One rule covering `BACKEND_NONE`, both refusing stubs, and any
+   future refusing backend, instead of per-backend special cases. A backend that
+   never drew anything is a capability/build problem, not a wedge; re-init
+   cannot help it.
+2. **`HAL_GFX_BlitScaled` stays on the row path:** it streams rows from a const
+   font page and cannot become one rect without a dense `dst_w*out_h` stage.
+   Revisit only if measured.
+
+---
+
+## D. Hardware decisions (from `ChronoLink_esp32s3_wroom1_pinout.csv`, authoritative)
+
+That CSV lives in the KiCad project (`Ver4.0/KiCad/docs/`), outside this repo,
+and is the reference for every pin claim below.
+
+### D1. SPI is on the GPIO matrix, not IOMUX
+
+Board: SCLK=IO4, MOSI=IO5, MISO=IO6, CS=IO7 (22R series R4/R5/R6 on
+SCK/MOSI/MISO — proper source damping, keep it when moving).
+
+ESP32-S3 SPI2 IOMUX shortcuts: CS0=10, MOSI=11, SCLK=12, MISO=13 (WP=14, HD=9).
+
+IOMUX is fixed in silicon; you cannot make an arbitrary pin IOMUX. Any GPIO works
+via the matrix, only the exact ones bypass it.
+
+Consequence today: through the matrix the ceiling is ~40 MHz write-only and
+~26 MHz full-duplex (the bus is full-duplex-capable because MISO is wired and
+RDDID is read at init). 80 MHz needs IOMUX. 20 MHz sits safely under both limits.
+
+### D2. The swap, if done
+
+| Signal | Now | Would become | Displaced signal |
+|---|---|---|---|
+| SCLK | IO4 | IO12 | — (IO12 is NC today) |
+| MOSI | IO5 | IO11 | CTP_INT moves to IO5 |
+| MISO | IO6 | IO13 | RTC_INT moves to IO6 |
+| CS | IO7 | IO10 | LCD_RS/DS moves to IO7 |
+
+IO4 becomes free; IO14/IO15/IO38 stay free. Every displaced signal is a plain
+GPIO or interrupt and does not care which pin it lands on. Firmware cost: four
+numbers in `pdl_pins.h`, plus a grep for any other hardcoded use of those GPIOs.
+Move the 22R resistors with the nets.
+
+**GATE BEFORE COMMITTING:** GPIO4/5/6/7 are module pins 4/5/6/7; GPIO10/11/12/13
+are module pins 18/19/20/21. That relocates the SPI bundle to a different stretch
+of the module edge. Check in KiCad that the run to the LCD connector stays short
+and over solid ground. If the new routing is worse, KEEP THE MATRIX — a worse
+layout costs nanoseconds plus reflections, which can exceed the matrix delay you
+saved.
+
+**HONEST BENEFIT:** none today. ST7796S specifies ~66 ns write cycle (~15 MHz);
+we already run 20 MHz, 40 MHz is common working overclock, 80 MHz is beyond spec.
+The value is optionality for a future faster panel, at near-zero cost while the
+board is un-ordered. Bonus: IOMUX removes the full-duplex cap, so 40 MHz would not
+need the `SPI_DEVICE_HALFDUPLEX` workaround.
+
+### D3. Module choice matters more than SPI pins for a larger screen
+
+A larger panel needs a framebuffer. 480x480 RGB565 = 460 KB > the S3's entire
+320 KB internal SRAM. That means PSRAM, which means WROOM-1 **N16R8** instead of
+N8, which CONSUMES IO35/36/37 (currently NC, marked PSRAM). Nothing breaks today,
+but decide the module before ordering if a bigger display is on the roadmap.
+
+### D4. SD_MODE has no pull resistor — add one
+
+IO2 = SD_MODE (MAX98357A shutdown/mode). The pin is analogue-level sensitive;
+floating it during reset can drift into an active region and pop or hiss before
+firmware drives it. I2S_BCLK (IO47) and I2S_LRCK (IO48) already have 100K
+pull-downs (R24/R25). Add a matching 100K pull-down on SD_MODE so the amp stays
+hard off until enabled.
+
+### D5. Superseded hand-mod — do NOT perform it on this revision
+
+The earlier "remove R21 (0R to 3V3), jumper IO1 -> SD_MODE" workaround is for the
+older prototype. This schematic already routes SD_MODE to IO2, and IO1 is
+LEDRGB_DIN (R26 100R). Verify against the physical board before any soldering.
+
+---
+
+## E. Bench-gated verification (cannot be closed without hardware)
+
+1. **SPI clock raise:** set 40 MHz AND add `SPI_DEVICE_HALFDUPLEX` to
+   `devcfg.flags` in `st7796s_spi_init()`; `spi_bus_add_device()` rejects an
+   impossible combination immediately. Two traps: changing the Kconfig DEFAULT
+   does nothing until `sdkconfig.single_mcu` is deleted (the persisted value
+   wins); the clock is per-device, so other SPI devices are unaffected. Verify a
+   full-screen fill with no speckle and a sane RDDID. Expected boot line:
+   `SPI initialized host=1 clk=40000000` — host=1 because `SPI2_HOST == 1`, NOT 2.
+2. **core1_task stack:** read the one-shot line
+   `core1_task stack high-water mark: <n> B free of 4096 B after 64 frames`.
+   Replaces the review's estimate with a measurement.
+3. **Panel recovery + unaided repaint:** build `env:single_mcu_debug` (the flag
+   lives in the git-ignored `platformio.local.ini`; `bringup.md` documents the
+   block). AN ABSENT PANEL PRODUCES NO HAL ERRORS — ST7796S init returns
+   `HAL_OK` with nothing connected and polled transmits succeed — so pulling the
+   ribbon does NOT trigger recovery. Use the injection flag. Expect:
+
+   ```
+   W display_manager: DEBUG: injecting 8 panel failures (bench build)
+   W display_manager: panel: 8 consecutive failures (last err -3, 8 total), re-initialising
+   I display_manager: panel: re-initialised (320x480), generation 1
+   ```
+
+   then the clock repaints within one 250 ms poll, unaided, and no further
+   `panel:` line. Do not leave a `single_mcu_debug` image on a device in use.
+
+---
+
+## F. Order when unblocked
+
+A1 (correctness) -> C1 (recovery guard) -> B1..B4 (kernel hardening) -> A2
+(Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if the board is
+un-ordered). Font pipeline (B10, B11) is its own effort.

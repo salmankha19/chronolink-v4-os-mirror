@@ -2064,6 +2064,10 @@ Additional issues:
 
 ## Open decisions (need an owner)
 
+Work that was consciously **postponed** -- with the reason, the evidence and what
+unblocks it -- is registered in [DEFERRED_WORK.md](DEFERRED_WORK.md). This
+section keeps only decisions that are still open here.
+
 1. **Module variant:** N16R2 or N16R8? Affects PSRAM and GPIO 35–37
    usage. Currently PSRAM is off in `sdkconfig`.
 2. **Pin source of truth:** `pdl_pins.h` only, or Kconfig-overridable?
