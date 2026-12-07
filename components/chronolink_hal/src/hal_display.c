@@ -222,6 +222,17 @@ static const display_backend_ops_t s_custom_ops = {
     .set_scroll_start = custom_set_scroll_start,
     .get_width        = custom_get_width,
     .get_height       = custom_get_height,
+    /* chronolink_display_driver_t is the third-party driver SDK struct and it
+       has no rect member. Leaving this NULL is deliberate: adding a field would
+       change that struct's layout for every driver already built against it.
+       Because HAL_Display_HasBlitRect() answers false here, hal_gfx resolves
+       that once in HAL_GFX_Init() and draws every dense bitmap on its row path
+       -- identical pixels, h address windows instead of one, and ZERO failure
+       ticks. A legacy driver is slower, not broken, and cannot drag the panel
+       recovery policy into a re-init it does not need. A future SDK revision
+       can append a v2 struct with a rect member and this table simply gains
+       one initializer. */
+    .blit_rect        = NULL,
 };
 #endif /* BACKEND_CUSTOM_ENABLED */
 
@@ -403,6 +414,34 @@ hal_status_t HAL_Display_BlitRow(uint16_t x, uint16_t y, const uint32_t *pixels2
     hal_status_t status = s_ops->blit_row(x, y, pixels24, len);
     display_unlock();
     return status;
+}
+
+hal_status_t HAL_Display_BlitRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                  const uint16_t *pixels16_native)
+{
+    /* Same guard order as BlitRow above: state, degenerate rect, buffer,
+       missing op, then the recursive mutex. */
+    if (!s_initialized || !s_ops) return HAL_ERR_INIT;
+    if (w == 0 || h == 0) return HAL_OK;
+    if (!pixels16_native) return HAL_ERR_DEV;
+    if (!s_ops->blit_rect) return HAL_ERR_DEV;
+
+    if (!display_lock()) return HAL_ERR_DEV;
+    hal_status_t status = s_ops->blit_rect(x, y, w, h, pixels16_native);
+    display_unlock();
+    return status;
+}
+
+bool HAL_Display_HasBlitRect(void)
+{
+    /* Capability query, not a transfer: no lock, no bus traffic, no backend
+       call. s_ops is written once by Init and only read afterwards, so reading
+       it unlocked cannot tear; taking the display mutex here would let a
+       metadata question block behind an 8 KB chunked fill for no benefit.
+       (Contrast HAL_Display_HasCapability, which must call the backend because
+       only the backend knows its feature set. Here the answer is the ops
+       table's shape, which the router itself owns.) */
+    return (s_initialized && s_ops && s_ops->blit_rect) ? true : false;
 }
 
 hal_status_t HAL_Display_Clear(void)

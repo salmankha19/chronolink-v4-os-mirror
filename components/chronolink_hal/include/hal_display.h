@@ -77,7 +77,9 @@ typedef enum {
  *
  * Any function pointer may be NULL. The router returns HAL_ERR_DEV if
  * the active backend doesn't implement a given operation (e.g. MAX7219
- * has no set_madctl).
+ * has no set_madctl). For @c blit_rect a caller that would rather not pay
+ * for a doomed call can ask HAL_Display_HasBlitRect() first -- that is
+ * exactly what hal_gfx does, once, in HAL_GFX_Init().
  *
  * IMPORTANT: this typedef must appear AFTER hal_display_cap_t above,
  * because it references hal_display_cap_t as a parameter type.
@@ -103,6 +105,20 @@ typedef struct display_backend_ops_s {
 
     int (*get_width)(void);
     int (*get_height)(void);
+
+    /* Bulk rect blit -- APPENDED LAST on purpose. Every ops table in the tree
+       uses designated initializers, so a backend that predates this member
+       simply leaves it NULL and the router answers HAL_ERR_DEV; no other
+       member moves, and a table written positionally would still compile.
+       A NULL member is a SUPPORTED configuration, not a broken one: it means
+       "no rect path", which HAL_Display_HasBlitRect() reports and hal_gfx
+       acts on before drawing.
+       Source is a DENSE w x h block of native RGB565 (little-endian in
+       memory, the layout hal_gfx_color_t already has). The backend owns wire
+       order -- the ST7796S backend writes high byte first -- so no caller has
+       to pre-swap or expand to 24-bit RGB. */
+    hal_status_t (*blit_rect)(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                              const uint16_t *pixels16_native);
 } display_backend_ops_t;
 
 /* --------------------------------------------------------------------------
@@ -158,6 +174,52 @@ hal_status_t HAL_Display_Show(void);
 
 hal_status_t HAL_Display_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t color);
 hal_status_t HAL_Display_BlitRow(uint16_t x, uint16_t y, const uint32_t *pixels24, uint16_t len);
+
+/**
+ * @brief Blit a dense w x h block of native RGB565 pixels.
+ *
+ * Source layout: native 16-bit RGB565, little-endian in memory -- the same
+ * layout hal_gfx_color_t uses. Wire order is the backend's business (ST7796S
+ * writes high byte first, matching its RAMWR expectation), so callers never
+ * pre-swap, never expand to 24-bit RGB, and never repeat a conversion per row.
+ *
+ * One call sets ONE address window for the whole rectangle and streams it.
+ * That is the reason this op exists: an h-row blit through HAL_Display_BlitRow
+ * costs h address windows (CASET + RASET each) and two colour conversions per
+ * pixel (RGB565 -> RGB888 -> RGB565); this costs one window and one byte
+ * split per pixel.
+ *
+ * A rectangle that runs past the panel is clipped to it; a clipped rectangle
+ * still reads its source with `w` as the row stride, so no pixel is sheared.
+ *
+ * Backends that cannot draw a rect never accept pixels they will not draw:
+ * MAX7219 and remote export a stub that returns HAL_ERR_DEV, and a custom SDK
+ * driver (whose frozen struct has no rect member) leaves ops->blit_rect NULL and
+ * the router answers HAL_ERR_DEV. Both are capability answers, not bus faults --
+ * which is why HAL_Display_HasBlitRect() exists and why hal_gfx asks it once at
+ * init instead of discovering the absence with one failed call per bitmap.
+ */
+hal_status_t HAL_Display_BlitRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                  const uint16_t *pixels16_native);
+
+/**
+ * @brief Report whether the ACTIVE backend implements the dense rect blit.
+ *
+ * Cold path: a metadata query with no bus traffic, no lock, and no side
+ * effects. Returns true only when the selected ops table has a non-NULL
+ * blit_rect, so a caller can pick the row path up front instead of calling
+ * HAL_Display_BlitRect() and counting the HAL_ERR_DEV as a fault. A bitmap
+ * failure is a capability question, not a bus fault, and must not feed a
+ * recovery policy's consecutive-failure counter.
+ *
+ * Deliberately NOT HAL_CAP_BITMAP: that flag predates this op and means "this
+ * backend has some bitmap/row path", which every colour backend answers HAL_OK
+ * to -- it cannot distinguish a backend with a rect op from one without.
+ *
+ * @return true if the current backend has blit_rect, false otherwise (including
+ *         when the router is not initialized).
+ */
+bool HAL_Display_HasBlitRect(void);
 
 /**
  * @brief Write text to the display.

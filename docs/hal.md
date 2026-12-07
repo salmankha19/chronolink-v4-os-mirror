@@ -308,7 +308,7 @@ the flag controls whether the driver is *registered* at boot.
 | SPI | `hal_spi.h` | One shared bus (SPI2), mutex-guarded, 4 device slots, 8192-byte max transfer. `HAL_SPI_Transfer` is chip-select-addressed |
 | RTC | `hal_rtc.h` | DS3231M: get/set time, oscillator-stop (battery loss) detection and clear. Soft-fails at init if absent |
 | Display | `hal_display.h` | Router + backends - see below |
-| Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`. Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
+| Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. `HAL_GFX_Blit()` / `HAL_GFX_BlitRect()` send an unclipped bitmap as **one** `HAL_Display_BlitRect()` (one address window, native RGB565, no RGB888 round trip); a horizontally clipped bitmap, a `src_x != 0` sub-rectangle, or any bitmap on a backend whose ops table has no `blit_rect` (presence resolved once in `HAL_GFX_Init()` via `HAL_Display_HasBlitRect()`, and never counted as a failure) falls back to the per-row `BlitRow` path -- see "Rect blit" below. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`. Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
 | Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
@@ -338,11 +338,11 @@ real backend (the Kconfig help text says "in addition"; the code says
 
 | Backend | Status |
 |---|---|
-| ST7796S 320x480 (SPI, RGB565) | Implemented: fill, fill-rect, pixel, row blit, MADCTL, hardware scroll. Text rendering is not implemented in the backend (use the font layer) |
-| MAX7219 | **Stub: returns `HAL_ERR_DEV`, draws nothing** |
-| Remote | **Stub: returns `HAL_ERR_DEV`, sends nothing** |
+| ST7796S 320x480 (SPI, RGB565) | Implemented: fill, fill-rect, pixel, row blit, rect blit (one address window per rectangle, native RGB565), MADCTL, hardware scroll. Text rendering is not implemented in the backend (use the font layer) |
+| MAX7219 | **Stub: returns `HAL_ERR_DEV`, draws nothing** — including `blit_rect`, so it advertises presence and each dense blit counts one failure (its `BlitRow` refuses too, so no bitmap could reach it) |
+| Remote | **Stub: returns `HAL_ERR_DEV`, sends nothing** — same presence caveat as MAX7219 |
 | Mock | For host-less builds (`CONFIG_CHRONOLINK_USE_MOCK_DISPLAY`) |
-| Custom (SDK) | Works; one driver at a time, register before `HAL_Display_Init()` |
+| Custom (SDK) | Works; one driver at a time, register before `HAL_Display_Init()`. No rect op (the frozen driver struct has no member), so `HAL_Display_HasBlitRect()` is false and dense blits are drawn by `hal_gfx`'s row path — correctly, and with no failures |
 | None (headless) | `HAL_Display_Init()` returns `HAL_OK`; later draw calls return `HAL_ERR_INIT` |
 
 `HAL_Display_HasCapability` returns `HAL_OK` if supported, `HAL_ERR_DEV`
@@ -350,6 +350,73 @@ if not. Backlight brightness (`HAL_CAP_BRIGHTNESS`) is declared but not
 implemented by any backend, and the router has no brightness path at all:
 dimming is the separate module above (`hal_backlight.h`), which a
 consumer drives directly or through `hil/backlight_api.h`.
+
+### Rect blit
+
+`HAL_Display_BlitRect(x, y, w, h, const uint16_t *pixels16_native)` is an
+appended member of `display_backend_ops_t` (after `get_height`), so every
+existing backend's designated initializer keeps its meaning. A backend answers
+it in one of three ways: implement it (`st7796s`), export a stub that returns
+`HAL_ERR_DEV` (`max7219`, `remote` — an honest refusal rather than accepting
+pixels they cannot show), or leave the member `NULL` (the custom SDK table,
+whose frozen `chronolink_display_driver_t` has no rect member).
+
+`NULL` is a capability answer, not a broken table, so callers can ask first:
+`bool HAL_Display_HasBlitRect(void)` is a cold-path metadata query — true iff
+the active table's `blit_rect` is non-NULL, no lock, no bus traffic, no side
+effects. It is deliberately not `HAL_CAP_BITMAP`: that flag predates this op and
+means "this backend has some bitmap/row path", which every colour backend
+answers `HAL_OK` to, so it cannot distinguish a table with a rect op from one
+without.
+
+`hal_gfx` resolves the query **once**, in `HAL_GFX_Init()`, and gates its dense
+path on it. Without the op a dense bitmap is drawn by the row path: identical
+pixels, one address window per row instead of one for the whole rectangle, and
+**zero failure ticks**. Absence must never feed `DM_RECOVERY_FAIL_THRESHOLD`,
+because at the counter a capability answer is indistinguishable from a bus
+fault, and re-initialising a healthy panel cannot create an op that is not
+there. A genuine `HAL_ERR_DEV` from an implemented op is still counted, once per
+bitmap. Panel recovery re-runs `HAL_GFX_Init()`, so a backend that comes back
+onto a table without a rect op loses the fast path instead of starting to fail.
+
+What the presence answer really is: the ops table's shape. `max7219` and
+`remote` advertise presence by shipping a refusing stub, so their dense blits do
+count one failure each — they refuse `BlitRow` too, so no bitmap was ever going
+to reach them, and the row path would have cost one failure per row instead of
+one per bitmap. The firmware mock accepts and discards (`HAL_OK`), matching its
+own `DrawPixel` / `FillRect` / `BlitRow` convention.
+
+- **Source format is native RGB565**, the same 16-bit layout
+  `hal_gfx_color_t` uses. Callers never pre-swap bytes and never expand to
+  24-bit RGB; the backend owns the wire order. The ST7796S writes the high
+  byte first (`buf[2i] = c >> 8`, `buf[2i+1] = c & 0xFF`), which is the
+  order `BlitRow` already produced and the order the panel's `RAMWR`
+  expects.
+- **One address window per rectangle.** `CASET` + `RASET` + one `RAMWR`,
+  then every chunk of the payload continues that same write. The row path
+  needs `h` windows for the same pixels and two conversions per pixel
+  (RGB565 -> RGB888 -> RGB565); this needs one window and one shift/mask
+  per pixel.
+- **Chunking** reuses the fill scratch (`FILL_CHUNK_PIXELS`, 4096 pixels =
+  8 KB at the Kconfig defaults) with the same `taskYIELD()` every 8 chunks,
+  so a rect streams in the same transfers a fill does.
+- **Clipping keeps the row stride.** A rect that runs past the panel is
+  clamped, but the source is still read with `w` as the row stride, so the
+  rows below a dropped column are not sheared. A rect whose columns were
+  clamped cannot stream contiguously, so the driver walks rows within the
+  open window instead — still one window.
+- The ST7796S backend invalidates the fill cache after the blit, exactly as
+  `BlitRow` does, because the rect rewrites the shared scratch.
+- **`hal_gfx` decides when the op applies.** The op carries no stride
+  parameter, so `HAL_GFX_BlitRect()` takes the rect path only when the backend
+  has the op (resolved once, above) **and**
+  `src_x == 0 && src_w_clip == src_w && out_w == src_w` (vertical clipping
+  is free: the row pointer is offset and the height reduced); otherwise it
+  falls back to the per-row path, ticking no failure counter.
+  `HAL_GFX_Blit()` is now a call to
+  `HAL_GFX_BlitRect()`, so existing callers get the fast path unchanged;
+  `HAL_GFX_BlitScaled()` is deliberately untouched (it resamples per
+  pixel).
 
 Adding a backend: see [Architecture.md](Architecture.md) section 6.
 

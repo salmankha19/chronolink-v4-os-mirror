@@ -39,6 +39,7 @@
 #define HAL_Display_ST7796S_SetMadctl         hal_c4k_SetMadctl
 #define HAL_Display_ST7796S_FillRect          hal_c4k_FillRect
 #define HAL_Display_ST7796S_BlitRow           hal_c4k_BlitRow
+#define HAL_Display_ST7796S_BlitRect          hal_c4k_BlitRect
 #define HAL_Display_ST7796S_SetScrollArea     hal_c4k_SetScrollArea
 #define HAL_Display_ST7796S_SetScrollStart    hal_c4k_SetScrollStart
 #define HAL_Display_ST7796S_HasCapability     hal_c4k_HasCapability

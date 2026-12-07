@@ -175,8 +175,10 @@ void font_engine_draw_text_scaled(int16_t x, int16_t y,
  * Recolouring path (DM_CMD_DRAW_TEXT_TINT)
  *
  * A single static scratch holds one glyph at its destination size: the glyph is
- * resampled and recoloured here, then blitted with HAL_GFX_Blit(), which paints
- * the whole cell opaquely. Static rather than malloc'd because the engine has a
+ * resampled and recoloured here, then blitted with HAL_GFX_BlitRect(), which
+ * paints the whole cell opaquely -- one address window where the backend has the
+ * rect op, one per row where it does not (same pixels either way). Static rather
+ * than malloc'd because the engine has a
  * no-heap contract; it is only touched from core1_task (the display consumer),
  * so no lock is needed -- the same assumption the rest of this file makes.
  * -------------------------------------------------------------------------- */
@@ -304,8 +306,8 @@ void font_engine_draw_text_scaled_tinted(int16_t x, int16_t y,
             }
         }
 
-        HAL_GFX_Blit(s_tint_buf, dst_w, (int16_t)target_h,
-                     cursor_x, y, 0, 0, dst_w, (int16_t)target_h);
+        HAL_GFX_BlitRect(s_tint_buf, dst_w, (int16_t)target_h,
+                         cursor_x, y, 0, 0, dst_w, (int16_t)target_h);
         cursor_x += dst_w;
     }
 }

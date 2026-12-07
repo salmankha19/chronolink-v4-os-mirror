@@ -1023,15 +1023,16 @@ them.
   `g_router_fail_st`) and checks that a success resets the run, that N-1 = 7
   consecutive failures stop one short of the threshold, that the 8th reaches it,
   that the last error is the most recent status (`-2`, `-3`, `-1` each observed),
-  that the lifetime count is exact, that `FillRect` and both `BlitRow` chunks are
-  captured too, and that `ClearFailureState()` zeroes all three. The suite reads
+  that the lifetime count is exact, that `FillRect` and a blit are captured too
+  (the blit is **one** rect call now, so the run grows by one rather than one per
+  row), and that `ClearFailureState()` zeroes all three. The suite reads
   `DM_RECOVERY_FAIL_THRESHOLD` from `display_manager.h`, so 8 is not hard-coded
   twice -- and including that header in a pure host TU is itself a standing check
-  that it needs no ESP-IDF or FreeRTOS header. **Suite: 72 checks, 0 failed** in the
-  default build (was 61; the counters added nine, the injector's absence check two)
-  and **76 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build -- both builds
-  are run by the same `make test`, and both are described in the two injection
-  bullets below. `display_faces_host_tests` unchanged at **174 checks, 0
+  that it needs no ESP-IDF or FreeRTOS header. **Suite: 91 checks, 0 failed** in the
+  default build (was 61; the counters added nine, the injector's absence check two,
+  the rect op sixteen, the rect-op presence gate three) and **95 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`
+  build -- both builds are run by the same `make test`, and both are described in
+  the two injection bullets below. `display_faces_host_tests` unchanged at **174 checks, 0
   failures**. **Five negative controls**, each on a scratch copy of
   `chronolink_hal` (`make HAL=<scratch>/chronolink_hal`), all run and reverted:
   no-reset-on-success fails 1 (the reset check); a run that saturates at 7 fails 3
@@ -1078,8 +1079,8 @@ them.
     stays a secondary, harder-to-produce scenario: brown out the panel supply,
     do not pull its ribbon, which is invisible to the router.
 - **Host coverage of the injection.** `make -C gfx_font_host_tests test` builds
-  the suite twice -- default (**72 checks**) and with
-  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (**76 checks**) -- then asserts with `nm`
+  the suite twice -- default (**91 checks**) and with
+  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (**95 checks**) -- then asserts with `nm`
   that `HAL_GFX_InjectFailures` is absent from the default binary and present in
   the injection one. The injection build checks that an injected run of N leaves
   exactly the state N real router failures leave (run, lifetime count, last
@@ -1108,7 +1109,147 @@ them.
   `HAL_GFX_*` drawing signatures were deliberately left `void`. Converting them to
   `hal_status_t` would touch every face, every call site and the host suites, and
   the counters already carry the information a policy needs. No SPI clock change,
-  no `CMakeLists.txt` change, no `blit_rect`, no task watchdog in this delta.
+  no `CMakeLists.txt` change, no task watchdog in this delta. (This delta also
+  said "no `blit_rect`"; that op landed afterwards -- see the section below.)
+
+---
+
+### Display HAL — rect blit op, one address window per rectangle, presence gate (2026-12-07)
+
+Branch `feat/hal-blit-rect`. A whole-bitmap blit used to cost one
+`HAL_Display_BlitRow()` per row: `h` address windows (`CASET` + `RASET` each)
+and two colour conversions per pixel (RGB565 -> RGB888 -> RGB565, then the
+byte split). The new op sends the same pixels as **one** window and one
+shift/mask per pixel. Design option A: the op takes **native RGB565** and the
+driver does the hi/lo split per chunk, so there is no stage buffer and no
+second conversion.
+
+- **`display_backend_ops_t.blit_rect`** appended after `get_height`
+  (`hal_display.h`), signature
+  `hal_status_t (*)(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+  const uint16_t *pixels16_native)`. Append-only, so every existing
+  designated initializer still means what it did. `HAL_Display_BlitRect()`
+  is the router entry point, with the same guard order as `BlitRow` (state,
+  degenerate rect -> `HAL_OK` with nothing on the bus, NULL buffer,
+  missing op -> `HAL_ERR_DEV`, then the recursive display mutex).
+- **ST7796S backend** (`hal_display_st7796s.c`): clamps the rectangle to the
+  panel, sets ONE address window, ONE `RAMWR`, then streams
+  `FILL_CHUNK_PIXELS` (4096 px = 8 KB) chunks through
+  `st7796s_scratch_from_rgb565()` -- one shift and one mask per pixel, high
+  byte first, the order `BlitRow` already produced. `taskYIELD()` every 8
+  chunks, `st7796s_fill_cache_invalidate()` after the blit (it rewrites the
+  shared scratch, exactly like `BlitRow`). Unclipped columns stream
+  contiguously; a column-clamped rect walks rows inside the open window so
+  the source stride `w` is never violated and the rows cannot shear.
+- **Backends that cannot do it answer a presence query, not a doomed call.**
+  MAX7219 and remote export a stub that returns `HAL_ERR_DEV` rather than
+  accepting pixels they cannot show (Constitution section 12). Because
+  `HAL_Display_HasBlitRect()` reports the ops table's shape, those two
+  *advertise* presence, so a dense blit to them counts one failure -- which is
+  not a regression: they refuse `BlitRow` as well, so no bitmap could ever reach
+  them, and the row path would have counted one failure per row. The custom SDK
+  table leaves the member `NULL`: `chronolink_display_driver_t` is the frozen
+  third-party driver struct and has no rect member, so
+  `s_custom_ops.blit_rect = NULL` is deliberate. `NULL` is a supported
+  configuration, and `hal_gfx` draws those bitmaps on its row path instead
+  (below). The firmware mock accepts and discards (`HAL_OK`) exactly as its
+  `DrawPixel` / `FillRect` / `BlitRow` do -- its job is to prove the call path
+  is wired, and a RAM framebuffer there would cost 300 KB (320 x 480 x 2) on a
+  build with no PSRAM. The framebuffer-backed double that really verifies
+  placement lives in `gfx_font_host_tests`.
+- **Capability absence is not a bus fault.** `bool HAL_Display_HasBlitRect(void)`
+  is a cold-path metadata query: true iff the active table's `blit_rect` is
+  non-NULL, no lock, no bus traffic, no backend call. Deliberately not
+  `HAL_CAP_BITMAP`, which predates the op, means "this backend has some
+  bitmap/row path", and is `HAL_OK` for every colour backend. `hal_gfx` caches
+  the answer in `s_blit_rect_op` **once per `HAL_GFX_Init()`** and gates the
+  dense path on it. The reason is the counter, not the pixels:
+  `gfx_note_status()` cannot tell a capability `HAL_ERR_DEV` from a wedged-bus
+  `HAL_ERR_DEV`, so counting absence would march the run to
+  `DM_RECOVERY_FAIL_THRESHOLD` and re-init a healthy panel that merely lacks an
+  optimisation. A genuine error from an implemented op still counts, once per
+  bitmap. `display_manager` re-runs `HAL_GFX_Init()` after a panel re-init, so
+  the answer is re-resolved exactly when the backend can have changed.
+- **`hal_gfx`**: `HAL_GFX_BlitRect()` is the new primitive and `HAL_GFX_Blit()`
+  is now a call to it. The rect path is taken only when `s_blit_rect_op &&
+  src_x == 0 && src_w_clip == src_w && out_w == src_w` -- one capability term
+  (resolved once in `HAL_GFX_Init()`) and three geometric ones, because the op
+  carries no stride parameter. (`src_x == 0` is implied by `src_w_clip ==
+  src_w` given the clamp three lines above, which caps `src_x + src_w_clip` at
+  `src_w`; it is kept as stated intent, and the negative controls confirm no
+  edit can make it the term that fires.) Vertical clipping stays on the fast
+  path (row
+  pointer offset, height reduced); horizontal clipping, `src_x != 0` and a
+  backend without the op fall back to the extracted `gfx_blit_rows()` loop, with
+  identical pixels. `HAL_GFX_BlitScaled()` untouched.
+- **Callers migrated:** `font_engine_draw_text_scaled_tinted()` (the tint
+  path, whose buffer is exactly `dst_w` wide, so it takes the rect path) and
+  `display_manager`'s `DM_CMD_BLIT_ICON`.
+- **Observable change in the failure counters:** a 2x2 blit is now **one**
+  router call, not two `BlitRow` calls, so the run grows by one. The existing
+  counter checks were updated to say so; nothing else moved.
+- **Host coverage (+19 checks, 91 default / 95 injection).**
+  `test_st7796s_blit_rect()` counts `CASET` / `RASET` / `RAMWR` separately and
+  requires 1 / 1 / 1 for a 4x3 rect, 1 / 1 / 1 again for a 320x20 rect whose
+  6400 pixels need two 8 KB chunks (chunking continues the open write, it does
+  not restart it), asserts the payload byte for byte against
+  `src[i] >> 8`, `src[i] & 0xFF` (so a byte swap or an RGB888 round trip
+  fails), asserts a panel-edge clamp drops columns without shearing
+  (`w` stays the stride: row 1 starts at its own column 0), the
+  zero-width/NULL/off-panel guards, and that a fill after a blit transmits its
+  own colour (the scratch invalidation). `test_gfx_blit_rect()` runs the same
+  bitmap through the router double: one rect call and zero `BlitRow` calls for
+  an unclipped blit; `HAL_GFX_Blit()` behaves identically; vertical clipping
+  stays on the fast path; horizontal clipping and `src_x != 0` fall back to
+  `h` row calls and neither shears; the clip rect (not only the panel edge) is
+  honoured in both axes; and one failed blit is one failure in the recovery
+  counters. `test_gfx_blit_rect_absent()` pins the gate the other way round:
+  with the router double answering "no rect op" (the NULL member, including the
+  `HAL_ERR_DEV` the reference router gives for it) the same dense blit produces
+  `BLK_H` `BlitRow` calls, zero rect calls and the same pixels the fast path
+  paints, and it leaves **zero** failure ticks -- run, lifetime count and last
+  error all stay 0, so `DM_RECOVERY_FAIL_THRESHOLD` is never approached;
+  restoring the op makes one failing dense blit count exactly one again.
+- **Six negative controls, all run (2026-12-07), each on a scratch copy of
+  `chronolink_hal` (`make HAL=<scratch>/chronolink_hal OUT=<scratch>/build
+  test`), against a tree whose unmodified copy passes 91/0 and 95/0.**
+  Per-row window re-open fails the two one-window checks (2 failed); a swapped
+  byte order in `st7796s_scratch_from_rgb565()` fails the payload check and the
+  clamped-bytes check (2); `rows_contiguous` forced true fails the clamp/stride
+  check (1); the rect's scratch invalidation removed fails the fill-after-blit
+  check (1); the geometry guard loosened to `s_blit_rect_op && src_w_clip ==
+  src_w` fails the horizontal-clip check and the clip-rect check (2, **not** the
+  `src_x != 0` sub-rect check); the presence gate removed fails the absent-op
+  routing/pixels check and the zero-tick check (2), while "restoring the op
+  restores the counting" stays green -- so the gate, not the counters, is what
+  the check is reading. Exact `FAIL` lines are in
+  `gfx_font_host_tests/README.md`. Two findings from those runs:
+  (1) the payload check was itself broken -- the expectation buffer was declared
+  `sizeof(uint16_t[12]) * 2` = 48 bytes for a 24-byte payload, so `stored >=
+  sizeof(want)` short-circuited and the check failed on correct driver code
+  without comparing a single byte. It is now sized `RECT_PX * 2` once, guarded
+  by a `static_assert` on the 4x3 shape, and prints a side-by-side dump on
+  failure; the swapped-bytes control is what proves it now bites. The class was
+  then swept through all four host suites, both directions: this was the only
+  instance (the other suites compare with `memset`/`memcmp` against
+  `sizeof <same object>`). The silent direction was closed too -- seven checks
+  spelled the count twice (`stored >= n && bytes_all(buf, n, ...)`), so they now
+  call `payload_is(n, hi, lo)` with one count, `bytes_all` refuses an odd count,
+  and the fill-after-`BlitRect` check gained the capture guard it lacked. Control
+  B re-measured after that refactor: **91 checks, 2 failed**, same two checks.
+  (2) `src_x == 0` in the fast-path condition cannot be made load-bearing (see
+  the `hal_gfx` bullet).
+- **Not covered / open:** the panel is still not wired, so this is host-tested
+  only (`bringup.md`). `HAL_GFX_BlitScaled` continues to convert per pixel --
+  the natural next step, but a separate change with its own tests. The presence
+  gate is resolved at init, not per blit: a driver registered *after*
+  `HAL_GFX_Init()` keeps the cached answer, so registration must precede
+  `HAL_Display_Init()` (the SDK contract already requires that), and a panel
+  that comes back through `display_manager`'s recovery re-resolves. MAX7219 and
+  remote advertising presence through their refusing stubs is accepted -- they
+  are not colour panels and refuse `BlitRow` too, so the row path would have
+  failed them harder. A v2 driver struct that appends the member would let the
+  custom SDK path take the rect op.
 
 ### Test Harness (v1)
 
@@ -1509,7 +1650,7 @@ this, and is it proven?"
 | 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
 | 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
-| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache and clip rects are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too |
+| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them |
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
@@ -1536,7 +1677,7 @@ this, and is it proven?"
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter): counters host-tested, path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
-| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 72 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
+| 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 91 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |

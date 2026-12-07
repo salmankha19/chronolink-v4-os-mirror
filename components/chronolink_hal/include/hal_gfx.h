@@ -186,8 +186,20 @@ void HAL_GFX_FillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r
 /* --------------------------------------------------------------------------
  * Bitmaps / Blitting (clipped)
  *
- * Source buffer is row-major in hal_gfx_color_t (RGB565). The function
- * converts to backend 24-bit RGB and uses HAL_Display_BlitRow.
+ * Source buffer is row-major in hal_gfx_color_t (RGB565). Two flavours:
+ *
+ *   HAL_GFX_BlitRect -- draws a whole bitmap with ONE router rect call
+ *     (one panel address window, no RGB565 -> RGB888 -> RGB565 round trip).
+ *     Falls back to one HAL_Display_BlitRow per row chunk when the clip rect
+ *     cuts columns, because the rect op carries no source stride, and also
+ *     when the active backend has no rect op at all -- that presence is
+ *     resolved once in HAL_GFX_Init() via HAL_Display_HasBlitRect(), and a
+ *     backend without it draws identically and counts no failures.
+ *
+ *   HAL_GFX_Blit -- the historical entry point; now the same implementation,
+ *     so existing callers pick the fast path up for free.
+ *
+ * Neither pre-swaps bytes: wire order is the backend's business.
  * -------------------------------------------------------------------------- */
 
 void HAL_GFX_Blit(const hal_gfx_color_t *src,
@@ -195,6 +207,22 @@ void HAL_GFX_Blit(const hal_gfx_color_t *src,
                   int16_t dst_x, int16_t dst_y,
                   int16_t src_x, int16_t src_y,
                   int16_t src_w_clip, int16_t src_h_clip);
+
+/* Same arguments and same clipping as HAL_GFX_Blit, with the intent stated
+   explicitly. Use this for a glyph cell or an icon registered as a dense
+   bitmap: those are the shapes the rect path was added for.
+
+   Fast path conditions: src_x == 0, src_w_clip == src_w, the clip rect leaves
+   the destination columns alone, AND the active backend implements the rect
+   op (resolved once in HAL_GFX_Init). Vertical clipping is always free (the
+   row pointer is offset, the height reduced). A horizontally clipped blit, or
+   a backend with no rect op, is drawn row by row -- identical pixels, more
+   address windows, and not counted as a failure. */
+void HAL_GFX_BlitRect(const hal_gfx_color_t *src,
+                      int16_t src_w, int16_t src_h,
+                      int16_t dst_x, int16_t dst_y,
+                      int16_t src_x, int16_t src_y,
+                      int16_t src_w_clip, int16_t src_h_clip);
 
 /* Scale-blit an RGB565 source bitmap into the active clip rect using
    nearest-neighbour sampling. dst is (dst_x, dst_y, dst_w, dst_h);

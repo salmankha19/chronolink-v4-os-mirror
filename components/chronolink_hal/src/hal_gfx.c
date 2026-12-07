@@ -18,6 +18,20 @@ static hal_gfx_rect_t s_clip;
 static int s_disp_w = HAL_GFX_DISPLAY_WIDTH;
 static int s_disp_h = HAL_GFX_DISPLAY_HEIGHT;
 
+/* Backend rect-op presence, resolved ONCE per HAL_GFX_Init().
+ *
+ * The dense path must not discover a missing backend op by calling it: the
+ * router answers HAL_ERR_DEV, gfx_note_status() cannot tell that apart from a
+ * bus fault, and every bitmap on such a backend would push s_fail_run towards
+ * DM_RECOVERY_FAIL_THRESHOLD and re-initialise a panel that merely lacks an
+ * optimisation. Absence is a capability answer, not an error, so it is
+ * resolved here and the row path draws instead -- identical pixels, one
+ * address window per row, zero failure ticks.
+ *
+ * Defaults to false: if HAL_GFX_Init() has not run (or the display is not up
+ * yet) the row path is the correct, failure-free choice. */
+static bool s_blit_rect_op = false;
+
 /* Row buffer of uint32_t pixels (0xRRGGBB) to match router/backends */
 static uint32_t s_row_buf[HAL_GFX_MAX_ROW_BUF];
 
@@ -68,6 +82,12 @@ static inline void gfx_route_blit_row(uint16_t x, uint16_t y,
                                       const uint32_t *pixels24, uint16_t len)
 {
     gfx_note_status(HAL_Display_BlitRow(x, y, pixels24, len));
+}
+
+static inline void gfx_route_blit_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                       const uint16_t *pixels16)
+{
+    gfx_note_status(HAL_Display_BlitRect(x, y, w, h, pixels16));
 }
 
 /* Helpers */
@@ -127,6 +147,12 @@ void HAL_GFX_Init(void)
     /* Runtime safety net: enforce minimums */
     if (s_disp_w < HAL_GFX_MIN_WIDTH)  s_disp_w = HAL_GFX_MIN_WIDTH;
     if (s_disp_h < HAL_GFX_MIN_HEIGHT) s_disp_h = HAL_GFX_MIN_HEIGHT;
+
+    /* Resolve the backend's rect path once, here, while the panel is known to
+       be up. display_manager re-runs this after a panel re-init, which is the
+       point: a backend recovered onto a table without a rect op must lose the
+       fast path rather than start failing dense blits. */
+    s_blit_rect_op = HAL_Display_HasBlitRect();
 
     /* Reset clip region to full screen */
     s_clip.x = 0;
@@ -384,12 +410,60 @@ void HAL_GFX_FillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r
     gfx_fill_circle_quarter(x + w - r - 1, y + h - r - 1, r, color, +1, +1);
 }
 
-/* Blit: convert source RGB565 -> uint32_t RGB24 into s_row_buf and call router BlitRow */
-void HAL_GFX_Blit(const hal_gfx_color_t *src,
-                  int16_t src_w, int16_t src_h,
-                  int16_t dst_x, int16_t dst_y,
-                  int16_t src_x, int16_t src_y,
-                  int16_t src_w_clip, int16_t src_h_clip)
+/* Blit: convert source RGB565 -> uint32_t RGB24 into s_row_buf and call router BlitRow.
+   Superseded by HAL_GFX_BlitRect for the whole-bitmap case; kept exactly as it
+   was because HAL_GFX_BlitRect falls back to this loop for a horizontally
+   clipped blit AND for every blit when the backend has no rect op. */
+static void gfx_blit_rows(const hal_gfx_color_t *src, int16_t src_w,
+                          int16_t src_x, int16_t src_y,
+                          int16_t dst_x1, int16_t dst_y1,
+                          int16_t out_w, int16_t out_h)
+{
+    for (int16_t row = 0; row < out_h; ++row) {
+        const hal_gfx_color_t *src_row = src + (src_y + row) * src_w + src_x;
+        int16_t remaining = out_w;
+        int16_t col_offset = 0;
+        int16_t blit_x = dst_x1;
+
+        while (remaining > 0) {
+            int16_t chunk = remaining > HAL_GFX_MAX_ROW_BUF ? HAL_GFX_MAX_ROW_BUF : remaining;
+
+            for (int16_t i = 0; i < chunk; ++i) {
+                s_row_buf[i] = HAL_GFX_ColorToBackend24(src_row[col_offset + i]);
+            }
+
+            gfx_route_blit_row((uint16_t)blit_x, (uint16_t)(dst_y1 + row), s_row_buf, (uint16_t)chunk);
+
+            remaining -= chunk;
+            col_offset += chunk;
+            blit_x += chunk;
+        }
+    }
+}
+
+/* Rect blit: one router call for the whole bitmap when the source rows land
+   unclipped AND the backend has the op, one BlitRow per row chunk otherwise.
+
+   Two independent reasons to take the row path:
+     1. Geometry. The router's rect op takes a dense w x h source and has no
+        stride parameter, so the fast path requires the full source row width
+        to reach the panel: src_x == 0, src_w_clip == src_w, and no column
+        clipping by s_clip. Vertical clipping is free (the row pointer is
+        offset and the height reduced); horizontal clipping is not, because
+        the remaining rows are still src_w apart.
+     2. Capability. s_blit_rect_op is HAL_Display_HasBlitRect() as resolved in
+        HAL_GFX_Init(). Without it there is nothing to call, so the row path
+        draws -- and, unlike a failed call, it does not count towards the
+        recovery policy. A genuine HAL_ERR_DEV from an implemented op still
+        counts, one per call.
+
+   Both branches draw the same pixels; the fallback just costs one address
+   window per row instead of one for the whole bitmap. */
+void HAL_GFX_BlitRect(const hal_gfx_color_t *src,
+                      int16_t src_w, int16_t src_h,
+                      int16_t dst_x, int16_t dst_y,
+                      int16_t src_x, int16_t src_y,
+                      int16_t src_w_clip, int16_t src_h_clip)
 {
     if (!src) return;
     if (src_w <= 0 || src_h <= 0) return;
@@ -422,26 +496,36 @@ void HAL_GFX_Blit(const hal_gfx_color_t *src,
     int16_t out_h = dst_y2 - dst_y1 + 1;
     if (out_w <= 0 || out_h <= 0) return;
 
-    for (int16_t row = 0; row < out_h; ++row) {
-        const hal_gfx_color_t *src_row = src + (src_y + row) * src_w + src_x;
-        int16_t remaining = out_w;
-        int16_t col_offset = 0;
-        int16_t blit_x = dst_x1;
-
-        while (remaining > 0) {
-            int16_t chunk = remaining > HAL_GFX_MAX_ROW_BUF ? HAL_GFX_MAX_ROW_BUF : remaining;
-
-            for (int16_t i = 0; i < chunk; ++i) {
-                s_row_buf[i] = HAL_GFX_ColorToBackend24(src_row[col_offset + i]);
-            }
-
-            gfx_route_blit_row((uint16_t)blit_x, (uint16_t)(dst_y1 + row), s_row_buf, (uint16_t)chunk);
-
-            remaining -= chunk;
-            col_offset += chunk;
-            blit_x += chunk;
-        }
+    /* The fast path. `src_x == 0` is implied by the clamp above
+       (`if (src_x + src_w_clip > src_w) src_w_clip = src_w - src_x;`,
+       hal_gfx.c:475 today): src_w_clip == src_w can only hold when src_x == 0,
+       so that term can never be the one that sends a blit down the row path.
+       It is kept as stated intent -- the rect op carries no stride, so a
+       non-zero src_x must never reach it -- not as a term that can fire.
+       Negative control: loosening this line to `s_blit_rect_op && src_w_clip ==
+       src_w` still fails only the clip tests, never a src_x test. */
+    if (s_blit_rect_op &&
+        src_x == 0 && src_w_clip == src_w && out_w == src_w) {
+        const hal_gfx_color_t *origin = src + (size_t)src_y * (size_t)src_w;
+        gfx_route_blit_rect((uint16_t)dst_x1, (uint16_t)dst_y1,
+                            (uint16_t)src_w, (uint16_t)out_h, origin);
+        return;
     }
+
+    gfx_blit_rows(src, src_w, src_x, src_y, dst_x1, dst_y1, out_w, out_h);
+}
+
+/* Historical entry point. Draws the same pixels as before; it now takes the
+   rect path whenever the geometry allows it, which is why a 2x2 blit costs one
+   router call instead of two BlitRow calls. */
+void HAL_GFX_Blit(const hal_gfx_color_t *src,
+                  int16_t src_w, int16_t src_h,
+                  int16_t dst_x, int16_t dst_y,
+                  int16_t src_x, int16_t src_y,
+                  int16_t src_w_clip, int16_t src_h_clip)
+{
+    HAL_GFX_BlitRect(src, src_w, src_h, dst_x, dst_y,
+                     src_x, src_y, src_w_clip, src_h_clip);
 }
 
 void HAL_GFX_BlitScaled(const hal_gfx_color_t *src,

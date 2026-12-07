@@ -370,6 +370,32 @@ panels. The mono path is unchanged. The ST7796S backend correctly
 declines text; the font layer is the sanctioned text path for both
 panel families.
 
+- **Dense-bitmap draw path (rect blit):** `HAL_GFX_BlitRect()` ->
+  `HAL_Display_BlitRect()` -> the backend's appended `blit_rect` op. It
+  opens **one address window for the whole rectangle** and streams a
+  native RGB565 source, so a 320x20 icon is two 8 KB DMA chunks inside one
+  open `RAMWR` with one shift-and-mask per pixel, where the row path costs
+  20 windows and an RGB565 -> RGB888 -> RGB565 round trip per pixel. The
+  op carries no source stride, so the fast path is taken only when the
+  full source row width reaches the panel (`src_x == 0`,
+  `src_w_clip == src_w`, `out_w == src_w`); a horizontally clipped blit or
+  a sub-rectangle falls back to `HAL_GFX_MAX_ROW_BUF` row chunks with
+  identical pixels. `HAL_GFX_Blit()` is now the same implementation, so the
+  tint glyph (`font_engine`) and the icons (`display_manager`) moved
+  without a pixel changing, and a 2x2 blit is one router call in the
+  failure counters instead of two. Backends answer the op in one of three
+  ways, all three pinned by the host suite: implement it (ST7796S), export
+  the `HAL_ERR_DEV` stub (MAX7219 and remote -- there is no colour panel to
+  paint), or accept and discard (the headless mock, which is what lets the
+  drawing layers run with no panel attached). A table that leaves the member
+  `NULL` (the custom SDK table, whose frozen driver struct has no rect
+  member) is a supported fourth case, not a hole: `hal_gfx` resolves
+  `HAL_Display_HasBlitRect()` **once** in `HAL_GFX_Init()` and takes its row
+  path instead, so the pixels are identical and nothing counts as a failure
+  -- capability absence is never a bus fault, while a genuine `HAL_ERR_DEV`
+  from an implemented op still counts. Panel recovery re-runs `HAL_GFX_Init()`
+  and re-resolves. Costs and checks: [hal.md](hal.md) section 6, "Rect blit".
+
 - **Safe mode (`BOOT_FLAG_SAFE_MODE`) is currently unreachable dead
   code** (CR S3, documented 2026-11-18). No firmware path sets the flag:
   `main.c` calls `boot_manager_init(0)`, `read_pending_boot_request()`
@@ -694,6 +720,14 @@ stay.
 - **A new display panel** - implement a `display_backend_ops_t`, export
   `HAL_DISPLAY_<NAME>_OPS`, add a Kconfig choice and one line in
   `hal_display_select_ops()`. Details in [hal.md](hal.md) section 6.
+  The table's appended members are optional in the ABI sense (a designated
+  initializer may omit them) and omitting `blit_rect` is not a fault: set it
+  to a real implementation if the panel can stream a dense rectangle,
+  otherwise to a stub that returns `HAL_ERR_DEV` -- or, if the backend is a
+  headless sink, to one that returns `HAL_OK` and draws nothing. Omitting it
+  entirely is allowed too: `HAL_Display_HasBlitRect()` then reports false and
+  `hal_gfx` takes its row path from `HAL_GFX_Init()` on, so dense blits cost
+  h address windows instead of one -- but never a failure tick.
 - **A new sensor** - implement a `hal_sensor_driver_t`, add a
   capability flag in `pdl_capabilities.h`, register it in `hal_init.c`
   under that flag.
