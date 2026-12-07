@@ -272,7 +272,26 @@ flowchart TB
   and any successful call resets the run. A successful cycle bumps
   `display_manager_get_panel_generation()`. (A headless build -- no backend
   selected -- is skipped before the attempt: there the router fails every call by
-  design, so a re-init could neither fail nor help.) A failed one backs off
+  design, so a re-init could neither fail nor help.) It is also skipped when
+  `HAL_GFX_EverDrawn()` is false -- this incarnation of the panel has never
+  returned `HAL_OK` from a drawing call, so its re-init would "succeed" and change
+  nothing while the ladder retried for ever at its 30 s cap (~300 ms of delays
+  plus a full-screen clear per cycle). One precondition instead of one special
+  case per backend: it subsumes the headless rule above and every refusing stub,
+  including ones added later. It is logged once at `W` -- nothing is being
+  retried, so there is nothing to escalate.
+  Two consequences worth stating, because they are policy, not accidents. First,
+  the re-arm path is the repaint: the init sequence's own full-screen clear is a
+  backend-internal RAMWR (not a routed `hal_gfx` call), so it does not set the
+  bit; `ClearFailureState()` after the re-init clears it, the generation bump makes
+  `ui_producer` repaint within one 250 ms poll, and the first routed success sets
+  it. A real wedge therefore keeps its whole ladder. Second, a re-init that
+  succeeds is one shot per successful-draw epoch: if no draw succeeds afterwards,
+  the next 8-failure run is declined, so the ladder is no longer unbounded in
+  every case -- it still retries for ever only while the re-init itself keeps
+  failing (that path never reaches `ClearFailureState()`). The trade, accepted:
+  a panel that would have needed two consecutive re-inits to come back gets one.
+  A failed re-init backs off
   1 s -> 2 s -> 4 s -> ... capped at 30 s, with one `W` log per attempt, an `E`
   on failure and an `I` on success (the tick comparison is a signed difference,
   so a wrap cannot turn the wait into 49 days). Cost of one cycle, on core 1, on

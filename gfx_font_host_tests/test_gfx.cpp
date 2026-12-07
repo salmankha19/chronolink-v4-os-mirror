@@ -2076,6 +2076,88 @@ static void test_gfx_failure_counters(void)
 }
 
 /* --------------------------------------------------------------------------
+ * HAL_GFX_EverDrawn -- the recovery precondition
+ *
+ * Same seam as the counters above, and the same limit: this checks the INPUT to
+ * display_manager's policy, not the policy. The guard that consumes it
+ * (dm_recover_panel_if_needed, "never drawn -> do not recover") lives in
+ * display_manager.c, which this suite does not compile -- it needs FreeRTOS
+ * queues, a task to run on and a real router -- so the guard itself has NO host
+ * coverage. What can be checked here is that the bit says exactly what the
+ * router answered: set by a success, untouched by a failure, cleared by the call
+ * display_manager makes after a re-init.
+ *
+ * The static initialiser (a process that has never drawn reads false) cannot be
+ * observed after the drawing tests above have run; the reset below is the same
+ * state reached the same way a re-init reaches it, and the stickiness check is
+ * the property that matters.
+ *
+ * What this does NOT model is the re-arm: a re-init's own full-screen clear is a
+ * backend-internal RAMWR, never a routed call, so it cannot set the bit here or
+ * on the device. Recovery is re-armed by the repaint that follows it, and that
+ * first successful routed draw is the same `FillRect`/`DrawPixel` case checked
+ * below.
+ * -------------------------------------------------------------------------- */
+static void test_gfx_ever_drawn(void)
+{
+    section("HAL_GFX_EverDrawn (precondition for the recovery policy)");
+
+    const uint32_t        k_n = DM_RECOVERY_FAIL_THRESHOLD;
+    const hal_gfx_color_t k_c = HAL_GFX_ColorFromRGB(0, 0, 0);
+
+    /* The state a successful re-init leaves: counters zero, nothing known about
+       this incarnation of the panel until it draws. */
+    HAL_GFX_ClearFailureState();
+    g_router_fail = false;
+    expect(!HAL_GFX_EverDrawn(),
+           "a cleared state reads EverDrawn false -- a fresh incarnation of the "
+           "panel has not drawn yet");
+
+    /* One successful routed draw is the whole qualification. */
+    HAL_GFX_DrawPixel(1, 1, k_c);
+    expect(HAL_GFX_EverDrawn(),
+           "one successful routed draw sets EverDrawn: the panel has answered");
+
+    /* A failure afterwards must not un-draw it -- otherwise a wedged panel would
+       look exactly like a backend that never worked, and lose its recovery. */
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_DEV;
+    HAL_GFX_DrawPixel(1, 1, k_c);
+    expect(HAL_GFX_EverDrawn() && HAL_GFX_GetConsecutiveFailures() == 1,
+           "a following failure leaves it set: losing the panel does not "
+           "un-draw the frames that already reached it");
+
+    /* Every capture point counts, not only the pixel path: the fill route sets
+       it too (same one-line note in gfx_note_status, four callers). */
+    HAL_GFX_ClearFailureState();
+    g_router_fail = false;
+    HAL_GFX_FillRect(0, 0, 4, 4, k_c);
+    expect(HAL_GFX_EverDrawn(),
+           "a successful FillRect sets it too -- the bit is per routed success, "
+           "not per DrawPixel");
+
+    /* display_manager's re-init path: clear, then a panel that never draws
+       again. The policy input has to say "do not recover". */
+    HAL_GFX_ClearFailureState();
+    expect(!HAL_GFX_EverDrawn(),
+           "ClearFailureState clears it again: the next verdict is about the new "
+           "panel, not the one that failed");
+
+    g_router_fail    = true;
+    g_router_fail_st = HAL_ERR_DEV;
+    for (uint32_t i = 0; i < k_n; ++i) {
+        HAL_GFX_DrawPixel(0, 0, k_c);
+    }
+    expect(!HAL_GFX_EverDrawn() &&
+           HAL_GFX_GetConsecutiveFailures() >= DM_RECOVERY_FAIL_THRESHOLD,
+           "N consecutive failures with no prior success leave it false: the "
+           "threshold is crossed but the policy input says do not recover");
+
+    HAL_GFX_ClearFailureState();
+    g_router_fail = false;
+}
+
+/* --------------------------------------------------------------------------
  * Bench fault injection -- the two halves of the contract
  *
  * An absent panel does NOT produce router errors (see hal_gfx.h), which is why
@@ -2219,6 +2301,7 @@ int main(void)
     test_tint_sequential_pairs();
     test_scaled_path();
     test_gfx_failure_counters();
+    test_gfx_ever_drawn();
 
 #if defined(CHRONOLINK_DEBUG_FORCE_PANEL_FAULT)
     test_gfx_injected_failures();

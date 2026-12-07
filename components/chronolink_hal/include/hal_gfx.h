@@ -265,10 +265,27 @@ int HAL_GFX_GetLastError(void);
 /* Failed router calls since boot, or since the last HAL_GFX_ClearFailureState(). */
 uint32_t HAL_GFX_GetFailureCount(void);
 
-/* Zero the run length, the lifetime count and the last error. display_manager
- * calls this once a panel re-initialisation has succeeded, so the next frame's
- * verdict is about the new panel, not the one that failed. */
+/* Zero the run length, the lifetime count, the last error and the
+ * "has drawn" bit. display_manager calls this once a panel re-initialisation
+ * has succeeded, so the next frame's verdict is about the new panel, not the
+ * one that failed. Nothing sets the bit back except the first routed draw that
+ * succeeds afterwards: the backend's own init-time full-screen clear is not a
+ * routed call, so a re-init cannot re-arm its own recovery. */
 void HAL_GFX_ClearFailureState(void);
+
+/* True once a routed drawing call has succeeded since the last
+ * HAL_GFX_ClearFailureState() -- i.e. this incarnation of the panel has drawn at
+ * least once. Set by any routed success (pixel, fill, row or rect), never
+ * cleared by a failure, and never set by a display init: the ST7796S init
+ * sequence clears the panel by writing RAMWR data itself, below this layer.
+ *
+ * This is the recovery precondition, not a diagnostic: display_manager refuses
+ * to re-initialise a panel that has never drawn, because a backend that answers
+ * errors without ever having worked is a capability or build problem (a
+ * refusing stub, no backend, a dead bus) and re-init cannot change it. A real
+ * wedge drew before it wedged, so it stays recoverable. Plain bool, and this
+ * header still does not include hal.h -- see the note above. */
+bool HAL_GFX_EverDrawn(void);
 
 /* --------------------------------------------------------------------------
  * Bench-only fault injection -- NOT COMPILED INTO A SHIPPED IMAGE

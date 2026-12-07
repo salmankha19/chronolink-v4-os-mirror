@@ -132,7 +132,7 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
 
 ## Coverage
 
-- **91 checks** in the default build, **95** in the second build described below
+- **97 checks** in the default build, **101** in the second build described below
   (`-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`), `gcc`/`g++` `-Wall -Wextra` clean,
   well under a second. `make test` runs both and then checks both binaries with
   `nm`.
@@ -230,12 +230,12 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
   opt-in `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build: `HAL_GFX_InjectFailures(n)`
   sets the counters as if the last n router calls had failed, and
   `display_manager` calls it once after the first command-carrying frame. This
-  suite is built twice, and the second build (95 checks) proves the injected state
+  suite is built twice, and the second build (101 checks) proves the injected state
   is the state real failures leave: an injected run of N matches N real failures
   on run, lifetime count **and** last error; it crosses the same
   `DM_RECOVERY_FAIL_THRESHOLD`; a success resets it the same way; `n` **sets** the
   run instead of appending (3 over a run of 6 reads 3); and `n == 0` clears the
-  run while keeping the lifetime count and the last error. The default build (91
+  run while keeping the lifetime count and the last error. The default build (97
   checks) checks the corollary — no failure state without a router call — and
   `make test` then runs `nm` on both binaries: `HAL_GFX_InjectFailures` must be
   **absent** from the default one and **present** in the injection one. That pair
@@ -258,6 +258,26 @@ be faked to make a test pass. Every one of the five is behind `#ifndef` so
   a pure host translation unit is itself a check that it needs no ESP-IDF or
   FreeRTOS header, which is the property its `uint32_t` tick-count parameter
   exists to preserve.
+- **`HAL_GFX_EverDrawn()` — the recovery precondition (6 checks).** The same
+  capture point that feeds the counters also records whether this incarnation of
+  the panel has ever answered: `s_ever_ok` sets on `HAL_OK`, and only
+  `HAL_GFX_ClearFailureState()` clears it. Nothing else sets it — in particular a
+  display init does **not**: the ST7796S init sequence clears the panel with its
+  own RAMWR writes, below this layer, so the bit is re-armed by the repaint that
+  follows a recovery, not by the recovery itself. `display_manager` reads it
+  before it will re-initialise anything, because a backend that has never drawn is
+  a capability/build problem (a refusing stub, no backend, a dead bus) that a
+  re-init cannot fix — recovering it would loop for ever instead. Checked here: a
+  cleared state reads false; one successful `DrawPixel` sets it; a **following
+  failure leaves it set** (a run of failures is not evidence the panel never
+  worked, and a wedged panel must keep its recovery); a successful `FillRect`
+  sets it too, so the bit belongs to routed success and not to one drawing call;
+  `ClearFailureState()` clears it again, which is exactly the state
+  `display_manager` leaves behind after a re-init; and **N consecutive failures
+  with no prior success leave it false** while the run crosses
+  `DM_RECOVERY_FAIL_THRESHOLD` — the policy input says "do not recover". The
+  guard that consumes it is in `display_manager.c` and is **not** covered here;
+  see Limits.
 
 ## Negative controls (each was run)
 
@@ -273,9 +293,10 @@ three injection rows after them say **72** (default build) and **76** (the
 `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build). Each run starts from an unmodified
 scratch copy that passed 72 / 0 and 76 / 0 on those days — so every red below is
 the injected edit and not the copy. The suite has since grown (the rect blit
-delta added sixteen checks and the rect-op presence gate three more: **91 / 0**
-and **95 / 0** today), so an unmodified scratch copy now passes 91 / 0 and
-95 / 0; the quoted reds are unchanged, only the green total around them is
+delta added sixteen checks, the presence gate three more and `EverDrawn` six:
+**97 / 0**
+and **101 / 0** today), so an unmodified scratch copy now passes 97 / 0 and
+101 / 0; the quoted reds are unchanged, only the green total around them is
 larger. The rect delta's own controls are listed in the section after this one,
 which is explicitly **not** a record of runs.
 
@@ -303,6 +324,8 @@ which is explicitly **not** a record of runs.
 | `HAL_GFX_InjectFailures`'s definition compiled unconditionally (the `#if` around it deleted, header untouched) | `FAIL: the default build contains HAL_GFX_InjectFailures` from the `nm` check, and `make` exits 2. **Both suites stayed green** (72 / 0, 76 / 0): the extra code is unreachable, so only the binary can say whether it is in the image — which is why the symbol check exists |
 | The injected run records no `s_last_err` (one line deleted) | `FAIL an injected run of N is identical to N real failures -- run, lifetime count and last error all match` — 76 checks, 1 failed. The other five injection checks stay green, so the equivalence check is the one carrying the last error |
 | `s_fail_run += n` instead of `s_fail_run = n` | `FAIL injection SETS the run (3 over a run of 6 reads 3) -- the caller is simulating a state, not appending events` — 76 checks, 1 failed |
+| `s_ever_ok = true` deleted from `gfx_note_status()`'s success branch (the "has this panel ever drawn" bit never sets) | `FAIL one successful routed draw sets EverDrawn: the panel has answered`, `FAIL a following failure leaves it set: losing the panel does not un-draw the frames that already reached it`, `FAIL a successful FillRect sets it too -- the bit is per routed success, not per DrawPixel` — 97 checks, 3 failed, suite exit 1 (`make` 2). The three checks that need the bit to be **clear** stay green, so only a real success can set it |
+| `s_ever_ok = false` deleted from `HAL_GFX_ClearFailureState()` (the bit is never cleared) | `FAIL a cleared state reads EverDrawn false -- a fresh incarnation of the panel has not drawn yet`, `FAIL ClearFailureState clears it again: the next verdict is about the new panel, not the one that failed`, `FAIL N consecutive failures with no prior success leave it false: the threshold is crossed but the policy input says do not recover` — 97 checks, 3 failed, suite exit 1 (`make` 2). The three success-side checks stay green: a bit that is never cleared still answers every "has it drawn" question, which is why the reset needs its own checks |
 
 Every fault produced exactly the intended failures and nothing else, which is
 what makes the surrounding checks trustworthy rather than merely green.
@@ -401,6 +424,13 @@ on the same two checks, so collapsing the pairs did not blunt the comparison.
   generation bump and the real producer repaint all run on a healthy panel.
   Unplugging the panel cannot do that: it produces no router errors at all (see
   `docs/STATUS.md`, "An absent panel is not a fault").
+- The `HAL_GFX_EverDrawn()` **guard** is not covered here either, only the input
+  it reads (the six checks above). `dm_recover_panel_if_needed()`'s early return,
+  its once-only `W` line, the fact that it leaves the failure run alone and the
+  one-shot-per-successful-draw-epoch consequence all live in `display_manager.c`,
+  which this suite does not compile. Stated plainly so the six checks are not
+  mistaken for proof that recovery is suppressed: the bit is tested, the policy is
+  code reading plus a bench observation.
 - Host-only. The ST7796S init sequence is *executed* but not compared against
   the datasheet, and nothing here can tell you whether the panel is wired
   correctly. Panel behaviour (flicker, tearing, colour depth) still needs

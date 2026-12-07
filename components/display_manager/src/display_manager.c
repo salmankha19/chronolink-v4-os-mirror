@@ -41,6 +41,12 @@ static volatile uint32_t s_panel_generation = 0;
 static uint32_t   s_recovery_backoff_ms = 0;
 static TickType_t s_recovery_retry_at   = 0;
 
+/* Set the first time the policy declines to recover a panel that has never
+ * drawn anything. One line, not one per frame: the condition is a property of
+ * the build (which backend was linked in), not an event, and it cannot change
+ * on its own. */
+static bool       s_never_drawn_logged  = false;
+
 /* Recovery ladder bounds. Not in the header: the producer's contract is the
  * generation counter, not the schedule. */
 #define DM_RECOVERY_BACKOFF_MIN_MS 1000u
@@ -235,6 +241,13 @@ static void dm_execute_cmd(const dm_cmd_t *cmd)
  * "eight failures in a row with no success between them" -- a panel that has
  * stopped accepting commands, not a blip.
  *
+ * Precondition (HAL_GFX_EverDrawn): recovery only applies to a panel that has
+ * drawn at least once since its last re-init. A backend that has never drawn is
+ * a capability or build problem, not a wedge, and its re-init would "succeed"
+ * without changing anything -- see the guard below. That one rule covers
+ * BACKEND_NONE, both refusing stub backends and any refusing backend added
+ * later, instead of one special case per backend.
+ *
  * What a successful re-init costs: HAL_Display_ST7796S_Init() spends ~300 ms in
  * vTaskDelay (10 + 120 inside the init sequence, 10 + 20 after it, plus 20 + 120
  * in the hardware reset) and then pushes a full-screen clear -- 153 600 pixels,
@@ -242,11 +255,37 @@ static void dm_execute_cmd(const dm_cmd_t *cmd)
  * second, on the consumer task, on a path that runs only when the alternative is
  * a permanently frozen picture.
  *
+ * That clear is BACKEND-INTERNAL: it is the tail of st7796s_run_init_sequence(),
+ * which writes RAMWR data straight to the bus. It is not a routed draw --
+ * HAL_Display_Init() calls only s_ops->init(), and nothing on the init path
+ * reaches hal_gfx -- so it does NOT set HAL_GFX_EverDrawn(). That is the point: a
+ * re-init cannot certify "this panel works" on its own evidence. The bit is
+ * cleared below (ClearFailureState(), right after a re-init that returned
+ * HAL_OK) and is set again only by the first routed draw that succeeds, which on
+ * a working panel is the repaint the generation bump forces:
+ * s_panel_generation++ -> ui_producer notices on its next 250 ms poll ->
+ * first_frame -> the face draws -> routed success -> bit set.
+ *
  * The ladder on failure: attempt, fail, wait 1 s; fail again, wait 2 s; then 4,
- * 8, 16, capped at 30 s, retried forever. The wait is compared with a signed
- * tick difference so a tick-counter wrap cannot turn it into a 49-day one. Any
- * success resets the ladder, so a panel that recovers is not left with a 30 s
- * delay on its next hiccup.
+ * 8, 16, capped at 30 s, retried for ever -- but only where the re-init itself
+ * keeps failing. A failed HAL_Display_Init() never reaches ClearFailureState(), so
+ * the bit stays set and the run stays over the threshold, and the next window
+ * retries.
+ *
+ * A re-init that SUCCEEDS is one shot per successful-draw epoch.
+ * ClearFailureState() clears the bit, so if no routed draw succeeds afterwards
+ * the next 8-failure run is declined by the guard below: no second attempt, no
+ * loop, one W line. Intended, not incidental -- a panel that re-initialises
+ * HAL_OK but cannot draw is not helped by re-initialising it again, and each
+ * attempt costs ~300 ms of delays plus the full-screen clear above. The trade,
+ * recorded so it is a decision rather than an accident: a panel that would have
+ * needed two consecutive re-inits to come back now gets one. It gets a second
+ * only if some draw succeeds in between -- and a panel that draws is not the case
+ * this rule is for.
+ *
+ * The wait is compared with a signed tick difference so a tick-counter wrap
+ * cannot turn it into a 49-day one. Any success resets the ladder, so a panel
+ * that recovers is not left with a 30 s delay on its next hiccup.
  */
 static void dm_recover_panel_if_needed(void)
 {
@@ -254,11 +293,51 @@ static void dm_recover_panel_if_needed(void)
         return;
     }
 
-    /* A headless build selects no backend, and then the router answers
-       HAL_ERR_INIT for every drawing call whatever happens -- a re-init would
-       "succeed" (the router soft-fails by design) and the generation would bump
-       once per frame for ever. There is nothing here to recover, so do not try.
-       With a real backend this cannot be NONE after a successful init. */
+    /* Nothing here has ever drawn, so nothing here can be recovered by
+       re-initialising it. Every backend that answers errors from the start --
+       a stub that refuses every op, no backend at all, a driver whose bus never
+       came up -- also answers HAL_OK to its own init, so the attempt would
+       "succeed", the next frame would fail again, and the ladder would retry
+       for ever at its 30 s cap: ~300 ms of init delays plus a full-screen clear
+       per cycle, on the consumer task, for a fault re-init cannot touch. The
+       failures are a capability or build answer, not a wedge.
+
+       A real wedge is different, and stays recoverable: it drew before it
+       wedged, so HAL_GFX_EverDrawn() is true. (A re-init clears the bit, and the
+       repaint the generation bump forces sets it again within one producer poll of
+       250 ms if the panel is working -- which is precisely what "recovery worked"
+       means here.)
+
+       Logged once, at W, not per frame and not at E: the clock is not misbehaving
+       and nothing is being retried, so there is nothing to escalate.
+
+       The "for ever" in the paragraph above is what this prevents -- and it is not
+       the one-shot rule doing it here: a backend that never draws never sets the
+       bit at all, so it gets zero attempts, not one per successful-draw epoch.
+       Left alone the loop would be unbounded: each re-init returns HAL_OK, the
+       ClearFailureState() below clears the bit, the repaint fails again, the run
+       crosses 8 again, and the next window tries again. */
+    if (!HAL_GFX_EverDrawn()) {
+        if (!s_never_drawn_logged) {
+            s_never_drawn_logged = true;
+            ESP_LOGW(TAG,
+                     "panel: %u consecutive failures but no draw has ever "
+                     "succeeded (last err %d) -- not re-initialising: a "
+                     "capability or build problem, not a wedge",
+                     (unsigned)HAL_GFX_GetConsecutiveFailures(),
+                     HAL_GFX_GetLastError());
+        }
+        return;
+    }
+
+    /* Kept as an explicit fast path. The rule above already covers this case --
+       a NONE backend never draws successfully, so its bit never sets -- but
+       saying it here costs one compare and keeps the headless answer readable
+       without reasoning about the bit. A headless build selects no backend, and
+       then the router answers HAL_ERR_INIT for every drawing call whatever
+       happens: a re-init would "succeed" (the router soft-fails by design) and
+       the generation would bump once per frame for ever. With a real backend
+       this cannot be NONE after a successful init. */
     if (HAL_Display_GetBackend() == HAL_DISPLAY_BACKEND_NONE) {
         return;
     }

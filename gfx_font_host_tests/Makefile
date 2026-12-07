@@ -22,7 +22,8 @@
 #                  - the cache invalidations in ensure_fill_dma_buf() and
 #                    Deinit(): individually redundant, jointly load-bearing
 #                  - the hal_gfx failure counters display_manager's recovery
-#                    policy reads (run length, lifetime count, last error),
+#                    policy reads (run length, lifetime count, last error) and
+#                    the "has this panel ever drawn" bit that gates the policy,
 #                    against a router that can be told to fail          -> run in CI
 #                ... and the SAME suite a second time with
 #                -DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT, so the bench fault
