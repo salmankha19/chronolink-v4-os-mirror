@@ -364,8 +364,8 @@ static bool         s_cfg_known = false;
                    finished bake (it is this file's chrome, not the face's)
    The tick tier reuses s_last_text: whatever the face last painted -- bake or
    tick -- is what is on the panel, and its key says so. */
-/* 256 bytes: display_face0_key()'s own worst case (the style block plus eight
-   numerics and three text fields) is 182 and the bake key's is 156, so this
+/* 256 bytes: display_face0_key()'s own worst case (the style block plus nine
+   numerics and three text fields) is 185 and the bake key's is 156, so this
    buffer is never the reason a key comes back 0. */
 static char    s_face0_key[256] = {0};
 static uint8_t s_face0_page = DF_FACE0_BAKE_FRAMES;
@@ -548,9 +548,12 @@ static void face_fill_data(const svc_time_snapshot_t *snap, display_face_data_t 
         d->jamat_min[i] = (uint16_t)DF_TIME_NONE;
     }
     /* memset() zeroed these, and 0 is a legal minute (00:00), so "no sunrise"
-       has to be written explicitly or the pill would claim midnight. */
-    d->sunrise_min = (uint16_t)DF_TIME_NONE;
-    d->sunset_min  = (uint16_t)DF_TIME_NONE;
+       has to be written explicitly or the pill would claim midnight. The same
+       holds for Islamic midnight: 0 would end Isha's interval at 00:00 and mute
+       the bar for the rest of the night. */
+    d->sunrise_min  = (uint16_t)DF_TIME_NONE;
+    d->sunset_min   = (uint16_t)DF_TIME_NONE;
+    d->midnight_min = (uint16_t)DF_TIME_NONE;
 
     if (snap) {
         d->valid         = snap->valid;
@@ -575,6 +578,15 @@ static void face_fill_data(const svc_time_snapshot_t *snap, display_face_data_t 
            per-second one. */
         d->sunrise_min = face_min_or_none(times.sunrise_sec);
         d->sunset_min  = face_min_or_none(times.sunset_sec);
+
+        /* Tick-time, not printed: where Isha's interval ends (DEFERRED_WORK A1).
+           Deliberately NOT face_min_or_none(): that clamps at 24:00, and the
+           engine may legitimately place Islamic midnight after local midnight
+           (25:30 at 51 N in December), which the face's window arithmetic below
+           is written to handle. */
+        d->midnight_min = (times.midnight_sec == UINT32_MAX)
+                          ? (uint16_t)DF_TIME_NONE
+                          : (uint16_t)(times.midnight_sec / 60u);
     }
 
     /* Both date lines need a trustworthy clock: an OSF-set RTC means the epoch

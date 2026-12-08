@@ -266,6 +266,14 @@ typedef struct {
     uint16_t sunrise_min;
     uint16_t sunset_min;
 
+    /* Islamic midnight in minutes since local midnight, or DF_TIME_NONE. It is
+       where ISHA's interval ENDS (DEFERRED_WORK A1): the bar goes dark at this
+       boundary, not at Fajr. May exceed 1440 if midnight falls after 00:00 (25:30
+       at 51 N in December), so -- unlike a printed time -- it is NEVER clamped at
+       24:00: a consumer comparing it with the clock maps both onto one continuous
+       timeline. Tick-time, not printed, so it is not in the bake key. */
+    uint16_t midnight_min;
+
     /* Weather chip text ("12C CLEAR"). Empty = draw no chip. No sensor service
        exists in this build, so ui_producer fills this from svc_config's
        `face_weather` string; a face must not invent a reading. */

@@ -348,18 +348,76 @@ static void df_build_meridiem(char *out, size_t cap, const display_face_data_t *
    claim a prayer that has not started; before Fajr the same arithmetic gives
    yesterday's Isha, again because that is the interval that is running.
 
+   Two intervals do NOT end at the next adhan, so the bar goes dark between the
+   end of the interval and the next prayer (DEFERRED_WORK A1): Fajr ends at
+   sunrise (the Duha gap belongs to no prayer) and Isha ends at Islamic midnight
+   (the last third of the night is not Isha's). Dhuhr, Asr and Maghrib are
+   unchanged -- each ends at the next adhan.
+
    Returns -1 when there is nothing trustworthy to derive it from; the tick then
    leaves every accent bar muted, the same picture it has always drawn for an
    unknown next prayer. */
 static int face0_current_idx(const display_face_data_t *d)
 {
+    int      current;
+    uint32_t now;
+    uint32_t now_c;
+    uint32_t edge_c;
+    uint32_t anchor;
+
     if (!d || !d->valid || d->rtc_untrusted) {
         return -1;
     }
     if (d->next_idx >= DF_PRAYER_COUNT) {
         return -1;
     }
-    return (d->next_idx == 0) ? (DF_PRAYER_COUNT - 1) : ((int)d->next_idx - 1);
+    current = (d->next_idx == 0) ? (DF_PRAYER_COUNT - 1) : ((int)d->next_idx - 1);
+    now     = (uint32_t)d->hour24 * 60u + (uint32_t)d->minute;
+
+    /* Fajr ends at SUNRISE, not at Dhuhr: the Duha gap between sunrise and Dhuhr
+       belongs to no prayer, so no bar is lit. Clock and boundary are mapped onto
+       one timeline anchored at Fajr, so a clock before Fajr (00:30) is "the next
+       calendar day" and the comparison needs no wrap special case. */
+    if (current == 0 &&
+        d->sunrise_min != (uint16_t)DF_TIME_NONE &&
+        d->adhan_min[0] != (uint16_t)DF_TIME_NONE) {
+        anchor = d->adhan_min[0];
+        now_c  = now;
+        edge_c = d->sunrise_min;
+
+        if (now_c < anchor) {
+            now_c += 1440u;
+        }
+        if (edge_c < anchor) {
+            edge_c += 1440u;
+        }
+        if (now_c >= edge_c) {
+            return -1;      /* past sunrise: Duha, no card lit */
+        }
+    }
+
+    /* Isha ends at ISLAMIC MIDNIGHT, not at Fajr: the last third of the night is
+       not Isha's, so from midnight to Fajr no bar is lit. Anchored at Isha, which
+       also covers a midnight the engine places after local midnight (25:30). */
+    if (current == DF_PRAYER_COUNT - 1 &&
+        d->midnight_min != (uint16_t)DF_TIME_NONE &&
+        d->adhan_min[DF_PRAYER_COUNT - 1] != (uint16_t)DF_TIME_NONE) {
+        anchor = d->adhan_min[DF_PRAYER_COUNT - 1];
+        now_c  = now;
+        edge_c = d->midnight_min;
+
+        if (now_c < anchor) {
+            now_c += 1440u;
+        }
+        if (edge_c < anchor) {
+            edge_c += 1440u;
+        }
+        if (now_c >= edge_c) {
+            return -1;      /* past Islamic midnight: dark until Fajr */
+        }
+    }
+
+    return current;
 }
 
 /* True when `next_idx == 0` means TOMORROW's Fajr rather than today's: the only
@@ -1035,8 +1093,9 @@ bool display_face0_bake(const display_face_geom_t *g,
                    nine flags (one digit each)                    9
                    sixteen commas                                16
                    the widest label (26) + NUL                   27  ->  80
-     tick key      "F0T|" 4 + style 79 + eight "|%u" (1,1,3,3,3,3,5,5 = 24)
-                   + three "|%s" (23 + 23 + 17 + 3 separators) + NUL  -> 182
+     tick key      "F0T|" 4 + style 79 + nine "|%u" (1,1,2,2,2,3,5,5,5 = 26
+                   digits + 9 separators = 35)
+                   + three "|%s" (23 + 23 + 17 + 3 separators = 66) + NUL -> 185
      bake key      "F0B|" 4 + style 79 + "|" + 5 x 5 digits + 4 commas   (30)
                    + "|" + 5 x 5 digits + 4 commas (30)
                    + "|" + 2 x 5 digits + 1 comma (12) + NUL         -> 156
@@ -1044,7 +1103,7 @@ bool display_face0_bake(const display_face_geom_t *g,
    The asserts are why a caller may hand DF_KEY_CAP bytes to either key
    function and get a complete key instead of a silent 0. */
 #define DF_KEY_STYLE_MAX 80
-#define DF_KEY_FULL_MAX  182
+#define DF_KEY_FULL_MAX  185
 #define DF_KEY_BAKE_MAX  156
 
 _Static_assert(DF_KEY_CAP >= DF_KEY_STYLE_MAX,
@@ -1099,13 +1158,13 @@ size_t display_face0_key(const display_face_style_t *style,
     }
 
     wrote = snprintf(out, cap,
-                     "F0T|%s|%u|%u|%u|%u|%u|%u|%u|%u|%s|%s|%s",
+                     "F0T|%s|%u|%u|%u|%u|%u|%u|%u|%u|%u|%s|%s|%s",
                      sbuf,
                      data->valid ? 1u : 0u, data->rtc_untrusted ? 1u : 0u,
                      (unsigned)data->hour24, (unsigned)data->minute,
                      (unsigned)data->second,
                      (unsigned)data->next_idx, (unsigned)data->next_in_min,
-                     (unsigned)data->next_span_min,
+                     (unsigned)data->next_span_min, (unsigned)data->midnight_min,
                      data->greg_line, data->hijri_line, data->weather_line);
 
     if (wrote < 0 || (size_t)wrote >= cap) {
