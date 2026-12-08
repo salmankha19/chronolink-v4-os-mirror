@@ -1433,11 +1433,69 @@ The severity ladder is encoded **once**, at the top of `core_os.c`, and read by
   **97 checks, 0 failed** in the default build and **101 / 0** in the
   `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build, symbol check OK;
   `display_faces_host_tests` unaffected at **174 checks, 0 failures**.
-- **Separate, not fixed here:** `boot_health_t.uptime_ms` is `uint32_t`
-  (`event_bus/include/boot_events.h`) and `get_uptime_ms()` is
-  `xTaskGetTickCount() * portTICK_PERIOD_MS`, which wraps at ~49.7 days.
-  Widening the helper alone cannot fix that payload -- the wire field is 32-bit
-  too. Scoped as its own uptime PR; untouched by this one.
+- **32-bit uptime:** the wrap noted at the time was `boot_health_t.uptime_ms`
+  held as a `uint32_t` (from `xTaskGetTickCount() * portTICK_PERIOD_MS`),
+  ~49.7 days. Fixed in the separate uptime PR -- see **64-bit uptime in the
+  boot-health payload** below.
+
+### 64-bit uptime in the boot-health payload (2026-12-07)
+
+Branch `feat/64bit-uptime`, item B2 of [DEFERRED_WORK.md](DEFERRED_WORK.md)
+(closed there). `boot_health_t.uptime_ms` was a `uint32_t` filled from
+`xTaskGetTickCount() * portTICK_PERIOD_MS`: it wrapped after ~49.7 days, and it
+stopped being milliseconds the moment `CONFIG_PM_ENABLE` is turned on (the
+FreeRTOS tick does not advance in light sleep). It is a clock meant to run for
+years, and that number is what someone reads off a support log to answer "has
+this unit rebooted since the adhan stopped?".
+
+- **Field renamed, not widened in place:** `uint32_t uptime_ms` becomes
+  `uint64_t uptime_us`. The rename is the safety property -- every reader had to
+  be revisited, and a missed one is now a *compile* error instead of a silent
+  truncation. Widening while keeping the name would have left the one in-tree
+  reader (`examples/event_listener.c`, `%lu` with
+  `(unsigned long)health->uptime_ms`) compiling clean and printing the low 32
+  bits, because the explicit cast defeats `-Wformat`.
+- **Source of truth:** `esp_timer_get_time()` (declared `int64_t
+  esp_timer_get_time(void)` in `esp_timer.h`), microseconds since boot,
+  monotonic, unaffected by ticks or light sleep. `get_uptime_us()` in
+  `core_os.c` casts the result to `uint64_t` (the value is never negative, so
+  the cast loses nothing); `publish_ready()` in `boot_manager.c` calls it
+  directly. No `/1000`: microseconds cost nothing to publish and 2^64 us is
+  ~584,000 years.
+- **All four consumers:** writer `core_os.c` (1 Hz `EVENT_BOOT_HEALTH`); writer
+  `boot_manager.c::publish_ready()` (`EVENT_BOOT_READY`, which deliberately
+  carries a health snapshot); the struct plus `boot_event_init_health()` in
+  `event_bus/include/boot_events.h`; reader `examples/event_listener.c` now
+  `%llu` with `(unsigned long long)` -- not part of the build, updated because
+  it is in-tree. There is no serialisation boundary to stay compatible with:
+  `event_t` is memcpy'd through an in-RAM FreeRTOS queue, never persisted, never
+  sent over HTTP/JSON, and no host tool parses it. That is why this is Option A
+  (widen and rename) and not a second parallel field.
+- **Payload size:** `boot_health_t` grows 12 -> 24 bytes (`uint64_t` forces
+  8-byte alignment; the old layout packed to 12). The payload union is still 32
+  bytes because `raw[32]` dominates it, so `event_t`, `event_t.data` and the
+  event-queue item size are **unchanged**. Proven by `_Static_assert`s compiled
+  against the new header with the firmware's own flags:
+  `sizeof(uptime_us) == 8`, `sizeof(boot_health_t) == 24`,
+  `sizeof(boot_event_payload_u) == 32`, `sizeof(event_t.data) == 32`; and the
+  old layout, reproduced, asserts to 12.
+- **No host coverage, stated plainly:** no host suite compiles `core_os.c`,
+  `boot_manager.c` or `boot_events.h`. Evidence is real `-c` compiles with the
+  exact recorded flags (`xtensa-esp32s3-elf-gcc -Wall -Werror -Wextra -Og
+  -std=gnu23` from `compile_commands.json`, `-o` redirected to a temp path):
+  `core_os.c`, `boot_manager.c` and `examples/event_listener.c`, three default
+  builds plus three with the stricter middle end (`-O2
+  -Wformat-truncation=2 -Wformat-overflow=2 -Wstringop-overflow=4` appended, so
+  it wins over `-Og`) -- six compiles, six exit 0, zero diagnostics.
+- **Two controls on the same include set, both behaved as designed:** the old
+  *name* (`health->uptime_ms`) against the new header fails with "no member
+  named 'uptime_ms'; did you mean 'uptime_us'?" -- that is the property the
+  rename buys; and `(unsigned long)health->uptime_us` with `%lu` still compiles
+  clean, which is why the cast is not treated as protection anywhere.
+- **No header regression:** `gfx_font_host_tests` -- **97 checks, 0 failed**
+  default and **101 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build,
+  symbol check OK; `display_faces_host_tests` -- **174 checks, 0 failures**.
+
 
 ### Test Harness (v1)
 

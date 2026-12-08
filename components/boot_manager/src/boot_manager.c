@@ -3,6 +3,7 @@
 #include "core_os.h"
 #include "event_bus.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -268,9 +269,11 @@ static void publish_ready(void)
     boot_event_payload_u p;
     /* READY carries no interesting payload beyond "we got here"; stamp
        it with a health snapshot so the consumer doesn't have to special-
-       case a zero-length event. */
+       case a zero-length event. Uptime comes from esp_timer (64-bit us) for
+       the same reason as the 1 Hz heartbeat in core_os.c: the tick-derived
+       32-bit millisecond count wrapped after ~49.7 days. */
     boot_event_init_health(&p, BOOT_STAGE_READY, 0,
-                           (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
+                           (uint64_t)esp_timer_get_time(),
                            0);
     event_init_payload(&evt, EVENT_BOOT_READY, &p, sizeof(p));
     event_bus_publish(&evt);

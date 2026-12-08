@@ -7,8 +7,8 @@ static const char *TAG = "event_listener";
 
 static void dump_boot_health(const boot_health_payload_t *health)
 {
-    ESP_LOGI(TAG, "BOOT_HEALTH uptime_ms=%lu stage=%u errors=%u",
-             (unsigned long)health->uptime_ms,
+    ESP_LOGI(TAG, "BOOT_HEALTH uptime_us=%llu stage=%u errors=%u",
+             (unsigned long long)health->uptime_us,
              (unsigned)health->current_stage,
              (unsigned)health->error_count);
 }

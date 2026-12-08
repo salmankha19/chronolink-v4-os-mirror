@@ -1,5 +1,6 @@
 #include "core_os.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/timers.h"
 #include "event_bus.h"
 #include "state_manager.h"
@@ -48,10 +49,18 @@ static TimerHandle_t g_heartbeat_timer = NULL;
 /* Cached boot flags */
 static boot_flags_t g_boot_flags = 0;
 
-/* Simple uptime helper (ms) */
-static uint32_t get_uptime_ms(void)
+/* Uptime helper: microseconds since boot, 64-bit.
+ *
+ * esp_timer_get_time() returns int64_t and is monotonic from boot; the cast to
+ * uint64_t drops nothing because the value is never negative. This replaced
+ * xTaskGetTickCount() * portTICK_PERIOD_MS held in a uint32_t, which wrapped
+ * after ~2^32 ms = ~49.7 days -- on a clock that is meant to run for years.
+ * The tick-derived value also carried a 10 ms resolution (CONFIG_FREERTOS_HZ is
+ * 100) and would stop advancing during light sleep once CONFIG_PM_ENABLE is
+ * turned on; esp_timer counts microseconds and is unaffected. */
+static uint64_t get_uptime_us(void)
 {
-    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    return (uint64_t)esp_timer_get_time();
 }
 
 static void heartbeat_timer_cb(TimerHandle_t xTimer)
@@ -61,7 +70,7 @@ static void heartbeat_timer_cb(TimerHandle_t xTimer)
 
     event_t evt;
     boot_event_payload_u p;
-    boot_event_init_health(&p, BOOT_STAGE_NONE, 0, get_uptime_ms(), 0);
+    boot_event_init_health(&p, BOOT_STAGE_NONE, 0, get_uptime_us(), 0);
     event_init_payload(&evt, EVENT_BOOT_HEALTH, &p, sizeof(p));
     event_bus_publish(&evt);
 
