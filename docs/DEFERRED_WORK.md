@@ -73,12 +73,54 @@ behaviour change.
 
 Paused. Do it only if the PCB is still un-ordered AND the layout stays clean.
 
+### A4. No rollback candidate: halt forever vs bounded restart vs visible fault indication
+
+**Rolling back is not in question and was never removed.** When
+`boot_manager_init()` returns -1, `app_main()` calls
+`esp_ota_mark_app_invalid_rollback_and_reboot()`. With a bootable previous slot
+the bootloader reverts and the device comes back on the old image; the device
+is never left running a half-initialised kernel. That call is retained from the
+pre-`feat/core-os-init-status` behaviour and it ignores nothing: its return
+value is checked.
+
+The open question is the branch where that call **returns**, i.e. no rollback
+happened — factory-fresh device that was never OTA'd (single `app0`, no otadata
+candidate), or `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` off. Today: one `E` line
+naming `esp_err_to_name()`, then a deliberate `vTaskDelay` halt. Nothing
+retries, and nothing on the board shows the state.
+
+| Option | Correct when | Wrong when |
+|---|---|---|
+| halt forever (current) | always safe: no loop, and the console names the stage | a deployed clock in an enclosure just looks dead; the owner has no way to tell it apart from a dead PSU |
+| bounded restart | the failure is transient (brown-out during HAL_Init) | with no candidate every attempt fails identically, so it needs a persisted NVS attempt counter — new state inside the boot path — to stop |
+| visible fault indication (WS2812B: `HAL_WS2812B_Init()` + `HAL_WS2812B_SetPixels()` from `app_main()`) | always, once `HAL_Init()` succeeded: the strip's RMT channel is below the failure point, so it can be driven with no service, no event bus and no display | a failure *before* `HAL_Init()` (NVS, FATFS) leaves nothing but the console; `svc_led` itself must not be started from here |
+
+Also possible: a combination — bounded restart first, then a visible fault
+indication once the counter trips.
+
+**Not blocked on code.** What is missing is a decision about what a
+no-candidate device should look like to the person standing in front of it.
+The rollback-candidate check (`esp_ota_get_running_partition()` vs
+`esp_ota_get_boot_partition()` plus `esp_ota_get_state_partition()`) is only
+needed if a variant *keeps running* or *restarts into the same slot*; the
+current code does neither — it calls the rollback directly and libapp_update
+itself decides whether a candidate exists, returning the reason via
+`esp_err_to_name()` in the halt line.
+
 ---
 
 ## B. Remaining review items, in priority order
 
-1. `core_os_init` returns void and carries on after failure -> `esp_err_t`,
-   `boot_manager` decides.
+1. ~~`core_os_init` returns void and carries on after failure -> `esp_err_t`,
+   `boot_manager` decides.~~ — **done, 2026-12-07** (branch
+   `feat/core-os-init-status`). `core_os_init()` / `core_os_start()` return
+   `esp_err_t` with the severity ladder written once at the top of `core_os.c`
+   (queue failure fatal, heartbeat timer degraded, task create fatal and named);
+   `boot_manager_init()` checks both and publishes no `OK` / `HANDOFF` /
+   `READY` for a failed stage; `app_main()` starts no service when it gets -1 —
+   it attempts an OTA rollback (`esp_ota_mark_app_invalid_rollback_and_reboot()`,
+   retained from before this branch) and halts only when that returns, i.e. when
+   there is no candidate. What is left is the no-candidate behaviour: **A4**.
 2. 32-bit ms heartbeat wraps at ~49.7 days -> `esp_timer_get_time` (64-bit). This
    is a clock; it is meant to run for years.
 3. Event bus: failed subscribe is unnoticed at boot -> make it fatal.
@@ -219,6 +261,9 @@ LEDRGB_DIN (R26 100R). Verify against the physical board before any soldering.
 
 ## F. Order when unblocked
 
-A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) -> B1..B4 (kernel
-hardening) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if
-the board is un-ordered). Font pipeline (B10, B11) is its own effort.
+A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) ->
+~~B1 (kernel error returns)~~ (done 2026-12-07) -> A4 (no-candidate behaviour:
+halt vs bounded restart vs visible fault indication; rollback itself is already
+in place) -> B2..B4 (kernel hardening) -> A2 (Kconfig audit) -> B5..B8 ->
+E (bench) -> D (hardware, only if the board is un-ordered). Font pipeline
+(B10, B11) is its own effort.

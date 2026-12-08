@@ -4,7 +4,13 @@
  * ChronoLink V4 OS — Application Entry Point
  *
  * Boot sequence:
- *   1. boot_manager_init()  — NVS, FATFS, HAL, Core OS
+ *   1. boot_manager_init()  — NVS, FATFS, HAL, Core OS. A non-zero return is
+ *      FATAL: app_main() publishes a banner, calls
+ *      esp_ota_mark_app_invalid_rollback_and_reboot() -- which reverts to the
+ *      previous OTA slot and does not return when one exists -- and halts in a
+ *      delay loop when it does return (no rollback candidate). No service is
+ *      started and the image is never marked valid on this path. Rationale at
+ *      the call site and in docs/DEFERRED_WORK.md A4.
  *   2. font_engine_register() — Register built-in 8×8 font (id = 0)
  *   3. svc_config_start()   — Configuration service (NVS namespace "config")
  *   4. svc_backlight_start() — LCD backlight: LEDC owns GPIO8, persisted level
@@ -57,16 +63,51 @@ void app_main(void)
     ESP_LOGI(TAG, "ChronoLink v4 OS - ESP32-S3 Starting");
 
     if (boot_manager_init(0) != 0) {
-        /* #129 (R2): if boot_manager_init() failed, the running image is
-           not proven healthy. If rollback is available (a new OTA image
-           not yet marked valid), mark it invalid and reboot into the
-           previous slot. If not (first flash, or rollback disabled), the
-           call returns and we fall through to a safe spin loop. */
-        ESP_LOGE(TAG, "Boot manager failed -- attempting OTA rollback");
-        esp_err_t rb_err = esp_ota_mark_app_invalid_rollback_and_reboot();
-        ESP_LOGE(TAG,
-                 "esp_ota_mark_app_invalid_rollback_and_reboot returned %s -- entering safe loop",
-                 esp_err_to_name(rb_err));
+        /* FATAL. boot_manager_init() returns -1 for a failed NVS init, FATFS
+           mount, HAL_Init(), event/state queue creation, or kernel task
+           creation -- and in those cases it publishes no OK / HANDOFF OK /
+           READY, because nothing behind the failed stage is running. Three
+           consequences, all deliberate:
+
+             - No service_start() below may run. Every one of them needs the
+               event bus, the display pump or the HAL that just failed; running
+               them produces dozens of "failed" warnings for a kernel that does
+               not exist.
+             - esp_ota_mark_app_valid_cancel_rollback() is NOT reached on this
+               path, so the image is never marked valid. The new image is
+               treated as bad instead of being given the benefit of the doubt.
+             - Recovery is attempted now, not left to a later reset:
+               esp_ota_mark_app_invalid_rollback_and_reboot() below reverts to
+               the previous OTA slot and reboots into it. That call does NOT
+               return when a rollback candidate exists -- reverting is the
+               field recovery we want, and it must not be dropped again.
+
+           It returns only when no rollback happened: no bootable previous
+           slot (factory-fresh device that was never OTA'd), or rollback is
+           disabled in this build. That branch is handled below. Which of
+           halt / bounded restart / visible fault indication is right for a
+           device with no candidate is still open: see
+           docs/DEFERRED_WORK.md A4. */
+        ESP_LOGE(TAG, "========================================================");
+        ESP_LOGE(TAG, "FATAL: boot_manager_init() failed -- boot aborted");
+        ESP_LOGE(TAG, "No service started. Image NOT marked valid.");
+        ESP_LOGE(TAG, "Rolling back to the previous OTA slot...");
+        ESP_LOGE(TAG, "========================================================");
+
+        esp_err_t rollback_err = esp_ota_mark_app_invalid_rollback_and_reboot();
+
+        /* Reached only if the rollback did not happen -- see the comment
+           above. There is no image to fall back to and no service running, so
+           the boot ends here. */
+        ESP_LOGE(TAG, "FATAL: rollback did not happen (%s) -- halting; "
+                      "serial recovery (USB reflash) required",
+                 esp_err_to_name(rollback_err));
+
+        /* Deliberate halt, not a silent spin: this line and the banner above
+           are on the console, the panel stays dark, and nothing else runs. No
+           restart here -- with no candidate every restart fails identically,
+           so it would only hide the failure. Alternatives in DEFERRED_WORK
+           A4. */
         while (1) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
