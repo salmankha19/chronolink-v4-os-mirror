@@ -36,9 +36,9 @@ extern "C" {
    or a build flag, which wins; when the symbol is absent -- host builds, or a
    build that does not select the ST7796S backend, which hides that menu -- the
    historical literal is used, so nothing changes for a build that does not use
-   this panel. The HAL CMakeLists.txt also passes ST7796S_WIDTH/HEIGHT as -D
-   defines when the backend is selected, which wins the same way; both routes
-   read the same Kconfig symbol. */
+   this panel. This is the ONLY route: until 2026-12-08 the HAL CMakeLists.txt
+   also passed the same two values as -D defines, and that block was deleted
+   (docs/CONFIGURATION_RULES.md section 1 -- one source, one resolution point). */
 #ifndef ST7796S_WIDTH
 #  ifdef CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH
 #    define ST7796S_WIDTH  CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH

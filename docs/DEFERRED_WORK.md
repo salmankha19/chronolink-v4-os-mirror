@@ -40,34 +40,98 @@ The sunrise->Dhuhr gap (Duha) highlights nothing; countdown points at Dhuhr.
 Data already available: `display_face_data_t` carries `sunrise_min` and
 `sunset_min`. No new config key.
 
-### A2. Kconfig audit — keep / wire / delete
+### A2. Kconfig audit — keep / wire / delete (audited 2026-12-08)
 
 Principle: a knob nothing reads is worse than no knob, because someone will turn
 it and believe it worked. Method: enumerate every config symbol in every
 Kconfig, then grep each `CONFIG_<name>` across SOURCES **and CMakeLists**
 (missing the CMake half is what produced the false "dead Kconfig" finding).
-Classify with the grep as evidence.
 
-- **CONFIRMED REDUNDANT:** the ST7796S `target_compile_definitions` block now
-  duplicates the source-level `#ifndef CONFIG_*` derivation added in `30f8c54`.
-  Collapse to one route; the 4 KB probe already proves the source route works.
-- **UNVERIFIED, CHECK FIRST:** `CHRONOLINK_HAL_DISPLAY_MUTEX` (default y). If the
-  router creates the mutex unconditionally this knob is dead AND dangerous —
-  turning it off would look like it saved bytes while the shared DMA scratch
-  silently lost its protection. Wire it or delete it; do not leave it.
-- **SUSPECTED DEAD:** `PDL_PIN_I2C_SCL` / `SDA` / `PDL_I2C_FREQ_HZ`
-  (`board_pins.h` hardcodes pins).
-- **DELETE CANDIDATES:** MAX7219 + REMOTE stub backends (every op returns
-  `HAL_ERR_DEV`), gated behind `ALLOW_STUB_BACKENDS=n`. Confirm that gating in
-  the same pass.
-- **UNVERIFIED:** `CHRONOLINK_USE_MOCK_DISPLAY` — the gfx host suite uses its own
-  double.
-- **KEEP:** ST7796S clock / chunk / width / height / host — proven live by the
-  probe and the `chunk <= HAL_SPI_MAX_TRANSFER_SZ` assert.
+**DONE 2026-12-08.** The per-symbol table with `file:line` evidence, the gate
+proof and the compile proofs live in [STATUS.md](STATUS.md), "Kconfig audit —
+every symbol classified, one duplicate route collapsed", under Implemented.
+Outcome:
 
-For each survivor add a line to [hal.md](hal.md): what it changes and how it was
-proven to reach code. Negative control: flip one kept symbol, show a build or
-behaviour change.
+- **CONFIRMED REDUNDANT -> COLLAPSED (done).** The ST7796S
+  `target_compile_definitions` block duplicated the source-level
+  `#ifndef CONFIG_*` derivation; it was deleted from the HAL `CMakeLists.txt`.
+  Equivalence was measured, not assumed: `-E -dM` with and without the five
+  `-D`s, plus a clean compile of the driver without them (exit 0, 0
+  diagnostics). The review's wording was off in one respect — the block set the
+  *derived* macros (`ST7796S_*`), never `CONFIG_*` symbols.
+- **REMOVED (done).** `#ifdef CONFIG_CHRONOLINK_V4_DISPLAY` in `hal_init.c`: no
+  Kconfig defines that symbol, both branches were identical, and the
+  preprocessed token stream is provably unchanged (same SHA-256 before/after).
+- **MUTEX — suspicion refuted, KEEP.** The router does *not* create the mutex
+  unconditionally (`hal_display.c:307-317` sits inside the `#if`), and with the
+  knob off the `s_mutex` variable does not exist at all, so nothing is left
+  silently unguarded. Default stays y.
+- **I2C pins — suspicion refuted, KEEP.** `pdl_pins.h:51-65` derives them from
+  `CONFIG_PDL_PIN_I2C_SCL`/`_SDA`, and `hal_i2c_esp32.c:69-70` feeds them to
+  `.sda_io_num`/`.scl_io_num`. `board_pins.h` prefers the same symbols and keeps
+  its literals only as the last fallback — it does not hardcode.
+- **`PDL_I2C_FREQ_HZ` — WIRE, STILL OPEN.** Derived in three headers, consumed
+  by none: `hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000`.
+  The one-line fix is written out in STATUS.md. It is blocked on a decision, not
+  on analysis — wiring it drops the bus to the Kconfig value (100 kHz today) for
+  the RTC, three sensors and the touch panel, which needs a bench run; deleting
+  it instead contradicts the pin map.
+- **STUB backends — gate confirmed, KEEP.** `ALLOW_STUB_BACKENDS=n` in
+  `sdkconfig.single_mcu`, with the MAX7219/remote symbols absent from the file
+  entirely, so a production build cannot select one; the choice default is
+  `NONE` and a forced stub fails loudly. Deleting the stubs is a policy call,
+  not a defect.
+- **MOCK display — KEEP (live).** Read by CMake (`:38`) and by source:
+  `hal_display.c:247-248` returns `HAL_DISPLAY_MOCK_OPS` first. It only looked
+  unread because the gfx host suite uses its own double.
+- **Orphan references** (code reads a name no Kconfig defines): fixed for
+  `CONFIG_CHRONOLINK_V4_DISPLAY` and `CONFIG_CHRONOLINK_GFX_WIDTH/_HEIGHT`
+  (removed with the block); left deliberately for
+  `CONFIG_CHRONOLINK_HAL_SENSOR_BME280`/`_VEML7700` (comment text in
+  `sensor_api.h`; real gate is `PDL_HAS_SENSOR_BME280`) and for the dead
+  `defined(CONFIG_CHRONOLINK_TEST_HOOKS)` alias arm in `svc_http.c` (the plain
+  `CHRONOLINK_TEST_HOOKS` macro is what `env:single_mcu_test` defines, which is
+  what .clinerules requires).
+- **Neighbouring Kconfigs:** `BOARD_LCD_*` live; `BOARD_I2C_SDA`/`_SCL` dead in
+  practice (always shadowed by the PDL symbols — a duplicate pin source, see
+  "Pin sources" in .clinerules); `BOARD_AUDIO_*` dead = known issue 12;
+  `AUDIO_TEST_ENABLE` live.
+- Per-symbol register added to [hal.md](hal.md) section 8, as this item asked.
+
+**The rule is now codified, the two decisions are not.**
+[CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) (2026-12-08) is the canonical
+statement of where a setting may live and who may read it; A2's remaining
+content is the pair of decisions below, each with the gate that unblocks it.
+Neither is a defect in shipped behaviour.
+
+| Open decision | What changing it would move | Gate that unblocks it |
+|---|---|---|
+| **`PDL_I2C_FREQ_HZ` ownership** (wire, or delete and record 400 kHz) | Wiring it moves the bus from the driver's own 400 kHz to the Kconfig value — 100 kHz today — for the RTC, three sensors and the touch panel. Deleting it contradicts the pin map, which is why neither was done inside an audit. | A bench run of `bringup.md` stage 6 (sensors + RTC) **and** the touch poll at 100 kHz, plus a decision that the driver should stop owning its own rate. Then wire it (one line, `hal_i2c_esp32.c:46-47`) or delete the symbol and keep 400 kHz explicit. |
+| **Legacy pin-source consolidation** (`BOARD_I2C_SDA`/`_SCL`, then `BOARD_AUDIO_*` = issue 12) | Removing or renaming a Kconfig symbol changes what a user's persisted `sdkconfig` holds; a migration that silently re-defaults a pin is worse than the duplication. | A menu-tree migration (new symbol + `default` carrying the old value, old entry deprecated for one release) **and** a schematic/board check that the migrated defaults still match the KiCad pinout. Until then both sources stay and are documented as debt — never "already resolved". |
+
+**Follow-up registered — CI lint for this class of defect.** Not scheduled; add
+to CI when the build pipelines next change:
+
+1. Fail on a `-D` / `add_definitions` / `target_compile_definitions` whose macro
+   name is also derived by a project header from `CONFIG_*` (the ST7796S shape).
+2. Fail on a `CONFIG_<NAME>` used in C/CMake with no `config <NAME>` in any
+   Kconfig (the `CONFIG_CHRONOLINK_V4_DISPLAY` shape).
+3. Fail on a `config <NAME>` that is referenced by no source, no CMake condition
+   and no other Kconfig `depends on`/`select`/`default` (the `PDL_I2C_FREQ_HZ`
+   shape), with an allowlist for deliberate Kconfig-only gates such as
+   `CHRONOLINK_HAL_ALLOW_STUB_BACKENDS`.
+
+**Still open, in priority order:**
+
+1. Decide `PDL_I2C_FREQ_HZ`: wire it and bench it at 100 kHz, or delete it and
+   record 400 kHz as the fixed value. Until then the knob lies.
+2. Remove `BOARD_I2C_SDA`/`_SCL` with a menu-tree migration note, or make
+   `pdl_pins.h` stop shadowing them. Do not introduce a third source.
+3. Delete or wire `BOARD_AUDIO_*` (known issue 12).
+
+**Reconfigure reminder:** both code changes touch a *component*
+`CMakeLists.txt`, which PlatformIO's `is_cmake_reconfigure_required()` does not
+watch. Bump the root `CMakeLists.txt` mtime before the next `pio run`.
 
 ### A3. SPI IOMUX pin move (hardware) — see section D
 
@@ -318,6 +382,7 @@ A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) ->
 2026-12-07) -> A4 (no-candidate behaviour: halt vs bounded restart vs visible
 fault indication; rollback itself is already in place) ->
 ~~B3 (subscribe failure policy)~~ (done 2026-12-07) -> ~~B4 (kernel hardening:
-Task WDT)~~ (done 2026-12-08) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D
+Task WDT)~~ (done 2026-12-08) -> ~~A2 (Kconfig audit)~~ (done 2026-12-08; one
+decision left, `PDL_I2C_FREQ_HZ`) -> B5..B8 -> E (bench) -> D
 (hardware, only if the board is un-ordered). Font pipeline (B10, B11) is its own
 effort.

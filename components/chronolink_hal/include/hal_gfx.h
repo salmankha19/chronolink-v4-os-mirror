@@ -13,8 +13,10 @@
  *
  * Resolution and configuration:
  *   - Default compile-time resolution: 480x320 (override via build system).
- *   - Override by defining HAL_GFX_DISPLAY_WIDTH and HAL_GFX_DISPLAY_HEIGHT
- *     at compile time (e.g., via target_compile_definitions in CMake).
+ *   - Override by pre-defining HAL_GFX_DISPLAY_WIDTH and HAL_GFX_DISPLAY_HEIGHT
+ *     at compile time (board header or build flag). ONE route only: do not also
+ *     re-derive the same value in CMake -- see docs/CONFIGURATION_RULES.md
+ *     section 1.
  *   - HAL_GFX_MAX_ROW_BUF defaults to HAL_GFX_DISPLAY_WIDTH and controls
  *     the internal row buffer used by HAL_GFX_Blit. If smaller than the
  *     display width, blits are chunked automatically.

@@ -44,21 +44,18 @@ static const char *TAG = "HAL_ST7796S";
  * -- the historical literal is used, so a build that does not use this panel is
  * unaffected.
  *
- * Two routes reach this file, and both read the same Kconfig symbol:
+ * THIS DERIVATION IS THE ONLY ROUTE. Until 2026-12-08 the HAL CMakeLists.txt
+ * also passed the same five settings as private -D defines
+ * (ST7796S_DMA_CHUNK_BYTES=8192, ...); because a -D is expanded before the
+ * source is preprocessed, it made this block dead code in the firmware build and
+ * live only in the host suite. That block was deleted after a value-equivalence
+ * proof (docs/STATUS.md, "Kconfig audit"), leaving one source, one resolution
+ * point and one route (docs/CONFIGURATION_RULES.md section 1).
  *
- *   - the HAL CMakeLists.txt passes these five settings as private -D defines
- *     when the ST7796S backend is selected (ST7796S_DMA_CHUNK_BYTES=8192, ...).
- *     A -D is defined before this file is preprocessed, so the #ifndef below
- *     sees it and the -D wins. That is the firmware route, and this wiring does
- *     not change it.
- *   - the derivation below, for a build with no such CMake -- this source is
- *     compiled directly by the host suite -- and so that the Kconfig -> driver
- *     route is visible in the code instead of only in the build system.
- *
- * The literal is the last fallback for a build with neither. Known issue 19 was
- * reported as "the Kconfig menu is dead": it is not (the CMake route works), but
- * nothing outside the firmware build could take that route, and nothing checked
- * that a value actually arrived. The host suite now does -- see
+ * The literal is the last fallback for a build with no configuration at all.
+ * Known issue 19 was reported as "the Kconfig menu is dead": it was not, but
+ * nothing outside the firmware build could take the CMake route, and nothing
+ * checked that a value actually arrived. The host suite now does -- see
  * test_chunk_config_wiring() in gfx_font_host_tests.
  * -------------------------------------------------------------------------- */
 

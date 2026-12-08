@@ -770,7 +770,7 @@ stay.
 | Dev | The app band calls the HAL directly, bypassing HIL | `display_manager` calls `HAL_GFX_*` / `HAL_Display_*` | Route through a HIL graphics adapter, or formally allow the app band to use the display HAL |
 | Dev | `hal_gfx` (drawing primitives) lives in the HAL | `chronolink_hal/src/hal_gfx.c` | Move to its own graphics component above the HAL |
 | Exc | `boot_manager` calls `HAL_Init()` | `boot_manager.c` | Accepted exception; provisioning step only. The BOOT-pin read that used to be here was removed in `refactor/remove-boot-button` |
-| Dev | HAL reads pin settings from `main/Kconfig.projbuild` | `board_pins.h` uses `CONFIG_BOARD_*` | Move the pin Kconfig into `chronolink_hal` |
+| Dev | HAL reads pin settings from `main/Kconfig.projbuild` | `board_pins.h` uses `CONFIG_BOARD_*` | Move the pin Kconfig into `chronolink_hal`. Ownership rule and migration gate: [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) section 3 |
 | Dev | `chronolink_driver_sdk` includes HAL headers privately | its `CMakeLists.txt` | Extract shared types into a small common component |
 
 ---
@@ -798,3 +798,10 @@ stay.
       component-to-layer mapping.
 - **A new HIL adapter** - a thin `bool`-returning wrapper over the HAL.
   Add hardware logic to the HAL first, then wrap it here.
+- **A new pin, a new setting, or a new feature switch** - read
+  [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) before writing the code and
+  follow its checklist: classify the value (runtime setting / build-time choice
+  / fixed board fact), name the intent source, the resolution point and every
+  consumer, and state the effective value before and after. A pin also needs the
+  KiCad pinout checked -- a Kconfig default that agrees with the header is not
+  evidence that either is right.

@@ -13,13 +13,11 @@
 #include "esp_log.h"
 #include "esp_err.h"
 
-/* === ChronoLink V4 Display Subsystem === */
-/* Uncomment/adjust these once your generated headers are in the include path */
-#ifdef CONFIG_CHRONOLINK_V4_DISPLAY
-// #include "hal_display_manager.h"
-// #include "hal_display_router.h"
-// #include "hal_gfx.h"
-#endif
+/* CONFIG_CHRONOLINK_V4_DISPLAY used to guard a set of commented-out
+   router/manager/gfx headers here. No Kconfig defines that symbol, so the guard
+   was always false and the block could never compile in; it was removed on
+   2026-12-08 (DEFERRED_WORK A2). Do not reintroduce a CONFIG_ symbol that no
+   Kconfig defines. */
 
 #ifdef CONFIG_DEBUG_DISPLAY_CAPS
 #include "esp_log.h"
@@ -115,56 +113,24 @@ hal_status_t HAL_Init(void)
         ESP_LOGW(TAG, "Skipping HAL_RTC_Init: I2C bus unavailable");
     }
 
-    /* ============================================================
-     * ChronoLink V4 Display Subsystem
-     * ============================================================
-     * Order matters: Router -> Manager -> GFX -> Concrete Display
-     * Adjust if your generated code uses a different init sequence.
-     */
-#ifdef CONFIG_CHRONOLINK_V4_DISPLAY
-    /* 1. Display Router (hybrid driver resolution) */
-    // hs = HAL_DisplayRouter_Init();
-    // if (hs != HAL_OK) {
-    //     ESP_LOGE(TAG, "HAL_DisplayRouter_Init failed (%d)", (int)hs);
-    //     return hs;
-    // }
+    /* Concrete display driver: the router in hal_display.c dispatches to
+       whichever backend Kconfig selected, and headless returns HAL_OK.
+       HAL_GFX_Init() is called by display_manager once the panel is up, not
+       here (the commented-out call it replaced took width/height arguments the
+       current API does not have).
 
-    /* 2. Display Manager (if applicable) */
-    // hs = HAL_DisplayManager_Init();
-    // if (hs != HAL_OK) {
-    //     ESP_LOGE(TAG, "HAL_DisplayManager_Init failed (%d)", (int)hs);
-    //     return hs;
-    // }
-
-    /* 3. GFX runtime resolution (64 min, 480 max) */
-    /* TODO: Replace with runtime-detected or Kconfig-derived width/height */
-    // const uint16_t gfx_width  = CONFIG_CHRONOLINK_GFX_WIDTH;
-    // const uint16_t gfx_height = CONFIG_CHRONOLINK_GFX_HEIGHT;
-    // if (gfx_width < 64 || gfx_width > 480 || gfx_height < 64 || gfx_height > 480) {
-    //     ESP_LOGE(TAG, "GFX dimensions out of bounds: %dx%d", gfx_width, gfx_height);
-    //     return HAL_ERR_INIT;
-    // }
-    // hs = HAL_GFX_Init(gfx_width, gfx_height);
-    // if (hs != HAL_OK) {
-    //     ESP_LOGE(TAG, "HAL_GFX_Init(%d,%d) failed (%d)", gfx_width, gfx_height, (int)hs);
-    //     return hs;
-    // }
-    // ESP_LOGI(TAG, "GFX initialized @ %dx%d", gfx_width, gfx_height);
-
-    /* 4. Concrete display driver (ST7796S built-in, JSON executor, etc.) */
+       The #ifdef CONFIG_CHRONOLINK_V4_DISPLAY wrapper around this call was
+       removed on 2026-12-08 (DEFERRED_WORK A2) together with the
+       commented-out router/manager/gfx calls it carried. No Kconfig defines
+       that symbol, so only the #else branch was ever compiled and the two
+       branches were identical anyway. The commented-out GFX block also
+       referenced CONFIG_CHRONOLINK_GFX_WIDTH/_HEIGHT, which no Kconfig
+       defines either. */
     hs = HAL_Display_Init();
     if (hs != HAL_OK) {
         ESP_LOGE(TAG, "HAL_Display_Init failed (%d)", (int)hs);
         return hs;
     }
-#else
-    /* Legacy display init path */
-    hs = HAL_Display_Init();
-    if (hs != HAL_OK) {
-        ESP_LOGE(TAG, "HAL_Display_Init failed (%d)", (int)hs);
-        return hs;
-    }
-#endif /* CONFIG_CHRONOLINK_V4_DISPLAY */
 
 #ifdef CONFIG_DEBUG_DISPLAY_CAPS
     log_display_caps();

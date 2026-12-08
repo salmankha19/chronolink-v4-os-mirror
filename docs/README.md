@@ -38,6 +38,7 @@ commits, so a single place stays authoritative.
 | [bringup.md](bringup.md) | Bench bring-up checklist: eight gated stages (power & boot, display/backlight, touch, night lamp, audio, sensors/RTC, network/OTA, persistence) for the V4 PCB and the ES3C40P rig, each with procedure, expected serial lines, pass criteria, risks and a result block |
 | [night-lamp-design.md](night-lamp-design.md) | Agreed design for the WS2812B night lamp automation (OFF / MANUAL / AUTO, Maghrib -> sunrise window, lux hysteresis, colour phases). **No code yet** |
 | [CHRONOLINK_CONSTITUTION.md](CHRONOLINK_CONSTITUTION.md) | Mandatory rules, including documented exceptions |
+| [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) | **Canonical** configuration ownership: runtime (NVS/JSON) vs Kconfig vs board header vs CMake vs test stub, the pin rule, Kconfig-only symbols, and the mandatory change checklist |
 | [rules.md](rules.md) | Short rule summary for AI coding agents |
 | [STATUS.md](STATUS.md) | Implemented vs stubbed vs planned; known issues; open decisions; reviewed commit |
 | [ROADMAP.md](ROADMAP.md) | The forward plan: phases, what each depends on, current state per area |

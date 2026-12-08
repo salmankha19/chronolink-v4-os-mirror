@@ -48,6 +48,24 @@ Flash (0) → PDL (1) → HAL (2) → HIL (3) → Kernel (4) → Services (5) �
 
 ---
 
+## Configuration and pin changes (MANDATORY)
+
+Before editing **any** pin, Kconfig symbol, build flag, CMake define or
+settings route, read `docs/CONFIGURATION_RULES.md` and apply its change
+checklist (steps a–h). That document is canonical; this section only makes it
+binding, and a prompt that forgets to mention it does not waive it.
+
+Report with the edit: the **intent source**, the **resolver**, every
+**consumer** (`file:line`), and the **effective value** before and after — the
+value the built image uses, never the Kconfig default.
+
+Do not add a second source for a fact that already has one, and do not add a
+second derivation route (a `-D` beside an `#ifdef CONFIG_`) even when the two
+agree today. If the change moves a real value, name the bench/electrical gate
+and do not call it a refactor.
+
+---
+
 ## Working protocol (IMPORTANT — read this every task)
 
 The human owns the terminal. Cline owns the file edits.
