@@ -145,7 +145,23 @@ itself decides whether a candidate exists, returning the reason via
    making capacity == budget + headroom, plus the documented failure semantics
    and the essential / non-essential service split. Detail in `docs/STATUS.md`,
    "Event-bus subscribe failure policy".
-4. Task WDT on the UI tasks — a frozen clock should reboot, not hang.
+4. ~~Task WDT on the UI tasks — a frozen clock should reboot, not hang.~~ —
+   **done, 2026-12-08** (branch `feat/task-wdt`). Step 0 found the item was
+   half-wrong: the IDF task watchdog was already initialized on every boot
+   (`CONFIG_ESP_TASK_WDT_INIT=y`, 5 s, both idle tasks watched) and already
+   printed a backtrace when a task starved — what it never did was reboot, since
+   `CONFIG_ESP_TASK_WDT_PANIC` defaults to `n`. So nothing had to be started;
+   `trigger_panic` had to be turned on, and the tasks that matter had to be
+   *subscribed*, because none of ours was. It also turned out not to be only the
+   UI task: `core1_task` freezing is at least visible, `event_disp` freezing is
+   silent and empties the 32-slot bus. All four kernel tasks now subscribe
+   themselves (`esp_task_wdt_add(NULL)` means "the calling task", so this cannot
+   be done from `core_os_start()`) and feed at their work-completion points;
+   `core_os_start()` reconfigures the TWDT to panic, via
+   `esp_task_wdt_reconfigure()` because a second `init()` returns
+   `ESP_ERR_INVALID_STATE`. Neither dispatcher could have fed at all while it
+   waited, so their `portMAX_DELAY` receives became `CORE0_WAIT_TICKS` (1 s).
+   Detail in `docs/STATUS.md`, "Task watchdog on the kernel tasks".
 5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check.
 6. `FillCircle` overdraws when `x == y` (cost only; paint is idempotent).
 7. Single-consumer scratch: add the debug assert on the calling task.
@@ -301,6 +317,7 @@ A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) ->
 ~~B1 (kernel error returns)~~ (done 2026-12-07) -> ~~B2 (64-bit uptime)~~ (done
 2026-12-07) -> A4 (no-candidate behaviour: halt vs bounded restart vs visible
 fault indication; rollback itself is already in place) ->
-~~B3 (subscribe failure policy)~~ (done 2026-12-07) -> B4 (kernel hardening:
-Task WDT) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if
-the board is un-ordered). Font pipeline (B10, B11) is its own effort.
+~~B3 (subscribe failure policy)~~ (done 2026-12-07) -> ~~B4 (kernel hardening:
+Task WDT)~~ (done 2026-12-08) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D
+(hardware, only if the board is un-ordered). Font pipeline (B10, B11) is its own
+effort.
