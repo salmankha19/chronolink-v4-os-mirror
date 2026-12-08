@@ -340,8 +340,19 @@ void HAL_GFX_FillCircle(int16_t cx, int16_t cy, int16_t r, hal_gfx_color_t color
     while (x <= y) {
         HAL_GFX_DrawHLine(cx - x, cy - y, 2 * x + 1, color);
         HAL_GFX_DrawHLine(cx - x, cy + y, 2 * x + 1, color);
-        HAL_GFX_DrawHLine(cx - y, cy - x, 2 * y + 1, color);
-        HAL_GFX_DrawHLine(cx - y, cy + x, 2 * y + 1, color);
+
+        /* On the diagonal -- x == y, which really happens (r = 3 ends its loop
+           at x = y = 2) -- the two y-spans are the two x-spans written again:
+           cx - y is cx - x, cy - x is cy - y, cy + x is cy + y, and 2y + 1 is
+           2x + 1. Every pixel is therefore routed a second time. Paint is
+           idempotent, so the picture was never wrong, but a span is an address
+           window on the panel and there is no reason to open it twice. Skipping
+           the pair is exact: it removes only writes that would land on pixels
+           the same iteration has just filled. */
+        if (x != y) {
+            HAL_GFX_DrawHLine(cx - y, cy - x, 2 * y + 1, color);
+            HAL_GFX_DrawHLine(cx - y, cy + x, 2 * y + 1, color);
+        }
 
         x++;
         if (d < 0) d += 4 * x + 6;
