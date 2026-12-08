@@ -206,8 +206,14 @@ hal_status_t HAL_TOUCH_Init(void)
        NACK (no controller), HAL_ERR_BUS is contention on the shared bus and
        HAL_ERR_INIT means the bus went away mid-probe. Collapsing all three
        into "absent" would hide a bus problem behind a hardware conclusion.
-       RST is left high so a later retry succeeds without reconfiguring. */
-    ESP_LOGE(TAG, "FT6336U not responding at 0x%02x after %d probes -> %d (%s)",
+       RST is left high so a later retry succeeds without reconfiguring.
+
+       Logged at W, not E: on a bare dev kit the panel is simply not fitted, so
+       a red line at every boot is noise. Same level as HAL_RTC's "DS3231M not
+       detected" and HAL_SENSORS' "Init FAIL"; the return value still carries
+       the distinction, and main.c reports it at W as well. */
+    ESP_LOGW(TAG, "FT6336U not responding at 0x%02x after %d probes -> %d (%s); "
+                  "continuing without touch",
              HAL_TOUCH_I2C_ADDR, TOUCH_PROBE_ATTEMPTS, (int)last,
              (last == HAL_ERR_BUS)  ? "shared bus contended, not absent" :
              (last == HAL_ERR_INIT) ? "I2C bus unavailable" :

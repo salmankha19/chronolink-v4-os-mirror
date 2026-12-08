@@ -360,7 +360,11 @@ esp_err_t svc_touch_init(void)
        up to ~100 ms of probes. That is why it runs here, once, in the
        caller's task, and never inside the poll loop. */
     if (!hil_touch_init()) {
-        ESP_LOGE(TAG, "FT6336U did not respond -- no touch input");
+        /* Expected on a board without the panel fitted: an absence, not a
+           fault. W to match HAL_RTC and HAL_SENSORS (and the HAL_TOUCH probe
+           verdict above); the return code still tells the caller exactly what
+           happened, and main.c already logs it at W. */
+        ESP_LOGW(TAG, "FT6336U did not respond -- continuing without touch input");
         return ESP_ERR_NOT_FOUND;
     }
 
