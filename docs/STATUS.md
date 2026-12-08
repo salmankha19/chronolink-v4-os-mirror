@@ -1687,6 +1687,140 @@ reported.
   the fault build). The stop-at-NUL read and the zero-filled tail are both
   observable from those suites; neither changed a pixel or a frame command.
 
+### Task watchdog on the kernel tasks — feed on work, reboot on a wedge (2026-12-08)
+
+Closes DEFERRED_WORK.md **B4** ("Task WDT on the UI tasks — a frozen clock should
+reboot, not hang"). Branch `feat/task-wdt`, `components/core_os/src/core_os.c`
+only; no new component, task, queue or event, and no `platformio.ini` /
+`sdkconfig.defaults` change.
+
+- **What step 0 found, because it changed the design.** The IDF task watchdog
+  was *already* running on every boot: `CONFIG_ESP_TASK_WDT_EN=y` and
+  `CONFIG_ESP_TASK_WDT_INIT=y` make `esp_system` call `esp_task_wdt_init()` from
+  `freertos/app_startup.c` before `app_main()` exists,
+  `CONFIG_ESP_TASK_WDT_TIMEOUT_S` is 5,
+  `CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0/1` are both `y`, and
+  `CONFIG_ESP_TASK_WDT_PANIC` is **off**. So a starved task already printed a
+  backtrace and the system carried on — the missing half was never "watch
+  something", it was "make a trip actually reboot".
+- **The API is the struct one, not the old `(int, bool)` one.** IDF 6 takes
+  `esp_task_wdt_config_t { uint32_t timeout_ms; uint32_t idle_core_mask; bool
+  trigger_panic; }`. `esp_task_wdt_init()` therefore returns
+  `ESP_ERR_INVALID_STATE` on this board (already initialized), and the code
+  handles that by falling through to `esp_task_wdt_reconfigure()` — the path is
+  the expected one, so it is documented rather than logged as an error. Whether
+  the init or the reconfigure succeeded, the outcome is logged once
+  (`Task watchdog armed: 5000 ms, panic on timeout, idle mask 0x03`).
+- **Subscription happens inside each task, not in `core_os_start()`.**
+  `esp_task_wdt_add(NULL)` means "the task calling me". Four calls from
+  `core_os_start()` would subscribe `main` on the first and return
+  `ESP_ERR_INVALID_ARG` on the next three, and the `xTaskCreatePinnedToCore()`
+  handles are not kept, so the tasks could not be added by handle either.
+  Each of the four loops calls `wdt_subscribe_self("<name>")` as its first
+  statement; that also removes the start-up race, since these tasks preempt the
+  creator the moment it returns.
+- **Feed points — one per task, at the place that proves progress:** `event_disp`
+  after `event_bus_receive()` returns, `state_q` after `xQueueReceive()` returns,
+  `core0_task` after its 1 s `vTaskDelay()` completes, `core1_task` after
+  `display_manager_process_frame_wait()` returns. In every case the feed runs on
+  **both** outcomes (work found, or bounded wait expired empty). The alternative
+  — feed unconditionally at the top of the loop — was rejected: it feeds a task
+  spinning on a wedged call the same way it feeds a healthy one, which is the
+  classic way to make a watchdog decorative.
+- **Both dispatchers' waits became bounded (`CORE0_WAIT_TICKS` = 1 s).** They
+  were `portMAX_DELAY`. Two reasons, and the second is the one that matters: a
+  fallback feed only exists if the wait can return empty, and the 1 Hz heartbeat
+  that publishes into `event_disp` is *optional* — `core_os_init()` treats a
+  heartbeat timer that failed to create or start as degraded-and-continue. On
+  such a boot `portMAX_DELAY` would never return, `event_disp` would never feed,
+  and with panic enabled the device would reboot every five seconds, for ever.
+  `state_q` has the same shape (its `g_state_queue == NULL` branch already
+  polled at 100 ms; it now feeds there too). Cost: two extra wake-ups a second
+  per dispatcher, both of which were already woken once a second by the
+  heartbeat.
+- **Why 5 s.** ~16x the slowest legitimate core-1 stall (a full panel re-init is
+  ~300 ms of `vTaskDelay` plus a ~123 ms screen clear) and 5x the feed period, so
+  no real frame can trip it, while a genuinely frozen pump is caught in five
+  seconds instead of never. Timeout comes from `CONFIG_ESP_TASK_WDT_TIMEOUT_S`,
+  not a literal.
+- **Idle-task coverage is preserved, deliberately.** The reconfigure passes the
+  same `idle_core_mask` (`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0/1`) that
+  `app_startup.c` used, rebuilt from the same symbols. Passing 0 would have
+  silently dropped the only CPU-starvation detector in the system; passing
+  anything else would have silently changed it.
+- **Safe mode arms nothing.** `core_os_start()` returns before task creation when
+  `BOOT_FLAG_SAFE_MODE` is set, so the watchdog block is unreachable there --
+  correct, since none of our tasks is running to be watched.
+- **Failure policy matches the file's severity ladder:** a failed
+  init/reconfigure is one `E` line plus `ESP_OK` (degraded, tasks unmonitored), a
+  failed `esp_task_wdt_add()` is one `W` line naming the task and the task runs
+  unwatched, and a failed `esp_task_wdt_reset()` is one `W` line (logged once per
+  task, not once per second). `CONFIG_ESP_TASK_WDT_EN=n` compiles the two helpers
+  down to a warning and a no-op so the task loops carry no `#if`.
+- **Cost when healthy:** one `esp_task_wdt_reset()` per feed point -- a list scan
+  over six entries (four tasks + two idle tasks) under a spinlock, no allocation,
+  no flash, no event. About 4 calls a second in the steady state (one per task
+  per second), on tasks that are already awake.
+- **What a trip now does:** panic -> backtrace -> reboot. The image is already
+  marked valid by then (`esp_ota_mark_app_valid_cancel_rollback()` runs right
+  after `core_os_start()` returns), so this is a plain restart, not an OTA
+  rollback; a wedge that survives the restart will therefore restart again.
+- **Unverified, and stated as such:** no host suite covers `core_os.c` (the four
+  suites are `prayer_host_tests`, `display_faces_host_tests`,
+  `gfx_font_host_tests`, `svc_backlight_host_tests`, none of which links it), so
+  the subscription, the feed and the panic path are compile-verified only. The
+  compile evidence is `core_os.c` compiled standalone with the flag set recorded
+  in `.pio/build/single_mcu/compile_commands.json` (written by the same CMake
+  configure as `build.ninja`: `xtensa-esp32s3-elf-gcc` 15.2.0,
+  `-std=gnu23 -Og -gdwarf-4 -ggdb -Wall -Wextra`, plus the `toolchain/cflags`
+  `-mlongcalls` / `-fno-builtin-memcpy|memset|bzero` / picolibc specs):
+  **exit 0, 0 diagnostics**; and again with `-O2 -Wstringop-overflow=4` in place
+  of `-Og`: **exit 0, 0 diagnostics**. The `CONFIG_ESP_TASK_WDT_EN=n` side was
+  compiled as well, without touching `sdkconfig*`: a copy of the file in `%TEMP%`
+  with `#undef CONFIG_ESP_TASK_WDT_EN` injected after the include block (`core_os.c`
+  has no `sdkconfig.h` include of its own -- the macro arrives through the header
+  chain, and IDF 6's `esp_task_wdt.h` declares the API unconditionally, so the
+  `#undef` after the last `#include` is early enough and breaks no header), same two
+  flag sets: **exit 0, 0 diagnostics** in both. The objects show the branch was
+  really taken: zero `esp_task_wdt_*` undefined symbols against four in the enabled
+  objects (`add`/`init`/`reconfigure`/`reset`), and the two `CONFIG_ESP_TASK_WDT_EN=n`
+  log strings present in the `=n` object and absent from the enabled one -- i.e. the
+  no-op and warn variants are genuinely free of syntax errors and unused-variable /
+  unused-parameter warnings. Only `-Wunused-macros`, which is not in
+  `-Wall -Wextra` and so cannot fire in any configuration this project builds,
+  reports `WDT_TIMEOUT_MS`, `WDT_IDLE_CPU0_BIT`, `WDT_IDLE_CPU1_BIT` and
+  `WDT_IDLE_CORE_MASK` as unused under `=n`; cosmetic, since all four are used inside
+  the enabled block. Bench items:
+  one `Task watchdog armed` line at boot, four `subscribed to the task watchdog`
+  lines, no `task watchdog reset failed`, and one deliberate wedge (a debug build
+  that holds a feed point) produces a reboot.
+- **Suites: run anyway, to prove the path and re-baseline.** This delta changed no
+  header and `core_os.c` is compiled by no host suite (no `Makefile` and no source
+  under any `*_host_tests/` mentions `core_os`), so the four suites have **no new
+  input** from this change -- that, not a missing toolchain, is why they do not
+  gate it. They were still run on 2026-12-08 after the final edit, each preceded by
+  `make clean` so the binaries were recompiled rather than reused (0 warnings and
+  0 errors in both; the suites build `-Wall -Wextra`):
+  `make -C gfx_font_host_tests test` -> **97 checks, 0 failed** (default) and
+  **101 checks, 0 failed** (`-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT`), symbol check
+  `OK: absent from the default binary, present in the -D..._FORCE_PANEL_FAULT one`,
+  exit 0; `make -C display_faces_host_tests test` ->
+  `PASSED (174 checks, 0 failure(s))`, exit 0. Both match the baseline recorded
+  above (`prayer_host_tests` and `svc_backlight_host_tests` were not part of this
+  pass: they cover nothing this delta touches either). Host toolchain, for future
+  passes: `D:\tools\msys64\ucrt64\bin\gcc.exe` / `g++.exe` -- that directory *is* on
+  the user `PATH`, as is `nm` -- and `D:\tools\msys64\usr\bin\make.exe`, which is
+  **not** on the default PowerShell `PATH`. So a pass starts with
+  `$env:Path = "D:\tools\msys64\usr\bin;$env:Path"`; without it `make` is simply
+  "not recognized", which reads like "no toolchain" and is not.
+- **Known exposure, carried forward rather than papered over:** `trigger_panic`
+  turns today's idle-starvation *print* into a *reboot*. The trips are the same
+  ones that already log today (~300 ms panel re-init, ~1 s background timetable
+  regen at `tt_regen` priority 1, flash writes during OTA); all sit inside 5 s on
+  paper, none has been measured on hardware under load. If a legitimate long
+  compute ever starts tripping it, the fix is to make that compute yield -- not
+  to widen the timeout until the watchdog stops noticing.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -2094,7 +2228,7 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — PWM path is now driven by `svc_backlight` at boot and from `POST /api/config`; 5 kHz whine and the curve below 10 % unverified (`bringup.md` Stage 1 item 7) |
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
-| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake). `core_os_init()` / `core_os_start()` return `esp_err_t`: queue failure `ESP_ERR_NO_MEM` (fatal, pre-bus), heartbeat timer create/start degraded to `ESP_LOGW` + `ESP_OK`, task-create failure `ESP_FAIL` with the task named. Called by `boot_manager` only |
+| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake). `core_os_init()` / `core_os_start()` return `esp_err_t`: queue failure `ESP_ERR_NO_MEM` (fatal, pre-bus), heartbeat timer create/start degraded to `ESP_LOGW` + `ESP_OK`, task-create failure `ESP_FAIL` with the task named. All four tasks subscribe themselves to the IDF task watchdog from inside their loops and `core_os_start()` ends by reconfiguring it (5 s, `trigger_panic = true`, fed only at each task's work-completion point, both dispatchers bounded at 1 s) — **arming and the trip itself are unverified on hardware** (bench item; see "Task watchdog on the kernel tasks"). Called by `boot_manager` only |
 | 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full. `event_bus_subscribe()` fails only on a NULL queue or a full table, both boot-time impossibilities asserted in `event_bus.h` (budget 10 + 6 headroom, `_Static_assert`); no caller escalates a `false` — see "Event-bus subscribe failure policy" |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |

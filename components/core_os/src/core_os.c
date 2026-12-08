@@ -1,6 +1,7 @@
 #include "core_os.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 #include "freertos/timers.h"
 #include "event_bus.h"
 #include "state_manager.h"
@@ -35,11 +36,156 @@ static const char *TAG = "core_os";
  *       file does not tear them down, the caller aborts the boot.
  *   BOOT_FLAG_SAFE_MODE               -> ESP_OK, no dispatcher, no pump.
  *       A deliberate skip, not a failure.
+ *   task watchdog configure fails     -> DEGRADED: ESP_LOGE, carry on, ESP_OK.
+ *       The TWDT is a safety net around the kernel, not a precondition for it.
+ *       Refusing to boot because the net could not be raised would turn a
+ *       missing guard into an outage. See "Task watchdog" below.
  *
  * Neither fatal path recovers here. The caller (app_main()) acts on the error:
  * it attempts an OTA rollback and halts only when there is no candidate to
  * revert to -- see docs/DEFERRED_WORK.md A4 for that no-candidate branch.
  * -------------------------------------------------------------------------- */
+
+/* --------------------------------------------------------------------------
+ * Task watchdog (TWDT) -- docs/DEFERRED_WORK.md B4
+ *
+ * What is watched: the four kernel tasks (event_disp, state_q, core0_task,
+ * core1_task) plus -- untouched, exactly as IDF configured it at startup -- the
+ * two idle tasks.
+ *
+ * Where they are fed: on *work*, not on the clock. A display that has not
+ * changed in an hour is not frozen, so "my loop came round again" proves
+ * nothing. "I finished a frame" and "I waited one bounded period and there was
+ * nothing to do" both do. Each task therefore feeds at the one place it can
+ * show progress:
+ *
+ *   event_disp   after event_bus_receive() returns, event or not
+ *   state_q      after xQueueReceive() returns, message or not
+ *   core0_task   after its 1 s sleep completes
+ *   core1_task   after display_manager_process_frame_wait() returns, frame or not
+ *
+ * The second half of each pair is the fallback: an idle system still feeds, but
+ * only because the bounded wait it was sitting in expired. A task wedged inside
+ * a wait, a lock or a driver call never reaches its feed point -- which is the
+ * condition a watchdog exists to catch, and the reason "feed on every wake"
+ * (the tempting one-liner) is wrong: it feeds the wedge.
+ *
+ * Consequence for the two dispatchers: their waits must be bounded. The 1 Hz
+ * heartbeat publishes every second, so `portMAX_DELAY` would appear to work --
+ * right up to the moment that timer fails to start, which core_os_init()
+ * explicitly allows as a degraded boot. There would then be no event at all,
+ * the wait would never return, and with panic-on-timeout the device would
+ * reboot every five seconds forever. A bounded receive removes that class.
+ *
+ * Configuration happens in core_os_start(), once the tasks exist. It goes
+ * through esp_task_wdt_init() and falls back to esp_task_wdt_reconfigure():
+ * CONFIG_ESP_TASK_WDT_INIT=y makes esp_system initialize the TWDT in
+ * freertos/app_startup.c before app_main() runs, so a bare init() here would
+ * return ESP_ERR_INVALID_STATE and leave trigger_panic at the Kconfig default
+ * (n -- print and carry on, which does not reboot a frozen clock).
+ *
+ * What this changes, in one line: the TWDT already watches the two idle tasks
+ * and already prints a backtrace when one starves; the only behavioural change
+ * is that a trip now reboots. So the exposures worth knowing about are the ones
+ * that already print today -- a ~300 ms panel re-init, the ~1 s background
+ * timetable regen, flash writes during OTA. All sit inside a 5 s timeout with
+ * room to spare, but none has been measured on hardware under load, and a
+ * reboot loop is a much louder failure than a log line: verify on the bench,
+ * and if a legitimate long compute ever starts tripping it, the fix is to make
+ * that compute yield -- not to widen the timeout until the watchdog stops
+ * noticing.
+ * -------------------------------------------------------------------------- */
+
+/* Timeout from the real Kconfig symbol; the 5000 fallback only matters if
+ * CONFIG_ESP_TASK_WDT_TIMEOUT_S is absent (it is defined whenever
+ * CONFIG_ESP_TASK_WDT_INIT=y, which is the only case where the code below is
+ * reachable at all). 5 s is ~16x a full panel re-init (~300 ms) and 5x the
+ * slowest feed point, so no legitimate frame can trip it. */
+#if defined(CONFIG_ESP_TASK_WDT_TIMEOUT_S)
+#define WDT_TIMEOUT_MS ((uint32_t)CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000u)
+#else
+#define WDT_TIMEOUT_MS 5000u
+#endif
+
+/* How long a core-0 dispatcher is prepared to wait with nothing to do. Bounded
+ * for the watchdog reason above; 1 s keeps every feed point inside a fifth of
+ * the timeout even when the waking event is late. */
+#define CORE0_WAIT_TICKS pdMS_TO_TICKS(1000)
+
+/* The idle-core mask IDF applied at startup, rebuilt from the same Kconfig
+ * symbols freertos/app_startup.c uses. A reconfigure that passed a different
+ * mask would silently add or drop idle-task coverage, and those entries are the
+ * only CPU-starvation detector in the system. */
+#if defined(CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0)
+#define WDT_IDLE_CPU0_BIT (1u << 0)
+#else
+#define WDT_IDLE_CPU0_BIT 0u
+#endif
+#if defined(CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1)
+#define WDT_IDLE_CPU1_BIT (1u << 1)
+#else
+#define WDT_IDLE_CPU1_BIT 0u
+#endif
+#define WDT_IDLE_CORE_MASK (WDT_IDLE_CPU0_BIT | WDT_IDLE_CPU1_BIT)
+
+#if CONFIG_ESP_TASK_WDT_EN
+
+/* Subscribe the calling task. esp_task_wdt_add(NULL) means "the current task",
+ * which is why this runs inside each task and not in core_os_start(): four
+ * calls there would subscribe core_os_start()'s own caller once and fail the
+ * next three with ESP_ERR_INVALID_ARG, and the created task handles are not
+ * kept. Subscribing from inside the task also removes the start-up race --
+ * these tasks preempt the caller the moment xTaskCreatePinnedToCore() returns. */
+static void wdt_subscribe_self(const char *task_name)
+{
+    esp_err_t err = esp_task_wdt_add(NULL);
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "%s subscribed to the task watchdog (%u ms timeout)",
+                 task_name, (unsigned)WDT_TIMEOUT_MS);
+        return;
+    }
+
+    /* Not fatal: a task that cannot be watched still does its job. The feed
+     * that follows fails with ESP_ERR_NOT_FOUND and is logged once by
+     * wdt_feed(). */
+    ESP_LOGW(TAG, "%s could not subscribe to the task watchdog: %s -- running "
+                  "unmonitored", task_name, esp_err_to_name(err));
+}
+
+/* Feed the watchdog on behalf of the calling task. A failure is logged once and
+ * then sat on: repeating it every second would bury the console without making
+ * the task any safer. */
+static void wdt_feed(bool *warned_once)
+{
+    esp_err_t err = esp_task_wdt_reset();
+
+    if (err == ESP_OK || *warned_once) {
+        return;
+    }
+
+    *warned_once = true;
+    ESP_LOGW(TAG, "task watchdog reset failed: %s -- this task is not being "
+                  "fed (logged once)", esp_err_to_name(err));
+}
+
+#else /* !CONFIG_ESP_TASK_WDT_EN */
+
+/* The driver is not compiled in, so there is nothing to subscribe to or feed.
+ * Both helpers stay defined so the task loops below contain no #if: the
+ * watchdog is an optional guard, and its absence must not fork the code that
+ * actually draws the clock. */
+static void wdt_subscribe_self(const char *task_name)
+{
+    ESP_LOGW(TAG, "%s not monitored: CONFIG_ESP_TASK_WDT_EN=n", task_name);
+}
+
+static void wdt_feed(bool *warned_once)
+{
+    (void)warned_once;
+}
+
+#endif /* CONFIG_ESP_TASK_WDT_EN */
 
 /* Global handles for OS primitives */
 static QueueHandle_t g_event_queue = NULL;
@@ -154,14 +300,22 @@ static void event_dispatch_task(void *arg)
 {
     (void)arg;
     event_t e;
+    bool wdt_warned = false;
 
     ESP_LOGI(TAG, "event_dispatch_task started");
+    wdt_subscribe_self("event_disp");
 
     for (;;) {
-        if (event_bus_receive(&e, portMAX_DELAY)) {
+        /* Bounded wait, not portMAX_DELAY: the feed point below is only a real
+           fallback if this call can return with nothing to do. See "Task
+           watchdog" at the top of this file. */
+        if (event_bus_receive(&e, CORE0_WAIT_TICKS)) {
             ESP_LOGD(TAG, "event type=%d", (int)e.type);
             event_bus_dispatch(&e);
         }
+
+        /* Work done: an event was dispatched, or the wait expired empty. */
+        wdt_feed(&wdt_warned);
     }
 }
 
@@ -176,19 +330,27 @@ static void state_queue_task(void *arg)
 {
     (void)arg;
     os_state_msg_t msg;
+    bool wdt_warned = false;
 
     ESP_LOGI(TAG, "state_queue_task started");
+    wdt_subscribe_self("state_q");
 
     for (;;) {
         if (g_state_queue == NULL) {
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(CORE0_WAIT_TICKS);
+            wdt_feed(&wdt_warned);
             continue;
         }
 
-        if (xQueueReceive(g_state_queue, &msg, portMAX_DELAY) == pdTRUE) {
+        /* Bounded wait, same rule as event_disp above: the reducer's feed point
+           is only a fallback if this call can return empty. */
+        if (xQueueReceive(g_state_queue, &msg, CORE0_WAIT_TICKS) == pdTRUE) {
             /* Dispatch into state manager */
             state_manager_dispatch(&msg);
         }
+
+        /* Work done: a message was reduced, or the wait expired empty. */
+        wdt_feed(&wdt_warned);
     }
 }
 
@@ -203,9 +365,9 @@ static void state_queue_task(void *arg)
 
 /* How long the pump is prepared to sleep with nothing to draw. Bounded on
  * purpose: portMAX_DELAY would make a lost frame a silently frozen display,
- * and a wake every second gives a future watchdog / housekeeping hook a
- * periodic point to hang off without costing anything when a frame arrives
- * sooner (xQueueReceive returns the moment one is queued). */
+ * and a wake every second is this task's task-watchdog fallback feed point
+ * (see "Task watchdog" at the top of this file), without costing anything when
+ * a frame arrives sooner (xQueueReceive returns the moment one is queued). */
 #define CORE1_WAIT_TICKS pdMS_TO_TICKS(1000)
 
 /* Frames to execute before the stack is sampled. One shot: after 64 frames the
@@ -234,9 +396,17 @@ static void core0_task(void *arg)
     ESP_LOGI(TAG, "Core0 task started (system/network)");
     (void)arg;
 
+    bool wdt_warned = false;
+    wdt_subscribe_self("core0_task");
+
     for (;;) {
         /* Later: Time Engine, Network Service, OTA, storage background work */
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(CORE0_WAIT_TICKS);
+
+        /* Feed after the sleep, not before it: a completed delay is the proof
+           that this task is not stuck. Nothing else runs on this loop yet, so
+           the wake itself is the work. */
+        wdt_feed(&wdt_warned);
     }
 }
 
@@ -246,6 +416,8 @@ static void core1_task(void *arg)
     (void)arg;
 
     uint32_t frames = 0;
+    bool wdt_warned = false;
+    wdt_subscribe_self("core1_task");
 
     for (;;) {
         /* Event-driven: block until a frame is queued, then execute exactly one
@@ -256,11 +428,20 @@ static void core1_task(void *arg)
            waits for no timer at all while frames keep arriving, and an idle
            system drops from about 62 wakes a second to one. The wait is bounded
            (CORE1_WAIT_TICKS, not portMAX_DELAY) so the pump cannot sleep forever
-           if a frame is ever lost, and so there is a periodic wake point to hang
-           a watchdog or housekeeping hook off later. */
+           if a frame is ever lost, and so there is a periodic wake point: that
+           point is the task watchdog's fallback feed, below. */
         if (display_manager_process_frame_wait(CORE1_WAIT_TICKS)) {
             core1_maybe_log_stack(++frames);
         }
+
+        /* Feed on both outcomes. true  = a frame was executed (work done).
+           false = the bounded wait expired with nothing to draw (a full cycle
+           of the loop completed). Either way this line proves the pump is
+           turning; a pump wedged inside a SPI transfer, a panel re-init or a
+           queue wait never reaches it, which is what the watchdog is for. A
+           display that simply has nothing new to show still reaches it once a
+           second. */
+        wdt_feed(&wdt_warned);
     }
 }
 
@@ -342,6 +523,52 @@ esp_err_t core_os_start(void)
         ESP_LOGE(TAG, "FATAL: failed to create core1_task: res=%ld", (long)res1);
         return ESP_FAIL;
     }
+
+    /* Arm the task watchdog now that all four tasks exist.
+       Order matters: the tasks subscribe themselves (wdt_subscribe_self() at
+       the top of each loop) and start feeding against the TWDT esp_system
+       already initialized before app_main(). This call only tightens it -- the
+       timeout is the same 5 s it already had, but trigger_panic goes from the
+       Kconfig default (n: print a backtrace and carry on, which a frozen clock
+       reading its own backtrace survives) to true (reboot). Nothing between
+       boot and here changes, so a failure below cannot leave the system less
+       protected than it was a moment ago -- it leaves it as loosely protected
+       as it has been all along, and says so.
+
+       Reachable only when not in safe mode: the early return above has already
+       skipped task creation, and a watchdog with nothing of ours subscribed is
+       not worth arming. */
+#if CONFIG_ESP_TASK_WDT_EN
+    const esp_task_wdt_config_t wdt_cfg = {
+        .timeout_ms = WDT_TIMEOUT_MS,
+        .idle_core_mask = WDT_IDLE_CORE_MASK,
+        .trigger_panic = true,
+    };
+
+    esp_err_t wdt_err = esp_task_wdt_init(&wdt_cfg);
+
+    if (wdt_err == ESP_ERR_INVALID_STATE) {
+        /* The expected path, not an error: CONFIG_ESP_TASK_WDT_INIT=y makes
+           esp_system call esp_task_wdt_init() from app_startup.c before
+           app_main() is entered, so the TWDT is already running and only a
+           reconfigure can change it. */
+        wdt_err = esp_task_wdt_reconfigure(&wdt_cfg);
+    }
+
+    if (wdt_err == ESP_OK) {
+        ESP_LOGI(TAG, "Task watchdog armed: %u ms, panic on timeout, "
+                      "idle mask 0x%02x",
+                 (unsigned)WDT_TIMEOUT_MS, (unsigned)WDT_IDLE_CORE_MASK);
+    } else {
+        /* DEGRADED, not fatal -- see the severity table at the top of this
+           file. The four tasks keep running; they are simply not watched. */
+        ESP_LOGE(TAG, "Task watchdog configure failed: %s -- kernel tasks run "
+                      "unmonitored", esp_err_to_name(wdt_err));
+    }
+#else
+    ESP_LOGW(TAG, "Task watchdog unavailable (CONFIG_ESP_TASK_WDT_EN=n): "
+                  "kernel tasks run unmonitored");
+#endif
 
     ESP_LOGI(TAG, "Core OS start complete, tasks running");
     return ESP_OK;

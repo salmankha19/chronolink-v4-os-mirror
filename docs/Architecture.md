@@ -191,7 +191,10 @@ flowchart TB
   that drains the event bus and logs each received event at DEBUG level;
   it is created before `state_q` / `core0_task` / `core1_task` so the
   boot-stage events published around this call are not evicted from the
-  32-slot queue. It returns `ESP_FAIL` naming the task whose create failed;
+  32-slot queue. Its receive is bounded (`CORE0_WAIT_TICKS`, 1 s) rather than
+  `portMAX_DELAY`, for the task-watchdog reason given below -- and because the
+  1 Hz heartbeat that publishes into it is allowed to be absent (degraded boot).
+  It returns `ESP_FAIL` naming the task whose create failed;
   the caller (`boot_manager`) then reports the stage as failed instead of
   claiming `READY`. Subscriber fan-out (queue-forward) exists as of PR 5b-1:
   `event_bus_dispatch()` forwards matching events to registered
@@ -276,6 +279,22 @@ flowchart TB
   first 64 frames the task logs its own `uxTaskGetStackHighWaterMark()` once.
   `display_manager_process_frame()`, the non-blocking variant, is retained but
   has no caller.
+- **Task watchdog (2026-12-08).** `core_os_start()` ends by arming the IDF task
+  watchdog: 5 s (`CONFIG_ESP_TASK_WDT_TIMEOUT_S`), both idle tasks still watched,
+  `trigger_panic = true`. IDF has already initialized the TWDT before
+  `app_main()` (`CONFIG_ESP_TASK_WDT_INIT=y`), so the call is
+  `esp_task_wdt_init()` falling back to `esp_task_wdt_reconfigure()` on
+  `ESP_ERR_INVALID_STATE`; a failure is one `E` line and a degraded boot, not a
+  refused one. All four tasks subscribe **themselves**
+  (`esp_task_wdt_add(NULL)` means "the current task", so a call from
+  `core_os_start()` cannot subscribe a task it did not create), and each feeds at
+  the one point where it can prove progress: `event_disp` and `state_q` after
+  their (now bounded, 1 s) receive returns, `core0_task` after its 1 s sleep,
+  `core1_task` after `display_manager_process_frame_wait()` returns. A task with
+  nothing to do still feeds -- but only because its bounded wait expired, which is
+  the difference between "idle" and "wedged". Safe mode returns before any of
+  this, so nothing is armed there. Detail in `STATUS.md`, "Task watchdog on the
+  kernel tasks".
 - **Panel failure detection and recovery (2026-12-06).** Every status the display
   router returns used to be discarded by `hal_gfx`, so a wedged panel looked
   exactly like a working one. `hal_gfx.c` now folds each `HAL_Display_*` return
