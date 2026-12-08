@@ -240,7 +240,20 @@ itself decides whether a candidate exists, returning the reason via
    waited, so their `portMAX_DELAY` receives became `CORE0_WAIT_TICKS` (1 s).
    Detail in `docs/STATUS.md`, "Task watchdog on the kernel tasks".
 5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check.
-6. `FillCircle` overdraws when `x == y` (cost only; paint is idempotent).
+6. ~~`FillCircle` overdraws when `x == y` (cost only; paint is idempotent).~~ —
+   **done, 2026-12-08** (branch `fix/fillcircle-overdraw`). The diagonal
+   iteration is not hypothetical: it is where the midpoint loop *ends* for many
+   radii (`r = 3` stops at `x = y = 2`), and there the two y-spans are the two
+   x-spans written again — `cx - y` is `cx - x`, `cy - x` is `cy - y`, `cy + x`
+   is `cy + y`, `2y + 1` is `2x + 1` — so every pixel of both was routed twice.
+   One `if (x != y)` skips the pair. Verified against a framebuffer double of
+   the router: 375 cases (r 0–240 × 5 centres, two of them off-panel, 3 colours)
+   paint **pixel-identically** to the pre-patch loop; the span count and the
+   number of removed duplicate writes match the recurrence exactly (14 979
+   removed, 0 mismatched cases, span counts 0 mismatched); and the pre-patch
+   loop, run through the same write counter, reports the 374 847 duplicates that
+   make the check able to fail. **Only** that case is fixed: two other sources
+   of re-writing survive, 12 and 13 below.
 7. Single-consumer scratch: add the debug assert on the calling task.
 8. `ui_producer`: enum + hash screen state instead of string keys, and split the
    file.
@@ -250,6 +263,24 @@ itself decides whether a candidate exists, returning the reason via
     beyond the LUT that shipped.
 11. Fonts at final sizes / alpha atlas (TTF pipeline). Nearest-neighbour scaling
     is jagged by design today.
+12. `FillCircle` at `x == 0`: the two y-spans are the same row (`cy - 0` is
+    `cy + 0`) with the same length, so the first iteration of **every** radius
+    re-writes a row `2r + 1` pixels long — in the B6 harness, 14 262 re-writes
+    over 216 cases, from a single iteration per call. One `if (x != 0)` away,
+    but it changes the first iteration's span count, so it wants its own delta
+    and its own gate rather than riding along on B6.
+13. `FillCircle` across iterations: while `y` holds and `x` advances, the span
+    on row `cy - y` grows by one pixel on each side, re-covering the previous
+    iteration's shorter span (at `r = 2`, 2 of that call's 7 re-writes are
+    this). Removing it means drawing only the newly exposed pixels — a
+    different loop, not a guard — so it is a redesign, not a fix.
+14. `DrawCircle` has the same diagonal defect B6 fixed in `FillCircle`: at
+    `x == y` its eight-point plot emits four points twice (`(cx+y, cy+x)` is
+    `(cx+x, cy+y)`, and so on for the other three quadrants), so four of the
+    eight `DrawPixel` transactions per diagonal iteration are repeats. Same
+    one-line guard, four instead of two — but each point is a separate pixel
+    transaction rather than one span, so it is a different measurement and was
+    left out of B6's scope deliberately.
 
 **DELIBERATELY NOT DOING:** the strip-buffer / framebuffer rework. `blit_rect`
 removed most of its rationale and the bake-page design already suits a
