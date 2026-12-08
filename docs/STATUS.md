@@ -921,6 +921,9 @@ all, see the last bullet in this section.
   Defaults are unchanged (SPI2, 20 MHz, 8 KB, 320x480) and a default build is
   byte-identical; 40 MHz is a bring-up step, not a code change
   (`docs/bringup.md` Stage 1).
+  *Superseded in part on 2026-12-08:* the `-D` route described above was
+  removed, so the derivation is now the only route — see "Kconfig audit" under
+  Implemented above.
 
 ### Producer -> consumer path — event-driven core1 pump, no submit lock (2026-12-06)
 
@@ -1314,8 +1317,8 @@ for a refusing stub, which reports a real backend.
 - **The re-arm path is the repaint, not the re-init.** `HAL_Display_Init()`
   (`hal_display.c:290-344`) calls only `s_ops->init()`; the ST7796S init sequence
   clears the panel by writing RAMWR data itself
-  (`hal_display_st7796s.c:623+`, inside `st7796s_run_init_sequence()`, reached at
-  line 682). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
+  (`hal_display_st7796s.c:620+`, inside `st7796s_run_init_sequence()`, reached at
+  line 679). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
   clear does not set the bit** -- by design, or a re-init could certify its own
   success. The bit is cleared by `ClearFailureState()`
   (`display_manager.c:339`), then `s_panel_generation++` (line 340) makes
@@ -1820,6 +1823,223 @@ only; no new component, task, queue or event, and no `platformio.ini` /
   paper, none has been measured on hardware under load. If a legitimate long
   compute ever starts tripping it, the fix is to make that compute yield -- not
   to widen the timeout until the watchdog stops noticing.
+
+### Kconfig audit — every symbol classified, one duplicate route collapsed (2026-12-08)
+
+Audit of `DEFERRED_WORK` A2. Method: enumerate every `config` in every local
+Kconfig, then grep each `CONFIG_<name>` across the sources **and** every
+`CMakeLists.txt`. The original review's "dead Kconfig" finding came from
+skipping the CMake half; trusting only the CMake half is the mirror mistake, and
+this pass found one case of each direction.
+
+**Premises corrected while doing it:**
+
+- `components/chronolink_hal/Kconfig` holds **15** symbols, not 13: twelve
+  `CHRONOLINK_*` plus `PDL_PIN_I2C_SCL`, `PDL_PIN_I2C_SDA`, `PDL_I2C_FREQ_HZ`.
+- It is not the only local Kconfig: `main/Kconfig.projbuild` (ten `BOARD_*`
+  pins) and `components/audio_test/Kconfig` (two symbols) exist as well. Both
+  are covered at the end of this section.
+- Six `CONFIG_CHRONOLINK_*` names are read by code but defined by **no** Kconfig
+  anywhere. That is the same defect in the opposite direction (a knob that
+  cannot be turned), so they are listed separately below.
+
+Symbol by symbol (all paths relative to the repo root, verified 2026-12-08):
+
+| Symbol | Type | Default | Classification | Evidence | Action |
+|---|---|---|---|---|---|
+| `CHRONOLINK_USE_MOCK_DISPLAY` | bool | n | **KEEP** (live) | `components/chronolink_hal/CMakeLists.txt:38` adds `src/hal_display_mock.c`; `src/hal_display.c:63-68` includes the header and sets `BACKEND_MOCK_ENABLED=1`; `src/hal_display.c:247-248` returns `HAL_DISPLAY_MOCK_OPS` **first** in `hal_display_select_ops()`; `:268` maps it back to `HAL_DISPLAY_BACKEND_MOCK`; `src/hal_display_mock.c:5` defines `keep_display_caps`, which `src/hal_init.c:60-67` holds a reference to | none. Not dead — CMake and source both read it. It only *looked* unread because the gfx host suite uses its own double instead |
+| `CHRONOLINK_HAL_ALLOW_STUB_BACKENDS` | bool | n | **KEEP** (Kconfig-only gate; no code reference is correct here) | `Kconfig:47` and `:56` (`depends on`) | none. Gating proof below |
+| `CHRONOLINK_HAL_DISPLAY_BACKEND_NONE` | choice | choice default | **KEEP** | `Kconfig:26`; `src/hal_display.c:300-304` returns `HAL_OK` and warns "headless"; `Kconfig:67` (`MUTEX depends on !NONE`) | none |
+| `CHRONOLINK_HAL_DISPLAY_BACKEND_ST7796S` | choice | y (`sdkconfig.single_mcu:3628`) | **KEEP** (live) | `CMakeLists.txt:25` adds the driver; `src/hal_display.c:39-44` include + `BACKEND_ST7796S_ENABLED=1`; the panel draws | none |
+| `CHRONOLINK_HAL_DISPLAY_BACKEND_MAX7219` | choice | invisible while the gate is n | **KEEP** (gated stub) | `CMakeLists.txt:29`; `src/hal_display.c:46-51`; every op returns `HAL_ERR_DEV` (`src/hal_display_max7219.c:42`, `:51`) | none — deleting the stub is a policy call, not a defect |
+| `CHRONOLINK_HAL_DISPLAY_BACKEND_REMOTE` | choice | same | **KEEP** (gated stub) | `CMakeLists.txt:33`; `src/hal_display.c:53-58`; `src/hal_display_remote.c:37`, `:43` | none |
+| `CHRONOLINK_HAL_DISPLAY_MUTEX` | bool | y (`sdkconfig.single_mcu:3630`) | **KEEP — the "dead and dangerous" suspicion is refuted** | all five references are inside the guard: `src/hal_display.c:31`, `:80-82` (the `s_mutex` variable itself), `:89-94`, `:99-101`, `:307-317` (creation) | none |
+| `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM` | int | 2 | **KEEP** (live) | `src/hal_display_st7796s.c:63-73` derives `ST7796S_SPI_HOST` from it | none |
+| `CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ` | int | 20 | **KEEP** (live) | `src/hal_display_st7796s.c:75-81` | none |
+| `CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` | int | 8 | **KEEP** (live) | `src/hal_display_st7796s.c:83-89` -> `FILL_CHUNK_PIXELS` (`:94`) -> `_Static_assert` (`:114-117`) | none |
+| `CHRONOLINK_HAL_ST7796S_WIDTH` | int | 320 | **KEEP** (live) | `include/hal_display_st7796s.h:42-48` | none |
+| `CHRONOLINK_HAL_ST7796S_HEIGHT` | int | 480 | **KEEP** (live) | `include/hal_display_st7796s.h:50-56` | none |
+| `PDL_PIN_I2C_SCL` | int | 17 | **KEEP — suspicion refuted** | `include/pdl_pins.h:51-57` -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback | none |
+| `PDL_PIN_I2C_SDA` | int | 18 | **KEEP — suspicion refuted** | `include/pdl_pins.h:59-65` -> `src/hal_i2c_esp32.c:69` -> `.sda_io_num` (`:110`); `include/board_pins.h:51-59` | none |
+| `PDL_I2C_FREQ_HZ` | int | 100000 | **WIRE (dead)** | derived in three headers (`include/pdl_pins.h:67-73`, `include/board_pins.h:74-82`, `components/hil/include/pin_config.h:39-42`) and consumed by **none**: `src/hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000` and `:114` uses that | see "proven wiring" below; this is known issue 2 |
+
+**`ALLOW_STUB_BACKENDS` gate — confirmed working.** A production build cannot
+select a refusing backend, and this is provable from the generated config rather
+than argued: `sdkconfig.single_mcu:3626` carries
+`# CONFIG_CHRONOLINK_HAL_ALLOW_STUB_BACKENDS is not set`, and there is **no**
+`CONFIG_CHRONOLINK_HAL_DISPLAY_BACKEND_MAX7219` or `..._REMOTE` line in that
+file at all — Kconfig never emitted them, i.e. the entries do not exist for that
+build, and the choice's default is `NONE` (`Kconfig:26`). Two more layers hold
+even if someone hand-edits the file: `hal_display.c:46-51` / `:53-58` gate the
+header includes, `CMakeLists.txt:29` / `:33` gate the sources, and a selected
+stub fails loudly (`HAL_Display_Init()` returns `HAL_ERR_DEV`, every op too)
+instead of drawing nothing.
+
+**Read by code, defined by no Kconfig** — the opposite defect (a knob that
+cannot be turned). All are harmless today; two are now gone:
+
+| Name | Where read | Reality |
+|---|---|---|
+| `CONFIG_CHRONOLINK_V4_DISPLAY` | `hal_init.c` — `#ifdef` at 18 and a `#ifdef/#else/#endif` wrapping the display init (before the edit: lines 124 / 160 / 167) | no Kconfig defines it, so it was always false: only the `#else` branch ever compiled, and both branches called `HAL_Display_Init()` identically. **Removed 2026-12-08** |
+| `CONFIG_CHRONOLINK_GFX_WIDTH` / `_GFX_HEIGHT` | `hal_init.c` (before the edit: lines 141-142) | inside a commented-out block; never preprocessor-visible. Removed with that block |
+| `CONFIG_CHRONOLINK_HAL_SENSOR_BME280` / `_VEML7700` | `components/hil/include/sensor_api.h:25`, `:30` | comment text only; the real gate is `PDL_HAS_SENSOR_BME280` (`hal_init.c:143`). No action |
+| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829`, `:2184` | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:31`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The dead alias arm is harmless; left in place |
+
+**The two neighbouring Kconfigs:**
+
+| Symbol(s) | File | Classification | Evidence |
+|---|---|---|---|
+| `BOARD_LCD_CS/DC/RST/BL` | `main/Kconfig.projbuild` | **KEEP** (live) | `include/board_pins.h:8-38` -> `src/hal_display_st7796s.c:205-213`, `:386-388`, `:465` (`.spics_io_num = BOARD_LCD_CS`), `components/hil/include/pin_config.h:31-34` |
+| `BOARD_I2C_SDA` / `BOARD_I2C_SCL` | `main/Kconfig.projbuild` | **SUSPECTED DEAD — proven dead in practice** | read only in the `#elif` at `include/board_pins.h:53`, `:65`, which `CONFIG_PDL_PIN_I2C_*` always shadows (the HAL Kconfig defines them unconditionally); and `hal_i2c_esp32.c` reads `pdl_pins.h`, never `board_pins.h`, for I2C. Second source for a pin that already has one |
+| `BOARD_AUDIO_I2S_BCLK/WS/DOUT`, `BOARD_AUDIO_SD_MODE` | `main/Kconfig.projbuild` | **dead, already recorded** | known issue 12; the only mentions are the comments at `include/pdl_pins.h:98` and `src/hal_audio_max98357a.c:34`. No driver reads them |
+| `AUDIO_TEST_ENABLE` (+1) | `components/audio_test/Kconfig` | **KEEP** (live) | `components/audio_test/CMakeLists.txt:6`, `main/main.c:55`, `:262` |
+
+**The review's claim — verdict.** _"The ST7796S `target_compile_definitions`
+block now duplicates the source-level `#ifndef CONFIG_*` derivation"_: **true in
+substance, misdescribed in detail, and now closed.** The block did not set
+`CONFIG_*` symbols (that would be the .clinerules anti-pattern); it set the
+*derived* macros — `ST7796S_SPI_HOST=SPI2_HOST`, `ST7796S_SPI_CLOCK_HZ=20000000`,
+`ST7796S_DMA_CHUNK_BYTES=8192`, `ST7796S_WIDTH=320`, `ST7796S_HEIGHT=480` — which
+`hal_display_st7796s.c:63-89` and `hal_display_st7796s.h:42-56` derive from the
+same Kconfig symbols. Both routes were correct. The second was redundant, and
+because a `-D` is expanded before the source is preprocessed it also made the
+source-level derivation dead code in the firmware build.
+
+Equivalence was measured, not assumed, from the recorded flags in
+`.pio/build/single_mcu/compile_commands.json` (`-E -dM` on the driver source):
+
+```
+with the -D:    ST7796S_WIDTH 320   ST7796S_HEIGHT 480   SPI_CLOCK_HZ 20000000
+                DMA_CHUNK_BYTES 8192                    SPI_HOST SPI2_HOST   (literals)
+without the -D: ST7796S_WIDTH CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH  ...and so on;
+                SPI_HOST still SPI2_HOST (the source maps value 2 -> SPI2_HOST)
+```
+
+Both resolve to the same numbers because `sdkconfig.single_mcu:3636-3644` holds
+2 / 20 / 8 / 320 / 480. Compiling the driver with the five `-D`s stripped:
+**exit 0, 0 diagnostics**, 148 688 B object, and the fill path's `movi`
+immediates `0x13f` (319) and `0x1df` (479) are `ST7796S_WIDTH-1` /
+`ST7796S_HEIGHT-1` — the derived size really reaches code. Second witness: the
+host suite compiles the same sources against its own
+`gfx_font_host_tests/stubs/sdkconfig.h` (same `CONFIG_*` names), and its
+`CONFIG_..._DMA_CHUNK_KB=4` build asserts that the chunk, the store count and
+the `st7796s_fill_scratch()` clamp all move with the symbol.
+
+**Consumer census — every user of the five derived macros, whole tree.** The
+equivalence check above only had to hold for the translation units that could
+see the deleted `-D`s, and `target_compile_definitions(... PRIVATE)` put them on
+**all 18** `chronolink_hal` sources (`compile_commands.json`), so all 18 are in
+scope. The census below is the whole repository, not just that component:
+
+| Macro | Every consumer |
+|---|---|
+| `ST7796S_SPI_HOST` | `hal_display_st7796s.c:439`, `:472`, `:478` — no other file |
+| `ST7796S_SPI_CLOCK_HZ` | `hal_display_st7796s.c:463`, `:478` — no other file |
+| `ST7796S_DMA_CHUNK_BYTES` | `hal_display_st7796s.c:434`, `:449`, `:452`, `:114` (`_Static_assert`); text only in `hal_spi.h:13` |
+| `FILL_CHUNK_PIXELS` (derived from the chunk) | `hal_display_st7796s.c:94`, `:253`, `:625`, `:741`, `:889`, `:994` |
+| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:42-56`; consumer `hal_display_st7796s.c` (address window `:620`, bounds, `:1059-1064`) plus a last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ — a consumer that never saw the `-D`s) |
+
+No other header exports them and no test double defines them: the stubs define
+the `CONFIG_*` names (`gfx_font_host_tests/stubs/sdkconfig.h`), which *is* the
+surviving route. `hal_display.c:41` includes the panel header but reads none of
+its macros. So the correct claim is "every consumer resolves through the single
+remaining route", not "the driver still compiles".
+
+**All 18 TUs recompiled with the route removed** (recorded flags, the five `-D`s
+stripped): **18/18 exit 0, 0 diagnostics**. Objects: driver 148 688 B,
+`hal_display.c` 81 056 B, `hal_gfx.c` 98 588 B, `hal_i2c_esp32.c` 45 968 B,
+`hal_init.c` 15 000 B.
+
+**Object-level equivalence, not just "it compiles".** Against the driver object
+the last firmware build left behind
+(`.pio/build/single_mcu/components/chronolink_hal/src/hal_display_st7796s.c.o`):
+all **100** ELF sections carry the same name and size except `.debug_line`
+(+188 B) and `.debug_str` (+94 B), and all **45** defined symbols have identical
+name, size and address. The debug-only delta is explained by the reference
+object being **9 minutes older** than the source it was built from (22:44 vs
+22:53), i.e. stale before this audit — not by the macro route, which produced
+the same immediates either way (`0x13f` = 319, `0x1df` = 479).
+
+**Host suites re-run after the removal** (same sources, same recipes as the two
+`Makefile`s): `gfx_font_host_tests` — 4 objects and the link, exit 0, 0
+diagnostics, **97 checks, 0 failed**, and its `CONFIG_..._DMA_CHUNK_KB=4` copy
+still reports `chunk 4096 B, Fill stored 2048 words (307200 bytes)`.
+`display_faces_host_tests` — **174 checks, 0 failures**. The gfx suite is the
+second witness for the surviving route: it compiles the real driver against
+`stubs/sdkconfig.h`, which defines the same `CONFIG_*` names and **no** derived
+macro, so a header that stopped deriving the panel size or the chunk would fail
+there and nowhere else.
+
+**Two stale comments corrected in the same change** — both still described the
+deleted route as live: `hal_display_st7796s.c:37-60` and
+`hal_display_st7796s.h:30-41`; `hal_gfx.h:14-19` no longer recommends a
+`target_compile_definitions` override. Comment-only: after the edit the three
+affected TUs compile again exit 0, 0 diagnostics, and their defined-symbol
+tables are byte-for-byte the same as the pre-edit objects (42 / 43 / 45
+symbols).
+
+**The rule from this audit is now written down, not just inferred.**
+[docs/CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) is the canonical statement
+of where a setting may live and who may read it (runtime NVS/JSON vs Kconfig vs
+board header vs CMake vs test stub, the pin rule, Kconfig-only symbols, and the
+mandatory a-h change checklist). It is enforced from `.clinerules`
+("Configuration and pin changes (MANDATORY)"), carried as one invariant in
+[CHRONOLINK_CONSTITUTION.md](CHRONOLINK_CONSTITUTION.md) §4, indexed in
+[README.md](README.md), and cross-linked from
+[Architecture.md](Architecture.md) §5-§6. A2 in
+[DEFERRED_WORK.md](DEFERRED_WORK.md) keeps only its two open decisions
+(`PDL_I2C_FREQ_HZ` ownership; legacy pin-source consolidation), each with the
+gate that unblocks it, plus the registered CI lint for this class of defect.
+
+**Proven actions taken:**
+
+1. **Deleted** the `target_compile_definitions` block and its two `math(EXPR)`
+   lines from `components/chronolink_hal/CMakeLists.txt`, replaced by a comment
+   naming the single route. No value changes: the derivation produces the
+   identical five.
+2. **Deleted** the two `#ifdef CONFIG_CHRONOLINK_V4_DISPLAY` blocks from
+   `components/chronolink_hal/src/hal_init.c`. Token-neutral by measurement:
+   with the same flags the file's preprocessed token stream (comments stripped,
+   whitespace normalised) hashes to the same SHA-256 before and after
+   (`a8e14e78...c46c3e0`), and the edited file compiles **exit 0, 0
+   diagnostics**.
+
+Both need a **reconfigure, not just a rebuild**: PlatformIO's
+`is_cmake_reconfigure_required()` never looks at a *component* `CMakeLists.txt`,
+so bump the root file's mtime
+(`(Get-Item CMakeLists.txt).LastWriteTime = Get-Date`) before `pio run`. After
+that the console should still show `SPI initialized host=... clk=20000000` and a
+normal 320x480 paint.
+
+**Proven wiring, deliberately not applied — `PDL_I2C_FREQ_HZ`.** The knob is
+dead (three headers derive it, no `.c` consumes it) and the bus therefore runs
+at the driver's private 400 kHz while Kconfig claims 100 kHz — known issue 2,
+now with a located cause. The one-line fix is
+`components/chronolink_hal/src/hal_i2c_esp32.c:46-47`:
+
+```c
+#ifndef HAL_I2C_FREQ_HZ
+#define HAL_I2C_FREQ_HZ PDL_I2C_FREQ_HZ   /* was: 400000 */
+#endif
+```
+
+Not applied on purpose: it changes the I2C bus speed on the PCB (400 kHz -> the
+Kconfig value, 100 kHz today) for the RTC, all three sensors and the touch
+panel. That is a hardware-visible timing change that needs a bench run, and the
+alternative -- delete the knob and record 400 kHz as the fixed value --
+contradicts the pin-map documentation. It needs an owner decision, so the issue
+stays open.
+
+**On `CHRONOLINK_HAL_DISPLAY_MUTEX` keeping default y:** the suspicion that
+turning it off would silently drop protection is wrong. With it off the
+`s_mutex` variable does not exist at all and `display_lock()` returns true, so
+nothing pretends to be protected; the help text already limits it to single-task
+systems.
+
+**Negative control for the next pass:** flip one KEPT symbol and watch exactly
+one thing move. `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB=4` fails only the
+chunk-wiring check in `gfx_font_host_tests` when the derivation is broken --
+that check unwires the symbol and fails for no other reason.
 
 ### Test Harness (v1)
 
@@ -2369,7 +2589,14 @@ Verify each against hardware or datasheet before fixing.
 1. **VEML7700 lux scale** may be about 16× too low for the default
    gain / integration config. Verify against the datasheet.
 2. **I2C frequency** setting is ignored (driver defaults to 400 kHz,
-   Kconfig says 100 kHz).
+   Kconfig says 100 kHz). Cause located by the 2026-12-08 Kconfig audit:
+   `PDL_I2C_FREQ_HZ` is derived in `pdl_pins.h`, `board_pins.h` and
+   `pin_config.h` but consumed by nothing, because `hal_i2c_esp32.c:46-47`
+   defines its own `HAL_I2C_FREQ_HZ 400000` and `:114` uses that. The one-line
+   wiring (`#define HAL_I2C_FREQ_HZ PDL_I2C_FREQ_HZ`) is written out in the
+   Kconfig audit section under "Implemented". It is not applied because it
+   changes the bus speed for the RTC, all three sensors and the touch panel,
+   which needs a bench run and an owner decision.
 3. **I2C fallback pins are gone (resolved).** `HAL_I2C_Init()` used to substitute
    GPIO 18/17 when both `BOARD_I2C_*` and `PDL_PIN_I2C_*` resolved to
    invalid GPIOs. It now reads SDA/SCL from `pdl_pins.h` only and, when
@@ -2481,6 +2708,14 @@ Verify each against hardware or datasheet before fixing.
     byte-identical, and raising the clock to 40 MHz is a bench step
     (`docs/bringup.md` Stage 1, "Optional: raising the SPI clock to 40 MHz"),
     not a code change.
+
+    **Update 2026-12-08 (Kconfig audit):** the `-D` route described above is
+    gone. `target_compile_definitions` was deleted from the HAL
+    `CMakeLists.txt`, so the source derivation is now the single route and the
+    `-D`-wins-first layer no longer masks it. The equivalence was measured
+    (`-E -dM` with and without the five `-D`s, plus a clean compile of the
+    driver without them) rather than assumed — see the Kconfig audit section
+    under "Implemented".
 
 **Resolved**
 

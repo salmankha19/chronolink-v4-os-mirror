@@ -59,24 +59,21 @@ idf_component_register(
         chronolink_driver_sdk
 )
 
-# Pass Kconfig ST7796S settings as compile defines. The driver derives the same
-# values from its CONFIG_ symbols in sdkconfig.h; a -D is defined before the
-# source is preprocessed, so these win, which is what keeps the build-level
-# override working. Both routes read the same Kconfig symbol, so they cannot
-# disagree -- do not edit these numbers by hand.
-if(CONFIG_CHRONOLINK_HAL_DISPLAY_BACKEND_ST7796S)
-    # Compute numeric values to avoid expression strings in defines
-    math(EXPR ST7796S_SPI_CLOCK_HZ "${CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ} * 1000000")
-    math(EXPR ST7796S_DMA_CHUNK_BYTES "${CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB} * 1024")
-
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE
-        ST7796S_SPI_HOST=SPI${CONFIG_CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM}_HOST
-        ST7796S_SPI_CLOCK_HZ=${ST7796S_SPI_CLOCK_HZ}
-        ST7796S_DMA_CHUNK_BYTES=${ST7796S_DMA_CHUNK_BYTES}
-        ST7796S_WIDTH=${CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH}
-        ST7796S_HEIGHT=${CONFIG_CHRONOLINK_HAL_ST7796S_HEIGHT}
-    )
-endif()
+# ST7796S settings reach the driver through Kconfig and the source, not through
+# compile definitions. hal_display_st7796s.c (SPI host / clock / DMA chunk) and
+# hal_display_st7796s.h (width / height) derive ST7796S_* from the
+# CONFIG_CHRONOLINK_HAL_ST7796S_* symbols in sdkconfig.h, each behind an
+# #ifndef, so a board header or a build flag that pre-defines one of them still
+# wins.
+#
+# Until 2026-12-08 a target_compile_definitions() block here passed the same
+# five values as private -D defines: a second route from the same Kconfig
+# symbol. It was provably redundant and harmful -- a -D is defined before the
+# source is preprocessed, so it made the driver's own derivation dead code, and
+# the value arrived by a path no other build (the host suite compiles the source
+# directly) could take. Removed in DEFERRED_WORK A2; the derivation was verified
+# to produce the identical values from the same symbols. To change a panel
+# parameter, edit Kconfig, never this file. See docs/hal.md section 8.
 
 # Temporary fallback: ensure driver headers are visible to this component
 if(NOT DEFINED IDF_PATH)

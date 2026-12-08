@@ -82,6 +82,13 @@ Invalid names: `esp_log` (use `log`), and any SPIFFS/LittleFS name.
 Do not rely on global include paths (`-I` in `platformio.ini`) to hide
 a missing `REQUIRES`.
 
+**Configuration ownership (one line).** Every setting has **one** user-intent
+source, **one** resolution point, and consumers that read the resolved value —
+never a second source and never a second derivation route. `CMakeLists.txt` is
+build wiring only: it must not define `CONFIG_*` values or re-derive a hardware
+macro that a header or Kconfig already produces. Full rule:
+[CONFIGURATION_RULES.md](CONFIGURATION_RULES.md).
+
 ---
 
 ## 5. PlatformIO rules

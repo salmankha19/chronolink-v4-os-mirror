@@ -458,16 +458,39 @@ the HAL Kconfig.)
 - Kconfig: `components/chronolink_hal/Kconfig` (display backend choice,
   mutex, ST7796S parameters, I2C pins/frequency) and
   `main/Kconfig.projbuild` (`CONFIG_BOARD_*` pins).
-- The ST7796S settings reach the driver two ways, both from the same Kconfig
-  symbol: the HAL `CMakeLists.txt` passes them as private `-D` defines
-  (`ST7796S_DMA_CHUNK_BYTES=8192`, ...), and `hal_display_st7796s.c` /
-  `hal_display_st7796s.h` derive the same macros from `CONFIG_*` in
-  `sdkconfig.h` for a build that has no such CMake (the host suite). A `-D` is
-  defined before the source is preprocessed, so it wins; a board header that
-  pre-defines `ST7796S_*` wins over the derivation and the literal below it (but
-  not over a `-D`, which is defined before every include). The driver
-  `_Static_assert`s its DMA
+- The ST7796S settings reach the driver **one way** since 2026-12-08:
+  `hal_display_st7796s.c` (SPI host / clock / DMA chunk) and
+  `hal_display_st7796s.h` (width / height) derive `ST7796S_*` from
+  `CONFIG_CHRONOLINK_HAL_ST7796S_*` in `sdkconfig.h`, each behind an `#ifndef`,
+  so a board header or a build flag that pre-defines one of them still wins. The
+  HAL `CMakeLists.txt` used to pass the same five as private `-D` defines; that
+  second route was deleted (DEFERRED_WORK A2) because a `-D` is expanded before
+  the source is preprocessed, which made the derivation dead code — and the
+  derivation was measured to produce identical values without it. Do not re-add
+  it. The driver `_Static_assert`s its DMA
   chunk against `HAL_SPI_MAX_TRANSFER_SZ` (`hal_spi.h`), so a chunk larger than
   the shared bus can carry fails the build instead of the transfer.
+- Every symbol in those two files, what it changes and how it was proven to
+  reach code (audited 2026-12-08; the table with `file:line` evidence is in
+  [STATUS.md](STATUS.md), under Implemented):
+
+  | Symbol | Changes | Classification |
+  |---|---|---|
+  | `CHRONOLINK_HAL_DISPLAY_BACKEND_*` (choice) | which ops table `hal_display_select_ops()` returns; `NONE` = headless, `HAL_Display_Init()` returns OK | KEEP |
+  | `CHRONOLINK_HAL_ALLOW_STUB_BACKENDS` | Kconfig only: exposes the MAX7219 / remote choice entries | KEEP (gate — a code reference is neither expected nor present) |
+  | `CHRONOLINK_HAL_DISPLAY_MUTEX` | the router's recursive mutex; off = the variable does not exist and the lock helpers are no-ops | KEEP |
+  | `CHRONOLINK_USE_MOCK_DISPLAY` | compiles `hal_display_mock.c`; MOCK then wins the backend priority order | KEEP |
+  | `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM` / `_SPI_CLOCK_MHZ` / `_DMA_CHUNK_KB` | `ST7796S_SPI_HOST`, `_SPI_CLOCK_HZ`, `_DMA_CHUNK_BYTES` in the driver | KEEP |
+  | `CHRONOLINK_HAL_ST7796S_WIDTH` / `_HEIGHT` | `ST7796S_WIDTH`/`_HEIGHT`: panel size, address window, bounds checks | KEEP |
+  | `PDL_PIN_I2C_SCL` / `_SDA` | the pins `HAL_I2C_Init()` hands to the driver | KEEP |
+  | `PDL_I2C_FREQ_HZ` | nothing yet — the driver uses its own 400 kHz (`hal_i2c_esp32.c:46`) | WIRE (known issue 2) |
+  | `BOARD_LCD_CS` / `_DC` / `_RST` / `_BL` (`main/Kconfig.projbuild`) | the panel's control pins | KEEP |
+  | `BOARD_I2C_SDA` / `_SCL` | nothing — always shadowed by `PDL_PIN_I2C_*` | dead (duplicate pin source) |
+  | `BOARD_AUDIO_I2S_*` / `BOARD_AUDIO_SD_MODE` | nothing | dead (known issue 12) |
+
+- Ownership rules for any **new** setting — where it may live, the single
+  resolution point, who may read it, and the mandatory change checklist:
+  [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md). A symbol that appears in no
+  C file is not automatically dead; see that document's section 4.
 - Default (`sdkconfig.defaults`): ST7796S backend, mock disabled,
   16 MB flash.
