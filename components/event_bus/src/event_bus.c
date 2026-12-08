@@ -6,26 +6,17 @@
 static const char *TAG = "event_bus";
 static QueueHandle_t g_event_queue = NULL;
 
-/* Subscriber fan-out (PR 5b-1).
+/* Subscriber table (PR 5b-1).
  *
  * Each entry is one (queue, type) rule, added by event_bus_subscribe() and
- * served by event_bus_dispatch(). Fixed size, no allocation. Registration is
- * expected during init only: it is not synchronised against dispatch.
+ * served by event_bus_dispatch(). Fixed array, no allocation, no eviction,
+ * no unsubscribe. Registration is expected during init only: it is not
+ * synchronised against dispatch (see event_bus.h).
  *
- * Raised 8 -> 16 on 2026-11-29, when ui_producer became the first touch
- * consumer. The tree already registered NINE rules before that (svc_time 2,
- * svc_prayer_engine_service 2, svc_led 2, svc_audio 1, svc_scheduler 2), so the
- * ninth was already being rejected with "table full" at boot -- a silent loss of
- * one of svc_scheduler's re-arm subscriptions. The tap subscription makes it
- * ten, ordered first because ui_producer_start() is called first in main.c,
- * which would otherwise have displaced two more. 16 keeps the ten live rules
- * plus six spare, at ~16 B per entry (~128 B of static RAM for the extra eight).
- *
- * Order still matters: when this table is full the events of the rejected rule
- * are simply not delivered, and nothing retries. Check the boot log for
- * "table full" whenever a new subscription is added. */
-#define EVENT_BUS_MAX_SUBSCRIBERS 16
-
+ * Capacity, the boot registration budget and the _Static_assert that keeps the
+ * two in step live in event_bus.h, next to the list of rules that must fit.
+ * Nothing here can grow the table, so "table full" below is a build mistake
+ * that the budget assert is meant to catch before the boot log ever shows it. */
 static struct {
     QueueHandle_t q;
     event_type_t  type;
@@ -129,7 +120,10 @@ bool event_bus_subscribe(QueueHandle_t q, event_type_t type)
         }
     }
 
-    ESP_LOGE(TAG, "event_bus_subscribe: table full (%d), queue=%p type=%d rejected",
+    ESP_LOGE(TAG, "event_bus_subscribe: table full (%d) -- boot subscription "
+                  "budget exceeded, raise EVENT_BUS_BOOT_SUBSCRIPTIONS and "
+                  "EVENT_BUS_MAX_SUBSCRIBERS in event_bus.h; queue=%p type=%d "
+                  "rejected",
              EVENT_BUS_MAX_SUBSCRIBERS, (void*)q, (int)type);
     return false;
 }

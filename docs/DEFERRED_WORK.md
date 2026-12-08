@@ -132,7 +132,19 @@ itself decides whether a candidate exists, returning the reason via
    `core_os.c` (1 Hz heartbeat), `boot_manager.c::publish_ready()`,
    `boot_event_init_health()`, `examples/event_listener.c` (`%llu`). Detail in
    `docs/STATUS.md`, "64-bit uptime in the boot-health payload".
-3. Event bus: failed subscribe is unnoticed at boot -> make it fatal.
+3. ~~Event bus: failed subscribe is unnoticed at boot -> make it fatal.~~ —
+   **done, 2026-12-07** (branch `feat/subscribe-fatal`). The item was half
+   wrong: all ten call sites check the return and log it, with the consequence
+   spelled out. What was true is that none escalates -- and step 0 showed why
+   that is right: `event_bus_subscribe()` fails only on a NULL queue or a full
+   table, both unreachable at boot (static array, no allocation, every queue
+   created and checked a few lines earlier, all ten registrations from
+   `s_started`-guarded `start()` functions, 16 slots). So no runtime path was
+   invented. What changed: `EVENT_BUS_MAX_SUBSCRIBERS` moved to `event_bus.h`
+   beside a new `EVENT_BUS_BOOT_SUBSCRIPTIONS` (10) and a `_Static_assert`
+   making capacity == budget + headroom, plus the documented failure semantics
+   and the essential / non-essential service split. Detail in `docs/STATUS.md`,
+   "Event-bus subscribe failure policy".
 4. Task WDT on the UI tasks — a frozen clock should reboot, not hang.
 5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check.
 6. `FillCircle` overdraws when `x == y` (cost only; paint is idempotent).
@@ -167,6 +179,21 @@ framebuffer-less panel.
 2. **`HAL_GFX_BlitScaled` stays on the row path:** it streams rows from a const
    font page and cannot become one rect without a dense `dst_w*out_h` stage.
    Revisit only if measured.
+3. **Make the `-O2` sweep a CI gate.** The 2026-12-07 audit
+   ([STATUS.md](STATUS.md), "`-O2` diagnostics audit") left the tree with one
+   real defect -- the fixed-length text copy in `display_manager.h`, now fixed --
+   and ten diagnostics that are provably benign: five `strncpy(dst, src,
+   sizeof(dst) - 1)` sites whose terminator is the next line
+   (`svc_time.c:368,450`, `svc_network.c:304`,
+   `svc_prayer_engine_service.c:455,458`), the two `cap`-agnostic face-0 key
+   formatters (`face0_masjidal_parchment.c:1102,1135`), and `mmdd_from_ymd()`
+   (`svc_timetable.c:114`). A gate needs them silenced first, and the only
+   honest way is to make each site self-evidently terminating
+   (`snprintf(dst, sizeof dst, "%s", src)` instead of `strncpy` + manual NUL),
+   which changes no behaviour and would let `-O2 -Wstringop-truncation
+   -Wformat-truncation=2 -Wformat-overflow=2 -Wstringop-overflow=4` be added as
+   a build to CI. Not done here: five idiom edits with zero functional value on
+   the branch that fixed the one real bug.
 
 ---
 
@@ -273,6 +300,7 @@ LEDRGB_DIN (R26 100R). Verify against the physical board before any soldering.
 A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) ->
 ~~B1 (kernel error returns)~~ (done 2026-12-07) -> ~~B2 (64-bit uptime)~~ (done
 2026-12-07) -> A4 (no-candidate behaviour: halt vs bounded restart vs visible
-fault indication; rollback itself is already in place) -> B3..B4 (kernel
-hardening) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if
+fault indication; rollback itself is already in place) ->
+~~B3 (subscribe failure policy)~~ (done 2026-12-07) -> B4 (kernel hardening:
+Task WDT) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if
 the board is un-ordered). Font pipeline (B10, B11) is its own effort.

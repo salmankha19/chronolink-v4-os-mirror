@@ -269,6 +269,42 @@ static inline void dm_cmd_fill_round_rect(dm_cmd_t *c, int16_t x, int16_t y,
     c->arg.round_rect.color = color;
 }
 
+/* Copy a producer's string into one of the DM_MAX_TEXT_LEN text buffers.
+ *
+ * Stops at the source NUL, then zero-fills the tail. Both halves matter:
+ *
+ *   - Stopping at the NUL is what keeps the read inside the caller's object. A
+ *     producer may hand over a buffer far shorter than DM_MAX_TEXT_LEN -- a
+ *     char[17] lamp label, a char[24] date line, a char[17] AP passphrase, or
+ *     a string literal -- and a fixed-length loop that reads text[i] for every
+ *     i up to DM_MAX_TEXT_LEN - 2 reads past the end of any such object. That
+ *     is what the three helpers below did until 2026-12-07; -Warray-bounds
+ *     names it once -O2 inlines the loop over a known local:
+ *       "forming offset [24, 30] is out of the bounds [0, 24] of object
+ *        'greg_date' with type 'char[24]'"   (ui_producer.c)
+ *     No symptom was ever visible -- the bytes read landed after the NUL and
+ *     nothing downstream reads past the NUL -- but it is an out-of-bounds read
+ *     and it aborts under a sanitiser, so it is fixed rather than documented.
+ *   - Zero-filling the tail makes the command byte-for-byte deterministic: two
+ *     frames that draw the same text are then identical regardless of what the
+ *     caller had on its stack past the NUL.
+ *
+ * text == NULL clears the buffer, which is what the old ternary did. */
+static inline void dm_copy_text(char dst[DM_MAX_TEXT_LEN], const char *text) {
+    size_t i = 0;
+
+    if (text) {
+        while (i < (size_t)(DM_MAX_TEXT_LEN - 1) && text[i] != '\0') {
+            dst[i] = text[i];
+            i++;
+        }
+    }
+    while (i < (size_t)DM_MAX_TEXT_LEN) {
+        dst[i] = '\0';
+        i++;
+    }
+}
+
 static inline void dm_cmd_draw_text(dm_cmd_t *c, int16_t x, int16_t y,
                                     hal_gfx_color_t color, uint8_t font_id,
                                     const char *text) {
@@ -276,11 +312,7 @@ static inline void dm_cmd_draw_text(dm_cmd_t *c, int16_t x, int16_t y,
     c->arg.text.x = x; c->arg.text.y = y;
     c->arg.text.color = color;
     c->arg.text.font_id = font_id;
-    for (int i = 0; i < DM_MAX_TEXT_LEN - 1; i++) {
-        c->arg.text.text[i] = (text && text[i]) ? text[i] : '\0';
-    }
-    /* The loop stops one short of the buffer so the terminator always fits. */
-    c->arg.text.text[DM_MAX_TEXT_LEN - 1] = '\0';
+    dm_copy_text(c->arg.text.text, text);
 }
 
 static inline void dm_cmd_draw_text_scaled(dm_cmd_t *c, int16_t x, int16_t y,
@@ -291,10 +323,7 @@ static inline void dm_cmd_draw_text_scaled(dm_cmd_t *c, int16_t x, int16_t y,
     c->arg.text_scaled.y = y;
     c->arg.text_scaled.font_id = font_id;
     c->arg.text_scaled.target_h = target_h;
-    for (int i = 0; i < DM_MAX_TEXT_LEN - 1; i++) {
-        c->arg.text_scaled.text[i] = (text && text[i]) ? text[i] : '\0';
-    }
-    c->arg.text_scaled.text[DM_MAX_TEXT_LEN - 1] = '\0';
+    dm_copy_text(c->arg.text_scaled.text, text);
 }
 
 static inline void dm_cmd_draw_text_tint(dm_cmd_t *c, int16_t x, int16_t y,
@@ -308,12 +337,7 @@ static inline void dm_cmd_draw_text_tint(dm_cmd_t *c, int16_t x, int16_t y,
     c->arg.text_tint.target_h = target_h;
     c->arg.text_tint.fg = fg;
     c->arg.text_tint.bg = bg;
-    for (int i = 0; i < DM_MAX_TEXT_LEN - 1; i++) {
-        c->arg.text_tint.text[i] = (text && text[i]) ? text[i] : '\0';
-    }
-    /* Same rule as dm_cmd_draw_text(): stop one short so the NUL always fits
-       (DM_MAX_TEXT_LEN was 8 once, which is exactly why this loop is bounded). */
-    c->arg.text_tint.text[DM_MAX_TEXT_LEN - 1] = '\0';
+    dm_copy_text(c->arg.text_tint.text, text);
 }
 
 static inline void dm_cmd_blit_icon(dm_cmd_t *c, int16_t x, int16_t y, uint16_t icon_id) {
