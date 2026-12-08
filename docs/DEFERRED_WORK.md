@@ -11,11 +11,20 @@ Nothing here is a known bug in shipped behaviour unless marked as such.
 
 ## A. Postponed by explicit decision
 
-### A1. Prayer active windows (correctness — do this first when unblocked)
+### A1. Prayer active windows (correctness) — BUILT 2026-12-08, preview parity open
 
-Today `face0_current_idx()` returns the previous adhan, so Fajr stays
-highlighted AFTER SUNRISE, when its time has ended. Agreed rule, half-open
-`[start, end)` in minutes so "end - 1 min" is exact by construction:
+**BUILT 2026-12-08** — minimal route: the face owns the rule; no
+`current_prayer_idx` field, no new component, no new config key. Two pieces of
+state: `display_face_data_t::midnight_min` (added, tick-time, never printed) and
+`face0_current_idx()`, which maps the running interval and its end onto one
+timeline anchored at that interval's start -- so a boundary below the start means
+"the next calendar day" and one comparison (`now >= edge`) covers a window that
+crosses midnight, including a midnight the engine places after 00:00. The
+producer stores `midnight_sec / 60` **unclamped** (25:30 is legal) and turns
+`UINT32_MAX` into `DF_TIME_NONE`, which cannot end an interval.
+
+Agreed rule, half-open `[start, end)` in minutes so "end - 1 min" is exact by
+construction:
 
 | Prayer | Active window (minutes) |
 |---|---|
@@ -28,17 +37,21 @@ highlighted AFTER SUNRISE, when its time has ended. Agreed rule, half-open
 **DECISION:** Isha un-highlights at Islamic midnight. From midnight to Fajr no
 card is lit.
 
-**CONSEQUENCE TO RECONCILE WHEN BUILT:** the countdown dial already fills
-Isha->Fajr across midnight (`next_span_min` for Fajr is `24*60 - isha + fajr`,
-and the code comment says "the bar has been filling since yesterday's Isha").
-Highlight and dial will therefore disagree after midnight. Decide then whether
-the dial keeps counting to Fajr while no card is lit, or changes. Also pin the
-Islamic-midnight definition (sunset->Fajr midpoint vs Maghrib->Fajr) and where
-tomorrow's Fajr comes from.
+**CONSEQUENCE, RESOLVED AS BUILT:** the dial keeps counting to Fajr across
+midnight (`next_span_min` for Fajr is `24*60 - isha + fajr`) while no card is
+lit, and that disagreement is now deliberate and pinned by a host check (05:00
+prints `FAJR+1d IN 07:19` with nothing highlighted). Islamic midnight is
+whatever `svc_prayer_engine_service` publishes (registered jamat offset or the
+timetable), never re-derived here; tomorrow's Fajr is still `next_idx == 0`.
 
 The sunrise->Dhuhr gap (Duha) highlights nothing; countdown points at Dhuhr.
 Data already available: `display_face_data_t` carries `sunrise_min` and
 `sunset_min`. No new config key.
+
+**STILL OPEN:** `tools/face1.html` still fills `st().cur` from the previous
+adhan alone, so the preview lights Fajr through the Duha gap and Isha until
+Fajr. Parity is one expression per rule in the preview (no firmware change),
+left for its own review.
 
 ### A2. Kconfig audit — keep / wire / delete (audited 2026-12-08)
 

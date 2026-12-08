@@ -774,6 +774,24 @@ is hardware verification only — see "Open verification" in that ledger.
   field (`FAJR+1d`): the line stays exactly 16 columns, the 17-byte buffer and
   its `_Static_assert` are untouched, and the tick is still **14 commands**
   (**13** when the time is unknown).
+- **Prayer active windows (deferred-work A1).** The accent bar follows the
+  *interval*, not the next adhan: Fajr ends at **sunrise** (the Duha gap lights
+  nothing) and Isha ends at **Islamic midnight** (the last third of the night is
+  not Isha's); Dhuhr, Asr and Maghrib still end at the next adhan. The face
+  derives both from data it already had (`sunrise_min`) plus one added tick-time
+  value, `display_face_data_t::midnight_min`, which `ui_producer` stores from
+  `midnight_sec / 60` **without** the 24:00 clamp -- the engine may place Islamic
+  midnight after local midnight (25:30 at 51 N in December) -- and
+  `face0_current_idx()` anchors the clock and the boundary on one timeline, so a
+  boundary below the interval's start means "the next calendar day" and one
+  `now >= edge` comparison covers a window that crosses midnight. `UINT32_MAX`
+  (no midnight published) becomes `DF_TIME_NONE`, which cannot end an interval,
+  so an unknown boundary leaves the bar where it was instead of inventing one.
+  The dial is unchanged: after midnight it still counts to Fajr while no card is
+  lit, and that is now the pinned behaviour rather than an accident.
+  `midnight_min` joins the tick key (nine numerics, worst case 185 bytes) so a
+  moved midnight repaints at once; it is never printed, so the bake key and its
+  `+1d` marker are untouched.
 - **Adaptive countdown readout.** `dial_mode=min` prints the whole minute count
   below an hour and `hh:mm` from an hour up (`DHUHR   IN 42` -> `DHUHR   IN
   01:15`, `FAJR+1d IN 07:19`); `dial_mode=mmss` is unchanged (`hh:mm` of the
@@ -781,22 +799,29 @@ is hardware verification only — see "Open verification" in that ledger.
   overnight count can no longer read `IN 439` and the opaque repaint still
   covers the readout it replaces. The host suite pins the 42 / 59 / 60-minute
   boundaries.
-- `tools/face1.html` mirrors all of it: the filled card is `st().cur`, the hero
-  string comes from `nextLine()` (byte-for-byte the firmware line), and the
+- `tools/face1.html` mirrors all of it except the two A1 windows -- it still picks
+  the filled card (`st().cur`) from the previous adhan alone, so it lights Fajr
+  through the Duha gap and Isha until Fajr (DEFERRED_WORK A1, preview parity
+  open) -- and the hero string comes from `nextLine()` (byte-for-byte the
+  firmware line), and the
   `· TOMORROW` gloss beside it is **preview-only chrome**, emitted iff the
   firmware `+1d` marker is present. `render()` verifies that structure
   (`structureOk()`) and paints the error banner on a mismatch, so the gloss
   cannot drift from the line. The preview also boots **live**: `live` / `off` /
   `day` are session state and are no longer persisted, and a
   "SIMULATED TIME — press Now" badge appears whenever `live=false`.
-- `display_faces_host_tests`: **174 checks, 0 failures**, `gcc`/`g++`
-  `-Wall -Wextra` clean, plus two **negative controls that were actually run**.
-  (1) The tick was mutated to emit one bake layer (the five card labels) per
-  second: the suite failed on four budget checks (`== 14` for a full data set,
-  `== 13` for the invalid-time and 24-hour frames, `== 13` for the chip-off
-  frame). (2) `face0_current_idx()` was mutated to return `next_idx`: five
-  highlight/wrap checks failed and the suite exited non-zero. Both mutations
-  were reverted and the suite re-run green. A saturated frame is silent (the
+- `display_faces_host_tests`: **185 checks, 0 failures**, `gcc`/`g++`
+  `-Wall -Wextra` clean (`-O0` and `-O2`), plus four **negative controls that were
+  actually run**. (1) The tick was mutated to emit one bake layer (the five card
+  labels) per second: the suite failed on four budget checks (`== 14` for a full
+  data set, `== 13` for the invalid-time and 24-hour frames, `== 13` for the
+  chip-off frame). (2) `face0_current_idx()` was mutated to return `next_idx`:
+  five highlight/wrap checks failed and the suite exited non-zero. (3) The Fajr
+  window was disabled (`if (current == 0 &&` -> `if (0 && ...)`): exactly the two
+  sunrise checks failed (06:30 and the 06:00 boundary case). (4) The Isha window
+  was disabled the same way: five checks failed -- the 05:00 case, 23:30, 00:30,
+  01:00 and the 23:00 boundary. All mutations were reverted and the suite re-run
+  green (185 / 0). A saturated frame is silent (the
   16-slot array and `df_push_text`'s bound stop it at 16), which is exactly why
   the composition assertions -- and the always-on "14 + 5 > 16" arithmetic
   check -- are what carry the budget rather than the `<= 16` bound alone.
@@ -2466,7 +2491,7 @@ this, and is it proven?"
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter), now gated on `HAL_GFX_EverDrawn()` so a backend that has never drawn is refused with one `W` line instead of an endless re-init cycle; a re-init that succeeds is one shot per successful-draw epoch (the re-init's own clear is backend-internal, so only a subsequent routed draw re-arms recovery). Counters and the has-drawn bit host-tested, the guard itself host-untested (see the 2026-12-07 section), path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
-| 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
+| 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (185 checks, both orientations, gates one at a time, current-interval highlight — Fajr ends at sunrise, Isha at Islamic midnight — `+1d` marker, adaptive readout, four proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off. Checks `core_os_init()` and `core_os_start()`; on either failing it logs stage + subsystem + `esp_err_to_name()`, publishes `BOOT_STATUS_FAIL` only when the bus is up (i.e. only for a start failure), returns -1, and publishes no `OK` / `HANDOFF` / `READY` for the failed stage. `app_main()` then starts no service, never marks the image valid, and calls `esp_ota_mark_app_invalid_rollback_and_reboot()` (checked; halts only when it returns, i.e. no candidate) |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |

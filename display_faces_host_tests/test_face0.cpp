@@ -106,6 +106,10 @@ static display_face_data_t sample_data()
     d.sunrise_min = 7 * 60 + 52;
     d.sunset_min  = 15 * 60 + 58;
 
+    /* Islamic midnight, where Isha's interval ends (DEFERRED_WORK A1): the
+       sunset->Fajr midpoint of this row, (15:58 + 06:12 + 24:00) / 2 = 23:05. */
+    d.midnight_min = 23 * 60 + 5;
+
     d.next_idx      = 1;   /* Dhuhr */
     d.next_in_min   = 75;
     d.next_span_min = 300;
@@ -133,6 +137,10 @@ static display_face_data_t night_data()
     d.adhan_min[2] = 13 * 60 + 40;  /* Asr      13:40 */
     d.adhan_min[3] = 16 * 60 + 1;   /* Maghrib  16:01 */
     d.adhan_min[4] = 17 * 60 + 32;  /* Isha     17:32 */
+
+    /* Islamic midnight for this winter row, (16:01 + 06:05 + 24:00) / 2 = 23:03,
+       so 22:46 is inside Isha's interval and 05:00 the next morning is not (A1). */
+    d.midnight_min = 23 * 60 + 3;
 
     d.next_idx      = 0;            /* tomorrow's Fajr */
     d.next_in_min   = (uint16_t)(24 * 60 - (22 * 60 + 46) + d.adhan_min[0]);
@@ -1023,8 +1031,10 @@ int main(void)
         }
 
         /* 05:00 -- today's Fajr is 65 minutes away, so it is NOT tomorrow and the
-           marker must be absent. The highlighted interval is still Isha's
-           (yesterday's): the same rule, seen from the other side of midnight. */
+           marker must be absent. Nothing is highlighted either: Islamic midnight
+           (23:03 for this fixture) ended Isha's interval, so A1 leaves every bar
+           muted until Fajr, while the countdown below still counts to that
+           Fajr. */
         display_face_data_t dawn = night;
 
         dawn.hour24        = 5;
@@ -1036,8 +1046,8 @@ int main(void)
         (void)display_face0_tick(&land, &st, &dawn, &nf);
         expect(strcmp(text_at(&nf, 4), "FAJR    IN 01:05") == 0,
                "05:00 prints FAJR    IN 01:05 -- today's Fajr, no marker");
-        expect(highlight_index(&nf, &land, &st) == 4,
-               "05:00 highlights ISHA (yesterday's interval), never Fajr");
+        expect(highlight_index(&nf, &land, &st) == -1,
+               "05:00 highlights NOTHING: past Islamic midnight, Isha has ended");
 
         /* The marker is derived, not carried by a second flag: without an Isha
            time there is no proof that it is night, so the face stays plain. */
@@ -1070,6 +1080,127 @@ int main(void)
                "an unknown next prayer leaves every accent bar muted");
         expect(count_type(&nf, DM_CMD_FILL_RECT) == 6,
                "an unknown next prayer still paints the fill and five accents");
+    }
+
+    /* ---------- A1: the two intervals that outlive the next adhan -------- */
+    printf("--- A1: prayer active windows ---\n");
+    {
+        /* One readable fixture: Fajr 05:00, sunrise 06:00, Isha 20:00, Islamic
+           midnight 23:00, and the other three prayers left where they were. The
+           bar used to follow the next adhan, so Fajr stayed lit until Dhuhr and
+           Isha until Fajr -- the two gaps a masjid panel must not claim a prayer
+           for (DEFERRED_WORK A1). */
+        display_face_data_t win = sample_data();
+        dm_frame_t          a1f;
+
+        win.adhan_min[0] = 5 * 60;          /* Fajr     05:00 */
+        win.adhan_min[1] = 12 * 60 + 30;    /* Dhuhr    12:30 */
+        win.adhan_min[2] = 15 * 60 + 30;    /* Asr      15:30 */
+        win.adhan_min[3] = 18 * 60;         /* Maghrib  18:00 */
+        win.adhan_min[4] = 20 * 60;         /* Isha     20:00 */
+        win.sunrise_min  = 6 * 60;          /* sunrise  06:00 */
+        win.sunset_min   = 18 * 60 + 5;     /* sunset   18:05 */
+        win.midnight_min = 23 * 60;         /* Islamic midnight 23:00 */
+        win.second       = 0;
+
+        /* 05:30 -- inside Fajr's interval: sunrise is still 30 minutes away. */
+        win.hour24   = 5;
+        win.minute   = 30;
+        win.next_idx = 1;                   /* Dhuhr is next */
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == 0,
+               "A1: 05:30 highlights FAJR -- its interval has not ended");
+
+        /* 06:30 -- sunrise is 30 minutes past, so Fajr has ended and the Duha gap
+           lights nothing. Dhuhr is not until 12:30, and the bar is NOT on Dhuhr. */
+        win.hour24 = 6;
+        win.minute = 30;
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == -1,
+               "A1: 06:30 highlights NOTHING -- Fajr ends at sunrise, not Dhuhr");
+
+        /* 22:00 -- Isha's interval is running: Islamic midnight is an hour away. */
+        win.hour24   = 22;
+        win.minute   = 0;
+        win.next_idx = 0;                   /* tomorrow's Fajr is next */
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == 4,
+               "A1: 22:00 highlights ISHA -- the night is still hers");
+
+        /* 23:30 -- Islamic midnight is past, so Isha has ended: dark until Fajr,
+           even though the countdown is still counting to tomorrow's Fajr. */
+        win.hour24 = 23;
+        win.minute = 30;
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == -1,
+               "A1: 23:30 highlights NOTHING -- Isha ends at Islamic midnight");
+
+        /* 00:30 the next day: the clock wrapped, the verdict does not change. */
+        win.hour24 = 0;
+        win.minute = 30;
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == -1,
+               "A1: 00:30 highlights NOTHING too -- the window crosses midnight");
+
+        /* An Islamic midnight the engine places AFTER local midnight: 00:30 the
+           next day is 1470 minutes (00:30, not 25:30, and not 1530 -- that would
+           be 01:30). Isha 23:00 and this boundary share one timeline, so 23:30 is
+           still Isha and 01:00 is past the boundary. */
+        display_face_data_t after = win;
+
+        after.adhan_min[4] = 23 * 60;        /* Isha     23:00 */
+        after.midnight_min = 1470;           /* Islamic midnight 00:30 (+1 day) */
+
+        after.hour24 = 23;
+        after.minute = 30;
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &after, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == 4,
+               "A1: midnight at 00:30 next day -- 23:30 is still ISHA");
+
+        after.hour24 = 1;
+        after.minute = 0;
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &after, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == -1,
+               "A1: midnight at 00:30 next day -- 01:00 is past it, nothing lit");
+
+        /* An unknown boundary cannot end the interval, so the bar stays where it
+           was: the face fails closed on a value it cannot check, it never invents
+           a window end. */
+        display_face_data_t unknown = win;
+
+        unknown.midnight_min = (uint16_t)DF_TIME_NONE;
+        unknown.hour24       = 23;
+        unknown.minute       = 30;
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &unknown, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == 4,
+               "A1: no Islamic midnight means the bar stays on ISHA (no invention)");
+
+        /* Half-open windows: the boundary minute itself already belongs to the
+           next state, so the bar is dark at 06:00 (sunrise) and at 23:00 (Islamic
+           midnight). "end - 1 min" is therefore exact by construction. */
+        win.hour24   = 6;
+        win.minute   = 0;
+        win.next_idx = 1;                   /* Dhuhr is next */
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == -1,
+               "A1: at exactly sunrise (06:00) Fajr has ended -- [fajr, sunrise)");
+
+        win.hour24   = 23;
+        win.minute   = 0;
+        win.next_idx = 0;                   /* tomorrow's Fajr is next */
+        memset(&a1f, 0, sizeof a1f);
+        (void)display_face0_tick(&land, &st, &win, &a1f);
+        expect(highlight_index(&a1f, &land, &st) == -1,
+               "A1: at exactly Islamic midnight (23:00) Isha has ended");
     }
 
     expect(!display_face0_tick(NULL, &st, &d, &tf), "tick rejects a NULL geometry");
@@ -1113,6 +1244,15 @@ int main(void)
     (void)display_face0_key(&st, &chg, key_b, sizeof key_b);
     expect(strcmp(key_a, key_b) == 0,
            "the tick key ignores a printed prayer time (that is the bake's job)");
+
+    /* Islamic midnight is NOT printed, but it changes which card is lit, so a
+       timetable that moves it has to repaint at once instead of at the next
+       bake (DEFERRED_WORK A1). */
+    chg = d;
+    chg.midnight_min = 23 * 60 + 30;
+    (void)display_face0_key(&st, &chg, key_b, sizeof key_b);
+    expect(strcmp(key_a, key_b) != 0,
+           "the tick key changes with Islamic midnight (the end of Isha moved)");
 
     display_face_style_t st2 = default_style();
     st2.paper = DF_PAPER_SAGE;
