@@ -511,9 +511,13 @@ recorded in [hardware.md](hardware.md) §5 and in `STATUS.md`.
 
 1. Boot. Expect
    `FT6336U present at 0x38: vendor ID 0x.., chip ID 0x.. (probe 1/3; presence is the ACK, not the values)`.
-   Three failed probes give `FT6336U probe 3/3 failed (...)` and
-   `svc_touch_init failed: ... -- continuing without touch`. A missing panel is
-   non-fatal by design: the clock still runs, there is just no touch.
+   A panel that is not fitted is an expected absence on a bare dev kit, not a
+   system failure, so the whole path logs at **W** — filter on `E` and it stays
+   clean. Three failed probes give `FT6336U probe 3/3 failed (...)`, then
+   `FT6336U not responding at 0x38 after 3 probes -> <status> (<reason>);
+   continuing without touch` (HAL, once), then `svc_touch_init failed: ...
+   -- continuing without touch` (main). A missing panel is non-fatal by design:
+   the clock still runs, there is just no touch.
 2. **Turn the debug line on.** `svc_touch` logs its raw -> published pair at
    **debug** level, and `ESP_LOGD` is compiled out at the persisted
    `CONFIG_LOG_MAXIMUM_LEVEL=3`. Set it to **4** in `sdkconfig.single_mcu`,
@@ -555,7 +559,7 @@ recorded in [hardware.md](hardware.md) §5 and in `STATUS.md`.
 ### Expected serial observations
 
 ```
-I (...) ft6336u: FT6336U present at 0x38: vendor ID 0x.., chip ID 0x.. (probe 1/3; ...)
+I (...) HAL_TOUCH: FT6336U present at 0x38: vendor ID 0x.., chip ID 0x.. (probe 1/3; ...)
 I (...) svc_touch: initialised (panel frame 480x320 -> publishes 480x320, rot=0 ...)
 I (...) svc_touch: orientation rot=1 mirror_x=0 mirror_y=0 -> publishes 320x480
 D (...) svc_touch: DOWN raw (123,45) -> display (200,160)      <- needs LOG level 4
