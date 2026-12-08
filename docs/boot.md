@@ -39,13 +39,31 @@ Target: ESP32-S3 module on the ChronoLink V4 PCB, 16 MB flash.
       fatal).
    6. `HAL_Init()` — see below. Failure aborts boot (returns -1).
    7. `core_os_init()` — creates the event bus and state queue,
-      initialises the display manager.
+      initialises the display manager. Returns `esp_err_t`: `ESP_ERR_NO_MEM`
+      when either queue could not be created (fatal, and returned before
+      `event_bus_init()`, so no bus exists), `ESP_OK` when only the 1 Hz
+      heartbeat timer failed (logged as a warning — degraded, not fatal).
+      `boot_manager_init()` returns -1 on failure.
    8. Publish stage events, call `core_os_start()`, publish `HANDOFF`
       and `READY`. `core_os_start()` creates the kernel event-bus
       dispatcher (`event_dispatch_task`) **first**, before `state_q`,
       `core0_task` and `core1_task`, so the stage events published
       around this step are drained instead of being evicted from the
-      32-slot queue.
+      32-slot queue. It returns `ESP_FAIL` naming the task whose create
+      failed; `boot_manager_init()` then publishes `BOOT_STATUS_FAIL` for
+      `CORE_START` (the bus is up at that point), publishes no `OK`,
+      `HANDOFF` or `READY`, and returns -1.
+
+   A -1 from any stage means the stage events above it are the last ones this
+   boot publishes: `app_main()` logs a FATAL banner, starts no service, and
+   never reaches `esp_ota_mark_app_valid_cancel_rollback()` (the image is not
+   marked valid). It then calls
+   `esp_ota_mark_app_invalid_rollback_and_reboot()`: with a bootable previous
+   slot that reverts and reboots into the old image and **does not return**.
+   It returns only when the rollback did not happen — factory-fresh device,
+   never OTA'd, or rollback disabled — and then one `E` line carries
+   `esp_err_to_name()` and the boot ends in a deliberate halt, not a restart
+   loop. See DEFERRED_WORK.md A4 for the no-candidate policy.
 
 4. **Back in `app_main()`:** register the built-in font, start
    `svc_config` (loads the NVS namespace "config" into RAM; non-fatal,
@@ -280,9 +298,17 @@ The mechanism:
    would delay every healthy boot for no failure mode it would
    actually catch.
 3. If the new image crashes, hangs, or fails any earlier init step
-   (`HAL_Init()`, `core_os_init()`, `core_os_start()`) and resets before
-   reaching that call, the bootloader reverts to the previous slot on
-   the next reset.
+   (`HAL_Init()`, `core_os_init()`, `core_os_start()`), `app_main()` forces
+   the revert instead of waiting for it:
+   `esp_ota_mark_app_invalid_rollback_and_reboot()` marks the running image
+   invalid, reboots, and the bootloader boots the previous slot. The image
+   was never marked valid, so `otadata` still points at the old image and the
+   bootloader would revert on the next reset anyway; this just does it now.
+   When that call **returns**, there is nothing to revert to — a
+   factory-fresh device that was never OTA'd, or rollback disabled — and the
+   boot ends in a logged halt (`esp_err_to_name()` on the console) rather than
+   a restart loop. What a no-candidate device should do instead is
+   DEFERRED_WORK.md A4; the rollback above is not in question there.
 
 The call is a no-op on a factory-flash device or on any boot of an
 already-validated image (`ESP_ERR_OTA_ROLLBACK_INVALID_STATE`); that

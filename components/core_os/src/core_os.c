@@ -10,6 +10,36 @@
 
 static const char *TAG = "core_os";
 
+/* --------------------------------------------------------------------------
+ * Return-value contract -- the severity ladder, encoded once here and read by
+ * boot_manager.c. Do not re-derive it per call site.
+ *
+ * core_os_init()
+ *   either queue fails to be created  -> FATAL, ESP_ERR_NO_MEM.
+ *       Returned before event_bus_init(), so the event bus, the state manager
+ *       and the display manager do not exist -- and there is no queue on which
+ *       to publish BOOT_STATUS_FAIL. The caller logs and aborts.
+ *   heartbeat timer create or start   -> DEGRADED: ESP_LOGW, carry on,
+ *       return ESP_OK. The bus, the state manager and the display manager are
+ *       already up; a missing 1 Hz EVENT_BOOT_HEALTH is a lost signal, not a
+ *       lost kernel, so it is not a reason to refuse to boot. Before this rule
+ *       both timer failures returned early -- i.e. they aborted init AFTER the
+ *       bus existed: the wrong severity attached to the wrong stage.
+ *
+ * core_os_start()
+ *   any of the four task creates      -> FATAL, ESP_FAIL, and the log names
+ *       the task. With no event dispatcher the 32-slot bus is never drained;
+ *       with no core1 pump no frame is ever drawn. Either way the kernel is
+ *       not running. Tasks created before the failing one keep running -- this
+ *       file does not tear them down, the caller aborts the boot.
+ *   BOOT_FLAG_SAFE_MODE               -> ESP_OK, no dispatcher, no pump.
+ *       A deliberate skip, not a failure.
+ *
+ * Neither fatal path recovers here. The caller (app_main()) acts on the error:
+ * it attempts an OTA rollback and halts only when there is no candidate to
+ * revert to -- see docs/DEFERRED_WORK.md A4 for that no-candidate branch.
+ * -------------------------------------------------------------------------- */
+
 /* Global handles for OS primitives */
 static QueueHandle_t g_event_queue = NULL;
 static QueueHandle_t g_state_queue = NULL;
@@ -41,7 +71,7 @@ static void heartbeat_timer_cb(TimerHandle_t xTimer)
     }
 }
 
-void core_os_init(boot_flags_t boot_flags)
+esp_err_t core_os_init(boot_flags_t boot_flags)
 {
     ESP_LOGI(TAG, "Core OS init start");
 
@@ -58,8 +88,13 @@ void core_os_init(boot_flags_t boot_flags)
     g_state_queue = xQueueCreate(8, sizeof(os_state_msg_t));
 
     if (!g_event_queue || !g_state_queue) {
-        ESP_LOGE(TAG, "Failed to create OS queues: event=%p state=%p", (void*)g_event_queue, (void*)g_state_queue);
-        return;
+        /* FATAL (see the severity table at the top). Nothing below this line
+           runs, so event_bus_init() is never reached: there is no bus to
+           publish a failure on -- only this log. */
+        ESP_LOGE(TAG, "FATAL: failed to create OS queues: event=%p state=%p -- "
+                      "no event bus, no state manager, no display manager",
+                 (void*)g_event_queue, (void*)g_state_queue);
+        return ESP_ERR_NO_MEM;
     }
 
     /* Initialize Event Bus with the created queue */
@@ -77,14 +112,15 @@ void core_os_init(boot_flags_t boot_flags)
                                      pdTRUE,
                                      NULL,
                                      heartbeat_timer_cb);
+    /* DEGRADED, not fatal (see the severity table at the top): the bus, the
+       state manager and the display manager are already up, so a missing 1 Hz
+       EVENT_BOOT_HEALTH costs a signal, not the kernel. Log and carry on. */
     if (!g_heartbeat_timer) {
-        ESP_LOGE(TAG, "Failed to create heartbeat timer");
-        return;
-    }
-
-    if (xTimerStart(g_heartbeat_timer, 0) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to start heartbeat timer");
-        return;
+        ESP_LOGW(TAG, "heartbeat timer create failed -- continuing without a "
+                      "1 Hz EVENT_BOOT_HEALTH");
+    } else if (xTimerStart(g_heartbeat_timer, 0) != pdPASS) {
+        ESP_LOGW(TAG, "heartbeat timer start failed -- continuing without a "
+                      "1 Hz EVENT_BOOT_HEALTH");
     }
 
     /* 4. Safe mode handling (no services, minimal OS) */
@@ -93,6 +129,7 @@ void core_os_init(boot_flags_t boot_flags)
     }
 
     ESP_LOGI(TAG, "Core OS init complete");
+    return ESP_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -221,13 +258,16 @@ static void core1_task(void *arg)
 /* --------------------------------------------------------------------------
  * Start kernel tasks and the state queue dispatcher
  * -------------------------------------------------------------------------- */
-void core_os_start(void)
+esp_err_t core_os_start(void)
 {
     ESP_LOGI(TAG, "Core OS start");
 
     if (g_boot_flags & BOOT_FLAG_SAFE_MODE) {
+        /* Deliberate skip, not a failure: no dispatcher, no state pump, no
+           core0/core1. ESP_OK, so boot_manager publishes its stages
+           normally. See the severity table at the top of this file. */
         ESP_LOGW(TAG, "Safe mode: skipping normal service tasks (placeholder)");
-        return;
+        return ESP_OK;
     }
 
     /* Start the event bus dispatcher first. The heartbeat timer is already
@@ -243,8 +283,12 @@ void core_os_start(void)
                                                  NULL,
                                                  0); /* pin to core 0 */
     if (res_evt != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create event_dispatch_task: res=%ld", (long)res_evt);
-        return;
+        /* FATAL: with no dispatcher nothing drains the 32-slot bus, so the
+           boot-stage events published around this call evict the oldest
+           entries instead of being consumed. */
+        ESP_LOGE(TAG, "FATAL: failed to create event_dispatch_task: res=%ld",
+                 (long)res_evt);
+        return ESP_FAIL;
     }
 
     /* Start the state queue dispatcher next so posted events are handled */
@@ -256,8 +300,11 @@ void core_os_start(void)
                                                    NULL,
                                                    0); /* pin to core 0 */
     if (res_state != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create state_queue_task: res=%ld", (long)res_state);
-        return;
+        /* FATAL: no reducer dispatcher, so nothing posted on the state queue
+           is ever consumed. */
+        ESP_LOGE(TAG, "FATAL: failed to create state_queue_task: res=%ld",
+                 (long)res_state);
+        return ESP_FAIL;
     }
 
     BaseType_t res0 = xTaskCreatePinnedToCore(core0_task,
@@ -267,6 +314,12 @@ void core_os_start(void)
                                               5,
                                               NULL,
                                               0);
+    if (res0 != pdPASS) {
+        /* FATAL, and named: without the system/network task the services that
+           land on core 0 have no owner. */
+        ESP_LOGE(TAG, "FATAL: failed to create core0_task: res=%ld", (long)res0);
+        return ESP_FAIL;
+    }
 
     BaseType_t res1 = xTaskCreatePinnedToCore(core1_task,
                                               "core1_task",
@@ -275,14 +328,14 @@ void core_os_start(void)
                                               5,
                                               NULL,
                                               1);
-
-    if (res0 != pdPASS || res1 != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create core tasks: res0=%ld res1=%ld",
-                 (long)res0, (long)res1);
-        return;
+    if (res1 != pdPASS) {
+        /* FATAL, and named: without the display pump no frame is ever drawn. */
+        ESP_LOGE(TAG, "FATAL: failed to create core1_task: res=%ld", (long)res1);
+        return ESP_FAIL;
     }
 
     ESP_LOGI(TAG, "Core OS start complete, tasks running");
+    return ESP_OK;
 }
 
 /* --------------------------------------------------------------------------

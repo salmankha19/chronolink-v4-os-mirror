@@ -38,7 +38,14 @@ convention (`state_manager`, `remote_bridge`) are listed in
 - configure logging first (so later failures are visible),
 - handle factory reset when the boot flags request it,
 - initialise NVS, then mount FATFS on `/storage`, then log OTA state,
-- call `HAL_Init()`, then `core_os_init()` and `core_os_start()`.
+- call `HAL_Init()`, then `core_os_init()` and `core_os_start()`,
+- check the result of every one of those calls and never publish
+  `OK` / `HANDOFF OK` / `READY` for a stage that failed. A failed stage
+  returns -1 from `boot_manager_init()`, publishes `BOOT_STATUS_FAIL` only if
+  the event bus already exists, and ends boot. `app_main()` then starts no
+  service, never marks the image valid, and calls
+  `esp_ota_mark_app_invalid_rollback_and_reboot()` (return value checked);
+  only the no-candidate halt is open — see `docs/DEFERRED_WORK.md` A4.
 
 **Forbidden in `boot_manager`:** starting its own tasks, UI/display
 access, touching services, mounting any filesystem other than FATFS,

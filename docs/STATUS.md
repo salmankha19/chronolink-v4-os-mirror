@@ -434,7 +434,14 @@ is hardware verification only — see "Open verification" in that ledger.
   Slice 2c of the night-lamp UI. See the Slice-2c paragraph at the top of this
   file and `night-lamp-design.md` section 3.1.
 - **Kernel:** event bus, tasks, safe-mode skip, and a kernel-owned
-  `event_dispatch_task` created first in `core_os_start()`.
+  `event_dispatch_task` created first in `core_os_start()`. Since 2026-12-07
+  both entry points return `esp_err_t`: `core_os_init()` returns
+  `ESP_ERR_NO_MEM` when the event or state queue cannot be created (fatal —
+  it happens before `event_bus_init()`) and `ESP_OK` when only the 1 Hz
+  heartbeat timer failed (warned, degraded); `core_os_start()` returns
+  `ESP_FAIL` naming whichever of the four task creates failed.
+  `boot_manager_init()` checks both and `app_main()` aborts before any
+  service. See "Boot failure is now reported" below.
 - **Event bus consumer:** `event_dispatch_task` (`core_os`) drains the
   kernel event queue, so publishes no longer fill the queue and evict
   older entries. It logs each event at DEBUG and then calls
@@ -1371,6 +1378,67 @@ for a refusing stub, which reports a real backend.
   that already drew on a healthy panel, so the bit is set and the expected log
   sequence in the section above is unchanged. **PENDING BENCH** as before.
 
+### Boot failure is now reported, not assumed — `esp_err_t` from the kernel (2026-12-07)
+
+Branch `feat/core-os-init-status`, item B1 of
+[DEFERRED_WORK.md](DEFERRED_WORK.md) (closed there; the no-rollback-candidate
+behaviour it leaves open is **A4**). The bug: `core_os_init()` and
+`core_os_start()` returned `void` and
+bailed with a bare `return`, `boot_manager_init()` ignored both calls, and it
+published `CORE_INIT OK` / `CORE_START OK` / `HANDOFF OK` / `READY`
+unconditionally. A device whose event queue allocation failed -- no event bus,
+no state manager, no display manager -- logged "boot ready".
+
+The severity ladder is encoded **once**, at the top of `core_os.c`, and read by
+`boot_manager.c`; it is not re-derived per call site:
+
+| Failure | Severity | Return | Why that severity |
+|---|---|---|---|
+| either queue fails to be created | **FATAL** | `ESP_ERR_NO_MEM` | returned before `event_bus_init()`: no bus, no state manager, no display manager, and no queue to publish a failure on |
+| any of the four task creates fails | **FATAL** | `ESP_FAIL`, log names the task | no dispatcher means the bus is never drained; no core1 pump means no frame is drawn |
+| heartbeat timer create or start | **DEGRADED** | `ESP_LOGW`, `ESP_OK` | the bus, state manager and display manager are already up; a missing 1 Hz `EVENT_BOOT_HEALTH` is a lost signal, not a lost kernel. The previous code returned early here -- aborting init *after* the bus existed, which is the wrong severity on the wrong stage |
+| `BOOT_FLAG_SAFE_MODE` in `core_os_start()` | intentional skip | `ESP_OK` | a deliberate skip is not a failure |
+
+- **`boot_manager_init()`** checks both calls. On either failure it logs
+  `ESP_LOGE` with the stage (`boot_stage_to_str()`), the subsystem and
+  `esp_err_to_name(err)`, returns -1 immediately, and publishes **no** `OK`,
+  `HANDOFF OK` or `READY`. `BOOT_STATUS_FAIL` is published for `CORE_START`
+  only: a `core_os_init()` failure happens before `event_bus_init()`, so the bus
+  is not up and the ordering constraint at the top of `boot_manager.c` still
+  applies -- the log is the only evidence of that boot.
+- **`app_main()`** treats a non-zero result as fatal: it logs a banner, starts no
+  service, and never reaches `esp_ota_mark_app_valid_cancel_rollback()`, so the
+  image is never marked valid on this path. It then **attempts rollback** —
+  `esp_ota_mark_app_invalid_rollback_and_reboot()`, which with a bootable
+  previous slot reverts and reboots into it and does not return. That recovery
+  was in the tree before this branch and is retained here; what changed is the
+  return value, which used to be logged and ignored. When the call *returns*
+  there was no candidate (factory-fresh single-image device, or rollback
+  disabled): one `E` line naming `esp_err_to_name()` plus "halting; serial
+  recovery required", then a deliberate `vTaskDelay` halt. What a no-candidate
+  device should do instead (bounded restart, visible fault on the RGB LED) is
+  registered as DEFERRED_WORK.md **A4** — the rollback path itself is not in
+  question there.
+- **Not covered by any host suite, stated plainly:** `core_os.c`,
+  `boot_manager.c` and `main.c` need FreeRTOS tasks, timers, queues and IDF
+  headers; no host suite compiles them. The evidence is (a) three real `-c`
+  compiles with the exact flags from `build.ninja`
+  (`xtensa-esp32s3-elf-gcc`, `-Wall -Werror -Wextra -Og -std=gnu23`) and (b) the
+  same three again with a stricter middle-end variant
+  (`-O2 -Wformat-truncation=2 -Wformat-overflow=2 -Wstringop-overflow=4`
+  appended, so it wins over `-Og`). Six compiles, six exit 0, six `.obj`
+  objects produced, zero diagnostics. `-fsyntax-only` was **not** used: it skips
+  the middle end and cannot see the truncation/overflow diagnostics.
+- **No header regression:** `gfx_font_host_tests` re-run after the change --
+  **97 checks, 0 failed** in the default build and **101 / 0** in the
+  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build, symbol check OK;
+  `display_faces_host_tests` unaffected at **174 checks, 0 failures**.
+- **Separate, not fixed here:** `boot_health_t.uptime_ms` is `uint32_t`
+  (`event_bus/include/boot_events.h`) and `get_uptime_ms()` is
+  `xTaskGetTickCount() * portTICK_PERIOD_MS`, which wraps at ~49.7 days.
+  Widening the helper alone cannot fix that payload -- the wire field is 32-bit
+  too. Scoped as its own uptime PR; untouched by this one.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -1778,7 +1846,7 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — PWM path is now driven by `svc_backlight` at boot and from `POST /api/config`; 5 kHz whine and the curve below 10 % unverified (`bringup.md` Stage 1 item 7) |
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
-| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake) |
+| 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake). `core_os_init()` / `core_os_start()` return `esp_err_t`: queue failure `ESP_ERR_NO_MEM` (fatal, pre-bus), heartbeat timer create/start degraded to `ESP_LOGW` + `ESP_OK`, task-create failure `ESP_FAIL` with the task named. Called by `boot_manager` only |
 | 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
@@ -1798,7 +1866,7 @@ this, and is it proven?"
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (174 checks, both orientations, gates one at a time, current-interval highlight + `+1d` marker + adaptive readout, two proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
-| — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off |
+| — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off. Checks `core_os_init()` and `core_os_start()`; on either failing it logs stage + subsystem + `esp_err_to_name()`, publishes `BOOT_STATUS_FAIL` only when the bus is up (i.e. only for a start failure), returns -1, and publishes no `OK` / `HANDOFF` / `READY` for the failed stage. `app_main()` then starts no service, never marks the image valid, and calls `esp_ota_mark_app_invalid_rollback_and_reboot()` (checked; halts only when it returns, i.e. no candidate) |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
 
@@ -2109,7 +2177,8 @@ Verify each against hardware or datasheet before fixing.
   `BOOT_FLAG_FACTORY_RESET`, and `app_main()` starts every service
   regardless. If the path were ever entered, `core_os_init()` has already
   started the 1 Hz `EVENT_BOOT_HEALTH` timer before the safe-mode check
-  and `core_os_start()` returns before `event_dispatch_task` exists, so
+  and `core_os_start()` returns (now `ESP_OK` -- a deliberate skip, not a
+  failure, as of 2026-12-07) before `event_dispatch_task` exists, so
   the 32-slot bus fills and evicts oldest (the CR #1 class); `core1_task`
   is also skipped, so submitted frames never render. Wiring it up is a
   separate design item -- if done, start the dispatcher before the
@@ -2244,7 +2313,16 @@ readers.
 - **Boot manifest** (hardware-profile hash, signature checks) and
   `hw_profile.json`. Not implemented.
 - **Safe-mode trigger and policy** beyond "skip service tasks".
-- **Boot-failure events** before the event bus exists.
+- **Boot-failure events** before the event bus exists. Today a failed
+  `core_os_init()` is logged only (no bus to publish on), and a failed
+  `core_os_start()` publishes `BOOT_STATUS_FAIL` on a bus whose dispatcher may
+  be the very task that failed to start.
+- **No-rollback-candidate behaviour** — the rollback itself is in place
+  (`esp_ota_mark_app_invalid_rollback_and_reboot()` on a failed
+  `boot_manager_init()`, return value checked). Open: what to do when that call
+  returns because there is no previous slot — halt forever (today), bounded
+  restart, or a visible fault on the RGB LED:
+  [DEFERRED_WORK.md](DEFERRED_WORK.md) A4.
 
 ---
 

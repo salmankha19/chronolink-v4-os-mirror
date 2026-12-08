@@ -326,18 +326,40 @@ int boot_manager_init(boot_flags_t flags)
     }
 
     /* core_os_init() creates the event bus and the state queue. Every
-       publish below this point is real. */
+       publish below this point is real; a failure at or before it has no bus
+       to publish on (see the ordering-constraint comment above) and is
+       reported by the log alone.
+
+       Whatever happens, OK / HANDOFF OK / READY are published only for stages
+       that actually succeeded. A device with no event bus and no display pump
+       used to report "boot ready"; it now returns -1 and app_main() aborts. */
     s_last_stage = BOOT_STAGE_CORE_INIT;
-    core_os_init(flags);
+    esp_err_t core_err = core_os_init(flags);
+    if (core_err != ESP_OK) {
+        /* The only fatal path inside core_os_init() is queue creation, which
+           precedes event_bus_init(): the bus is NOT up, so BOOT_STATUS_FAIL
+           cannot be published for this stage. Nothing behind us is running. */
+        ESP_LOGE(TAG, "stage %s: subsystem core_os_init failed: %s -- aborting boot",
+                 boot_stage_to_str(BOOT_STAGE_CORE_INIT), esp_err_to_name(core_err));
+        return -1;
+    }
 
     publish_stage(BOOT_STAGE_HW,         BOOT_STATUS_OK, 0);
     publish_stage(BOOT_STAGE_CORE_INIT,  BOOT_STATUS_START, 0);
+    publish_stage(BOOT_STAGE_CORE_INIT,  BOOT_STATUS_OK, 0);
 
     s_last_stage = BOOT_STAGE_CORE_START;
-    publish_stage(BOOT_STAGE_CORE_INIT,  BOOT_STATUS_OK, 0);
     publish_stage(BOOT_STAGE_CORE_START, BOOT_STATUS_START, 0);
 
-    core_os_start();
+    core_err = core_os_start();
+    if (core_err != ESP_OK) {
+        /* The bus IS up here, so this one is reportable: FAIL for the stage,
+           and no OK / HANDOFF / READY after it. */
+        ESP_LOGE(TAG, "stage %s: subsystem core_os_start failed: %s -- aborting boot",
+                 boot_stage_to_str(BOOT_STAGE_CORE_START), esp_err_to_name(core_err));
+        publish_stage(BOOT_STAGE_CORE_START, BOOT_STATUS_FAIL, (int32_t)core_err);
+        return -1;
+    }
 
     publish_stage(BOOT_STAGE_CORE_START, BOOT_STATUS_OK, 0);
 

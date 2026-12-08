@@ -178,13 +178,22 @@ flowchart TB
   `svc_http` success path), `svc_scheduler_init()` / `svc_scheduler_start()`,
   and finally `svc_touch_init()` / `svc_touch_start()` (~310 ms reset; it must
   not sit between the event bus coming up and the services that need it).
+  A non-zero `boot_manager_init()` ends `app_main()` there: nothing after it
+  runs, the image is never marked valid, and `app_main()` calls
+  `esp_ota_mark_app_invalid_rollback_and_reboot()` (reverting to the previous
+  OTA slot when there is one, without returning). The halt it falls back to
+  when there is no slot is DEFERRED_WORK.md A4.
 - `core_os_init()` creates the event bus and calls
-  `display_manager_init()`.
+  `display_manager_init()`. It returns `esp_err_t`: `ESP_ERR_NO_MEM` when a
+  queue could not be created (fatal, before the bus exists), `ESP_OK` when
+  only the 1 Hz heartbeat timer failed (degraded, warned).
 - `core_os_start()` starts with a kernel-owned `event_dispatch_task`
   that drains the event bus and logs each received event at DEBUG level;
   it is created before `state_q` / `core0_task` / `core1_task` so the
   boot-stage events published around this call are not evicted from the
-  32-slot queue. Subscriber fan-out (queue-forward) exists as of PR 5b-1:
+  32-slot queue. It returns `ESP_FAIL` naming the task whose create failed;
+  the caller (`boot_manager`) then reports the stage as failed instead of
+  claiming `READY`. Subscriber fan-out (queue-forward) exists as of PR 5b-1:
   `event_bus_dispatch()` forwards matching events to registered
   subscriber queues (16 slots since 2026-11-29; 10 rules are live). `svc_time`
   registers the first subscriber (`EVENT_NETWORK_CONNECTED`, PR 5b-2).
@@ -244,7 +253,8 @@ flowchart TB
   (`svc_audio`) and `docs/audio-adhan-design.md`.
 - `core_os_start()` then starts a state-queue task, a `core0_task`
   (system / network) and a `core1_task` (UI / clock, `CORE1_TASK_STACK_BYTES`
-  = 4096 B). `core1_task` is **event-driven**, not a 60 Hz poll: it calls
+  = 4096 B); a failed create of any of the four returns `ESP_FAIL` with the
+  task named. `core1_task` is **event-driven**, not a 60 Hz poll: it calls
   `display_manager_process_frame_wait(pdMS_TO_TICKS(1000))`, which parks in
   `xQueueReceive()` and is unblocked **by the send itself** — the producer's
   core-0 `xQueueSend()` dispatches the core-1 consumer, so a submitted frame is
@@ -426,7 +436,9 @@ panel families.
   still starts and publishes. With no dispatcher, the 32-slot event bus
   fills and the evict-oldest path silently drops events -- exactly the
   CR #1 class of bug -- while `core1_task` never runs, so submitted
-  frames never render.
+  frames never render. As of 2026-12-07 the safe-mode early return reports
+  `ESP_OK` (a deliberate skip, not a failure), so `boot_manager` still
+  publishes its stage events; the ordering problem above is unchanged.
 
 ### 4.1 Time, Sync, and Prayer State Machine
 
