@@ -197,6 +197,16 @@ flowchart TB
   `event_bus_dispatch()` forwards matching events to registered
   subscriber queues (16 slots since 2026-11-29; 10 rules are live). `svc_time`
   registers the first subscriber (`EVENT_NETWORK_CONNECTED`, PR 5b-2).
+  `event_bus_subscribe()` has exactly two failure modes -- a NULL queue and a
+  full table -- and `event_bus.h` makes both boot-time impossibilities: the ten
+  boot registrations are budgeted there (`EVENT_BUS_BOOT_SUBSCRIPTIONS`, plus
+  six spare slots) and a `_Static_assert` keeps the capacity at exactly budget
+  plus headroom, so a trimmed table fails the build instead of silently
+  deafening one service at boot. Nothing escalates a `false`: each service has
+  a documented fallback (poll tick, backoff retry) and `svc_audio` is
+  non-essential by decision -- the split is listed in `event_bus.h` (STATUS,
+  "Event-bus subscribe failure policy"). `event_bus_dispatch()` itself cannot
+  fail: a full subscriber queue drops that copy and counts it.
 - `svc_time_start()` subscribes to `EVENT_NETWORK_CONNECTED` and runs NTP
   on its own worker task; a failed sync is retried by an `esp_timer`
   backoff (1 min -> 5 min -> 15 min -> 1 h). Only UTC is ever written to

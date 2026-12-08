@@ -454,6 +454,18 @@ is hardware verification only — see "Open verification" in that ledger.
   (`EVENT_TOUCH_INPUT`), `svc_time` 2, `svc_prayer_engine_service` 2,
   `svc_led` 2, `svc_audio` 1, `svc_scheduler` 2. `svc_time` was the first
   subscriber (PR 5b-2): it registers for `EVENT_NETWORK_CONNECTED`.
+  **Failure policy (2026-12-07, B3):** `false` has exactly two causes — NULL
+  queue, or table full — and neither is reachable at boot: every call site
+  passes a queue it created a few statements earlier (and returned an error if
+  that create failed), and all ten rules are registered once from a
+  `s_started`-guarded `start()` into a table that never grows. `event_bus.h`
+  now holds the rule list as `EVENT_BUS_BOOT_SUBSCRIPTIONS` (**10**) with a
+  `_Static_assert` tying `EVENT_BUS_MAX_SUBSCRIBERS` to budget + 6 headroom, so
+  a trimmed capacity — or a budget raised without raising capacity — breaks the
+  build instead of deafening one service at boot. No caller escalates a `false`
+  — each service has a documented fallback and `svc_audio` stays non-essential
+  by decision; the split is recorded in the same header. See "Event-bus
+  subscribe failure policy" below.
 - **Services:** `svc_network` (WiFi station), `state_manager`, `svc_config` (NVS-backed installation config: location, method, madhab, iqamah offsets, adhan mode, display preferences, high-latitude rule, adhan offsets, zawal buffer — storage + accessors only, no calculation or hardware). **PR 5.1a additions:** seasonal jamat config (`jamat[5]` with per-prayer winter/summer anchor+offset and shared rounding, plus a `season` struct with fixed summer/winter transition dates) and named presets (originally `SVC_CONFIG_PRESET_UK` / `_PAKISTAN`, replaced on 2026-11-22 by nine city presets — see the Quick Setup bullet below). Legacy `iqamah_offset_min[]` retained as deprecated mirror of `jamat[i].winter.offset_min` for backward compatibility (removal in 5.1c; `refactor(config): drop iqamah mirror`). **PR #146/#147 additions:** `hijri_offset_days` (`int8_t`, -3 to +3) and `hijri_calc_method` (`uint8_t`, 0=Kuwaiti, 1=Umm al-Qura) replace the old `ramadan_windows[]` table. Uses an algorithmic Gregorian-to-Hijri conversion (with a 158-year KSA bitmask) to compute `is_ramadan`.
 - **Quick Setup city presets (2026-11-22):** `SVC_CONFIG_PRESET_*` is now a
   nine-city table (`k_city_presets[]` in `svc_config.c`): Horsham, Crawley,
@@ -1497,6 +1509,184 @@ this unit rebooted since the adhan stopped?".
   symbol check OK; `display_faces_host_tests` -- **174 checks, 0 failures**.
 
 
+### Event-bus subscribe failure policy (2026-12-07)
+
+Branch `feat/subscribe-fatal`, item B3 of [DEFERRED_WORK.md](DEFERRED_WORK.md)
+(closed there). The open item read "a failed subscribe is unnoticed at boot ->
+make it fatal". Half of that was wrong: all ten call sites do test the return
+value and log it, most with the consequence spelled out (`svc_audio`: "no adhan
+will ever be received"; `svc_led`: "falls back to the 30 s tick"). What was true
+is that none of them escalates.
+
+- **Step 0: the failure cannot happen at boot.** `event_bus_subscribe()`
+  returns `false` for exactly two reasons -- `q == NULL`, and a table with no
+  free slot (`event_bus.c`). A duplicate `(queue, type)` returns `true`
+  (idempotent, no second slot). The event *type* is never validated: a rule for
+  a type nobody publishes is not something the bus can detect. There is no
+  allocation, no growth, no eviction, no `event_bus_unsubscribe()`, and no
+  runtime registration anywhere in the tree -- all ten rules are registered once
+  each, from `start()` functions that are themselves idempotent, called from
+  `app_main()` (UI producer, `svc_time`, prayer engine, LED, audio, scheduler),
+  into 16 slots. Every one of those call sites passes a queue it created a few
+  statements earlier and would have returned an error for.
+- **Therefore the escape hatch, not a new runtime path:** the honest outcome is
+  the compile-time guard plus documentation, with **no behaviour change**. A
+  boot-fatal branch would have been policy for an unreachable state, and since
+  all six services have a documented degraded mode it would have converted a
+  degraded clock into a rebooting one.
+- **The guard:** `EVENT_BUS_MAX_SUBSCRIBERS` moved from `event_bus.c` into
+  `event_bus.h`, next to a new `EVENT_BUS_BOOT_SUBSCRIPTIONS` (**10**) and
+  `EVENT_BUS_BOOT_HEADROOM` (**6**), with
+  `_Static_assert(EVENT_BUS_MAX_SUBSCRIBERS == budget + headroom)`. Trimming the
+  table, or raising the budget without the capacity, now fails the build.
+- **Documentation instead of escalation:** `event_bus.h` now carries the rule
+  list per owner, both `false` causes with why each is unreachable at boot, and
+  the essential / non-essential split that decides what a future change should
+  do. Time-essential and self-healing: `svc_time` (backoff retry + manual sync),
+  `svc_prayer_engine_service` (60 s cache-key poll), `svc_scheduler` (1 Hz
+  epoch poll), `svc_led` (30 s tick). Features, missed by design: `svc_audio`
+  ("do NOT fail start()", section 4.3) and `ui_producer` touch (the clock face
+  still runs). The rule for a failure that becomes reachable: log E naming owner
+  and type at the call site, fail `start()` for a time-essential service, keep
+  warn-and-continue for a feature.
+- **One log-text change**, no flow change: the "table full" `ESP_LOGE` now names
+  both macros to raise with the budget failure.
+- **The assert bites (scratch copy, reverted):** a temp copy of `event_bus.h`
+  with only `EVENT_BUS_MAX_SUBSCRIBERS` set to 8, budget left at 10, compiled
+  with the recorded `event_bus.c` flags fails at the `_Static_assert` with
+  `error: static assertion failed: "EVENT_BUS_MAX_SUBSCRIBERS must stay equal to the boot subscription budget plus its stated headroom: a service added a rule (raise the budget) or the capacity was trimmed (event_bus.h)"`,
+  exit 1, no object; the same probe against an unmodified copy of the header
+  compiles, exit 0. (Checked twice, before and after the last comment edit that
+  moved the assert down one line -- which is why the line number is not quoted
+  here.)
+- **No host coverage, stated plainly:** `event_bus.c` is compiled by no host
+  suite. Evidence is real `-c` compiles of all twelve TUs that include
+  `event_bus.h` (`event_bus.c`, `core_os.c`, `boot_manager.c`, `svc_time.c`,
+  `svc_network.c`, `svc_prayer_engine_service.c`, `svc_led.c`, `svc_audio.c`,
+  `svc_scheduler.c`, `svc_http.c`, `svc_touch.c`, `ui_producer.c`) with the
+  flags recorded in `compile_commands.json` (`xtensa-esp32s3-elf-gcc -Wall
+  -Werror -Wextra -Og -std=gnu23`, `-o` redirected to a temp path): **twelve
+  compiles, twelve exit 0, twelve objects, zero diagnostics.**
+- **A stricter `-O2` variant also ran**, and 8 of 12 passed. The four that did
+  not fail on **pre-existing `-Wall` diagnostics in code this branch does not
+  touch**, which only appear once the middle end runs at `-O2`: `strncpy`
+  truncation at `svc_time.c:368,450`, `svc_network.c:304`,
+  `svc_prayer_engine_service.c:455,458`, and `__builtin_memcpy` array-bounds at
+  `display_manager.h:295` reached through `ui_producer.c`. Nothing in
+  `event_bus.h` / `event_bus.c` is implicated; those are reports, not
+  regressions, and they are the reason a `-O2` build is not clean today.
+- **Suites unaffected:** `gfx_font_host_tests` -- **97 checks, 0 failed** default
+  and **101 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build, symbol
+  check OK; `display_faces_host_tests` -- **174 checks, 0 failures**.
+
+
+### `-O2` diagnostics audit — one real out-of-bounds read, five proven-clean `strncpy`s (2026-12-07)
+
+Same branch as the section above. The strict probe that proved the subscribe
+budget ended 8 of 12 TUs clean and left six reported sites in code that branch
+does not touch. The question was narrow -- is each one a bug? -- so the method was
+to compile **every** project TU that way rather than only the lines the probe
+reported.
+
+- **Method:** each TU with the flags recorded in
+  `.pio/build/single_mcu/compile_commands.json` (`-Og -Wall -Wextra -Werror
+  -std=gnu23`) plus `-O2 -Wformat-truncation=2 -Wformat-overflow=2
+  -Wstringop-overflow=4`, `-o` redirected into `%TEMP%`, `-c` only. **61 TUs
+  swept:** 21 service/kernel/boot (`svc_*`, `core_os`, `boot_manager`,
+  `boot_events`, `event_bus`, the scheduler/merge/prayer logic and the
+  calculators) and 40 display/UI/HAL/`main`/driver. Vendored `mp3dec` and
+  `cJSON`, and the generated sources, excluded -- not this project's code.
+- **Before:** 6 non-clean TUs, 24 diagnostics -- `ui_producer.c` (14
+  `-Warray-bounds` errors through `display_manager.h`), `svc_time.c` (2),
+  `svc_network.c` (1), `svc_prayer_engine_service.c` (2), `svc_timetable.c` (3),
+  `face0_masjidal_parchment.c` (2). The last two were **not** in the original
+  six: the 12-TU probe never compiled them.
+- **After:** 1 non-clean TU -- `face0_masjidal_parchment.c`, 2 diagnostics, both
+  by design.
+
+| Site | Diagnostic | Verdict |
+|---|---|---|
+| `display_manager.h:295` (via `ui_producer.c`) | `'__builtin_memcpy' forming offset [24, 30] is out of the bounds [0, 24]` | **Real bug -- out-of-bounds read. Fixed.** |
+| `svc_time.c:368` | `'strncpy' output may be truncated copying 63 bytes from a string of length 63` | Not a bug: bounded write, explicit NUL on the next line |
+| `svc_time.c:450` | same, "from a string of length 191" | Not a bug: the 191 is fabricated, every writer terminates |
+| `svc_network.c:304` | copying 15 bytes from a string of length 15 | Not a bug: bounded, and the payload was `memset` two lines up |
+| `svc_prayer_engine_service.c:455,458` | copying 15 bytes from a string of length 15 | Not a bug: exact fit by design ("Jumada al-Thani") |
+| `svc_timetable.c:114` | `'%02d' directive output may be truncated writing between 2 and 11 bytes into a region of size 6` -- the same `snprintf` reported three times, once per inlined caller | Not a bug: `snprintf`-bounded, and every caller passes a real month/day |
+| `face0_masjidal_parchment.c:1102,1135` | the `F0T` / `F0B` directive "output truncated writing 4 bytes into a region of size 1" | Not a bug: a `cap`-agnostic API that detects truncation and returns 0 |
+
+- **The one real bug:** the three `dm_cmd_draw_text*()` helpers in
+  `display_manager.h` copied the source with a *fixed-length* loop --
+  `for (i = 0; i < DM_MAX_TEXT_LEN - 1; i++) dst[i] = text[i] ? text[i] : 0` --
+  i.e. they read `text[i]` for every `i` up to 31 whether or not the source was
+  that long. Producers hand over much shorter objects: `char[17]` AP passphrase,
+  `char[24]` Gregorian date line, `char[33]` SSID, string literals. Those reads
+  were out of bounds. No symptom was ever visible -- the bytes read land *after*
+  the NUL and nothing downstream reads past the NUL, so the panel never showed
+  anything wrong -- but it is a genuine OOB read, it aborts under a sanitiser,
+  and `-Warray-bounds` names it precisely once `-O2` inlines the loop over a
+  known local: `forming offset [24, 30] is out of the bounds [0, 24] of object
+  'greg_date' with type 'char[24]'`. Of the six it is the only one that is a
+  defect in the code rather than an analyser that cannot see a nearby proof,
+  which is why it is fixed and the other five are documented. (The default `-Og`
+  build is clean, including `ui_producer.c`: the warning only appears once `-O2`
+  constant-propagates the caller's buffer size through the inline.)
+- **The fix:** one header-only helper, `dm_copy_text()`, used by all three
+  commands. It stops at the source NUL and *then* zero-fills the tail, so the
+  read never leaves the caller's object and the command stays byte-for-byte
+  deterministic: two frames that draw the same text compare equal regardless of
+  what was on the caller's stack past the NUL. Truncation at 31 characters is
+  unchanged -- this is not B5 in [DEFERRED_WORK.md](DEFERRED_WORK.md), which is
+  about announcing a truncation, not about the read.
+- **Evidence for the fix:** the header is included by six TUs -- `core_os.c`,
+  `display_manager.c`, `ui_producer.c`, and `display_faces.c`,
+  `face_assets.c`, `face0_masjidal_parchment.c` (the latter three through
+  `display_faces.h`). Re-measured with the same strict flags after the edit:
+  `core_os.c` 0, `display_manager.c` 0, `display_faces.c` 0, `face_assets.c` 0,
+  `face0_masjidal_parchment.c` 2 (its own key formatters, below), and
+  `ui_producer.c` -- the one that surfaces the inline over `greg_date` -- from
+  **14 diagnostics / exit 1** to **0 / exit 0**.
+- **Why the five `strncpy` reports are not bugs:** every one is
+  `strncpy(dst, src, sizeof(dst) - 1)` followed by an explicit
+  `dst[sizeof(dst) - 1] = '\0'`. The write is bounded by construction, and the
+  terminator the analyser says is missing is written on the very next line --
+  `-Wstringop-truncation` deliberately does not model that next statement. The
+  sources are terminated in every case: `svc_time`'s `host[]` comes from
+  `nvs_get_str(..., len = sizeof host)` (which terminates on success),
+  `s_servers` is written only by `load_servers_from_nvs()` (both paths end NUL)
+  and by a setter that rejects `strlen(host) >= SVC_TIME_NTP_HOST_MAX` before
+  copying, and `svc_prayer_engine_service`'s `"Jumada al-Thani"` is exactly 15
+  characters against a `char[16]` -- an exact fit, called out in the comment
+  already there. `svc_time.c:450`'s "string of length 191" is the analyser giving
+  up on the termination proof, not a real string: every element of `s_servers` is
+  `char[SVC_TIME_NTP_HOST_MAX]` (64). `svc_network.c:304` copies into a payload
+  union that was `memset` to zero two lines earlier, so the last byte is already
+  NUL even when `strncpy` copies its full 15.
+- **`face0_masjidal_parchment.c` (new finding):** `display_face0_key()` and
+  `display_face0_bake_key()` take `(char *out, size_t cap)` and are written for
+  any `cap` -- they return 0 when `snprintf` truncated, so the caller can log and
+  skip the frame instead of comparing a short key. GCC assumes the worst case
+  (`cap` == 1) because it cannot see the caller. The one caller in the tree
+  passes 256 bytes against a documented 182-byte worst case
+  (`ui_producer.c`, above `s_face0_key`) and handles the 0 return, so no
+  reachable truncation exists.
+- **`svc_timetable.c:114` (new finding):** `mmdd_from_ymd()` formats
+  `"%02d-%02d"` into a `char[6]`, which holds `MM-DD` plus the NUL only while `m`
+  and `d` are two-digit; the three diagnostics are that one `snprintf` reported
+  once per inlined call site (two shapes: "2 and 11 bytes into a region of size
+  6" and "2 and 3 bytes into a region of size between 2 and 3"). All three call
+  sites pass real calendar values (the `svc_time` snapshot, whose month/day are
+  1..12 / 1..31, and the generator's own day loop), and `snprintf` bounds the
+  write regardless -- so no memory bug and no reachable wrong key. Unlike the
+  `display_manager.h` case the compiler has no way to know the range, and there
+  is no cheaper local proof than a clamp that would also hide a genuinely bad
+  caller, so it is recorded rather than patched.
+- **Suites after the header change:** `display_faces_host_tests` -- **174
+  checks, 0 failures**; `gfx_font_host_tests` -- **97 checks, 0 failed** default
+  and **101 / 0** in the `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT` build, symbol
+  check OK (`HAL_GFX_InjectFailures` absent from the default binary, present in
+  the fault build). The stop-at-NUL read and the zero-filled tail are both
+  observable from those suites; neither changed a pixel or a frame command.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -1905,7 +2095,7 @@ this, and is it proven?"
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
 | 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake). `core_os_init()` / `core_os_start()` return `esp_err_t`: queue failure `ESP_ERR_NO_MEM` (fatal, pre-bus), heartbeat timer create/start degraded to `ESP_LOGW` + `ESP_OK`, task-create failure `ESP_FAIL` with the task named. Called by `boot_manager` only |
-| 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full |
+| 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 10 rules live, see the event-bus bullet above), evict-oldest on full. `event_bus_subscribe()` fails only on a NULL queue or a full table, both boot-time impossibilities asserted in `event_bus.h` (budget 10 + 6 headroom, `_Static_assert`); no caller escalates a `false` — see "Event-bus subscribe failure policy" |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
 | 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys (incl. `led_palette[4]`, `led_cycle_period_s`), `touch_rotation` / `touch_mirror_x` / `touch_mirror_y` |

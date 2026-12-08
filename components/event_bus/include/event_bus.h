@@ -126,16 +126,90 @@ bool event_bus_publish_checked(const event_t *evt);
 
 bool event_bus_receive(event_t *evt, TickType_t timeout);
 
-/* Subscriber fan-out (PR 5b-1).
+/* ------------------------------------------------------------------------
+ * Subscriber table capacity and the boot subscription budget
+ * ------------------------------------------------------------------------
  *
- * event_bus_subscribe() registers ONE (queue, type) rule: a copy of every
- * event of that type is sent to q by the kernel dispatcher through
- * event_bus_dispatch(). Intended to be called during init, before events
- * start flowing -- it is NOT thread-safe against event_bus_dispatch().
+ * The table is a fixed array in event_bus.c: no allocation, no growth, no
+ * eviction, no event_bus_unsubscribe(). Capacity is therefore a compile-time
+ * contract, so it lives here next to the list of rules it has to hold.
  *
- * Returns true on success, and also if (q, type) is already registered
- * (idempotent). Returns false when q is NULL or the subscriber table is
- * full (EVENT_BUS_MAX_SUBSCRIBERS). */
+ * The ten rules registered during boot, by owner:
+ *
+ *   svc_time                   EVENT_NETWORK_CONNECTED      (2)
+ *                              EVENT_NETWORK_DISCONNECTED
+ *   svc_prayer_engine_service  EVENT_TIME_UPDATE             (2)
+ *                              EVENT_TIME_DATE_CHANGED
+ *   svc_led                    EVENT_PRAYER_TIMES_UPDATED    (2)
+ *                              EVENT_TIME_DATE_CHANGED
+ *   svc_scheduler              EVENT_TIME_DATE_CHANGED       (2)
+ *                              EVENT_PRAYER_TIMES_UPDATED
+ *   svc_audio                  EVENT_PRAYER_TIME_REACHED     (1)
+ *   ui_producer                EVENT_TOUCH_INPUT             (1)
+ *
+ * Each one is registered once -- from a start() guarded by its own started
+ * flag (ui_producer_start() by its task handle) -- and nothing in the tree
+ * registers at run time. Six slots stay spare. Adding a rule means raising
+ * EVENT_BUS_BOOT_SUBSCRIPTIONS in the same change, and the equality assert
+ * below then forces the capacity up with it.
+ *
+ * This budget has been wrong before: with 8 slots against 9 rules,
+ * svc_scheduler's second rule was rejected at boot with a "table full" E
+ * line in a log nobody read, until the table was raised to 16 on 2026-11-29.
+ */
+#define EVENT_BUS_MAX_SUBSCRIBERS    16
+#define EVENT_BUS_BOOT_SUBSCRIPTIONS 10
+#define EVENT_BUS_BOOT_HEADROOM      6
+
+_Static_assert(EVENT_BUS_MAX_SUBSCRIBERS ==
+                   EVENT_BUS_BOOT_SUBSCRIPTIONS + EVENT_BUS_BOOT_HEADROOM,
+               "EVENT_BUS_MAX_SUBSCRIBERS must stay equal to the boot "
+               "subscription budget plus its stated headroom: a service added "
+               "a rule (raise the budget) or the capacity was trimmed "
+               "(event_bus.h)");
+
+/* Register ONE (queue, type) rule: the kernel dispatcher sends a copy of every
+ * event of that type to q through event_bus_dispatch(). Call during init only
+ * -- not thread-safe against event_bus_dispatch() -- and keep q alive forever:
+ * there is no unsubscribe.
+ *
+ * Returns true on success, and also when (queue, type) is already registered
+ * (idempotent: a repeated call is a no-op, not a second slot).
+ *
+ * Returns false for exactly two reasons, and neither is reachable at boot:
+ *
+ *   1. q == NULL. Every call site passes a queue it created a few statements
+ *      earlier and bailed out of start() if that create failed, so q is
+ *      non-NULL by construction.
+ *   2. Table full. See the budget above: all ten rules are boot-time, the
+ *      array never grows, and the _Static_assert keeps capacity ahead of a
+ *      stale budget.
+ *
+ * The type argument is not validated (it is an event_type_t enumerator; every
+ * site passes a literal). A rule for a type nobody publishes is not a failure
+ * the bus can detect -- it looks like an event that never arrives.
+ *
+ * Why no caller escalates a false (deliberate, keep it that way): every
+ * service keeps working without its rule, with a documented fallback --
+ *
+ *   time-essential, each self-healing:
+ *     svc_time                  backoff retry + manual sync
+ *     svc_prayer_engine_service 60 s cache-key poll (prayer_task)
+ *     svc_scheduler             1 Hz epoch poll
+ *     svc_led                   30 s tick
+ *   features, missed by design:
+ *     svc_audio                 no adhan; "do NOT fail start()" (section 4.3)
+ *     ui_producer               no tap control; the clock face still runs
+ *
+ * So each site logs the failure WITH its consequence (W for the self-healing
+ * ones, E where the feature is simply gone) and carries on. Escalating a code
+ * bug to a failed start() would trade a degraded clock for a rebooting one,
+ * which is why the two failure modes are eliminated at compile time above
+ * instead of escalated at run time. If a future change makes a false
+ * reachable at boot -- a re-startable service creating its queue per start(),
+ * say -- the rule is: log E naming owner and type at the call site, return an
+ * error from start() for a time-essential service, and keep today's
+ * warn-and-continue for the feature ones. */
 bool event_bus_subscribe(QueueHandle_t q, event_type_t type);
 
 /* Companion of event_bus_publish() / event_bus_receive(): the kernel
