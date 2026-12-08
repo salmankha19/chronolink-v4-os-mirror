@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ChronoLink · Masjidal-style Landscape Display Designer</title>
+<title>ChronoLink · Parchment Landscape Display Designer</title>
 <style>
 /* ===== palette derived from the reference: parchment, gold lattice, vermilion dial, teal iqamah, orange pills ===== */
 :root{
@@ -183,7 +183,7 @@ footer code{font-family:var(--mono);color:var(--sand)}
     <span class="mark">◈</span>
     <div>
       <h1>ChronoLink <em>Display Designer</em></h1>
-      <p>Masjidal-style landscape face · parchment &amp; gold lattice · serif clock · iqamah cards · countdown dial</p>
+      <p>Parchment landscape face · parchment &amp; gold lattice · serif clock · iqamah cards · countdown dial</p>
     </div>
   </div>
   <div class="top-right">
@@ -218,7 +218,7 @@ footer code{font-family:var(--mono);color:var(--sand)}
     <div class="group">
       <h3>Face &amp; content</h3>
       <div class="field"><label for="cFace">Display face (dots on glass)</label>
-        <select id="cFace"><option value="0">Masjidal countdown</option><option value="1">Jamat / iqamah board</option><option value="2">Since elapsed</option></select></div>
+        <select id="cFace"><option value="0">Parchment countdown</option><option value="1">Jamat / iqamah board</option><option value="2">Since elapsed</option></select></div>
       <div class="field"><label for="cJamat">Show iqamah times on cards</label><span class="switch"><input type="checkbox" id="cJamat" checked><i></i></span></div>
       <div class="field"><label for="cMicro">Card micro-labels (ATHAN / IQAMAH)</label><span class="switch"><input type="checkbox" id="cMicro" checked><i></i></span></div>
       <div class="field"><label for="cPills">Sunrise / sunset pills</label><span class="switch"><input type="checkbox" id="cPills" checked><i></i></span></div>
@@ -268,7 +268,7 @@ footer code{font-family:var(--mono);color:var(--sand)}
   </aside>
 </main>
 
-<footer>Reference: Masjidal prayer-clock tablet, landscape. Firmware constraints honoured: 8×8 integer-scaled glyphs (serif hero rendered as a pre-baked glyph bitmap), RGB565, ≤16 commands per submit, single producer, render-on-change. Export maps to <code>display_face</code> / <code>show_jamat</code> / <code>show_sunrise</code> / <code>location_label</code> / <code>weather_enable</code>.</footer>
+<footer>Reference: prayer-clock tablet, landscape. Firmware constraints honoured: 8×8 integer-scaled glyphs (serif hero rendered as a pre-baked glyph bitmap), RGB565, ≤16 commands per submit, single producer, render-on-change. Export maps to <code>display_face</code> / <code>show_jamat</code> / <code>show_sunrise</code> / <code>location_label</code> / <code>weather_enable</code>.</footer>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -277,11 +277,11 @@ const PT=[[405,725,850,965,1055],[375,730,880,1005,1090],[330,730,910,1040,1125]
 const SR=[485,440,380,370,310,285,295,325,355,385,425,470];
 const NAMES=["FAJR","DHUHR","ASR","MAGHRIB","ISHA"];
 const JAM_OFF=[20,15,15,5,15];
-const FACES=["MASJIDAL COUNTDOWN","JAMAT / IQAMAH","SINCE ELAPSED"];
+const FACES=["PARCHMENT COUNTDOWN","JAMAT / IQAMAH","SINCE ELAPSED"];
 const $=id=>document.getElementById(id);
 const DEF={face:0,jamat:true,micro:true,pills:true,jumuah:true,masjid:"DEMO MASJID",orient:"landscape",theme:"parchment",dial:"#d92b1c",hl:"#2ec4b6",scale:7,dialMode:"min",tf:"12",weather:true,cond:"Clear",temp:12,unit:"C",offset:0,live:true,banner:false,compare:false,muted:false};
 let S=Object.assign({},DEF);
-try{const s=JSON.parse(localStorage.getItem("cl-masjidal-designer")||"null"); if(s) S=Object.assign(S,s);}catch(e){}
+try{const s=JSON.parse(localStorage.getItem("cl-parchment-designer")||"null"); if(s) S=Object.assign(S,s);}catch(e){}
 
 let AC=null;
 function ac(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}} if(AC&&AC.state==="suspended")AC.resume(); return AC;}
@@ -438,7 +438,7 @@ function sync(){
   $("btnMute").classList.toggle("off",S.muted);$("muteLabel").textContent=S.muted?"Sound off":"Sound on";
   $("btnMute").querySelector(".wave").style.display=S.muted?"none":"";
 }
-function save(){try{localStorage.setItem("cl-masjidal-designer",JSON.stringify(S));}catch(e){}}
+function save(){try{localStorage.setItem("cl-parchment-designer",JSON.stringify(S));}catch(e){}}
 function changed(){save();sync();render(true);}
 $("cFace").addEventListener("change",e=>{S.face=+e.target.value;click();changed();});
 $("cJamat").addEventListener("change",e=>{S.jamat=e.target.checked;changed();});
@@ -495,14 +495,14 @@ $("btnExport").addEventListener("click",()=>{
       foot:"green + (edit masjid) + masjid line + 3 face dots"},
     rendering:"single producer; render-on-change 1 Hz; "+budget().submits+" sequential submits of <=16 cmds"});
   const blob=new Blob([JSON.stringify(spec,null,2)],{type:"application/json"});
-  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="chronolink-masjidal-display-spec.json";
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="chronolink-parchment-display-spec.json";
   document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
   toast("Spec downloaded");});
 $("btnPrompt").addEventListener("click",async()=>{
   const b=budget();
   const p=
-"Task: implement the Masjidal-style landscape clock face for ChronoLink as designed in the Display Designer preview (reference: Masjidal prayer-clock tablet).\n"+
-"- New app-support component display_faces with a 3-face registry: 0=Masjidal countdown (dial counts to next adhan), 1=Jamat/iqamah board (dial counts to next iqamah, highlighted card = next iqamah), 2=Since elapsed (dial shows elapsed since current prayer, highlighted card = current). Pure draw-plan fn per face; host-test plan + budget.\n"+
+"Task: implement the parchment landscape clock face for ChronoLink as designed in the Display Designer preview (reference: prayer-clock tablet).\n"+
+"- New app-support component display_faces with a 3-face registry: 0=parchment countdown (dial counts to next adhan), 1=Jamat/iqamah board (dial counts to next iqamah, highlighted card = next iqamah), 2=Since elapsed (dial shows elapsed since current prayer, highlighted card = current). Pure draw-plan fn per face; host-test plan + budget.\n"+
 "- Landscape-first layout (480x320, portrait 320x480 variant): gold eight-point-star lattice bands top+bottom (pre-baked bitmap, 1 cmd); faint arabesque watermark (1 cmd); centre white rounded hero card with serif clock glyph bitmap at 8px x "+S.scale+" (12h + small AM/PM) and Hijri | Gregorian date line; weather chip top-right of card (config weather_enable, condition, temp, unit); orange Jumu'ah pill left (13:00), sunrise/sunset pills right; bottom row of 5 rounded prayer cards (ATHAN micro-label, adhan time, name, iqamah time, IQAMAH micro-label) with the counted prayer card filled in highlight colour; vermilion circular dial right with 60 tick marks, progress arc = fraction of current prayer interval elapsed, centre readout '<NAME> / NEXT IN|JAMAT IN|SINCE / "+(S.dialMode==="min"?"whole minutes":"MM:SS")+"'; footer green + button (opens masjid-name edit), masjid line (config location_label default '"+(S.masjid||"DEMO MASJID").toUpperCase()+"'), 3 face dots as tap targets.\n"+
 "- Before Fajr: current = previous night Isha, next = today Fajr; after Isha: next = tomorrow Fajr. Jamat = adhan + offsets "+JSON.stringify(JAM_OFF)+" min. Sunrise from seasonal table; sunset = Maghrib.\n"+
 "- svc_config: append display_face (0..2 default "+S.face+"), show_jamat (default "+S.jamat+"), card_micro_labels (default "+S.micro+"), show_sunrise_sunset (default "+S.pills+"), show_jumuah (default "+S.jumuah+"), location_label, weather_enable/condition/temp/unit; validating setters; /api/config GET/POST; portal Display card; regenerate index_html.c.\n"+

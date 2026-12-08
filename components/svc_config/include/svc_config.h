@@ -53,7 +53,7 @@
  *     face_dial_mode, face_hl_rgb565, face_dial_rgb565, face_lattice_enable,
  *     face_watermark_enable
  *       -> ui_producer (layer 6) feeding components/display_faces: which face
- *          to render (0 = masjidal_parchment, 1 = classic) and every input its
+ *          to render (0 = parchment, 1 = classic) and every input its
  *          bake and tick consume -- the palette, the typography caps, the
  *          clock/dial forms, the printed captions and pills, the accent pair
  *          and the chip text. All of them are re-read on ui_producer's 1 Hz
@@ -202,13 +202,13 @@ typedef enum {
    (layer 6, the face's only consumer today) includes both headers and asserts
    at compile time that the numbers still agree; see its static_assert block.
 
-   The defaults are the face the board shipped with (masjidal_parchment on
+   The defaults are the face the board shipped with (parchment on
    cream paper, emerald highlight, vermilion hand, full paper brightness). An
    upgrading board looks unchanged, which is the same rule backlight_percent
    follows. face_weather is empty by default: no weather sensor exists in this
    build, and a face must never invent a reading. */
 #define SVC_CONFIG_FACE_COUNT                  2    /* DISPLAY_FACE_COUNT    */
-#define SVC_CONFIG_FACE_DEFAULT                0    /* masjidal_parchment    */
+#define SVC_CONFIG_FACE_DEFAULT                0    /* parchment             */
 #define SVC_CONFIG_FACE_PAPER_COUNT            5    /* DF_PAPER_COUNT        */
 #define SVC_CONFIG_FACE_PAPER_DEFAULT          0    /* DF_PAPER_CREAM        */
 #define SVC_CONFIG_FACE_PAPER_IVORY            4    /* DF_PAPER_IVORY        */
@@ -415,7 +415,7 @@ typedef struct {
     /* Display face and its style (components/display_faces), appended last for
        the same reason as every field above: no existing offset moves.
 
-       face_id selects the renderer (0 = masjidal_parchment, 1 = classic); the
+       face_id selects the renderer (0 = parchment, 1 = classic); the
        three colour fields are indexes into the face's own palettes and
        face_brightness scales the paper surfaces (0..100 %, 100 = as designed).
        ui_producer builds display_face_style_t from these four on every tick and

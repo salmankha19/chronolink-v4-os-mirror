@@ -4,7 +4,7 @@ gen_face_assets.py
 
 Generate components/display_faces/src/face_assets.c for ChronoLink V4 OS.
 
-The masjidal_parchment face borders the panel with a lattice band (a deep green
+The parchment face borders the panel with a lattice band (a deep green
 strip with a gold diamond lattice). The band is drawn as one icon blit per band
 -- one display_manager command instead of dozens of line/rect commands -- so the
 pixels have to exist as a flash-resident RGB565 bitmap.
@@ -40,7 +40,7 @@ HEADER = """/*
  * GENERATED FILE -- DO NOT EDIT BY HAND.
  * Regenerate with: python scripts/gen_face_assets.py
  *
- * The lattice bands for display face 0 (masjidal_parchment), one bitmap per
+ * The lattice bands for display face 0 (parchment), one bitmap per
  * panel width. display_face_asset_lattice() returns them; the caller registers
  * them with display_manager_register_icon() under DF_ICON_LATTICE_LANDSCAPE /
  * DF_ICON_LATTICE_PORTRAIT, so this component never links display_manager.

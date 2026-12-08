@@ -279,7 +279,7 @@ framebuffer-less panel.
    sizeof(dst) - 1)` sites whose terminator is the next line
    (`svc_time.c:368,450`, `svc_network.c:304`,
    `svc_prayer_engine_service.c:455,458`), the two `cap`-agnostic face-0 key
-   formatters (`face0_masjidal_parchment.c:1102,1135`), and `mmdd_from_ymd()`
+   formatters (`face0_parchment.c:1102,1135`), and `mmdd_from_ymd()`
    (`svc_timetable.c:114`). A gate needs them silenced first, and the only
    honest way is to make each site self-evidently terminating
    (`snprintf(dst, sizeof dst, "%s", src)` instead of `strncpy` + manual NUL),
