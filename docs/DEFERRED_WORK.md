@@ -121,8 +121,17 @@ itself decides whether a candidate exists, returning the reason via
    it attempts an OTA rollback (`esp_ota_mark_app_invalid_rollback_and_reboot()`,
    retained from before this branch) and halts only when that returns, i.e. when
    there is no candidate. What is left is the no-candidate behaviour: **A4**.
-2. 32-bit ms heartbeat wraps at ~49.7 days -> `esp_timer_get_time` (64-bit). This
-   is a clock; it is meant to run for years.
+2. ~~32-bit ms heartbeat wraps at ~49.7 days -> `esp_timer_get_time` (64-bit).
+   This is a clock; it is meant to run for years.~~ — **done, 2026-12-07**
+   (branch `feat/64bit-uptime`). `boot_health_t.uptime_ms` (`uint32_t`, from
+   `xTaskGetTickCount() * portTICK_PERIOD_MS`) became `uint64_t uptime_us` fed
+   by `esp_timer_get_time()`. Renamed, not widened in place: a reader that was
+   missed now fails to compile instead of printing the low 32 bits through an
+   `(unsigned long)` cast. Payload union stays 32 bytes (`raw[32]` dominates),
+   so `event_t` and the event-queue item size are unchanged. Consumers updated:
+   `core_os.c` (1 Hz heartbeat), `boot_manager.c::publish_ready()`,
+   `boot_event_init_health()`, `examples/event_listener.c` (`%llu`). Detail in
+   `docs/STATUS.md`, "64-bit uptime in the boot-health payload".
 3. Event bus: failed subscribe is unnoticed at boot -> make it fatal.
 4. Task WDT on the UI tasks — a frozen clock should reboot, not hang.
 5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check.
@@ -262,8 +271,8 @@ LEDRGB_DIN (R26 100R). Verify against the physical board before any soldering.
 ## F. Order when unblocked
 
 A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) ->
-~~B1 (kernel error returns)~~ (done 2026-12-07) -> A4 (no-candidate behaviour:
-halt vs bounded restart vs visible fault indication; rollback itself is already
-in place) -> B2..B4 (kernel hardening) -> A2 (Kconfig audit) -> B5..B8 ->
-E (bench) -> D (hardware, only if the board is un-ordered). Font pipeline
-(B10, B11) is its own effort.
+~~B1 (kernel error returns)~~ (done 2026-12-07) -> ~~B2 (64-bit uptime)~~ (done
+2026-12-07) -> A4 (no-candidate behaviour: halt vs bounded restart vs visible
+fault indication; rollback itself is already in place) -> B3..B4 (kernel
+hardening) -> A2 (Kconfig audit) -> B5..B8 -> E (bench) -> D (hardware, only if
+the board is un-ordered). Font pipeline (B10, B11) is its own effort.

@@ -39,7 +39,11 @@ typedef enum {
 typedef struct {
     uint8_t current_stage;
     uint8_t last_error_code;
-    uint32_t uptime_ms;
+    /* Microseconds since boot, straight from esp_timer_get_time() (64-bit,
+       monotonic). This used to be a 32-bit millisecond count derived from
+       xTaskGetTickCount(), which wrapped after ~49.7 days -- on a device that
+       is meant to run for years. 2^64 us is ~584,000 years. */
+    uint64_t uptime_us;
     uint16_t error_count;
 } boot_health_t;
 
@@ -75,12 +79,12 @@ typedef union {
    #defines here with values 1..6 and collided with EVENT_STATE_CHANGE and
    EVENT_UI_REQUEST. They are now enumerators in event_type_t. */
 
-static inline void boot_event_init_health(boot_event_payload_u *p, boot_stage_t stage, uint8_t err, uint32_t uptime_ms, uint16_t error_count)
+static inline void boot_event_init_health(boot_event_payload_u *p, boot_stage_t stage, uint8_t err, uint64_t uptime_us, uint16_t error_count)
 {
     memset(p, 0, sizeof(*p));
     p->health.current_stage = (uint8_t)stage;
     p->health.last_error_code = err;
-    p->health.uptime_ms = uptime_ms;
+    p->health.uptime_us = uptime_us;
     p->health.error_count = error_count;
 }
 
