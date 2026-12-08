@@ -4,7 +4,7 @@
  * GENERATED FILE -- DO NOT EDIT BY HAND.
  * Regenerate with: python scripts/gen_face_assets.py
  *
- * The lattice bands for display face 0 (masjidal_parchment), one bitmap per
+ * The lattice bands for display face 0 (parchment), one bitmap per
  * panel width. display_face_asset_lattice() returns them; the caller registers
  * them with display_manager_register_icon() under DF_ICON_LATTICE_LANDSCAPE /
  * DF_ICON_LATTICE_PORTRAIT, so this component never links display_manager.

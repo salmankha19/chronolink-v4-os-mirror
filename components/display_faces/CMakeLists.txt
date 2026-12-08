@@ -20,7 +20,7 @@
 idf_component_register(
     SRCS
         "src/display_faces.c"
-        "src/face0_masjidal_parchment.c"
+        "src/face0_parchment.c"
         "src/face_assets.c"
     INCLUDE_DIRS "include"
     REQUIRES

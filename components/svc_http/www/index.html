@@ -717,7 +717,7 @@
        and persists it, and ui_producer re-reads the snapshot on its 1 Hz tick,
        so a save re-bakes the face in about a second with no reboot.
 
-       `face_id` picks the renderer (0 = masjidal parchment, 1 = classic); the
+       `face_id` picks the renderer (0 = parchment, 1 = classic); the
        controls after it configure face 0, and the classic face ignores them.
        paper_tone and brightness_pct are the contract's names for face_paper and
        face_brightness -- the device stores one value each, so the older form and
@@ -733,7 +733,7 @@
     <div class="form-group">
       <label for="face_id">Clock face</label>
       <select id="face_id">
-        <option value="0">Masjidal parchment</option>
+        <option value="0">Parchment</option>
         <option value="1">Classic (big time, two date lines)</option>
       </select>
     </div>

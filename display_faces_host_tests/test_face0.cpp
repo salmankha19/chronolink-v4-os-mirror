@@ -2,10 +2,10 @@
  * test_face0.cpp
  *
  * Host-side checks for components/display_faces -- display face 0
- * ("masjidal_parchment") and the registry/helpers it shares.
+ * ("parchment") and the registry/helpers it shares.
  *
  * The Makefile compiles the REAL component sources (display_faces.c,
- * face0_masjidal_parchment.c and the generated face_assets.c) and links them
+ * face0_parchment.c and the generated face_assets.c) and links them
  * here. Nothing in this file re-implements the layout: every number asserted
  * below comes out of display_face0_geom() / _bake() / _tick(), so a change to
  * the design that breaks a contract (a card outside the panel, a tick frame that
@@ -260,14 +260,14 @@ int main(void)
     printf("--- registry ---\n");
     expect(display_faces_count() == (uint8_t)DISPLAY_FACE_COUNT,
            "display_faces_count() == DISPLAY_FACE_COUNT");
-    expect(strcmp(display_faces_name(DISPLAY_FACE_MASJIDAL_PARCHMENT),
-                  "masjidal_parchment") == 0,
-           "face 0 is named masjidal_parchment (the persisted string)");
+    expect(strcmp(display_faces_name(DISPLAY_FACE_PARCHMENT),
+                  "parchment") == 0,
+           "face 0 is named parchment (the registry identifier)");
     expect(strcmp(display_faces_name(DISPLAY_FACE_CLASSIC), "classic") == 0,
            "face 1 is named classic");
     expect(strcmp(display_faces_name(200), "?") == 0,
            "an out-of-range id names as \"?\", never NULL");
-    expect(display_faces_is_implemented(DISPLAY_FACE_MASJIDAL_PARCHMENT),
+    expect(display_faces_is_implemented(DISPLAY_FACE_PARCHMENT),
            "face 0 is rendered by this component");
     expect(!display_faces_is_implemented(DISPLAY_FACE_CLASSIC),
            "face 1 is NOT claimed here (ui_producer renders it)");

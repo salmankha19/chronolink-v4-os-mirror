@@ -16,7 +16,7 @@ CI runs `make -C display_faces_host_tests test` and
 
 The Makefile compiles the **real** component sources --
 `components/display_faces/src/display_faces.c`,
-`face0_masjidal_parchment.c` and the generated `face_assets.c` -- and links them
+`face0_parchment.c` and the generated `face_assets.c` -- and links them
 against `test_face0.cpp`. This harness holds no copy of the layout: every number
 it asserts comes back out of `display_face0_geom()` / `_bake()` / `_tick()`, so a
 change to the design is *tested* rather than duplicated. Every check runs even
@@ -32,7 +32,7 @@ nothing here has to imitate one.
 
 | phase | checked |
 | --- | --- |
-| registry | `display_faces_count()`; face 0 is `masjidal_parchment` (the persisted string); face 1 is `classic`; id 200 names as `?` and is *not* implemented; face 1 is not claimed here because `ui_producer` renders it |
+| registry | `display_faces_count()`; face 0 is `parchment` (the registry identifier); face 1 is `classic`; id 200 names as `?` and is *not* implemented; face 1 is not claimed here because `ui_producer` renders it |
 | geometry 480x320 | band height, hero at x=10 with 58 % of the free width, every box inside the panel, progress track inside the hero, dial radius clamped, chip right of the hero, five cards in one column without overlap, accents inside their cards, pure function of (W, H) |
 | geometry 320x480 | hero spans the full content width and ends above the bottom band, cards below the hero, last card above the band, all accents/chip/dial ring inside the panel |
 | geometry refusals | NULL out; width < `DF_MIN_PANEL_W`; height < `DF_MIN_PANEL_H`; 200x200 (the hero column would not fit); a rejected call writes nothing into `*out` (byte-checked) |

@@ -346,7 +346,7 @@ footer code{font-family:var(--mono);color:var(--goldh)}
     <div class="acts2"><button id="bReset">Reset all</button><button id="bRand">Randomize</button><button id="bExp">Export choice</button><button id="bPrompt">Copy prompt</button></div>
   </aside>
 </main>
-<footer>Bridge keys map 1:1 to <code>svc_config</code> / <code>/api/config</code>. Preview-only state never enters the payload. Registry <code>0 masjidal</code> · <code>1 nuve</code> · <code>2 arc-dots</code> · <code>3 adhan+zawal</code> · <code>4 simple</code>.</footer>
+<footer>Bridge keys map 1:1 to <code>svc_config</code> / <code>/api/config</code>. Preview-only state never enters the payload. Registry <code>0 parchment</code> · <code>1 nuve</code> · <code>2 arc-dots</code> · <code>3 adhan+zawal</code> · <code>4 simple</code>.</footer>
 <div class="toast" id="toast"><span id="tMsg"></span><button id="tUndo" style="display:none">Undo</button></div>
 <script>
 "use strict";
@@ -355,7 +355,7 @@ const SR=[485,440,380,370,310,285,295,325,355,385,425,470];
 const PN=["Fajr","Dhuhr","Asr","Maghrib","Isha"],CN=["Fajr","Sunrise","Dhuhr","Asr","Maghrib","Isha"],JAM=[20,15,15,5,15];
 const SYN=29.53058867,NM=Date.UTC(2000,0,6,18,14);
 const FACES=[
-{id:0,name:"Masjidal Parchment",fam:"parchment",br:3,tr:"Cream glass, gold lattice, serif clock card, iqamah cards with teal highlight, vermilion dial, sunrise/sunset + Jumu'ah pills.",nt:"Best when the household follows iqamah: adhan and iqamah together on every card, dial counts to the next adhan."},
+{id:0,name:"Parchment",fam:"parchment",br:3,tr:"Cream glass, gold lattice, serif clock card, iqamah cards with teal highlight, vermilion dial, sunrise/sunset + Jumu'ah pills.",nt:"Best when the household follows iqamah: adhan and iqamah together on every card, dial counts to the next adhan."},
 {id:1,name:"NUVE Countdown",fam:"navy",br:1,tr:"Ink glass, amber countdown hero with slashed zero, six-column strip, teal block on the counted prayer.",nt:"Best glance-value across the room: the hero is the countdown itself."},
 {id:2,name:"Arc-Dots Navy",fam:"navy",br:2,tr:"Navy night field, crown arc with a dot per prayer (white sunrise), true daylight sun, big clock, day chevrons, elapsed-since pill.",nt:"Best balance: readable clock, true sun-path, elapsed readout, any-date chevrons."},
 {id:3,name:"Adhan & Zawal Royal",fam:"royal",br:4,tr:"Royal→navy night, crown arc Fajr→Isha with white sunrise dot and NO Zawal dot, >96px gold clock turning red in Zawal, pill + footer carry the window, adhan row.",nt:"Your design refined: Zawal never sits beside Dhuhr on the arc — clock colour, pill and footer carry it."},

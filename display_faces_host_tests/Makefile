@@ -29,7 +29,7 @@ CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(INC)
 OUT ?= build
 
 OBJ = $(OUT)/display_faces.o \
-      $(OUT)/face0_masjidal_parchment.o \
+      $(OUT)/face0_parchment.o \
       $(OUT)/face_assets.o
 
 all: test
@@ -38,7 +38,7 @@ $(OUT)/%.o: $(DF)/src/%.c | $(OUT); $(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/test_face0: test_face0.cpp $(OBJ) | $(OUT); $(CXX) $(CXXFLAGS) $^ -o $@
 
 test: $(OUT)/test_face0
-	@echo "=== display_faces (face 0: masjidal_parchment) ==="
+	@echo "=== display_faces (face 0: parchment) ==="
 	@$(OUT)/test_face0
 
 assets:; python ../scripts/gen_face_assets.py

@@ -1,7 +1,7 @@
 /*
- * face0_masjidal_parchment.c
+ * face0_parchment.c
  *
- * ChronoLink V4 OS -- display face 0, "masjidal_parchment".
+ * ChronoLink V4 OS -- display face 0, "parchment".
  *
  * A parchment clock face for a masjid hallway: a gold-framed cartouche with the
  * time, the Gregorian and Hijri dates and the countdown to the next prayer, a

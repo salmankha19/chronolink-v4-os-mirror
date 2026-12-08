@@ -19,7 +19,7 @@
  * -------------------------------------------------------------------------- */
 
 static const char *const k_face_names[DISPLAY_FACE_COUNT] = {
-    [DISPLAY_FACE_MASJIDAL_PARCHMENT] = "masjidal_parchment",
+    [DISPLAY_FACE_PARCHMENT]          = "parchment",
     [DISPLAY_FACE_CLASSIC]            = "classic",
 };
 
@@ -28,7 +28,7 @@ static const char *const k_face_names[DISPLAY_FACE_COUNT] = {
    so it is deliberately absent here: claiming it would make
    display_faces_is_implemented() a lie and would blank the panel. */
 static const bool k_face_implemented[DISPLAY_FACE_COUNT] = {
-    [DISPLAY_FACE_MASJIDAL_PARCHMENT] = true,
+    [DISPLAY_FACE_PARCHMENT]          = true,
     [DISPLAY_FACE_CLASSIC]            = false,
 };
 

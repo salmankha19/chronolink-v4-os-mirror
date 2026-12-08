@@ -12,7 +12,7 @@
  *   face 1 CLASSIC    the layouts documented below: big H:MM AM/PM, the lamp
  *                     badge, the two date lines, the RTC-untrusted banner and
  *                     the SET button. Owned by this file.
- *   face 0 PARCHMENT  the masjidal parchment face, owned by display_faces. This
+ *   face 0 PARCHMENT  the parchment face, owned by display_faces. This
  *                     file maps svc_config to display_face_style_t /
  *                     display_face_data_t, submits the five bake pages when a
  *                     bake-time value changes, submits one tick frame when a
@@ -101,7 +101,7 @@
  */
 #include "ui_producer.h"
 #include "display_manager.h"
-#include "display_faces.h"   /* face 0 (masjidal_parchment) geometry/bake/tick + assets */
+#include "display_faces.h"   /* face 0 (parchment) geometry/bake/tick + assets */
 #include "svc_time.h"
 #include "svc_network.h"
 #include "svc_prayer_engine_service.h"
@@ -470,7 +470,7 @@ static bool face0_selected(void)
 }
 
 /* Short uppercase name for the FACE button. display_faces_name() returns the
-   persisted identifier ("masjidal_parchment"), which is neither uppercase nor 14
+   registry identifier ("parchment"), which is neither uppercase nor 14
    columns wide, and the placeholder UI font has no lowercase glyphs -- so the
    button gets its own table, keyed by index, with a "?" for an id that is out of
    range (never reached through the button, which only cycles valid ids, but this
@@ -478,7 +478,7 @@ static bool face0_selected(void)
 static const char *face_short_name(uint8_t id)
 {
     switch (id) {
-    case DISPLAY_FACE_MASJIDAL_PARCHMENT: return "PARCHMENT";
+    case DISPLAY_FACE_PARCHMENT:          return "PARCHMENT";
     case DISPLAY_FACE_CLASSIC:            return "CLASSIC";
     default:                              return "?";
     }

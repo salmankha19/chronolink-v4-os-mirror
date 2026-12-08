@@ -57,8 +57,8 @@ extern "C" {
  * -------------------------------------------------------------------------- */
 
 typedef enum {
-    /* Face 0: parchment masjidal face. Implemented in this component. */
-    DISPLAY_FACE_MASJIDAL_PARCHMENT = 0,
+    /* Face 0: the parchment face. Implemented in this component. */
+    DISPLAY_FACE_PARCHMENT          = 0,
     /* Face 1: the original clock face (big H:MM, two date lines, lamp badge).
        NOT implemented here -- ui_producer still owns that layout, because it
        carries the RTC-untrusted banner and the SET button that touch (Slice
@@ -312,7 +312,7 @@ typedef struct {
 } display_face_geom_t;
 
 /* --------------------------------------------------------------------------
- * Face 0 -- masjidal parchment
+ * Face 0 -- parchment
  *
  * bake() emits DF_FACE0_BAKE_FRAMES frames; tick() emits at most
  * DF_FACE0_TICK_MAX_CMDS commands. Every entry point returns false (and leaves

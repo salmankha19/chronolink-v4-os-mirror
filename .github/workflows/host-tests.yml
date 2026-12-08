@@ -18,7 +18,7 @@
 #                            AUTO <-> MANUAL handover, dead-sensor hold and
 #                            stale-ramp-on-entry.
 #   display_faces_host_tests/ the REAL components/display_faces sources (face 0
-#                            "masjidal_parchment" plus the generated lattice
+#                            "parchment" plus the generated lattice
 #                            asset): geometry in both orientations, the three
 #                            bake pages, the tick frame and its 16-command
 #                            budget, the split tick/bake draw keys.
