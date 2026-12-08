@@ -93,7 +93,7 @@ retries, and nothing on the board shows the state.
 |---|---|---|
 | halt forever (current) | always safe: no loop, and the console names the stage | a deployed clock in an enclosure just looks dead; the owner has no way to tell it apart from a dead PSU |
 | bounded restart | the failure is transient (brown-out during HAL_Init) | with no candidate every attempt fails identically, so it needs a persisted NVS attempt counter — new state inside the boot path — to stop |
-| visible fault indication (WS2812B: `HAL_WS2812B_Init()` + `HAL_WS2812B_SetPixels()` from `app_main()`) | always, once `HAL_Init()` succeeded: the strip's RMT channel is below the failure point, so it can be driven with no service, no event bus and no display | a failure *before* `HAL_Init()` (NVS, FATFS) leaves nothing but the console; `svc_led` itself must not be started from here |
+| visible fault indication (WS2812B: `HAL_WS2812B_Init()` + `HAL_WS2812B_SetPixels()` from `app_main()`) | always, once `HAL_Init()` succeeded: the strip's RMT channel is below the failure point, so it can be driven with no service, no event bus and no display. `HAL_WS2812B_SetPixels()` is **not** lock-free — it takes the channel mutex with a bounded wait (`HAL_WS2812B_LOCK_TIMEOUT_MS`, 500 ms, hal_ws2812b.h:73-74) — but that is irrelevant on this path: no service has started, so nothing else can hold the mutex and the wait is never spent | a failure *before* `HAL_Init()` (NVS, FATFS) leaves nothing but the console; `svc_led` itself must not be started from here |
 
 Also possible: a combination — bounded restart first, then a visible fault
 indication once the counter trips.

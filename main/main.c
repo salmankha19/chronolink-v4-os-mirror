@@ -91,7 +91,7 @@ void app_main(void)
         ESP_LOGE(TAG, "========================================================");
         ESP_LOGE(TAG, "FATAL: boot_manager_init() failed -- boot aborted");
         ESP_LOGE(TAG, "No service started. Image NOT marked valid.");
-        ESP_LOGE(TAG, "Rolling back to the previous OTA slot...");
+        ESP_LOGE(TAG, "Attempting rollback to the previous OTA slot...");
         ESP_LOGE(TAG, "========================================================");
 
         esp_err_t rollback_err = esp_ota_mark_app_invalid_rollback_and_reboot();
