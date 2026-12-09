@@ -63,8 +63,9 @@ before `svc_touch_start()`), the loop drains it non-blocking once per 250 ms pol
 tap. An accepted tap (>= 300 ms apart) reads `svc_led_get_state()` and calls
 `svc_led_set_mode((mode + 1) % SVC_LED_MODE_COUNT)` — **OFF -> MANUAL -> AUTO ->
 OFF**, the enum's own order. Every poll also re-reads `svc_led_get_state()` and
-folds a **fixed-width, 16-column** `"LAMP <MODE> <ON|OFF>"` badge into the clock
-draw key, drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1, h=18) at the top of the
+folds a **fixed-width, 16-column** `"LAMP <MODE> <ON|OFF>"` badge into the clock's
+render-on-change state (the draw key as built; the panel-state hash since B8),
+drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1, h=18) at the top of the
 face, clear of the bottom red banner. Still one producer, one task (stack raised
 3072 -> 4096 B for the frame + drain locals), no HAL call. The queue is flushed
 with `xQueueReset()` when the clock face returns from the AP screen, so
@@ -196,8 +197,9 @@ than guessed (a mode outside the enum is still treated as OFF before the
 modulo). The AP branch is untouched: taps are still drained after it and the
 queue is still `xQueueReset()` on the way out of provisioning.
 
-Render-on-change is kept and extended: the draw key now carries a page prefix
-(`FACE_...` / `CTL_...`), so a page switch always forces a `DM_CMD_CLEAR` plus a
+Render-on-change is kept and extended: the panel records which screen owns it
+(`ui_state_t` since B8, 2026-12-09; a `FACE_...` / `CTL_...` draw-key prefix
+before that), so a page switch always forces a `DM_CMD_CLEAR` plus a
 full repaint, and the CONTROL key is the six padded labels — mode + lamp on/off,
 lamp brightness, cycle, backlight AUTO + live percent — so a tap, an `svc_led`
 decision (AUTO lighting the lamp at Maghrib) and an `svc_backlight` AUTO ramp
@@ -212,6 +214,36 @@ the control page 1 clear + 1 title + 6 rects + 6 labels = 14, both under
 the control page builds its own `dm_frame_t` inside the render call while the
 clock face's frame slot is still live. **Hardware verification pending** with the
 rest of the touch work (`bringup.md`, `night-lamp-design.md` §10).
+
+**`ui_producer` panel state: enum + hash, no retained key (2026-12-09, B8).** The
+`char s_last_text[160]` buffer and the `UI_KEY_AP` / `UI_KEY_FACE` /
+`UI_KEY_CONTROL` prefixes are gone. What the panel shows is now a
+`(ui_state_t, uint32_t)` pair in `ui_producer.c`: `s_panel_state`
+(`UI_STATE_UNKNOWN` / `_AP` / `_FACE` / `_FACE0` / `_CONTROL`) names the screen
+that owns the glass, and `s_panel_hash` is FNV-1a over that screen's own inputs
+(the SSID and passphrase for AP, the seven padded control labels, the clock line
++ both dates + the banner flag + the lamp badge, or `display_face0_key()`'s tick
+key for the parchment face). A screen repaints when either differs. Two
+properties are worth stating because they are what the string key got for free
+and a hash does not: the **state is compared first**, so a 32-bit collision can
+only delay a redraw *within* one screen and can never show a different one; and
+`UI_STATE_UNKNOWN` is the initial value and the value all three invalidation
+paths restore (panel re-init, AP exit, a finished bake), so the "already drawn"
+check cannot swallow a repaint a cleared panel needs. `_FACE` and `_FACE0` are
+separate states on purpose — the classic face must still emit its `DM_CMD_CLEAR`
+when it takes the panel back from the parchment face, which the old prefix test
+did only incidentally (`F0T|...` does not start with `FACE_`). Nothing about the
+provisioning credential is retained any more: the passphrase and the SSID are
+hashed as they are read and stored nowhere (the old key kept the SSID in clear
+for the whole run). Cost and structure: `.text` 10 637 -> 10 600 B at `-Og`
+(12 481 -> 12 721 B at `-O2`), `.bss` 769 -> 617 B against the same
+`[env:single_mcu]` flags; the three key buffers (48 + 160 + 160 B) are off the
+producer task's stack, which stays at 7168 B as margin. The AP branch, 80 lines
+inline in the task, became `render_ap_screen()`; the file was **not** split into
+three renderers — they share `s_page`, `s_cfg`, the lamp badge, the face-0 bake
+state, the touch queue and six static helpers, so a split would publish an
+internal header instead of removing coupling. **Hardware verification pending**
+(all four screens). Full record: `DEFERRED_WORK.md` item B8.
 
 **Portal copy pass (2026-12-02).** The three Device-tab cards were rewritten in
 layperson language — **Display Backlight is now Screen Brightness** — with the
@@ -1082,9 +1114,10 @@ them.
 - **The producer must react, and does.** That init sequence ends with a clear, so
   a recovered panel is **blank**. `ui_producer` polls
   `display_manager_get_panel_generation()` once per 250 ms poll; when it changes it
-  clears `s_last_text`, calls `face0_forget()` and sets `first_frame`. This is
-  required, not tidiness: without it the clock's draw key still matches, no frame
-  is submitted, and the clock stays blank for ever. The comment in
+  clears the recorded panel state (`s_panel_state` / `s_panel_hash` since B8;
+  `s_last_text` before that), calls `face0_forget()` and sets `first_frame`. This
+  is required, not tidiness: without it the clock's render-on-change state still
+  matches, no frame is submitted, and the clock stays blank for ever. The comment in
   `ui_producer_task()` says exactly that.
 - **Host coverage: the counters, not the policy.** `gfx_font_host_tests` now
   drives the router double through an injected-failure flag (`g_router_fail` +
@@ -3157,7 +3190,7 @@ readers.
 The design intent is that all user configuration goes through a web UI.
 
 - **`svc_http` (PR 4.1):** HTTP server on port 80 with JSON REST APIs.
-- **AP Setup Mode (PR 4.2; #131 removed fallback; PR #157 empty-SSID):** If no WiFi credentials are saved **or the saved SSID is empty**, `svc_network` drops into Access Point mode (`ChronoLink-<MAC4>`, WPA2-PSK, IP `192.168.4.1`). An empty SSID can never associate, so it is treated as unconfigured rather than fed to the STA ladder; an empty password with a non-empty SSID stays a valid open network. `ui_producer` displays these setup instructions on the screen instead of the clock. **(CR #2, implemented — hardware verification checklist in the design doc is still open; see `docs/sessions/cr2-wifi-lockout-design.md`; CR #4 unified both APs into one)** The same provisioning AP is also entered after `SVC_NETWORK_AUTH_FAIL_THRESHOLD` (5) consecutive auth-class disconnects (reason 2/15/202/204/205) with no guard active, **or after `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` (24) consecutive disconnects of any reason** (PR #157 slow path, so a router that is off or out of range also ends in a reachable AP). Implemented in `svc_network`: the state machine, the four workers (entry, exit, bring-up retry, setup re-entry), the five timers (entry trigger, idle/absolute timeout, bring-up retry, cooldown, setup re-entry), the bring-up retry ladder, and the accessors `svc_network_is_ap_mode()`, `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`, `svc_network_touch_provisioning_idle_timeout()`. **httpd exemption implemented (step 2, widened by CR #4):** `svc_http.c` has a static `provisioning_exempt()`, called first from `require_auth()`. While the provisioning AP is up it lets `/api/wifi`, `/api/config`, `/api/timetable` and `/api/reboot` through without the `X-Chronolink-Auth` token; on those paths a non-GET request must also carry a `Content-Type` of `application/json` (strict, case-sensitive; a `<form>` cannot produce it, so form-based CSRF stays blocked), and an exempt request then touches the provisioning idle timer (either AP). GET is exempt from the content-type requirement because a GET must be side-effect free and no browser attaches one. **Reads are open, writes require auth:** no GET handler calls `require_auth()` at all, so `/`, `/api/config`, `/api/timetable`, `/api/prayers` and `/debug/ntp` answer without the token in every mode, not only in AP mode — the method guard in `provisioning_exempt()` is defensive only. Every write outside that list — `/api/ota`, `/api/factory-reset`, `/api/config/preset`, `/api/timetable/regenerate` — still requires the token (the two sub-paths are not covered: `uri_path_equals()` matches a full path only), and no AP mode means no exemption at all. **Timing (both APs, Setup-AP timeout parity):** every provisioning AP exits after 15 min idle / 30 min absolute, whichever comes first, and an exempted HTTP request restarts the idle window. A recovery exit returns to STA with the (possibly corrected) credentials and then observes a 10 min cooldown during which failures are not counted; a setup exit instead holds the link down for the same 10 min with both failure counters frozen, then re-enters the setup AP deterministically from `s_setup_reentry_timer()`, so an unconfigured clock cycles screen -> 10 min down -> screen instead of staying in setup mode until a power cycle. **Provisioning screen (step 3, unified by CR #4):** `ui_producer` has a single `svc_network_is_ap_mode()` branch — there is no second predicate any more, because both entry paths share one identity. It draws a 9-command screen (clear, then `WiFi Provisioning Mode`, `Connect to:` + SSID, `Password:` + passphrase, `Open Browser:` + `192.168.4.1`, `Auto-exits when idle`). The identity is re-read every 250 ms through `svc_network_get_ap_ssid()` / `svc_network_get_ap_passphrase()` and folded into the draw key `AP_<ssid>_<8 hex digits>`, where the digits are an FNV-1a hash of the passphrase: the key records *that* the credential rotated without retaining it, so the long-lived `s_last_text` buffer never holds the passphrase, and a rotation on re-entry still forces a redraw; a failed getter — AP mode ended between the predicate and the read — skips the frame rather than drawing stale or partial strings, and the key is only stored after a successful submit. Leaving AP mode re-runs the full clear-and-redraw path, so none of the AP lines survive under the clock. The passphrase is still never logged and never exposed over HTTP (the single exception is the bench-only `CHRONOLINK_DEBUG_PRINT_TOKEN` build flag described above, which is absent from shipped images), and no API token has to be shown on the panel any more: the exemption covers every commissioning endpoint, so nothing now remains between a lockout and a working setup session.
+- **AP Setup Mode (PR 4.2; #131 removed fallback; PR #157 empty-SSID):** If no WiFi credentials are saved **or the saved SSID is empty**, `svc_network` drops into Access Point mode (`ChronoLink-<MAC4>`, WPA2-PSK, IP `192.168.4.1`). An empty SSID can never associate, so it is treated as unconfigured rather than fed to the STA ladder; an empty password with a non-empty SSID stays a valid open network. `ui_producer` displays these setup instructions on the screen instead of the clock. **(CR #2, implemented — hardware verification checklist in the design doc is still open; see `docs/sessions/cr2-wifi-lockout-design.md`; CR #4 unified both APs into one)** The same provisioning AP is also entered after `SVC_NETWORK_AUTH_FAIL_THRESHOLD` (5) consecutive auth-class disconnects (reason 2/15/202/204/205) with no guard active, **or after `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` (24) consecutive disconnects of any reason** (PR #157 slow path, so a router that is off or out of range also ends in a reachable AP). Implemented in `svc_network`: the state machine, the four workers (entry, exit, bring-up retry, setup re-entry), the five timers (entry trigger, idle/absolute timeout, bring-up retry, cooldown, setup re-entry), the bring-up retry ladder, and the accessors `svc_network_is_ap_mode()`, `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`, `svc_network_touch_provisioning_idle_timeout()`. **httpd exemption implemented (step 2, widened by CR #4):** `svc_http.c` has a static `provisioning_exempt()`, called first from `require_auth()`. While the provisioning AP is up it lets `/api/wifi`, `/api/config`, `/api/timetable` and `/api/reboot` through without the `X-Chronolink-Auth` token; on those paths a non-GET request must also carry a `Content-Type` of `application/json` (strict, case-sensitive; a `<form>` cannot produce it, so form-based CSRF stays blocked), and an exempt request then touches the provisioning idle timer (either AP). GET is exempt from the content-type requirement because a GET must be side-effect free and no browser attaches one. **Reads are open, writes require auth:** no GET handler calls `require_auth()` at all, so `/`, `/api/config`, `/api/timetable`, `/api/prayers` and `/debug/ntp` answer without the token in every mode, not only in AP mode — the method guard in `provisioning_exempt()` is defensive only. Every write outside that list — `/api/ota`, `/api/factory-reset`, `/api/config/preset`, `/api/timetable/regenerate` — still requires the token (the two sub-paths are not covered: `uri_path_equals()` matches a full path only), and no AP mode means no exemption at all. **Timing (both APs, Setup-AP timeout parity):** every provisioning AP exits after 15 min idle / 30 min absolute, whichever comes first, and an exempted HTTP request restarts the idle window. A recovery exit returns to STA with the (possibly corrected) credentials and then observes a 10 min cooldown during which failures are not counted; a setup exit instead holds the link down for the same 10 min with both failure counters frozen, then re-enters the setup AP deterministically from `s_setup_reentry_timer()`, so an unconfigured clock cycles screen -> 10 min down -> screen instead of staying in setup mode until a power cycle. **Provisioning screen (step 3, unified by CR #4):** `ui_producer` has a single `svc_network_is_ap_mode()` branch — there is no second predicate any more, because both entry paths share one identity. It draws a 9-command screen (clear, then `WiFi Provisioning Mode`, `Connect to:` + SSID, `Password:` + passphrase, `Open Browser:` + `192.168.4.1`, `Auto-exits when idle`). The identity is re-read every 250 ms through `svc_network_get_ap_ssid()` / `svc_network_get_ap_passphrase()` and folded into the draw key `AP_<ssid>_<8 hex digits>` (since B8, 2026-12-09, into `s_panel_hash` instead, with no key string and no retained buffer), where the digits are an FNV-1a hash of the passphrase: the draw key recorded *that* the credential rotated without retaining it, and since B8 that hash IS the panel state, so no retained buffer holds the passphrase at all and a rotation on re-entry still forces a redraw; a failed getter — AP mode ended between the predicate and the read — skips the frame rather than drawing stale or partial strings, and the state is only recorded after a successful submit. Leaving AP mode re-runs the full clear-and-redraw path, so none of the AP lines survive under the clock. The passphrase is still never logged and never exposed over HTTP (the single exception is the bench-only `CHRONOLINK_DEBUG_PRINT_TOKEN` build flag described above, which is absent from shipped images), and no API token has to be shown on the panel any more: the exemption covers every commissioning endpoint, so nothing now remains between a lockout and a working setup session.
 - **Web UI (PR 4.3, extended PR 5.1b):** Embedded HTML portal (`components/svc_http/www/index.html`) served at `GET /`. Provides forms for WiFi, Location, Calculation Method, live Prayer Times (`GET /api/prayers`), and a Factory Reset button. Includes reboot (`POST /api/reboot`) and factory-reset (`POST /api/factory-reset`) endpoints. **PR 5.1b additions:** editable jamat configuration — adhan safety margins per prayer, seasonal jamat table (5 prayers × winter/summer anchor + offset + rounding), season transition dates, and — since 2026-11-22 — a **Quick Setup: Select Your City** dropdown at the top of the card (`#quick-setup-city`) that fills latitude, longitude, method, high-lat rule, madhab and Hijri options client-side and then calls `POST /api/config/preset`, which also applies that city's POSIX timezone. Presets never touch jamat or adhan margins, so mosque times are still entered and saved separately. Full prayer-times configuration is now settable from the browser without
 recompiling. The Prayer Timetable card asks the operator to save the
 configuration **before** uploading a custom calendar and states that any

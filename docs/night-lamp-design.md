@@ -130,8 +130,10 @@ left once the face needed a way into a settings page.
 **Slice 1 — the badge (2026-11-29).** A 15-character `"LAMP <MODE> <ON|OFF>"`
 label, padded to **16 columns**, drawn as one `DM_CMD_DRAW_TEXT_SCALED` (font 1,
 h = 18) at `y = 16`, centred at the top of the face. The padded string is folded
-into the draw key, so a mode change **or** a `commanded_on` flip (AUTO switching
-the lamp on at Maghrib) forces a redraw with no event involved.
+into the render-on-change state — the clock's draw key when this landed, the
+panel-state hash since B8 (2026-12-09, `refactor/ui-producer-state-hash`) — so a
+mode change **or** a `commanded_on` flip (AUTO switching the lamp on at Maghrib)
+forces a redraw with no event involved.
 
 | Piece | As implemented |
 |---|---|
@@ -217,8 +219,10 @@ three parts are in the tree.
   snapshot lock timed out) is dropped rather than guessed; BACK and the
   backlight toggle do not need the lamp at all.
 
-  Render-on-change is extended, not bypassed: the draw key carries a page prefix
-  (`FACE_...` / `CTL_...`) so a page switch always forces a `DM_CMD_CLEAR` plus a
+  Render-on-change is extended, not bypassed: the panel records a state (which
+  screen owns the glass) and a 32-bit hash of that screen's own inputs — a
+  `FACE_...` / `CTL_...` draw-key prefix when this landed, a `ui_state_t` since
+  B8 (2026-12-09) — so a page switch always forces a `DM_CMD_CLEAR` plus a
   full repaint, and the CONTROL key is the six padded labels — so a tap, an
   `svc_led` decision (AUTO lighting the lamp at Maghrib) and an `svc_backlight`
   AUTO ramp all reach the panel through the one producer. Labels are padded to
