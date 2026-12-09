@@ -7,10 +7,11 @@
  *   1. boot_manager_init()  — NVS, FATFS, HAL, Core OS. A non-zero return is
  *      FATAL: app_main() publishes a banner, calls
  *      esp_ota_mark_app_invalid_rollback_and_reboot() -- which reverts to the
- *      previous OTA slot and does not return when one exists -- and halts in a
- *      delay loop when it does return (no rollback candidate). No service is
- *      started and the image is never marked valid on this path. Rationale at
- *      the call site and in docs/DEFERRED_WORK.md A4.
+ *      previous OTA slot and does not return when one exists -- and, when that
+ *      does return (no rollback candidate), drives the WS2812B strip solid red
+ *      through the HIL and halts in a delay loop. No service is started and the
+ *      image is never marked valid on this path. Rationale at the call site and
+ *      in docs/DEFERRED_WORK.md A4.
  *   2. font_engine_register() — Register built-in 8×8 font (id = 0)
  *   3. svc_config_start()   — Configuration service (NVS namespace "config")
  *   4. svc_backlight_start() — LCD backlight: LEDC owns GPIO8, persisted level
@@ -51,6 +52,7 @@
 #include "svc_led.h"
 #include "svc_http.h"
 #include "svc_audio.h"
+#include "led_api.h"           /* A4: HIL fault indication, fatal path only */
 
 #ifdef CONFIG_AUDIO_TEST_ENABLE
 #include "audio_test.h"
@@ -103,11 +105,48 @@ void app_main(void)
                       "serial recovery (USB reflash) required",
                  esp_err_to_name(rollback_err));
 
-        /* Deliberate halt, not a silent spin: this line and the banner above
-           are on the console, the panel stays dark, and nothing else runs. No
-           restart here -- with no candidate every restart fails identically,
-           so it would only hide the failure. Alternatives in DEFERRED_WORK
-           A4. */
+        /* Visible fault indication: the whole WS2812B strip solid red. The
+           console lines above are enough on a bench, but a deployed clock in
+           an enclosure that halts with a dark panel and a dark strip is
+           indistinguishable from a dead power supply -- and this is the last
+           code that will ever run on this device, so the state has to be
+           something a person can see.
+
+           Why the HIL and not svc_led or the HAL:
+             - svc_led cannot be started from here (no service is started on
+               this path), and that is also why a plain latched frame is safe:
+               nothing else can ever change the colour again.
+             - hil led_api.h is the adapter that owns the "whole strip, one
+               colour" policy and the RGB -> GRB conversion. hal_ws2812b.h
+               takes raw GRB bytes and has no pixel-count constant, so calling
+               it here would duplicate HIL_NIGHTLAMP_LED_COUNT in the app and
+               put the wire-order conversion in the wrong layer.
+
+           Why it can work this early: the RMT channel sits below HAL_Init()
+           and below every stage that can fail on this path, so no service, no
+           event bus and no task is needed. HAL_WS2812B_SetPixels() does take
+           the channel mutex, but nothing else has started, so nothing else
+           can hold it and the 500 ms bound (hal_ws2812b.h) is never spent.
+
+           No #ifdef gate: there is no WS2812B Kconfig symbol and no PDL_HAS_*
+           for the lamp, and PDL_PIN_WS2812B_DIN must keep its single source.
+           The HIL already answers "this board has no lamp pin" at runtime
+           (HAL_ERR_DEV -> false), so each call's bool is checked and a failure
+           is logged, not escalated -- the boot is over either way. */
+        if (!hil_nightlamp_init()) {
+            ESP_LOGE(TAG, "Fault indication unavailable: WS2812B init failed");
+        } else if (!hil_nightlamp_set_color(255, 0, 0)) {
+            ESP_LOGE(TAG, "Fault indication unavailable: strip write failed");
+        } else {
+            ESP_LOGE(TAG, "Fault indication: strip solid red (%d LEDs)",
+                     (int)HIL_NIGHTLAMP_LED_COUNT);
+        }
+
+        /* Deliberate halt, not a silent spin: the lines above and the banner
+           are on the console, the strip shows red, the panel never gets a
+           frame, and nothing else runs. No restart here -- with no candidate
+           every restart fails identically, so it would only hide the failure.
+           Alternatives in DEFERRED_WORK A4. */
         while (1) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }

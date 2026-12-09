@@ -62,8 +62,13 @@ Target: ESP32-S3 module on the ChronoLink V4 PCB, 16 MB flash.
    slot that reverts and reboots into the old image and **does not return**.
    It returns only when the rollback did not happen — factory-fresh device,
    never OTA'd, or rollback disabled — and then one `E` line carries
-   `esp_err_to_name()` and the boot ends in a deliberate halt, not a restart
-   loop. See DEFERRED_WORK.md A4 for the no-candidate policy.
+   `esp_err_to_name()`, the WS2812B strip is latched **solid red** through the
+   HIL (`hil_nightlamp_init()` + `hil_nightlamp_set_color(255, 0, 0)`; no
+   service, no event bus and no task is needed, because the RMT channel sits
+   below every stage that can fail here) and the boot ends in a deliberate
+   halt, not a restart loop. The red strip is the no-candidate policy from
+   DEFERRED_WORK.md A4: a unit in an enclosure must not look like a dead power
+   supply.
 
 4. **Back in `app_main()`:** register the built-in font, start
    `svc_config` (loads the NVS namespace "config" into RAM; non-fatal,
