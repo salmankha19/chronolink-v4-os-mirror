@@ -451,6 +451,23 @@ the HAL Kconfig.)
 | Touch (`HAL_TOUCH_*`) | via the I2C bus mutex only. The two GPIOs are configured once in `HAL_TOUCH_Init()` and no interrupt handler exists, so a transfer can only ever run in task context |
 | Backlight (`HAL_Backlight_*`) | no mutex. `ledc_set_duty()` + `ledc_update_duty()` touch one 20-bit duty latch, so two tasks setting different levels concurrently can only leave the channel at one of the two requested duties, never an invalid one. Init/Set/Off are safe from any task; nothing may call them from an ISR |
 
+The ST7796S backend's shared DMA scratch is **single-consumer by contract**: the
+display pump in `core1_task`, via `display_manager`. The router mutex serialises
+access, which stops a data *race* but not a second *drawing* task interleaving its
+chunks with the pump's and tearing the frame (and rebuilding `font_engine`'s
+static tint table underneath it). Test-hook builds assert the contract:
+`st7796s_scratch_claim()` records `xTaskGetCurrentTaskHandle()` on first use and
+`assert()`s every later claim against it, from each function that reads, writes,
+allocates or frees the scratch -- once per call, never per pixel. `Init()` and
+`Deinit()` are the two hand-off points that release it, so what is enforced is
+one consumer *at a time*, not one task for ever (the init clear legitimately runs
+on the boot task). The gate is the plain `CHRONOLINK_TEST_HOOKS` macro
+(`-DCHRONOLINK_TEST_HOOKS=1`, `[env:single_mcu_test]`), so the production
+`[env:single_mcu]` image preprocesses the block away -- no owner store, no
+compare -- while `gfx_font_host_tests` passes the same macro in its `CFLAGS` to
+keep the block compiled and warning-checked (firmware CI builds only
+`single_mcu`, so that suite is the only CI compile of it).
+
 ---
 
 ## 8. Build configuration

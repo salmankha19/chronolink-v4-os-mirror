@@ -1921,7 +1921,7 @@ cannot be turned). All are harmless today; two are now gone:
 | `CONFIG_CHRONOLINK_V4_DISPLAY` | `hal_init.c` — `#ifdef` at 18 and a `#ifdef/#else/#endif` wrapping the display init (before the edit: lines 124 / 160 / 167) | no Kconfig defines it, so it was always false: only the `#else` branch ever compiled, and both branches called `HAL_Display_Init()` identically. **Removed 2026-12-08** |
 | `CONFIG_CHRONOLINK_GFX_WIDTH` / `_GFX_HEIGHT` | `hal_init.c` (before the edit: lines 141-142) | inside a commented-out block; never preprocessor-visible. Removed with that block |
 | `CONFIG_CHRONOLINK_HAL_SENSOR_BME280` / `_VEML7700` | `components/hil/include/sensor_api.h:25`, `:30` | comment text only; the real gate is `PDL_HAS_SENSOR_BME280` (`hal_init.c:143`). No action |
-| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829`, `:2184` | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:31`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The dead alias arm is harmless; left in place |
+| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829`, `:2184` | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:31`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:179` scratch-ownership assert reads the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
 
 **The two neighbouring Kconfigs:**
 
@@ -2078,6 +2078,84 @@ systems.
 one thing move. `CONFIG_CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB=4` fails only the
 chunk-wiring check in `gfx_font_host_tests` when the derivation is broken --
 that check unwires the symbol and fails for no other reason.
+
+### Single-consumer scratch assert in the ST7796S backend (2026-12-09)
+
+The shared fill DMA scratch (`st7796s_fill_dma_buf`) is single-consumer **by
+contract**: the display pump in `core1_task`, via `display_manager`. The router
+mutex serialises access, which stops a data *race* but not a second *drawing*
+task: it lets each caller finish a whole call, so a second task interleaves
+chunks with the pump's and tears the frame, and `font_engine`'s static 512 B tint
+table ("one consumer (core1_task), no lock") gets rebuilt underneath it. Nothing
+enforced that, so a second drawing task would have surfaced on the glass as a
+torn or half-painted face -- indistinguishable from a panel fault -- and cost a
+bench session to trace back.
+
+`hal_display_st7796s.c` now records the calling task on first use
+(`s_scratch_owner`) and `assert()`s every later claim against it. Claimed by each
+function that reads, writes, allocates or frees the scratch --
+`st7796s_fill_scratch()`, `ensure_fill_dma_buf()`,
+`st7796s_scratch_from_rgb565()`, the init full-panel clear, `Fill`,
+`FillRect`, `BlitRow`, `BlitRect`, `Deinit` -- before its first touch. In a
+test-hook build the cost is one `xTaskGetCurrentTaskHandle()` compare per call,
+never per pixel.
+
+"One task for ever" would have been a **false positive on every boot**: the init
+sequence's full-panel clear runs inside `HAL_Init()` -> `HAL_Display_Init()`, on
+the boot task, *before* `core_os_start()` creates `core1_task`. The contract
+asserted is therefore one consumer *at a time*, with two hand-off points that
+release the record: `Init()` at the end of the init sequence (after the clear,
+before `st7796s_initialized = true`) and `Deinit()` after freeing the block. The
+`display_manager` recovery ladder (`HAL_Display_Deinit()` -> `HAL_Display_Init()`
+on `core1_task`) is then a legal re-claim rather than a violation.
+
+The whole mechanism is gated on the plain `CHRONOLINK_TEST_HOOKS` macro
+(`-DCHRONOLINK_TEST_HOOKS=1` in `[env:single_mcu_test]`, `platformio.ini:31`),
+never on `NDEBUG`: ESP-IDF 6 defines `NDEBUG` in no build, so an `NDEBUG` gate
+would have shipped the assert in every image -- which is what the first cut of
+this change did. With the hook macro absent (production `[env:single_mcu]`) the
+owner store, both helpers and every claim site preprocess away.
+
+Verification:
+
+- `hal_display_st7796s.c` compiles with the flags recorded in
+  `.pio/build/single_mcu/compile_commands.json` for this file: **exit 0, 0
+  diagnostics**, at the recorded `-Og` and again at `-O2`; and again with those
+  same flags plus `-DCHRONOLINK_TEST_HOOKS=1`: **exit 0, 0 diagnostics**.
+- The gate is live in both directions, measured rather than assumed.
+  `xtensa-esp32s3-elf-nm -u` on the recorded-flags object: **0** references to
+  `xTaskGetCurrentTaskHandle`; on the same flags plus `-DCHRONOLINK_TEST_HOOKS=1`:
+  **1** (148,888 vs 152,960 bytes). Preprocessed, `s_scratch_owner` appears **0**
+  times without the macro and **6** times with it.
+- `gfx_font_host_tests`: **97 checks, 0 failed** default and **101, 0** with
+  `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1`, plus the `HAL_GFX_InjectFailures`
+  symbol check, `make test` exit 0 -- unchanged counts, because the suite's single
+  fixed-host-task double cannot reach the violation. The suite's `CFLAGS` now pass
+  `-DCHRONOLINK_TEST_HOOKS=1`, which is what keeps this block compiled (and under
+  `-Wall -Wextra`) in CI: `firmware-ci.yml:63` builds only `[env:single_mcu]`.
+- **Negative control** (throwaway TU in `%TEMP%` that `#include`s the real driver
+  source, so nothing in the tree was modified to run it), built twice from the
+  same source with a switchable `xTaskGetCurrentTaskHandle()`: with
+  `-DCHRONOLINK_TEST_HOOKS=1`, the same task re-claiming after a release passes
+  and a second task claiming while the first holds aborts with `Assertion
+  failed: s_scratch_owner == current, ... hal_display_st7796s.c, line 211`;
+  without the macro the identical code path reaches "the assert did not fire" and
+  exits 0 -- the production behaviour, proved instead of assumed.
+
+Scope note: the assert is compiled into **`[env:single_mcu_test]` only**. The
+production image (`[env:single_mcu]`, the one CI builds and the one that is
+flashed) carries no owner store, no compare and no
+`xTaskGetCurrentTaskHandle()` call, so the one-drawing-task contract is enforced
+on a test bench, not in the field. That is the deliberate trade for a zero-cost
+production build: a future second drawing task is caught by
+`pio run -e single_mcu_test`, not by a panic on a customer's wall. Nothing in the
+tree today draws off `core1_task`: the only `HAL_Display_Deinit()` callers are
+`display_manager.c:362` (the recovery path, already on `core1_task`) and
+`hil/src/display_api.c:35` (`display_deinit()`, which has no caller).
+The host double gained `TaskHandle_t` and a fixed non-NULL
+`xTaskGetCurrentTaskHandle()` (`gfx_font_host_tests/stubs/freertos/FreeRTOS.h`) so
+the first-claim branch actually runs instead of the assert passing by accident on
+`NULL == NULL`.
 
 ### Test Harness (v1)
 
