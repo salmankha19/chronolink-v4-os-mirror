@@ -28,6 +28,7 @@
 #include "esp_heap_caps.h"
 #include "esp_err.h"
 #include "sdkconfig.h"
+#include <assert.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -158,14 +159,68 @@ static uint16_t st7796s_win_y2 = ST7796S_HEIGHT - 1;
 
 static uint8_t st7796s_current_madctl = ST7796S_DEFAULT_MADCTL;
 
-/* Shared DMA scratch buffer, used by Fill, FillRect and BlitRow.
+/* Shared DMA scratch buffer, used by the init sequence's clear, Fill, FillRect,
+   BlitRow and BlitRect.
    All access is serialized by the router's display mutex, so a
    second caller cannot stomp the buffer mid-transfer. (An earlier
    comment claimed this buffer was "only for fills/clears, never
    reused for arbitrary transfers" -- that was wrong; BlitRow uses
-   it too, and the mutex is what makes it safe.) */
+   it too, and the mutex is what makes it safe.)
+
+   The mutex stops a data race, not a design violation. It lets each caller
+   finish a whole call, so a second *drawing* task would interleave its chunks
+   with the pump's and tear the frame -- and font_engine's static tint table
+   (512 B, "one consumer (core1_task), no lock", font_engine.c) would be rebuilt
+   underneath it. The contract is one drawing task: the display pump in
+   core1_task, via display_manager. Test-hook builds assert it below. */
 static uint8_t *st7796s_fill_dma_buf = NULL;
 static size_t st7796s_fill_dma_bytes = 0;
+
+#ifdef CHRONOLINK_TEST_HOOKS
+/* Scratch ownership, test-hook builds only: -DCHRONOLINK_TEST_HOOKS=1, i.e.
+   [env:single_mcu_test] in platformio.ini, plus the host suite's CFLAGS.
+   Claimed on first use and re-claimed after every hand-off, so what is checked
+   is the contract as stated -- one consumer AT A TIME -- rather than "one task
+   for ever":
+     - Deinit() releases it, because the block it described is about to go;
+     - Init() releases it as well, because its full-panel clear runs on the boot
+       task (HAL_Init() -> HAL_Display_Init(), before core_os_start() creates
+       core1_task). Without that second hand-off the boot clear would pin the
+       owner to the boot task and the first rendered frame would trip this
+       assert on every boot -- a guaranteed false positive, which would make the
+       check worthless.
+   A violation means a second drawing task was added. It is worth a panic in the
+   test-hook image: the visible symptom otherwise is a torn or half-painted face,
+   which reads as a panel fault and is expensive to trace back to its cause.
+   Costs nothing when CHRONOLINK_TEST_HOOKS is undefined -- the production
+   [env:single_mcu] image: the block, the handle store and both helpers are
+   preprocessed away. That gate, and not NDEBUG, is deliberate: ESP-IDF 6 defines
+   NDEBUG in no build, so an NDEBUG gate silently ships the assert in every image,
+   whereas CHRONOLINK_TEST_HOOKS is the project's one "testing or debugging"
+   switch (platformio.ini:31, never in [env:single_mcu]). */
+static TaskHandle_t s_scratch_owner = NULL;
+
+/* Called by every function that reads, writes, allocates or frees the scratch,
+   before it first touches it. */
+static void st7796s_scratch_claim(void)
+{
+    TaskHandle_t current = xTaskGetCurrentTaskHandle();
+    if (s_scratch_owner == NULL) {
+        s_scratch_owner = current;      /* first use records the owner */
+    }
+    assert(s_scratch_owner == current);
+}
+
+/* Hand the scratch back; the next claim records a new owner. */
+static void st7796s_scratch_release(void)
+{
+    s_scratch_owner = NULL;
+}
+#else
+/* Production: the call sites stay in the source and cost nothing. */
+#define st7796s_scratch_claim()   ((void)0)
+#define st7796s_scratch_release() ((void)0)
+#endif
 
 /* --------------------------------------------------------------------------
  * Static const gamma tables to keep in flash
@@ -248,6 +303,8 @@ static void st7796s_fill_cache_invalidate(void)
    ensure_fill_dma_buf() for at least those many pixels first. */
 static void st7796s_fill_scratch(uint16_t rgb565, size_t pixels)
 {
+    st7796s_scratch_claim();
+
     size_t start = 0;
 
     if (pixels > FILL_CHUNK_PIXELS) pixels = FILL_CHUNK_PIXELS;
@@ -272,6 +329,8 @@ static void st7796s_fill_scratch(uint16_t rgb565, size_t pixels)
 /* Ensure fill DMA buffer exists and is large enough */
 static bool ensure_fill_dma_buf(size_t bytes)
 {
+    st7796s_scratch_claim();
+
     if (st7796s_fill_dma_bytes >= bytes && st7796s_fill_dma_buf) return true;
 
     /* Individually redundant, jointly load-bearing with the invalidation in
@@ -622,6 +681,8 @@ static hal_status_t st7796s_run_init_sequence(void)
     e = st7796s_write_memory_prepare();
     if (e != ESP_OK) return map_esp_err(e);
 
+    st7796s_scratch_claim();
+
     size_t chunk_pixels = FILL_CHUNK_PIXELS;
     size_t chunk_bytes = chunk_pixels * 2;
     if (!ensure_fill_dma_buf(chunk_bytes)) {
@@ -705,6 +766,11 @@ hal_status_t HAL_Display_ST7796S_Init(void)
         gpio_set_level((gpio_num_t)BOARD_LCD_BL, 1);
     }
 
+    /* The scratch was used by the clear above, on this task. Hand it back so
+       the first drawing task (core1_task, via display_manager) claims it instead
+       -- see the ownership block at the top of this file. */
+    st7796s_scratch_release();
+
     st7796s_initialized = true;
     ESP_LOGI(TAG, "ST7796S backend initialized");
     return HAL_OK;
@@ -735,6 +801,8 @@ hal_status_t HAL_Display_ST7796S_Fill(uint32_t color)
 {
     if (!st7796s_initialized) return HAL_ERR_INIT;
     if (ST7796S_WIDTH <= 0 || ST7796S_HEIGHT <= 0) return HAL_ERR_DEV;
+
+    st7796s_scratch_claim();
 
     uint16_t rgb565 = rgb24_to_rgb565(color);
 
@@ -845,6 +913,9 @@ hal_status_t HAL_Display_ST7796S_Deinit(void)
     }
 
     if (st7796s_fill_dma_buf) {
+        /* Claimed, not just freed: tearing the scratch down from a task other
+           than the one drawing it is the same violation the assert is for. */
+        st7796s_scratch_claim();
         heap_caps_free(st7796s_fill_dma_buf);
         st7796s_fill_dma_buf = NULL;
         st7796s_fill_dma_bytes = 0;
@@ -856,6 +927,11 @@ hal_status_t HAL_Display_ST7796S_Deinit(void)
            either one is. Keep both. */
         st7796s_fill_cache_invalidate();
     }
+
+    /* The block the owner was recorded against is gone (or never existed), so
+       the next task to draw claims the replacement -- see the ownership block
+       at the top of this file. */
+    st7796s_scratch_release();
 
     st7796s_initialized = false;
     ESP_LOGI(TAG, "ST7796S deinitialized");
@@ -879,6 +955,8 @@ hal_status_t HAL_Display_ST7796S_FillRect(uint16_t x, uint16_t y, uint16_t w, ui
     if (!st7796s_initialized) return HAL_ERR_INIT;
     if (w == 0 || h == 0) return HAL_OK;
     if (x >= ST7796S_WIDTH || y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
+
+    st7796s_scratch_claim();
 
     uint32_t x2 = (uint32_t)x + (uint32_t)w - 1u;
     uint32_t y2 = (uint32_t)y + (uint32_t)h - 1u;
@@ -930,6 +1008,8 @@ hal_status_t HAL_Display_ST7796S_BlitRow(uint16_t x, uint16_t y, const uint32_t 
     uint32_t max_len = (uint32_t)ST7796S_WIDTH - (uint32_t)x;
     if ((uint32_t)len > max_len) len = (uint16_t)max_len;
 
+    st7796s_scratch_claim();
+
     size_t need_bytes = (size_t)len * 2u;
     if (need_bytes > st7796s_fill_dma_bytes) {
         if (!ensure_fill_dma_buf(need_bytes)) return HAL_ERR_INIT;
@@ -965,6 +1045,8 @@ hal_status_t HAL_Display_ST7796S_BlitRow(uint16_t x, uint16_t y, const uint32_t 
    RGB888 -> RGB565 plus this split for the same pixels. */
 static void st7796s_scratch_from_rgb565(const uint16_t *src, size_t count)
 {
+    st7796s_scratch_claim();
+
     for (size_t i = 0; i < count; ++i) {
         uint16_t c = src[i];
         st7796s_fill_dma_buf[2 * i]     = (uint8_t)(c >> 8);
@@ -979,6 +1061,8 @@ hal_status_t HAL_Display_ST7796S_BlitRect(uint16_t x, uint16_t y, uint16_t w, ui
     if (w == 0 || h == 0) return HAL_OK;
     if (!pixels16_native) return HAL_ERR_DEV;
     if (x >= ST7796S_WIDTH || y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
+
+    st7796s_scratch_claim();
 
     /* Clip the destination window to the panel, exactly as FillRect does. The
        source is always read with `w` as its row stride, so clipping columns

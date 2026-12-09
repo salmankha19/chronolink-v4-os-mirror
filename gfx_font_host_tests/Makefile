@@ -31,6 +31,11 @@
 #                does not (nm symbol check on both binaries). An absent panel
 #                does not produce router errors, so without that hook the
 #                recovery path cannot be reached on a bench at all.
+#                Both builds define -DCHRONOLINK_TEST_HOOKS=1, the project's
+#                "testing or debugging" macro, because the ST7796S driver's
+#                scratch-ownership assert is gated on it. The firmware CI job
+#                builds only [env:single_mcu] (no such macro), so this suite is
+#                the only place in CI that compiles that block at all.
 #   make clean
 #
 # Three doubles, at three seams, all described at the top of test_gfx.cpp:
@@ -72,7 +77,14 @@ FE  ?= ../components/font_engine
 CC  ?= gcc
 CXX ?= g++
 INC      = -I$(HAL)/include -I$(HAL)/src -I$(FE)/include -I../components/display_manager/include -Istubs
-CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(INC)
+# -DCHRONOLINK_TEST_HOOKS=1 is the project's "testing or debugging" lever -- the
+# plain macro [env:single_mcu_test] adds (platformio.ini:31). The ST7796S driver's
+# scratch-ownership assert is gated on it, so passing it here is what keeps that
+# block COMPILED and -Wall/-Wextra-checked on every CI run: the firmware CI job
+# builds only [env:single_mcu] (firmware-ci.yml:63), where the block is absent by
+# design, so without this line nothing in CI would compile it at all.
+TH_FLAGS = -DCHRONOLINK_TEST_HOOKS=1
+CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(TH_FLAGS) $(INC)
 CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(INC)
 OUT ?= build
 
