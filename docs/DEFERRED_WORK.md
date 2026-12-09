@@ -239,7 +239,29 @@ itself decides whether a candidate exists, returning the reason via
    `ESP_ERR_INVALID_STATE`. Neither dispatcher could have fed at all while it
    waited, so their `portMAX_DELAY` receives became `CORE0_WAIT_TICKS` (1 s).
    Detail in `docs/STATUS.md`, "Task watchdog on the kernel tasks".
-5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check.
+5. Silent text truncation at `DM_MAX_TEXT_LEN` -> warn or bound-check. —
+   **done, 2026-12-09** (branch `fix/text-truncation-warning`). Step 0 moved the
+   fix: the copy is not in `display_manager.c` at all but in one header-only
+   helper, `dm_copy_text()`, which all three text builders call, and by the time
+   `display_manager.c` executes a command the dropped characters are gone — so
+   the check can only live at the copy. The warn-versus-check choice was settled
+   by an invariant rather than by taste: `display_manager.h` must stay free of
+   ESP-IDF headers (five places say so, and `display_faces_host_tests` has no
+   `stubs/` directory precisely because nothing it compiles includes one), which
+   rules out `ESP_LOGW` there. So the guard is `assert()` under
+   `CHRONOLINK_TEST_HOOKS`, the same lever B7 used, with `<assert.h>` and
+   `<string.h>` as the only conditional includes. The length is taken with
+   `strlen()`, which stops at the caller's NUL and therefore reads no further
+   than the copy loop already does — deliberately not `text[DM_MAX_TEXT_LEN - 1]`,
+   which is out of bounds for the `char[17]` / `char[24]` objects the producers
+   really pass, i.e. exactly the defect fixed on 2026-12-07. The copy itself is
+   untouched: 31 characters fit, the 32nd onwards is dropped, the tail is still
+   zero-filled. Cost in `[env:single_mcu]` is zero, measured (`strlen` and the
+   assert preprocess away). Scope limit, recorded rather than hidden: the guard
+   sees what is *handed to* the builders, so a producer that truncates the line
+   itself first (`face0_parchment.c`'s bounded `snprintf` into a
+   `char[DF_CMD_TEXT_MAX + 1]`, `ui_producer.c`'s SSID line) is still silent —
+   bounding a producer's own formatting is a different job.
 6. ~~`FillCircle` overdraws when `x == y` (cost only; paint is idempotent).~~ —
    **done, 2026-12-08** (branch `fix/fillcircle-overdraw`). The diagonal
    iteration is not hypothetical: it is where the midpoint loop *ends* for many
