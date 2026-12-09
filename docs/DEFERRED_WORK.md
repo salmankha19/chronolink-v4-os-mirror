@@ -303,8 +303,66 @@ itself decides whether a candidate exists, returning the reason via
    make the check able to fail. **Only** that case is fixed: two other sources
    of re-writing survive, 12 and 13 below.
 7. Single-consumer scratch: add the debug assert on the calling task.
-8. `ui_producer`: enum + hash screen state instead of string keys, and split the
-   file.
+8. ~~`ui_producer`: enum + hash screen state instead of string keys, and split the
+   file.~~ — **done, 2026-12-09** (branch `refactor/ui-producer-state-hash`).
+   **Decision:** the state half done as asked, the split evaluated and skipped.
+   The retained `char s_last_text[160]` and the `UI_KEY_AP` / `UI_KEY_FACE` /
+   `UI_KEY_CONTROL` prefixes are gone, replaced by a `(ui_state_t, uint32_t)`
+   pair: `s_panel_state` (`UI_STATE_UNKNOWN`, `_AP`, `_FACE`, `_FACE0`,
+   `_CONTROL`) says which screen owns the glass, and `s_panel_hash` is FNV-1a
+   (`ui_hash_begin()` / `ui_hash_field()` / `ui_hash_mix()`) over that screen's
+   own inputs. A page switch is now a state comparison rather than a prefix test
+   on a string, and no key is built, compared, copied or kept.
+   **Two states the delta's three-state sketch would have lost.** `_FACE` and
+   `_FACE0` are distinct because the classic face must still emit its
+   `DM_CMD_CLEAR` when it takes the panel back from the parchment face — the old
+   prefix test did that only incidentally (`F0T|...` does not start with
+   `FACE_`), and a single `_FACE` state would leave parchment glyphs underneath
+   the clock. `_UNKNOWN` is the initial value and what the three invalidation
+   paths restore (panel re-init, AP exit, a finished bake), which is exactly the
+   semantics the empty key string had: it matches no renderer, so the "already
+   drawn" check cannot swallow a repaint a cleared panel needs.
+   **What a hash costs, stated rather than hidden:** a 32-bit collision is a
+   skipped repaint. The state is compared first, so a collision can only delay a
+   redraw *within* one screen, never show a different one — and the old code
+   already carried the same 32-bit risk on the AP passphrase. The bake key stays
+   an exact `strcmp()` on purpose: both sides come from the same function into
+   the same-sized buffer, so exactness is free there and a false match would
+   leave a wrong picture on the panel without ever re-baking it.
+   **Split: not done, and why.** The renderers share `s_page`, `s_cfg`,
+   `s_lamp_label`, the face-0 bake state, the touch queue, the tap debounce and
+   six static helpers (`set_field`, `draw_control_button`, `control_layout`,
+   `face0_forget`, `face_style_from_config`, `face_fill_data`), so
+   `ui_producer_ap.c` / `_face.c` / `_control.c` would need an internal header
+   exporting ~20 symbols that are `static` today — an interface where the file
+   has none, i.e. exactly the "complex shared state" the delta's own condition
+   excludes. What it got instead is a function boundary that was already
+   implicit: the AP branch, 80 lines inline in the task loop, is now
+   `render_ap_screen()`, on the `/* --- */` banner sections the file already
+   used. (`#pragma region` was measured as the alternative separator: the
+   project's `-Wall -Werror` does **not** warn about it — verified, exit 0 — so
+   it is available if the banners are ever not enough.)
+   **Evidence.** `[env:single_mcu]` flags as recorded in `compile_commands.json`
+   (`-Wall -Werror -Wextra`, `-std=gnu23`), at `-Og` and `-O2`, pristine vs
+   edited: **exit 0, 0 diagnostics in all four**. `.text` 10 637 -> 10 600 B
+   (`-Og`) and 12 481 -> 12 721 B (`-O2`); `.bss` 769 -> 617 B — the 160-byte
+   buffer out, the two words in. `nm -u` diff is exactly one symbol removed
+   (`strncmp`), none added: no `malloc`, no new queue, task or `event_bus_*`
+   call. `grep` finds no `s_last_text`, `draw_key`, `UI_KEY_` or `PRIx32` left in
+   the file; the only `strcmp`/`strncpy` remaining are the deliberate face-0 bake
+   key. A host harness (`%TEMP%`, not committed) compiled the enum and the hash
+   helpers **verbatim out of `ui_producer.c`** and drove all four hash shapes:
+   **17 checks, 0 failures** — stable for identical inputs, every drawn field
+   moves it, `AB|C != A|BC`, every screen seeds a different hash, 1000 one-minute
+   steps with 0 collisions, and 5 colliding pairs in 100 000 distinct inputs
+   against a birthday expectation of 1.16 (a field-blind hash would give ~99
+   900). **Hardware verification pending:** the four screens on a unit (clock
+   face, parchment face, control page, AP screen), plus the panel-recovery
+   repaint that depends on `_UNKNOWN`.
+   **Docs updated with the code:** `STATUS.md` (new 2026-12-09 entry, the Slice
+   2c render-on-change paragraph, the Slice 1 badge sentence, the panel-recovery
+   paragraph), `Architecture.md` §producer and §touch, `night-lamp-design.md`
+   §badge and §control page.
 9. `DrawPixel` is still 6 polling SPI transactions; mono 1bpp text is still
    per-pixel. Dense blits are fixed; these two paths are not.
 10. Digit-glyph cache per (size, fg, bg) — the review's "better" suggestion

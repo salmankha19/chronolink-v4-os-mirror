@@ -341,7 +341,8 @@ flowchart TB
   **The generation contract with the producer:** that init sequence ends with a
   clear, so recovery leaves the panel blank. `ui_producer` polls
   `display_manager_get_panel_generation()` once per 250 ms poll and, when it
-  changes, clears `s_last_text`, calls `face0_forget()` and sets `first_frame`.
+  changes, clears the recorded panel state (`s_panel_state` / `s_panel_hash` since
+  B8; `s_last_text` before that), calls `face0_forget()` and sets `first_frame`.
   Without that, every render path would see "already drawn", submit nothing, and
   the clock would stay blank for ever -- the invalidation is load-bearing, not
   tidiness.
@@ -394,11 +395,12 @@ flowchart TB
   `svc_led_set_cycle_enable(!cycle)`, `svc_backlight_set_auto(!auto)`, or BACK.
   Every label on the page is filled from `svc_led_get_state()` /
   `svc_backlight_get_auto()` / `svc_backlight_get_percent()`, so the page is a
-  view of the services rather than a second copy of the state, and the draw key
-  (page prefix + the six padded labels, versus the face's clock/date/banner/badge
-  key) keeps the render-on-change rule intact for taps, service decisions and the
-  backlight ramp alike. Still one task, one producer, no HAL call: application ->
-  service only.
+  view of the services rather than a second copy of the state, and the
+  render-on-change state (the AP/FACE/FACE0/CONTROL `ui_state_t` plus a 32-bit
+  hash of that screen's labels or clock/date/banner/badge fields, since B8; a
+  page-prefixed draw key before that) keeps the rule intact for taps, service
+  decisions and the backlight ramp alike. Still one task, one producer, no HAL
+  call: application -> service only.
 - **Night lamp (implemented):** `svc_led` (layer 5) owns the OFF / MANUAL /
   AUTO state machine, the Maghrib -> sunrise active window, the lux hysteresis
   (on below 10 lux, off above 20 lux, 5 s dwell), the colour fade, the palette

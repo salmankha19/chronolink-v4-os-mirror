@@ -31,7 +31,7 @@
  *     beat between two independent second boundaries (the same second shown
  *     twice, or skipped entirely) that a plain 1 Hz poll would produce. Four
  *     cheap getter calls per second cost nothing.
- *   - Render on change. An unchanged string submits nothing, so roughly one
+ *   - Render on change. An unchanged screen submits nothing, so roughly one
  *     frame per second reaches the 3-slot queue and it cannot fill.
  *   - Clear the screen on the first frame only. A full-screen DM_CMD_CLEAR
  *     costs ~15-20 ms of DMA and lazily allocates the driver's 8 kB fill
@@ -52,23 +52,27 @@
  * leaving core 1 to the display pump in core1_task, which blocks on the frame
  * queue and draws each frame as soon as it lands.
  *
- * The task owns three screens: the provisioning AP screen (one unified layout
+ * The task owns four screens: the provisioning AP screen (one unified layout
  * for both entry scenarios -- no credentials stored, and credential lockout),
- * and the two interactive pages below (clock face, control page). The clock face
- * is whichever face svc_config selects -- the classic layouts in this file or
- * the parchment face in display_faces.
+ * and the three screens painted below it (the classic clock face, the parchment
+ * face and the control page). The clock face is whichever face svc_config
+ * selects -- the classic layouts in this file or the parchment face in
+ * display_faces.
  * While the AP screen is up the loop submits one self-contained layout
- * (leading DM_CMD_CLEAR) and skips the page work entirely. s_last_text holds
- * the draw key of whatever is on the panel -- "AP_<ssid>_<8 hex digits>",
- * "FACE_..." / "F0T|..." (the face's own tick key) or "CTL_..." -- so an AP
- * re-entry, a page switch, a passphrase rotation, a style change or a time/date
- * change always forces a re-render. The AP key carries an FNV-1a hash of the
- * passphrase rather than the passphrase, because s_last_text is retained for
- * the whole run and the credential does not need to be: svc_network generates a
- * fresh random passphrase every time the AP starts, so "the hash changed" is
- * exactly "the passphrase rotated", and the key differs because the hash input
- * differs. The SSID stays in clear -- it is broadcast anyway and it is what a
- * human reads off the panel.
+ * (leading DM_CMD_CLEAR) and skips the page work entirely.
+ *
+ * RENDER ON CHANGE, WITHOUT A RETAINED KEY. What the panel shows is recorded as
+ * a (state, hash) pair: ui_state_t names the screen that owns the panel, and a
+ * 32-bit FNV-1a over that screen's own inputs names which version of it is up
+ * (see "Panel state" below). A screen repaints when either one differs, so an
+ * AP re-entry, a page switch, a passphrase rotation, a style change and a
+ * time/date change all force a re-render -- and no key string is built,
+ * compared or kept. The state is checked first, so a hash collision can only
+ * ever delay a redraw within one screen, never show the wrong one; and because
+ * nothing is retained, the provisioning credential does not outlive the frame
+ * that prints it. The passphrase enters the AP hash as bytes and is stored
+ * nowhere; the SSID does the same, which is a change of its own: the old key
+ * kept the SSID in clear for the whole run because the key itself was retained.
  *
  * Touch (Slice 2c of the night-lamp UI, see docs/night-lamp-design.md section
  * 3.1). The panel carries two pages, and both are owned by this one task:
@@ -115,7 +119,6 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <stdio.h>
-#include <inttypes.h>   /* PRIx32: the AP draw key's 8 hex digits */
 #include <string.h>
 #include <time.h>
 
@@ -142,37 +145,106 @@ typedef enum {
     UI_PAGE_CONTROL = 1,
 } ui_page_t;
 
-/* Draw-key prefixes. s_last_text holds the key of what is actually on the
-   panel, so its prefix is also how a page change is detected: switching pages
-   always yields a different key, and a page whose key does not match the panel
-   asks for a full clear before it paints. */
-#define UI_KEY_AP      "AP_"
-#define UI_KEY_FACE    "FACE_"
-#define UI_KEY_CONTROL "CTL_"
+/* --------------------------------------------------------------------------
+ * Panel state: what is on the glass, and which version of it
+ *
+ * Render-on-change has to answer two questions every poll: does the panel show
+ * the screen this branch is about to draw, and does it show the same VERSION of
+ * it? A retained key string answers both at once with one strcmp() over a
+ * ~120-byte buffer, which is what this file used to do: every renderer built a
+ * key ("AP_<ssid>_<8 hex>", "FACE_<clock>|<dates>|<banner>|<lamp>", "CTL_<7
+ * labels>", or the face's own tick key) and a prefix test told you which screen
+ * held the panel. The pair below answers the two questions separately, and
+ * better:
+ *
+ *   s_panel_state  which screen owns the panel. An enum, so "does the panel
+ *                  show the AP screen" is a comparison instead of a prefix test
+ *                  on a string, and a mistyped state is a compile error instead
+ *                  of a key that silently never matches.
+ *   s_panel_hash   FNV-1a over that screen's own inputs. 32 bits, so a
+ *                  collision is a 2^-32 miss on ONE poll of ONE screen -- and
+ *                  because the state is compared first, a collision can only
+ *                  delay a redraw, never swap two screens.
+ *
+ * UI_STATE_UNKNOWN means "the panel shows something this file did not record":
+ * the startup splash, a bake page in flight, or a panel re-initialised under
+ * us. It is the initial value and the value every invalidation path restores,
+ * and it matches no renderer, so the next poll repaints -- exactly the
+ * semantics of the empty key string it replaces.
+ *
+ * The pair replaces `char s_last_text[160]`, which held the key itself. The
+ * buffer also had a coupling worth naming: display_face0_key()'s worst case is
+ * 185 bytes (DF_KEY_FULL_MAX) and the widest configuration this file can
+ * actually hand it measures 156, so the copy fit -- with three bytes to spare
+ * and nothing in the type system saying so. Hashing the key in place removes
+ * the copy, the bound and the coupling.
+ * -------------------------------------------------------------------------- */
+typedef enum {
+    UI_STATE_UNKNOWN = 0,   /* nothing recorded: the panel is not ours to trust */
+    UI_STATE_AP,            /* provisioning AP screen */
+    UI_STATE_FACE,          /* classic clock face (this file) */
+    UI_STATE_FACE0,         /* parchment face (display_faces) */
+    UI_STATE_CONTROL,       /* control page */
+} ui_state_t;
 
-/* FNV-1a, 32-bit. Used for ONE thing: the AP draw key records that the
-   passphrase is, never what it is, so s_last_text -- a buffer that lives for the
-   whole run and gets logged next to every other key -- no longer holds the
-   provisioning credential. The passphrase itself still reaches the frame that
-   draws it on the panel (that is the whole point of the AP screen); it just does
-   not outlive that frame in a retained string.
+/* FNV-1a, 32-bit: one xor and one multiply per byte, no table, no allocation,
+   no dependence on libc's locale. Three shapes of the same loop:
+     ui_fnv1a32(s)       a whole string, seeded with the FNV offset basis
+     ui_hash_str(h, s)   one string folded into a running hash
+     ui_hash_mix(h, v)   one 32-bit word folded in, little-endian byte order
+   and two composed ones, which are what the renderers use:
+     ui_hash_begin(st)   seed a screen's hash with its own state tag mixed in,
+                         so the same inputs on two screens cannot collide
+     ui_hash_field(h,s)  fold one string field in as ONE word (its own
+                         ui_fnv1a32()), which is what keeps the field boundaries
+                         unambiguous: "AB" then "C" and "A" then "BC" are two
+                         words either way, but different ones, instead of the
+                         same five bytes through one loop.
+   Folding each field whole also means a field can grow (the clock line gaining
+   a suffix, a date line gaining a year digit) without widening anything here.
 
    No host test covers this: ui_producer needs ESP-IDF headers (FreeRTOS queues,
-   esp_log, the svc_* APIs), so there is no host suite to run it in. The property
-   is therefore argued by construction, straight from the key: the key is
-   UI_KEY_AP + ssid + "_" + 8 hex digits of ui_fnv1a32(pass); svc_network
-   generates a fresh random passphrase on every AP start, so a rotation changes
-   the hash input, the hash, the key, and therefore the strcmp() against
-   s_last_text that decides whether to repaint. The only way a rotation is missed
-   is a 32-bit hash collision. */
-static uint32_t ui_fnv1a32(const char *s)
+   esp_log, the svc_* APIs), so there is no host suite to run it in. What is
+   checkable without one is checked here -- the _Static_asserts bound the
+   strings that are DRAWN, which is the part a silent truncation would corrupt
+   -- and the rest is argued by construction: every field a screen draws is
+   folded in next to the snprintf() that produces it, so a new field is one line
+   away from the hash that must include it. A field that is drawn but not folded
+   would make the panel stale until the next change. */
+#define UI_FNV_OFFSET 2166136261u
+#define UI_FNV_PRIME  16777619u
+
+static uint32_t ui_hash_str(uint32_t h, const char *s)
 {
-    uint32_t h = 2166136261u;
     for (; *s; ++s) {
         h ^= (uint8_t)*s;
-        h *= 16777619u;
+        h *= UI_FNV_PRIME;
     }
     return h;
+}
+
+static uint32_t ui_hash_mix(uint32_t h, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) {
+        h ^= (uint8_t)(v >> (8 * i));
+        h *= UI_FNV_PRIME;
+    }
+    return h;
+}
+
+static uint32_t ui_fnv1a32(const char *s)
+{
+    return ui_hash_str(UI_FNV_OFFSET, s);
+}
+
+static uint32_t ui_hash_begin(ui_state_t st)
+{
+    return ui_hash_mix(UI_FNV_OFFSET, (uint32_t)st);
+}
+
+static uint32_t ui_hash_field(uint32_t h, const char *s)
+{
+    return ui_hash_mix(h, ui_fnv1a32(s));
 }
 
 /* Corner button on the face that opens the control page. Top-LEFT on purpose:
@@ -276,7 +348,12 @@ _Static_assert(sizeof(touch_event_payload_t) <= sizeof(((event_t *)0)->data),
                "touch_event_payload_t exceeds event_t.data size");
 
 static TaskHandle_t s_producer_task = NULL;
-static char s_last_text[160] = {0};   /* draw_key[160]; see the clock path */
+
+/* What the panel shows: which screen owns it, and which version of that screen.
+   The pair replaces the retained draw-key string -- see "Panel state" above.
+   Written only by the producer task, and only after a frame was accepted. */
+static ui_state_t s_panel_state = UI_STATE_UNKNOWN;
+static uint32_t   s_panel_hash  = 0;
 
 /* The panel generation this task last acted on (display_manager's recovery
    counter). A change means the panel was re-initialised, which leaves it
@@ -362,11 +439,17 @@ static bool         s_cfg_known = false;
                    in flight (all pages submitted)
      s_face0_pending  the corner SET button still has to be painted over the
                    finished bake (it is this file's chrome, not the face's)
-   The tick tier reuses s_last_text: whatever the face last painted -- bake or
-   tick -- is what is on the panel, and its key says so. */
+   The tick tier reuses s_panel_state / s_panel_hash: whatever the face last
+   painted -- bake or tick -- is what is on the panel, and the recorded pair says
+   so. A bake in flight leaves it UI_STATE_UNKNOWN, because the panel then holds
+   a picture no tick has painted over. */
 /* 256 bytes: display_face0_key()'s own worst case (the style block plus nine
    numerics and three text fields) is 185 and the bake key's is 156, so this
-   buffer is never the reason a key comes back 0. */
+   buffer is never the reason a key comes back 0. The bake key stays an exact
+   string compare on purpose -- both sides are built by the same function into
+   this same-sized buffer, so exactness costs nothing here, and a false match
+   would leave the wrong picture on the panel without ever re-baking it. The
+   tick key needs no retained copy at all: it is hashed in place. */
 static char    s_face0_key[256] = {0};
 static uint8_t s_face0_page = DF_FACE0_BAKE_FRAMES;
 static bool    s_face0_set_pending = false;
@@ -1155,30 +1238,22 @@ static void draw_control_button(dm_frame_t *frame, uint8_t *n,
 /* Build and submit the control page. Returns true when a frame was accepted, so
    the caller knows the panel shows this page now (and can drop first_frame).
 
-   The key covers the page and every value the page displays, so a tap, an
-   svc_led decision (AUTO switching the lamp at Maghrib) and an svc_backlight
-   AUTO ramp all reach the panel through the same render-on-change path -- there
-   is no per-frame repaint and no second producer. */
+   The hash covers every label the page displays, so a tap, an svc_led decision
+   (AUTO switching the lamp at Maghrib) and an svc_backlight AUTO ramp all reach
+   the panel through the same render-on-change path -- there is no per-frame
+   repaint and no second producer. */
 static bool render_control_page(bool need_clear)
 {
     char labels[UI_BTN_COUNT][UI_LABEL_MAX];
-    char draw_key[160];
-
-    /* "CTL_" + seven (UI_LABEL_MAX - 1)-column labels + six separators + NUL
-       = 116, so the 160-byte buffer cannot be why a key is short. */
-    _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_CONTROL) - 1u)
-                                   + UI_BTN_COUNT * (UI_LABEL_MAX - 1)
-                                   + (UI_BTN_COUNT - 1) + 1u,
-                   "the control-page draw key must hold every padded label");
 
     build_control_labels(labels);
 
-    snprintf(draw_key, sizeof draw_key, UI_KEY_CONTROL "%s|%s|%s|%s|%s|%s|%s",
-             labels[UI_BTN_MODE], labels[UI_BTN_BRI_DOWN], labels[UI_BTN_BRI_UP],
-             labels[UI_BTN_CYCLE], labels[UI_BTN_FACE], labels[UI_BTN_BL_AUTO],
-             labels[UI_BTN_BACK]);
+    uint32_t hash = ui_hash_begin(UI_STATE_CONTROL);
+    for (int i = 0; i < (int)UI_BTN_COUNT; i++) {
+        hash = ui_hash_field(hash, labels[i]);
+    }
 
-    if (strcmp(draw_key, s_last_text) == 0) {
+    if (s_panel_state == UI_STATE_CONTROL && s_panel_hash == hash) {
         return false;   /* nothing the page shows has changed */
     }
 
@@ -1226,8 +1301,8 @@ static bool render_control_page(bool need_clear)
         return false;
     }
 
-    strncpy(s_last_text, draw_key, sizeof s_last_text - 1);
-    s_last_text[sizeof s_last_text - 1] = '\0';
+    s_panel_state = UI_STATE_CONTROL;
+    s_panel_hash  = hash;
     return true;
 }
 
@@ -1307,8 +1382,10 @@ static bool render_set_overlay(void)
  *         tick paints over it, only a bake does.
  *
  * Both keys are built by display_faces (it owns the format and therefore knows
- * which field belongs to which tier); this file only compares them. s_last_text
- * is used as the tick key because it holds the key of whatever is on the panel.
+ * which field belongs to which tier); this file only compares them -- the bake
+ * key exactly, the tick key by folding it into the panel state, which is what
+ * tells the tick whether it still owns the glass (the classic face, the AP
+ * screen and the control page all record a different state).
  */
 static bool render_face0(void)
 {
@@ -1363,9 +1440,12 @@ static bool render_face0(void)
             strncpy(s_face0_key, key, sizeof s_face0_key - 1);
             s_face0_key[sizeof s_face0_key - 1] = '\0';
             /* Page 0 cleared the panel and no tick has painted over the bake
-               yet, so forget the last tick key: otherwise the first tick after a
-               bake would be skipped as "already on the panel". */
-            s_last_text[0] = '\0';
+               yet, so forget the last tick state: otherwise the first tick after
+               a bake would be skipped as "already on the panel". UI_STATE_UNKNOWN
+               says exactly that -- the panel holds the bake, which no tick
+               recorded here painted. */
+            s_panel_state = UI_STATE_UNKNOWN;
+            s_panel_hash  = 0;
             /* Page 0 also wiped the SET overlay, which the face does not draw.
                It goes out on the next poll: one frame per poll is the rule. */
             s_face0_set_pending = true;
@@ -1389,7 +1469,12 @@ static bool render_face0(void)
         return true;
     }
 
-    if (strcmp(key, s_last_text) == 0) {
+    /* The face owns the key format, so the hash is taken over the key rather
+       than over this file's idea of the fields -- and it is taken in place,
+       with no copy of a key that can be up to 185 bytes long. */
+    const uint32_t h = ui_hash_field(ui_hash_begin(UI_STATE_FACE0), key);
+
+    if (s_panel_state == UI_STATE_FACE0 && s_panel_hash == h) {
         return true;   /* nothing the face shows has changed */
     }
 
@@ -1401,15 +1486,101 @@ static bool render_face0(void)
             return true;
         }
         if (!display_manager_submit_frame(&frame)) {
-            /* s_last_text is left alone, so the same tick is retried next
-               poll. */
+            /* The recorded state is left alone, so the same tick is retried
+               next poll. */
             ESP_LOGW(TAG, "face 0 tick submit failed");
             return true;
         }
     }
 
-    strncpy(s_last_text, key, sizeof s_last_text - 1);
-    s_last_text[sizeof s_last_text - 1] = '\0';
+    s_panel_state = UI_STATE_FACE0;
+    s_panel_hash  = h;
+    return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Provisioning AP screen
+ * -------------------------------------------------------------------------- */
+
+/* Draw the provisioning screen when svc_network is in AP mode. Returns true when
+   AP mode owns the panel this poll -- including the poll where the identity is
+   not ready yet and nothing is drawn -- so the caller skips the page work either
+   way.
+
+   CR #4: one screen for both entry scenarios (no credentials stored at boot, and
+   credential lockout). svc_network_is_ap_mode() covers both and the identity is
+   "ChronoLink-<MAC4>" either way, so there is one branch, not two. */
+static bool render_ap_screen(void)
+{
+    if (!svc_network_is_ap_mode()) {
+        return false;
+    }
+
+    /* 33 = worst-case 802.11 SSID (32) + NUL; 17 = the 16-char passphrase + NUL.
+       Both getters fail closed on a too-small buffer and while the identity is
+       not ready, so a partial identity can never be drawn. */
+    char ssid[33] = {0};
+    char pass[17] = {0};
+
+    /* AP mode can end between the predicate above and these calls (recovery
+       idle/absolute timeout, stop from a worker); both then return
+       ESP_ERR_INVALID_STATE. Skip the frame and retry next poll -- never draw
+       stale or empty strings, and never hash half an identity. */
+    if (svc_network_get_ap_ssid(ssid, sizeof(ssid)) != ESP_OK ||
+        svc_network_get_ap_passphrase(pass, sizeof(pass)) != ESP_OK) {
+        return true;
+    }
+
+    /* Both identity strings enter the hash and neither is retained: there is no
+       key buffer and no copy of the credential anywhere in this file. A rotation
+       cannot go unnoticed -- svc_network gives the AP a new random passphrase
+       every time it starts, so the bytes folded in here change with it, the hash
+       changes, the comparison below fails and the screen repaints. A 32-bit
+       collision (2^-32) would leave the previous passphrase on the panel until
+       the next change; retaining the plaintext for the whole run, which is what
+       the draw key did before it started hashing the credential, is a certainty
+       rather than a probability. */
+    uint32_t h = ui_hash_begin(UI_STATE_AP);
+    h = ui_hash_field(h, ssid);
+    h = ui_hash_field(h, pass);
+
+    if (s_panel_state == UI_STATE_AP && s_panel_hash == h) {
+        return true;   /* the panel already shows this identity */
+    }
+
+    dm_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.flags = DM_FRAME_FLAG_NONE;
+
+    /* 9 commands (1 clear + 8 text) against DM_MAX_CMDS_PER_FRAME 16. Longest
+       string is the 15-char SSID; DM_MAX_TEXT_LEN is 32, i.e. 31 usable chars. */
+    uint8_t n = 0;
+    dm_cmd_clear(&frame.cmds[n++], UI_COLOR_BLACK);
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 30, 1, 24,
+                            "WiFi Provisioning Mode");
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 70, 1, 18,
+                            "Connect to:");
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 95, 1, 18, ssid);
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 125, 1, 18,
+                            "Password:");
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 150, 1, 18, pass);
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 180, 1, 18,
+                            "Open Browser:");
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 205, 1, 18,
+                            "192.168.4.1");
+    dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 235, 1, 16,
+                            "Auto-exits when idle");
+    frame.cmd_count = n;
+
+    if (!display_manager_submit_frame(&frame)) {
+        ESP_LOGW(TAG, "AP frame submit failed");
+        return true;
+    }
+
+    /* Record the state only after a successful submit, so a dropped frame is
+       retried on the next poll (same as the clock path). */
+    s_panel_state = UI_STATE_AP;
+    s_panel_hash  = h;
     return true;
 }
 
@@ -1445,115 +1616,42 @@ static void ui_producer_task(void *arg)
            after DM_RECOVERY_FAIL_THRESHOLD consecutive router failures, and the
            ST7796S init sequence it runs ends with a full-screen clear: the panel
            comes back blank. Its generation counter is how this task learns that.
-           THIS IS REQUIRED, not tidiness -- without it s_last_text still holds
-           the key of the picture that was on the panel before the re-init, every
-           render path below sees "already drawn", submits nothing, and the clock
-           stays blank for ever. Dropping the key makes the next poll repaint
-           from scratch; face0_forget() drops the bake key for the same reason
-           (its key describes a picture the re-init erased, and a stale key would
-           skip the re-bake); first_frame makes the clock path emit the
-           DM_CMD_CLEAR that wipes whatever the init sequence left. */
+           THIS IS REQUIRED, not tidiness -- without it the recorded state and
+           hash still describe the picture that was on the panel before the
+           re-init, every render path below sees "already drawn", submits
+           nothing, and the clock stays blank for ever. UI_STATE_UNKNOWN is that
+           invalidation: it matches no renderer, so the next poll repaints from
+           scratch. face0_forget() drops the bake key for the same reason (its
+           key describes a picture the re-init erased, and a stale key would skip
+           the re-bake); first_frame makes the clock path emit the DM_CMD_CLEAR
+           that wipes whatever the init sequence left. */
         uint32_t panel_gen = display_manager_get_panel_generation();
         if (panel_gen != s_panel_generation_seen) {
             s_panel_generation_seen = panel_gen;
-            s_last_text[0] = '\0';
+            s_panel_state = UI_STATE_UNKNOWN;
+            s_panel_hash  = 0;
             face0_forget();
             first_frame = true;
         }
 
-        /* CR #4: single provisioning AP screen. svc_network_is_ap_mode() covers
-           both entry scenarios -- no credentials stored at boot, and credential
-           lockout -- and the identity is "ChronoLink-<MAC4>" either way, so
-           there is one branch, not two. */
-        if (svc_network_is_ap_mode()) {
-            /* 33 = worst-case 802.11 SSID (32) + NUL; 17 = the 16-char
-               passphrase + NUL. Both getters fail closed on a too-small buffer
-               and while the identity is not ready, so a partial identity can
-               never be drawn. */
-            char ssid[33] = {0};
-            char pass[17] = {0};
-
-            /* AP mode can end between the predicate above and these calls
-               (recovery idle/absolute timeout, stop from a worker); both then
-               return ESP_ERR_INVALID_STATE. Skip the frame and retry next
-               poll -- never draw stale or empty strings, and never build a key
-               from half an identity. */
-            if (svc_network_get_ap_ssid(ssid, sizeof(ssid)) != ESP_OK ||
-                svc_network_get_ap_passphrase(pass, sizeof(pass)) != ESP_OK) {
-                continue;
-            }
-
-            char draw_key[48];
-
-            /* "AP_" + a 32-character SSID + "_" + 8 hex digits of the
-               passphrase hash + NUL = 45; the SSID getter is given exactly that
-               maximum. The passphrase contributes a fixed 8 characters however
-               long it is, so neither this buffer nor s_last_text has to grow
-               with the credential -- and the credential is no longer in either
-               of them. */
-            _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_AP) - 1u)
-                                           + 32u + 1u + 8u + 1u,
-                           "the AP draw key must hold the widest SSID and the "
-                           "passphrase hash");
-
-            /* A rotation cannot go unnoticed: svc_network gives the AP a new
-               random passphrase every time it starts, so a rotation changes the
-               bytes fed to ui_fnv1a32(), the hash changes with them, the key
-               differs, strcmp() below fails and the screen repaints. A 32-bit
-               collision (2^-32) would instead leave the previous passphrase on
-               the panel -- a one-in-four-billion miss, versus retaining the
-               plaintext in s_last_text for the whole run, which is a certainty. */
-            snprintf(draw_key, sizeof draw_key, UI_KEY_AP "%s_%08" PRIx32,
-                     ssid, ui_fnv1a32(pass));
-
-            if (strcmp(draw_key, s_last_text) != 0) {
-                dm_frame_t frame;
-                memset(&frame, 0, sizeof(frame));
-                frame.flags = DM_FRAME_FLAG_NONE;
-
-                /* 9 commands (1 clear + 8 text) against
-                   DM_MAX_CMDS_PER_FRAME 16. Longest string is the 15-char
-                   SSID; DM_MAX_TEXT_LEN is 32, i.e. 31 usable chars. */
-                uint8_t n = 0;
-                dm_cmd_clear(&frame.cmds[n++], UI_COLOR_BLACK);
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 30, 1, 24,
-                                        "WiFi Provisioning Mode");
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 70, 1, 18,
-                                        "Connect to:");
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 95, 1, 18, ssid);
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 125, 1, 18,
-                                        "Password:");
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 150, 1, 18, pass);
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 180, 1, 18,
-                                        "Open Browser:");
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 205, 1, 18,
-                                        "192.168.4.1");
-                dm_cmd_draw_text_scaled(&frame.cmds[n++], 10, 235, 1, 16,
-                                        "Auto-exits when idle");
-                frame.cmd_count = n;
-
-                if (!display_manager_submit_frame(&frame)) {
-                    ESP_LOGW(TAG, "AP frame submit failed");
-                } else {
-                    /* Copy only after a successful submit, so a dropped frame
-                       is retried on the next poll (same as the clock path). */
-                    strncpy(s_last_text, draw_key, sizeof(s_last_text) - 1);
-                    s_last_text[sizeof(s_last_text) - 1] = '\0';
-                }
-            }
+        /* Provisioning AP screen (see render_ap_screen()): while AP mode owns
+           the panel the loop does no page work at all. */
+        if (render_ap_screen()) {
             continue; /* Skip the clock logic below */
         }
 
         /* If we just left AP mode, force a full redraw. first_frame matters
            here: it is what emits the DM_CMD_CLEAR, and the AP screen paints
            outside the clock's own rects (down to y=235), so without the clear
-           its lines would survive underneath the clock. The AP key is compared
-           by prefix because it embeds the SSID and the passphrase hash. The page
-           is left alone: whatever was up before provisioning comes back, and its
-           prefix (FACE_/CTL_) differs from AP_'s, so the clear happens either
-           way. */
-        if (strncmp(s_last_text, UI_KEY_AP, sizeof(UI_KEY_AP) - 1) == 0) {
-            s_last_text[0] = '\0';
+           its lines would survive underneath the clock. The state says whether
+           the panel still holds the AP screen, and resetting it to
+           UI_STATE_UNKNOWN is what makes the next render repaint. The page is
+           left alone: whatever was up before provisioning comes back, and its
+           state (FACE / FACE0 / CONTROL) differs from UNKNOWN, so the clear
+           happens either way. */
+        if (s_panel_state == UI_STATE_AP) {
+            s_panel_state = UI_STATE_UNKNOWN;
+            s_panel_hash  = 0;
             first_frame = true;
             /* Taps made at the provisioning screen are not commands to the
                clock: drop whatever queued while the AP screen owned the panel
@@ -1591,9 +1689,7 @@ static void ui_producer_task(void *arg)
            point of an on-device control page. */
         if (s_page == UI_PAGE_CONTROL) {
             const bool need_clear =
-                first_frame ||
-                (strncmp(s_last_text, UI_KEY_CONTROL,
-                         sizeof(UI_KEY_CONTROL) - 1) != 0);
+                first_frame || (s_panel_state != UI_STATE_CONTROL);
 
             if (render_control_page(need_clear)) {
                 first_frame = false;
@@ -1676,26 +1772,14 @@ static void ui_producer_task(void *arg)
            its own tick with no event to announce it. */
         refresh_lamp_label();
 
-        /* Unique hash including the page, the dates, the banner state and the
-           lamp badge forces redraws on transitions (page switch, midnight, RTC
-           trust change, banner show/hide, svc_led switching the lamp on or
-           off). Worst case, counted from the types the format string is handed
-           and not from the sizes of the arrays that hold them:
-             buf         "%d:%02d%s%s%s": 11 + 1 + 3 + 2 + 9 + 5   = 31
-                         (int %d, ':', %02d, AM/PM, " *no sync", " *upd")
-             greg_date   "%a %d %b %Y"                              = 11
-             hijri_date  "%02u/%02u/%u": 2 + 1 + 2 + 1 + 5          = 11
-             s_lamp_label  UI_LAMP_LABEL_W padded columns           = 16
-             draw_key    "FACE_" 5 + the four fields + 4 "|" + 11
-                         (the %d of a bool) + NUL                    = 138
-           so the 160-byte buffer keeps 22 bytes of headroom. (This comment
-           used to sum the array sizes and claim 131, which is not the bound the
-           format string needs.) The asserts below compare against each field's
-           CAPACITY, an upper bound on the worst case above, so they stay true
-           if a field ever grows -- and they stop this comment going stale
-           again. */
-        char draw_key[160];
-
+        /* Every value this face draws enters the hash -- the clock line, both
+           dates, the banner state and the lamp badge -- so the panel repaints on
+           exactly the transitions that change it: a new minute, midnight, an RTC
+           trust change, the banner appearing or expiring, and svc_led switching
+           the lamp on or off. The asserts below bound the strings that are DRAWN
+           (they are what keeps snprintf() from truncating text that reaches the
+           panel); the 160-byte key buffer that used to be sized here, and its
+           headroom arithmetic, are gone. */
         _Static_assert(sizeof buf >= 31u + 1u,
                        "the 12-hour clock line must hold AM/PM, the sync "
                        "suffix and the regeneration marker");
@@ -1703,16 +1787,15 @@ static void ui_producer_task(void *arg)
                        "the Gregorian date line must hold \"%a %d %b %Y\"");
         _Static_assert(sizeof hijri_date >= 11u + 1u,
                        "the Hijri date line must hold a uint16_t year");
-        _Static_assert(sizeof draw_key >= (sizeof(UI_KEY_FACE) - 1u)
-                                       + (sizeof buf - 1u)
-                                       + (sizeof greg_date - 1u)
-                                       + (sizeof hijri_date - 1u)
-                                       + 11u + UI_LAMP_LABEL_W + 4u + 1u,
-                       "the clock draw key must hold every field it hashes");
-        snprintf(draw_key, sizeof(draw_key), UI_KEY_FACE "%s|%s|%s|%d|%s",
-                 buf, greg_date, hijri_date, (int)show_banner, s_lamp_label);
 
-        if (strcmp(draw_key, s_last_text) == 0) {
+        uint32_t h = ui_hash_begin(UI_STATE_FACE);
+        h = ui_hash_field(h, buf);
+        h = ui_hash_field(h, greg_date);
+        h = ui_hash_field(h, hijri_date);
+        h = ui_hash_mix(h, show_banner ? 1u : 0u);
+        h = ui_hash_field(h, s_lamp_label);
+
+        if (s_panel_state == UI_STATE_FACE && s_panel_hash == h) {
             continue;
         }
 
@@ -1736,15 +1819,15 @@ static void ui_producer_task(void *arg)
 
         uint8_t n = 0;
 
-        /* A clear is needed whenever the panel is not already showing this
-           page: first_frame covers the splash and the return from the AP
-           screen, and the key prefix covers a page switch (the CONTROL page's
-           key starts with CTL_). first_frame is dropped only after a
-           successful submit below, so a dropped frame retries the clear
-           instead of leaving the splash text underneath. */
+        /* A clear is needed whenever the panel is not already showing THIS
+           face: first_frame covers the splash and the return from the AP screen,
+           and the state covers every other handover -- the control page, the
+           parchment face (UI_STATE_FACE0) and the unknown state a finished bake
+           leaves behind. first_frame is dropped only after a successful submit
+           below, so a dropped frame retries the clear instead of leaving the
+           splash text underneath. */
         const bool face_clear =
-            first_frame ||
-            (strncmp(s_last_text, UI_KEY_FACE, sizeof(UI_KEY_FACE) - 1) != 0);
+            first_frame || (s_panel_state != UI_STATE_FACE);
 
         if (face_clear) {
             dm_cmd_clear(&frame.cmds[n++], UI_COLOR_BLACK);
@@ -1840,8 +1923,8 @@ static void ui_producer_task(void *arg)
                dropped frame must retry the clear, or the splash text survives
                underneath the clock. */
             first_frame = false;
-            strncpy(s_last_text, draw_key, sizeof s_last_text - 1);
-            s_last_text[sizeof(s_last_text) - 1] = '\0';
+            s_panel_state = UI_STATE_FACE;
+            s_panel_hash  = h;
         }
     }
 }
@@ -1916,14 +1999,17 @@ void ui_producer_start(void)
 
     /* 7168 B, not the original 3072 (4096 since Slice 1, 5120 since Slice 2c,
        6144 since the parchment face, 7168 since the face-0 config contract):
-       the task holds a whole dm_frame_t (~700 B) plus the draw key and the
-       label/date strings, drains an event_t and a svc_led_state_t snapshot, the
-       control-page path builds a second frame (a button rect + label per row)
-       inside render_control_page(), and render_face0() adds a
-       display_face_geom_t (~400 B), a display_face_data_t, a 256-byte key, the
-       wider display_face_style_t (~50 B) and, inside the face, a
-       df_hero_layout_t with the pill rects. Nothing measures the high-water
-       mark and an overflow here reboots the clock, so the margin is deliberate. */
+       the task holds a whole dm_frame_t (~700 B) plus the label/date strings,
+       drains an event_t and a svc_led_state_t snapshot, the control-page path
+       builds a second frame (a button rect + label per row) inside
+       render_control_page(), and render_face0() adds a display_face_geom_t
+       (~400 B), a display_face_data_t, a 256-byte key, the wider
+       display_face_style_t (~50 B) and, inside the face, a df_hero_layout_t with
+       the pill rects. The three draw-key buffers this used to list (48 + 160 +
+       160 B) are gone -- the screens are hashed in place now -- and the 7168 is
+       kept as margin rather than shaved to a number nobody has measured.
+       Nothing measures the high-water mark and an overflow here reboots the
+       clock, so the margin is deliberate. */
     if (xTaskCreatePinnedToCore(ui_producer_task, "ui_prod", 7168, NULL,
                                 tskIDLE_PRIORITY + 2, &s_producer_task, 0) != pdPASS) {
         ESP_LOGE(TAG, "failed to create producer task");
