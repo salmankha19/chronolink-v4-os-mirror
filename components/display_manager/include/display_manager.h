@@ -5,6 +5,17 @@
 #include <stddef.h>
 #include "hal_gfx.h"
 
+/* Truncation guard in dm_copy_text() -- test-hook builds only. Both headers are
+   freestanding C, not ESP-IDF, so the property this header is counted on for
+   still holds with the guard compiled in: display_faces.h is included by
+   display_faces_host_tests, which has no stubs directory because nothing it
+   compiles includes an ESP-IDF header. Do not replace this with esp_log.h --
+   that would drag an ESP-IDF header into a pure component. */
+#ifdef CHRONOLINK_TEST_HOOKS
+#include <assert.h>
+#include <string.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +38,11 @@ extern "C" {
  *   - Zero heap allocation after init.
  *   - Frame struct is small enough to be copied by value into the FreeRTOS queue.
  *   - Icon registry holds const flash pointers for zero-copy blitting.
+ *   - No ESP-IDF and no FreeRTOS header, ever: the only conditional includes are
+ *     the freestanding <assert.h> and <string.h>, and only under
+ *     CHRONOLINK_TEST_HOOKS (see dm_copy_text()). display_faces.h is included by
+ *     display_faces_host_tests, which stubs nothing because nothing it compiles
+ *     needs stubbing.
  * -------------------------------------------------------------------------- */
 
 #define DM_MAX_CMDS_PER_FRAME 16
@@ -288,12 +304,39 @@ static inline void dm_cmd_fill_round_rect(dm_cmd_t *c, int16_t x, int16_t y,
  *   - Zero-filling the tail makes the command byte-for-byte deterministic: two
  *     frames that draw the same text are then identical regardless of what the
  *     caller had on its stack past the NUL.
+ *   - Truncation itself is still silent in production: 31 characters fit, the
+ *     32nd onwards is dropped. In a test-hook build the copy is *checked*
+ *     instead (see the guard below), so a producer that hands over an over-long
+ *     string fails on the bench rather than shipping a cut-off line. What the
+ *     guard cannot see is a producer that truncates the line itself before
+ *     calling -- face0_parchment.c's bounded snprintf, ui_producer.c's SSID.
  *
  * text == NULL clears the buffer, which is what the old ternary did. */
 static inline void dm_copy_text(char dst[DM_MAX_TEXT_LEN], const char *text) {
     size_t i = 0;
 
     if (text) {
+#ifdef CHRONOLINK_TEST_HOOKS
+        /* Test-hook builds only: -DCHRONOLINK_TEST_HOOKS=1, i.e.
+           [env:single_mcu_test] (platformio.ini:31) and the two host suites that
+           include this header. An over-long string is cut to 31 characters
+           below, which can hide a producer bug -- an unexpectedly long mosque
+           label, SSID or date line -- behind a picture that still looks
+           plausible, so fail loudly where a bench can see it.
+
+           strlen() stops at the caller's NUL, so the check reads no further than
+           the copy loop already does. Deliberately NOT text[DM_MAX_TEXT_LEN - 1]:
+           the producers really pass char[17] and char[24] objects (see above),
+           and probing index 31 is the out-of-bounds read fixed on 2026-12-07.
+
+           CHRONOLINK_TEST_HOOKS rather than NDEBUG, for the reason recorded at
+           hal_display_st7796s.c:179: ESP-IDF 6 defines NDEBUG in no build, so an
+           NDEBUG gate would ship in every image. With the macro absent, this
+           strlen and this assert both preprocess away -- the production image
+           carries no length scan at all. */
+        assert(strlen(text) < (size_t)DM_MAX_TEXT_LEN &&
+               "text exceeds DM_MAX_TEXT_LEN, would be silently truncated");
+#endif
         while (i < (size_t)(DM_MAX_TEXT_LEN - 1) && text[i] != '\0') {
             dst[i] = text[i];
             i++;

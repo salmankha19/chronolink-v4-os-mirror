@@ -1676,8 +1676,9 @@ reported.
   read never leaves the caller's object and the command stays byte-for-byte
   deterministic: two frames that draw the same text compare equal regardless of
   what was on the caller's stack past the NUL. Truncation at 31 characters is
-  unchanged -- this is not B5 in [DEFERRED_WORK.md](DEFERRED_WORK.md), which is
-  about announcing a truncation, not about the read.
+  unchanged by that fix -- announcing it is B5 in
+  [DEFERRED_WORK.md](DEFERRED_WORK.md), done separately; see "Text truncation
+  guard in `dm_copy_text()`" below.
 - **Evidence for the fix:** the header is included by six TUs -- `core_os.c`,
   `display_manager.c`, `ui_producer.c`, and `display_faces.c`,
   `face_assets.c`, `face0_parchment.c` (the latter three through
@@ -1921,7 +1922,7 @@ cannot be turned). All are harmless today; two are now gone:
 | `CONFIG_CHRONOLINK_V4_DISPLAY` | `hal_init.c` — `#ifdef` at 18 and a `#ifdef/#else/#endif` wrapping the display init (before the edit: lines 124 / 160 / 167) | no Kconfig defines it, so it was always false: only the `#else` branch ever compiled, and both branches called `HAL_Display_Init()` identically. **Removed 2026-12-08** |
 | `CONFIG_CHRONOLINK_GFX_WIDTH` / `_GFX_HEIGHT` | `hal_init.c` (before the edit: lines 141-142) | inside a commented-out block; never preprocessor-visible. Removed with that block |
 | `CONFIG_CHRONOLINK_HAL_SENSOR_BME280` / `_VEML7700` | `components/hil/include/sensor_api.h:25`, `:30` | comment text only; the real gate is `PDL_HAS_SENSOR_BME280` (`hal_init.c:143`). No action |
-| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829`, `:2184` | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:31`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:179` scratch-ownership assert reads the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
+| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829`, `:2184` | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:31`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:179` scratch-ownership assert and the `display_manager.h:319` `dm_copy_text()` truncation guard read the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
 
 **The two neighbouring Kconfigs:**
 
@@ -2156,6 +2157,88 @@ The host double gained `TaskHandle_t` and a fixed non-NULL
 `xTaskGetCurrentTaskHandle()` (`gfx_font_host_tests/stubs/freertos/FreeRTOS.h`) so
 the first-claim branch actually runs instead of the assert passing by accident on
 `NULL == NULL`.
+
+### Text truncation guard in `dm_copy_text()` (2026-12-09)
+
+`dm_cmd_draw_text()`, `dm_cmd_draw_text_scaled()` and `dm_cmd_draw_text_tint()`
+copy a producer's string into `char text[DM_MAX_TEXT_LEN]` -- 32 bytes, 31 usable
+-- and up to now everything from the 32nd character on was dropped without a
+word. A producer bug (a mosque label, SSID or date line that grew past the
+buffer) therefore reached the glass as a plausible-looking cut-off line instead
+of as an error. That is B5 in [DEFERRED_WORK.md](DEFERRED_WORK.md).
+
+Step 0 moved the fix. The copy is *not* in `display_manager.c`: that file only
+forwards `cmd->arg.text*.text` to `font_engine_draw_text*()` at dispatch time, by
+which point the dropped characters are gone and truncation is undetectable. It is
+one header-only helper, `dm_copy_text()` (`display_manager.h:315`), and all three
+builders call it, so the guard goes there and covers all three at once.
+
+`ESP_LOGW` was the first choice and was rejected on an invariant, not on taste:
+`display_manager.h` must stay free of ESP-IDF headers, because `display_faces.h`
+is included by `display_faces_host_tests`, which has no `stubs/` directory
+precisely because nothing it compiles includes an ESP-IDF header
+(`display_faces_host_tests/Makefile:13`, `display_manager.h:145-150`,
+`display_manager.c:12-18`, `display_faces.h:34-36`, `gfx_font_host_tests/Makefile:60`).
+The guard is therefore `assert()` under the plain `CHRONOLINK_TEST_HOOKS` macro --
+the same lever as the ST7796S scratch-ownership assert above -- with `<assert.h>`
+and `<string.h>` as the only conditional includes, both freestanding C. No stub
+appears anywhere.
+
+Three details that are not accidental:
+
+- The length is measured with `strlen()`, which stops at the caller's NUL and so
+  reads no further than the copy loop already does. Probing
+  `text[DM_MAX_TEXT_LEN - 1]` instead would be an out-of-bounds read for the
+  `char[17]` / `char[24]` objects the producers really pass -- exactly the defect
+  fixed on 2026-12-07.
+- `CHRONOLINK_TEST_HOOKS`, never `NDEBUG`, for the reason recorded at
+  `hal_display_st7796s.c:179`: ESP-IDF 6 defines `NDEBUG` in no build, so an
+  `NDEBUG` gate would ship in every image.
+- The copy itself is untouched: 31 characters fit, the 32nd onwards is dropped,
+  the tail is still zero-filled. Nothing about what reaches the panel changed --
+  this only makes a bench notice.
+
+Verification:
+
+- **18 compiles, 6 TUs** (every TU that includes `display_manager.h`:
+  `display_manager.c`, `ui_producer.c`, `face0_parchment.c`, `display_faces.c`,
+  `face_assets.c`, `core_os.c`), each with the flags recorded in
+  `.pio/build/single_mcu/compile_commands.json` without the macro and again with
+  `-DCHRONOLINK_TEST_HOOKS=1`, plus `-O2` variants for the first three: **exit 0,
+  0 warnings, 0 errors** (the recorded flags carry `-Werror`).
+- **The gate is live in both directions, measured.** `nm -u` for `__assert_func`:
+  **0** on the production objects and **1** on the hook objects, in exactly the
+  TUs that instantiate a builder (`ui_producer.c`, `display_faces.c`).
+  `face0_parchment.c` and `display_manager.c` read 0/0 because neither calls a
+  text builder -- which is also why their object sizes are identical in both
+  builds (113,856 B and 45,936 B at `-Og`). Preprocessed: the guard's assert
+  message appears **0** times without the macro and **2** times with it, in both
+  TUs. `ui_producer.c`'s 15 other `__assert_func` references are pre-existing
+  (`configASSERT` / ESP-IDF) and stay put; the count moves 15 -> 16.
+- **Negative control** (throwaway TU in `%TEMP%`, host `gcc`, nothing in the tree
+  modified): 31 characters pass in both builds; a 32- and a 39-character string
+  make the production build print "no assert" and store a 31-character string,
+  while the hook build aborts with `Assertion failed: strlen(text) <
+  (size_t)DM_MAX_TEXT_LEN ... display_manager.h, line 337`; `text == NULL` takes
+  the clearing path in both. The boundary is exactly 31/32, so the guard cannot
+  false-positive on a full line.
+- **Host suites**: `gfx_font_host_tests` **97/0** and **101/0** with the
+  `HAL_GFX_InjectFailures` symbol check, `display_faces_host_tests` **185/0**,
+  `svc_backlight_host_tests` **48/0**, `prayer_host_tests` PASS -- all `make test`
+  exit 0, all counts unchanged from before the guard. `display_faces_host_tests`
+  now passes `-DCHRONOLINK_TEST_HOOKS=1` (`Makefile:37`), which its `nm` confirms
+  (`display_faces.o` carries `__assert_func`): face 0 is the tree's biggest text
+  producer, and that suite is the only place in CI that *executes* the guard,
+  because `firmware-ci.yml:63` builds only `[env:single_mcu]`.
+
+Scope note: the guard is compiled into `[env:single_mcu_test]` and the two host
+suites that include the header, and into nothing else. The production image
+(`[env:single_mcu]`, the one CI builds and the one that is flashed) carries no
+`strlen` call and no compare for it -- measured above, not assumed. It also only
+sees what is handed *to* a builder: a producer that truncates the line itself
+first -- `face0_parchment.c`'s `snprintf` into `char[DF_CMD_TEXT_MAX + 1]`,
+`ui_producer.c`'s 15-character SSID -- is still silent, and bounding a producer's
+own formatting is a separate job.
 
 ### Test Harness (v1)
 
