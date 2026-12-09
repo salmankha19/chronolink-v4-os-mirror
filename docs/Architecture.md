@@ -181,8 +181,10 @@ flowchart TB
   A non-zero `boot_manager_init()` ends `app_main()` there: nothing after it
   runs, the image is never marked valid, and `app_main()` calls
   `esp_ota_mark_app_invalid_rollback_and_reboot()` (reverting to the previous
-  OTA slot when there is one, without returning). The halt it falls back to
-  when there is no slot is DEFERRED_WORK.md A4.
+  OTA slot when there is one, without returning). When that returns there is
+  no candidate, so `app_main()` latches the WS2812B strip solid red through the
+  HIL (`led_api.h`; the RMT channel sits below `HAL_Init()`, so no service is
+  needed) and halts — DEFERRED_WORK.md A4.
 - `core_os_init()` creates the event bus and calls
   `display_manager_init()`. It returns `esp_err_t`: `ESP_ERR_NO_MEM` when a
   queue could not be created (fatal, before the bus exists), `ESP_OK` when

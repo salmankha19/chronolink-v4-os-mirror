@@ -150,7 +150,7 @@ watch. Bump the root `CMakeLists.txt` mtime before the next `pio run`.
 
 Paused. Do it only if the PCB is still un-ordered AND the layout stays clean.
 
-### A4. No rollback candidate: halt forever vs bounded restart vs visible fault indication
+### A4. No rollback candidate: halt forever vs bounded restart vs visible fault indication — **resolved 2026-12-09 (halt + solid red strip)**
 
 **Rolling back is not in question and was never removed.** When
 `boot_manager_init()` returns -1, `app_main()` calls
@@ -160,23 +160,49 @@ is never left running a half-initialised kernel. That call is retained from the
 pre-`feat/core-os-init-status` behaviour and it ignores nothing: its return
 value is checked.
 
-The open question is the branch where that call **returns**, i.e. no rollback
+The branch where that call **returns** is what this item was about: no rollback
 happened — factory-fresh device that was never OTA'd (single `app0`, no otadata
-candidate), or `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` off. Today: one `E` line
-naming `esp_err_to_name()`, then a deliberate `vTaskDelay` halt. Nothing
-retries, and nothing on the board shows the state.
+candidate), or `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` off. One `E` line names
+`esp_err_to_name()`, then a deliberate `vTaskDelay` halt. Nothing retries.
+
+**Decision (2026-12-09, branch `feat/boot-fault-led-indication`): halt forever,
+plus a visible fault indication.** Before halting, `app_main()` calls
+`hil_nightlamp_init()` and `hil_nightlamp_set_color(255, 0, 0)`, so the strip
+latches **solid red** and stays red: a unit in an enclosure can be told apart
+from a dead power supply without a serial cable. Bounded restart was rejected —
+with no candidate every attempt fails identically, so it would need a persisted
+NVS attempt counter inside the boot path, i.e. new state on the failure path,
+to ever stop. Implemented through the **HIL**, not the HAL: `led_api.h` is the
+layer that owns "whole strip, one colour" and the RGB -> GRB conversion
+(`hal_ws2812b.h` takes raw GRB bytes and has no pixel-count constant, so the
+HAL route would duplicate `HIL_NIGHTLAMP_LED_COUNT` in the app). No `#ifdef`
+gate either: there is no WS2812B Kconfig symbol and no `PDL_HAS_*` for the
+lamp, and the HIL already answers "no lamp pin" at runtime (`HAL_ERR_DEV` ->
+`false`), so `PDL_PIN_WS2812B_DIN` keeps its single source. Both returns are
+checked and a failure is logged, not escalated — the boot is over either way.
+Still true and unchanged: a failure *before* `HAL_Init()` leaves only the
+console, and `svc_led` must not be started from this path.
+
+**Verification.** Software: `main/main.c` compiles clean with the recorded
+`[env:single_mcu]` flags (`-Werror` on) at `-Og` and `-O2`, and with
+`-DCHRONOLINK_TEST_HOOKS=1`; the object gains exactly two undefined symbols —
+`hil_nightlamp_init`, `hil_nightlamp_set_color` — and no `xTaskCreate`, queue or
+`event_bus_*` symbol, so no task, subscription or service dependency was added.
+Hardware (pending): on a device with no rollback candidate (single `app0`,
+blank `otadata`), force `boot_manager_init()` to fail and confirm the strip
+latches red and stays red through the halt.
 
 | Option | Correct when | Wrong when |
 |---|---|---|
-| halt forever (current) | always safe: no loop, and the console names the stage | a deployed clock in an enclosure just looks dead; the owner has no way to tell it apart from a dead PSU |
+| halt forever (current, plus the red strip since 2026-12-09) | always safe: no loop, and the console names the stage | without the strip a deployed clock in an enclosure just looks dead; the owner has no way to tell it apart from a dead PSU |
 | bounded restart | the failure is transient (brown-out during HAL_Init) | with no candidate every attempt fails identically, so it needs a persisted NVS attempt counter — new state inside the boot path — to stop |
-| visible fault indication (WS2812B: `HAL_WS2812B_Init()` + `HAL_WS2812B_SetPixels()` from `app_main()`) | always, once `HAL_Init()` succeeded: the strip's RMT channel is below the failure point, so it can be driven with no service, no event bus and no display. `HAL_WS2812B_SetPixels()` is **not** lock-free — it takes the channel mutex with a bounded wait (`HAL_WS2812B_LOCK_TIMEOUT_MS`, 500 ms, hal_ws2812b.h:73-74) — but that is irrelevant on this path: no service has started, so nothing else can hold the mutex and the wait is never spent | a failure *before* `HAL_Init()` (NVS, FATFS) leaves nothing but the console; `svc_led` itself must not be started from here |
+| visible fault indication (WS2812B; **implemented 2026-12-09** as `hil_nightlamp_init()` + `hil_nightlamp_set_color()` from `app_main()` — the HIL, not `HAL_WS2812B_SetPixels()`, see the decision above) | always, once `HAL_Init()` succeeded: the strip's RMT channel is below the failure point, so it can be driven with no service, no event bus and no display. `HAL_WS2812B_SetPixels()` is **not** lock-free — it takes the channel mutex with a bounded wait (`HAL_WS2812B_LOCK_TIMEOUT_MS`, 500 ms, hal_ws2812b.h:73-74) — but that is irrelevant on this path: no service has started, so nothing else can hold the mutex and the wait is never spent | a failure *before* `HAL_Init()` (NVS, FATFS) leaves nothing but the console; `svc_led` itself must not be started from here |
 
 Also possible: a combination — bounded restart first, then a visible fault
 indication once the counter trips.
 
-**Not blocked on code.** What is missing is a decision about what a
-no-candidate device should look like to the person standing in front of it.
+**Decided, not blocked on code.** What a no-candidate device should look like to
+the person standing in front of it is now fixed: solid red strip, no restart.
 The rollback-candidate check (`esp_ota_get_running_partition()` vs
 `esp_ota_get_boot_partition()` plus `esp_ota_get_state_partition()`) is only
 needed if a variant *keeps running* or *restarts into the same slot*; the

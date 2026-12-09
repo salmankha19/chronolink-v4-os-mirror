@@ -1435,7 +1435,8 @@ for a refusing stub, which reports a real backend.
 
 Branch `feat/core-os-init-status`, item B1 of
 [DEFERRED_WORK.md](DEFERRED_WORK.md) (closed there; the no-rollback-candidate
-behaviour it leaves open is **A4**). The bug: `core_os_init()` and
+behaviour it left open was **A4**, resolved 2026-12-09 with the solid red strip
+fault indication). The bug: `core_os_init()` and
 `core_os_start()` returned `void` and
 bailed with a bare `return`, `boot_manager_init()` ignored both calls, and it
 published `CORE_INIT OK` / `CORE_START OK` / `HANDOFF OK` / `READY`
@@ -2680,7 +2681,10 @@ panel/module that no amount of code reading can settle.
 
 `components/svc_led` automates the WS2812B strip. The hardware path below it
 (`hal_ws2812b.c` over RMT, `led_api.h`) is unchanged and correct; the service is
-the first and only caller of `hil_nightlamp_*`.
+the only *steady-state* caller of `hil_nightlamp_*`. The one other caller is
+`app_main()` on the fatal no-rollback-candidate path (A4, 2026-12-09), which
+latches solid red and halts — it cannot collide with `svc_led`, because no
+service is started on that path.
 
 What ships in Phase 1 ([night-lamp-design.md](night-lamp-design.md)):
 
@@ -3135,10 +3139,16 @@ readers.
   be the very task that failed to start.
 - **No-rollback-candidate behaviour** — the rollback itself is in place
   (`esp_ota_mark_app_invalid_rollback_and_reboot()` on a failed
-  `boot_manager_init()`, return value checked). Open: what to do when that call
-  returns because there is no previous slot — halt forever (today), bounded
-  restart, or a visible fault on the RGB LED:
-  [DEFERRED_WORK.md](DEFERRED_WORK.md) A4.
+  `boot_manager_init()`, return value checked). **Decided and implemented
+  2026-12-09 (A4): halt forever *and* show it.** Before the delay loop,
+  `app_main()` drives the whole WS2812B strip solid red through the HIL
+  (`hil_nightlamp_init()` + `hil_nightlamp_set_color(255, 0, 0)`,
+  `main/main.c`), so an enclosed unit is distinguishable from a dead power
+  supply. Bounded restart was rejected — it would need a persisted attempt
+  counter inside the boot path. Both HIL returns are checked; a failed init is
+  logged and the halt proceeds. No `#ifdef` gate: no WS2812B Kconfig symbol
+  exists and the HIL answers "no lamp pin" at runtime. Hardware verification
+  pending — [DEFERRED_WORK.md](DEFERRED_WORK.md) A4.
 
 ---
 

@@ -45,7 +45,9 @@ convention (`state_manager`, `remote_bridge`) are listed in
   the event bus already exists, and ends boot. `app_main()` then starts no
   service, never marks the image valid, and calls
   `esp_ota_mark_app_invalid_rollback_and_reboot()` (return value checked);
-  only the no-candidate halt is open — see `docs/DEFERRED_WORK.md` A4.
+  when that returns (no candidate) it latches the WS2812B strip solid red
+  through the HIL, checks both of those returns, and halts —
+  `docs/DEFERRED_WORK.md` A4.
 
 **Forbidden in `boot_manager`:** starting its own tasks, UI/display
 access, touching services, mounting any filesystem other than FATFS,
