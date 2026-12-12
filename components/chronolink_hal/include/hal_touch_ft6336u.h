@@ -10,7 +10,7 @@
  * The controller sits on the shared I2C0 bus at 0x38 (SCL 17 / SDA 18, the
  * same bus as the RTC and the environmental sensors) and adds two GPIOs:
  * PDL_PIN_TOUCH_RST (GPIO3, active-low hardware reset, output) and
- * PDL_PIN_TOUCH_INT (GPIO11, active-low interrupt, input). Both are in
+ * PDL_PIN_TOUCH_INT (GPIO5, active-low interrupt, input). Both are in
  * pdl_pins.h.
  *
  * This driver polls; it installs no GPIO interrupt. See docs/hal.md

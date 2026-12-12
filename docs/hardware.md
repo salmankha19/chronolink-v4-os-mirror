@@ -41,7 +41,7 @@ I2S pins (authoritative source: `pdl_pins.h`):
 | `PDL_PIN_AUDIO_SD_MODE` | **2** | GPIO2, firmware-controlled: high = running, low = shutdown (0.6 uA) |
 
 GPIO1 is **not** SD_MODE on this board: it drives the WS2812B night lamp
-through R26 (100 R) as `PDL_PIN_WS2812B_DIN`, and GPIO3/GPIO11 are the FT6336U
+through R26 (100 R) as `PDL_PIN_WS2812B_DIN`, and GPIO3/GPIO5 are the FT6336U
 touch reset/interrupt (`PDL_PIN_TOUCH_RST` / `PDL_PIN_TOUCH_INT`). The final
 PCB moved SD_MODE from the pre-final revision's GPIO1 to GPIO2. Full pin map:
 `docs/hal.md` §4.
@@ -161,7 +161,7 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
 | Signal | Pin | Notes |
 |---|---|---|
 | `PDL_PIN_TOUCH_RST` | 3 | active-low reset, push-pull output. GPIO3 is the JTAG-source strapping pin: sampled only at reset, so driving it as an output after boot is safe, but nothing may hold it low through a reset |
-| `PDL_PIN_TOUCH_INT` | 11 | active-low interrupt, open drain on the controller. Plain GPIO, no strapping role |
+| `PDL_PIN_TOUCH_INT` | 5 | active-low interrupt, open drain on the controller. Plain GPIO, no strapping role |
 | SDA / SCL | 18 / 17 | shared I2C0 with the RTC and the environmental sensors, 400 kHz |
 | Address | - | 0x38 (7-bit, fixed by the part) |
 
@@ -212,7 +212,7 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    buttons against exactly this frame — the clock face's corner SET zone and the
    six rows of the CONTROL page — and the portal's Touch Panel card (Slice 2b)
    sets the mapping. INT
-   (GPIO11) is unused: the HIL does not expose the level read, so the service is
+   (GPIO5) is unused: the HIL does not expose the level read, so the service is
    polled, not interrupt-driven.
 
 **Unverified on hardware:** (a) the coordinate frame the module reports -- the

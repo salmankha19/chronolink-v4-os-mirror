@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Capacitive touch: FT6336U on the shared I2C0 bus at 0x38, reset on GPIO3
-   and interrupt on GPIO11 (PDL_PIN_TOUCH_RST / PDL_PIN_TOUCH_INT). Everything
+   and interrupt on GPIO5 (PDL_PIN_TOUCH_RST / PDL_PIN_TOUCH_INT). Everything
    here forwards to chronolink_hal's hal_touch_ft6336u.h; this layer only
    flattens the HAL event enum into plain numbers and keeps the "is a finger
    down?" flag.

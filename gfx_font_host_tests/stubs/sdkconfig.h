@@ -5,7 +5,7 @@
  * use `#ifndef CONFIG_...` fallbacks, and pdl_pins.h is the authoritative pin
  * map. Including this header therefore compiles the pin map with its documented
  * defaults instead of this machine's ESP-IDF configuration -- which is what a
- * host test wants, and is why the pins the driver drives (CS 7, DC 10, RST 16,
+ * host test wants, and is why the pins the driver drives (CS 10, DC 4, RST 16,
  * BL 8) are the ones the schematic has.
  *
  * The five CHRONOLINK_HAL_ST7796S_* symbols are the exception, and they are

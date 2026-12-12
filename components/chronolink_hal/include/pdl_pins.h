@@ -3,7 +3,7 @@
 
 #include "sdkconfig.h"
 
-/* ChronoLink V4 PCB pin map — verified from the final V4 schematic.
+/* ChronoLink V4 PCB pin map — verified against the updated V4 schematic.
    Chip: ESP32-S3-WROOM-1 N16R8.
    Avoid GPIO 35..37 (PSRAM-connected).
    Avoid GPIO 43/44 (default console UART).
@@ -13,14 +13,28 @@
      1  WS2812B night-lamp DIN (R26)   17  I2C SCL  (RTC + sensors + touch)
      2  MAX98357A SD_MODE              18  I2C SDA
      3  FT6336U touch RST              21  I2S DOUT
-     4  SPI SCLK                       47  I2S BCLK
-     5  SPI MOSI                       48  I2S WS / LRCLK
-     6  SPI MISO
-     7  TFT ST7796S CS
+     4  TFT ST7796S DC (LCD_RS)        47  I2S BCLK
+     5  FT6336U touch INT              48  I2S WS / LRCLK
+     6  RTC INT (DS3231M INT/SQW)
+     7  free since the SPI move (was TFT ST7796S CS)
      8  TFT ST7796S backlight (LEDC PWM)
      9  SD card CS
-    10  TFT ST7796S DC
-    11  FT6336U touch INT
+    10  TFT ST7796S CS
+    11  SPI MOSI
+    12  SPI SCLK
+    13  SPI MISO
+
+   The SPI bus sits on the ESP32-S3 SPI2 *direct IOMUX* pads. The signals it
+   displaced took the low-speed pads the move released: LCD_RS (DC) 10 -> 4,
+   CTP_INT 11 -> 5, and RTC_INT, which was not wired at all, now lands on 6.
+   The IOMUX set is fixed in silicon and listed by the installed framework in
+   components/esp_hal_gpspi/esp32s3/include/soc/spi_pins.h: FSPICS0=10,
+   FSPID (MOSI)=11, FSPICLK=12, FSPIQ (MISO)=13. The pads are not
+   interchangeable -- each signal must sit on its own -- and a signal on the
+   wrong pad still works, but through the GPIO matrix: ~40 MHz write-only /
+   ~26 MHz full-duplex instead of 80 MHz. The panel runs at 20 MHz
+   (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ), so a transposed SCLK/MISO
+   degrades silently on the bench instead of failing.
 
    Not available to the pin map: 19/20 (USB Serial/JTAG D-/D+, the
    secondary console in sdkconfig.defaults), 26-32 (module SPI flash),
@@ -33,14 +47,25 @@
        IO8. Kept as -1 so callers can test for "no LED". --- */
 #define PDL_PIN_LED_STATUS       (-1)
 
-/* --- SPI bus (shared: ST7796S TFT + SD card) --- */
-#define PDL_PIN_SPI_MOSI          5
-#define PDL_PIN_SPI_MISO          6
-#define PDL_PIN_SPI_SCLK          4
+/* --- SPI bus (shared: ST7796S TFT + SD card) ---
+ * The native SPI2 IOMUX pads from the map above. These are the values that
+ * reach spi_bus_config_t in hal_spi_esp32.c and hal_display_st7796s.c, and
+ * they are not configurable because IOMUX is not. Keep MOSI on 11, SCLK on
+ * 12 and MISO on 13 -- see the map above for what a swap costs. */
+#define PDL_PIN_SPI_MOSI         11
+#define PDL_PIN_SPI_MISO         13
+#define PDL_PIN_SPI_SCLK         12
 
-/* --- TFT ST7796S control --- */
-#define PDL_PIN_SPI_CS_DISPLAY    7
-#define PDL_PIN_DISPLAY_DC       10
+/* --- TFT ST7796S control ---
+ * CS and DC are the two pins on this board that also have a live Kconfig
+ * source: the display driver reads BOARD_LCD_CS / BOARD_LCD_DC
+ * (main/Kconfig.projbuild, resolved in board_pins.h) because a wiring
+ * override is allowed to exist there. Those defaults must carry these same
+ * numbers -- when they disagree, the Kconfig value is what the panel
+ * actually gets and pdl_pins.h is the one that lies. See
+ * docs/CONFIGURATION_RULES.md section 3. */
+#define PDL_PIN_SPI_CS_DISPLAY   10
+#define PDL_PIN_DISPLAY_DC        4
 #define PDL_PIN_DISPLAY_RST      16
 #define PDL_PIN_DISPLAY_BL        8
 
@@ -133,7 +158,7 @@
  * GPIO3 is a strapping pin on the ESP32-S3 (JTAG signal source select,
  * internal pull-up, sampled only at reset). Using it as a reset output is
  * safe because firmware only drives it after reset; nothing may hold it low
- * through a reset. GPIO11 is a plain GPIO with no strapping role.
+ * through a reset. GPIO5 is a plain GPIO with no strapping role.
  *
  * Both pins are owned by the touch driver (hal_touch_ft6336u.c), which
  * configures them itself: RST as a push-pull output (high after reset, low
@@ -143,10 +168,23 @@
  * the PINDBG dump and validate_pdl_pins() for the same reason the lamp pin
  * is: the driver, not board init, owns their configuration. */
 #define PDL_PIN_TOUCH_RST         3
-#define PDL_PIN_TOUCH_INT        11
+#define PDL_PIN_TOUCH_INT         5
 
-/* --- RTC INT: not wired on v4 PCB --- */
-#define PDL_PIN_RTC_INT         (-1)
+/* --- RTC INT on IO6 (DS3231M INT/SQW, active low, open drain) ---
+ * Wired on the updated PCB: IO6 is the pad SPI gave up when the bus moved to
+ * the IOMUX set. Because the macro is >= 0 it is now live in all three RTC
+ * paths of pdl_board_init() -- the pin debug dump, validate_pdl_pins() and
+ * the configuration below: input, internal pull-up (the DS3231M output is
+ * open drain and needs the pull-up on this side), interrupt type falling
+ * edge.
+ *
+ * Nothing consumes the line yet. No GPIO ISR service is installed anywhere
+ * in the tree, so the falling edge is latched at the peripheral and never
+ * dispatched; that is dormant, not broken, but it means the 1 Hz square wave
+ * must not be used to read the clock -- time comes from the I2C register
+ * read, and an alarm path has to install an ISR service before the edge
+ * means anything. */
+#define PDL_PIN_RTC_INT           6
 
 /* --- BOOT button on IO0 (active low). Development/recovery only:
        the ROM bootloader samples GPIO0 at reset to enter serial-download

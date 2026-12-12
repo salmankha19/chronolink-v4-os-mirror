@@ -71,7 +71,7 @@ typedef enum {
 10. The FT6336U touch controller is **not** initialised here. `HAL_TOUCH_Init()`
     costs ~310 ms (10 ms reset low + 300 ms settle) plus the presence probe, and
     that cost belongs to the touch consumer's start-up, not to every boot. Until
-    it runs, GPIO3 is left to the board's pull-up and GPIO11 is an unconfigured
+    it runs, GPIO3 is left to the board's pull-up and GPIO5 is an unconfigured
     input, so the controller simply reports nothing.
 11. The LCD backlight is **not** configured here either.
     `hil_backlight_init()` -> `HAL_Backlight_Init()` sets up LEDC timer 0 /
@@ -92,11 +92,11 @@ Full per-step rationale is in [boot.md](boot.md).
 
 | Function | Signal | GPIO |
 |---|---|---|
-| SPI2 (shared: TFT + SD) | SCLK | 4 |
-| | MOSI | 5 |
-| | MISO | 6 |
-| TFT ST7796S | CS | 7 |
-| | DC | 10 |
+| SPI2 (shared: TFT + SD) | SCLK | 12 |
+| | MOSI | 11 |
+| | MISO | 13 |
+| TFT ST7796S | CS | 10 |
+| | DC | 4 |
 | | RST | 16 |
 | | Backlight | 8 (PWM: LEDC ch0, 5 kHz, 10-bit) |
 | SD card | CS | 9 (no driver yet) |
@@ -108,10 +108,27 @@ Full per-step rationale is in [boot.md](boot.md).
 | | SD_MODE | 2 (GPIO2, firmware-controlled: high = running, low = shutdown) |
 | Night lamp WS2812B | DIN | 1 (via R26, 100 R) |
 | Touch FT6336U (I2C) | RST | 3 |
-| | INT | 11 |
+| | INT | 5 |
 | BOOT / safe-mode button | | 0 (active low, dev only) |
 | Status LED | | none (-1) |
-| RTC INT | | not wired (-1) |
+| RTC INT (DS3231M) | | 6 (input, internal pull-up, falling edge; no consumer yet) |
+
+SPI2 sits on the ESP32-S3 **direct IOMUX** pads for that bus, which are fixed in
+silicon rather than chosen: CS0 10, MOSI 11, SCLK 12, MISO 13
+(`components/esp_hal_gpspi/esp32s3/include/soc/spi_pins.h` in the installed
+framework). Only that exact assignment lets `spi_bus_initialize()` bypass the
+GPIO matrix; any other combination still works, but through the matrix, capped
+at ~40 MHz write-only / ~26 MHz full-duplex instead of 80 MHz. The panel runs at
+20 MHz (`CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ`), so a transposed
+SCLK/MISO would look perfect on the bench and silently remove the headroom.
+The three signals the move displaced took the pads it released: `DC` 10 -> 4,
+touch `INT` 11 -> 5, and the RTC `INT` line, previously unwired, is on 6.
+
+CS and DC are the only two pins above with a second live source:
+`BOARD_LCD_CS` / `BOARD_LCD_DC` in `main/Kconfig.projbuild`, resolved in
+`board_pins.h` and read by the display driver. Their defaults must equal
+`PDL_PIN_SPI_CS_DISPLAY` / `PDL_PIN_DISPLAY_DC`; see
+[CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) §3.
 
 ### Audio SD_MODE (MAX98357A pin 4)
 
@@ -172,7 +189,7 @@ that Wi-Fi can delay.
   shows colour noise at the far end is a level-shift question, not a firmware
   one.
 
-### Capacitive touch FT6336U (GPIO3 / GPIO11, I2C 0x38)
+### Capacitive touch FT6336U (GPIO3 / GPIO5, I2C 0x38)
 
 The controller shares I2C0 with the RTC and the environmental sensors and needs
 two GPIOs of its own.
@@ -182,7 +199,7 @@ two GPIOs of its own.
 | API | `hal_touch_ft6336u.h`: `HAL_TOUCH_Init`, `HAL_TOUCH_Deinit`, `HAL_TOUCH_Read`, `HAL_TOUCH_IsInterruptAsserted` |
 | Bus | I2C0 at 400 kHz, 7-bit address 0x38, one 5-byte burst per sample |
 | Reset | `PDL_PIN_TOUCH_RST` = GPIO3, output, active low: low **10 ms** -> high -> **300 ms** settle |
-| Interrupt | `PDL_PIN_TOUCH_INT` = GPIO11, input, active low, open drain. Internal pull-up enabled after the reset pulse |
+| Interrupt | `PDL_PIN_TOUCH_INT` = GPIO5, input, active low, open drain. Internal pull-up enabled after the reset pulse |
 | Report | 0x02 `TD_STATUS` (count, low nibble), 0x03 `TOUCH1_XH` (event [7:6], X[11:8]), 0x04 X[7:0], 0x05 `TOUCH1_YH` (touch ID [7:4], Y[11:8]), 0x06 Y[7:0] |
 | Presence | 0xA8 vendor ID, 0xA3 chip ID; up to 3 probes 50 ms apart. Presence is the I2C **ACK**, never the value |
 | Clamp | X <= `HAL_TOUCH_MAX_X` (479), Y <= `HAL_TOUCH_MAX_Y` (319) |
@@ -313,7 +330,7 @@ the flag controls whether the driver is *registered* at boot.
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
 | Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
 | Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
-| Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO11). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
+| Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO5). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
 | Backlight | `hal_backlight.h` | LCD backlight PWM on `PDL_PIN_DISPLAY_BL` (GPIO8). LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE` (the only mode on the ESP32-S3), 5000 Hz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no output inversion, interrupt left disabled. `HAL_Backlight_SetBrightness(percent)` clamps 0..100 and maps to duty 0..1023 via `ledc_set_duty()` + `ledc_update_duty()`; `HAL_Backlight_Off()` is 0 %. Init is idempotent, leaves duty 0 (off) and takes GPIO8 over from the plain-high output `pdl_board_init()` left it at. **Not** initialised by `HAL_Init()`; no Deinit (single resource held for the uptime) |
 | Driver SDK | `chronolink_driver_sdk.h` | Register one custom display driver at runtime |
 

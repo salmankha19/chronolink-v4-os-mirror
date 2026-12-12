@@ -3,16 +3,21 @@ menu "ChronoLink HAL Board Pins"
 config BOARD_LCD_CS
     int "LCD CS GPIO"
     range -1 48
-    default 7
+    default 10
     help
-        Chip-select pin for ST7796S display SPI device. PCB: IO7.
+        Chip-select pin for ST7796S display SPI device. PCB: IO10
+        (SPI2 FSPICS0, the IOMUX chip-select pad). Must equal
+        PDL_PIN_SPI_CS_DISPLAY in pdl_pins.h; the driver reads this
+        entry, so when the two disagree the pin map is the one that
+        lies.
 
 config BOARD_LCD_DC
     int "LCD D/C GPIO"
     range -1 48
-    default 10
+    default 4
     help
-        Data/Command select pin for ST7796S display. PCB: IO10.
+        Data/Command select pin for ST7796S display. PCB: IO4. Must
+        equal PDL_PIN_DISPLAY_DC in pdl_pins.h.
 
 config BOARD_LCD_RST
     int "LCD Reset GPIO"

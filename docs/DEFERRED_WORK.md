@@ -432,46 +432,53 @@ framebuffer-less panel.
 That CSV lives in the KiCad project (`Ver4.0/KiCad/docs/`), outside this repo,
 and is the reference for every pin claim below.
 
-### D1. SPI is on the GPIO matrix, not IOMUX
+### D1. SPI is on the IOMUX pads — CLOSED on the updated V4 PCB
 
-Board: SCLK=IO4, MOSI=IO5, MISO=IO6, CS=IO7 (22R series R4/R5/R6 on
-SCK/MOSI/MISO — proper source damping, keep it when moving).
+**State: implemented.** The updated V4 schematic moved the bus onto the SPI2
+direct-IOMUX set and the firmware followed in the same change: `pdl_pins.h`
+now reads MOSI=11, MISO=13, SCLK=12, display CS=10, and the signals the move
+displaced are on IO4 (LCD_RS/DC), IO5 (CTP_INT) and IO6 (RTC_INT; IO7 is free).
+Pin-for-pin it is `PDL_PIN_SPI_MOSI/_MISO/_SCLK`, `PDL_PIN_SPI_CS_DISPLAY`,
+`PDL_PIN_DISPLAY_DC`, `PDL_PIN_TOUCH_INT`, `PDL_PIN_RTC_INT`; the Kconfig
+defaults `BOARD_LCD_CS`/`BOARD_LCD_DC` (what the display driver actually reads)
+were moved in the same change, and no other file carried a hardcoded copy of
+the old literals.
 
 ESP32-S3 SPI2 IOMUX shortcuts: CS0=10, MOSI=11, SCLK=12, MISO=13 (WP=14, HD=9).
-
 IOMUX is fixed in silicon; you cannot make an arbitrary pin IOMUX. Any GPIO works
-via the matrix, only the exact ones bypass it.
+via the matrix, only the exact ones bypass it. Swap SCLK and MISO — both are in
+the set, so both "look right" — and the bus still runs, but through the matrix:
+~40 MHz write-only / ~26 MHz full-duplex instead of 80 MHz. A 20 MHz panel hides
+that completely, which is why the constraint is written into `pdl_pins.h` right
+next to the numbers.
 
-Consequence today: through the matrix the ceiling is ~40 MHz write-only and
-~26 MHz full-duplex (the bus is full-duplex-capable because MISO is wired and
-RDDID is read at init). 80 MHz needs IOMUX. 20 MHz sits safely under both limits.
+The 22R series resistors that sat on the old SCK/MOSI/MISO nets belong on the new
+ones if they are kept; that is a KiCad fact, not a firmware one.
 
-### D2. The swap, if done
+**HONEST BENEFIT:** none at 20 MHz. ST7796S specifies a ~66 ns write cycle
+(~15 MHz), 40 MHz is a common working overclock and 80 MHz is beyond spec. The
+value is optionality for a future faster panel, plus removal of the full-duplex
+cap (a 40 MHz setting would no longer need the `SPI_DEVICE_HALFDUPLEX`
+workaround). Nothing above 20 MHz should be attempted until a scope shows the
+edges at the new pads.
 
-| Signal | Now | Would become | Displaced signal |
+### D2. The swap, as built
+
+| Signal | Was | Now | Displaced |
 |---|---|---|---|
-| SCLK | IO4 | IO12 | — (IO12 is NC today) |
-| MOSI | IO5 | IO11 | CTP_INT moves to IO5 |
-| MISO | IO6 | IO13 | RTC_INT moves to IO6 |
-| CS | IO7 | IO10 | LCD_RS/DS moves to IO7 |
+| SCLK | IO4 | IO12 | — |
+| MOSI | IO5 | IO11 | CTP_INT -> IO5 |
+| MISO | IO6 | IO13 | RTC_INT -> IO6 (was not wired) |
+| CS | IO7 | IO10 | LCD_RS/DS (display DC) -> IO4 |
 
-IO4 becomes free; IO14/IO15/IO38 stay free. Every displaced signal is a plain
-GPIO or interrupt and does not care which pin it lands on. Firmware cost: four
-numbers in `pdl_pins.h`, plus a grep for any other hardcoded use of those GPIOs.
-Move the 22R resistors with the nets.
+IO7 is free; IO14/IO15/IO38 stay free. The pre-order layout gate that this
+decision was checked against, kept because no test in this repo covers it:
+GPIO4/5/6/7 are module pins 4/5/6/7 and GPIO10/11/12/13 are module pins
+18/19/20/21, so the bundle relocates to a different stretch of the module edge
+and the run to the LCD connector had to stay short and over solid ground.
 
-**GATE BEFORE COMMITTING:** GPIO4/5/6/7 are module pins 4/5/6/7; GPIO10/11/12/13
-are module pins 18/19/20/21. That relocates the SPI bundle to a different stretch
-of the module edge. Check in KiCad that the run to the LCD connector stays short
-and over solid ground. If the new routing is worse, KEEP THE MATRIX — a worse
-layout costs nanoseconds plus reflections, which can exceed the matrix delay you
-saved.
-
-**HONEST BENEFIT:** none today. ST7796S specifies ~66 ns write cycle (~15 MHz);
-we already run 20 MHz, 40 MHz is common working overclock, 80 MHz is beyond spec.
-The value is optionality for a future faster panel, at near-zero cost while the
-board is un-ordered. Bonus: IOMUX removes the full-duplex cap, so 40 MHz would not
-need the `SPI_DEVICE_HALFDUPLEX` workaround.
+Firmware cost was exactly what was predicted: seven numbers in `pdl_pins.h`, two
+Kconfig defaults, and one comment-only stub for the host test — no logic moved.
 
 ### D3. Module choice matters more than SPI pins for a larger screen
 
@@ -492,7 +499,8 @@ hard off until enabled.
 
 The earlier "remove R21 (0R to 3V3), jumper IO1 -> SD_MODE" workaround is for the
 older prototype. This schematic already routes SD_MODE to IO2, and IO1 is
-LEDRGB_DIN (R26 100R). Verify against the physical board before any soldering.
+LEDRGB_DIN (R26 100R; `PDL_PIN_WS2812B_DIN` in firmware). Verify against the
+physical board before any soldering.
 
 ---
 
