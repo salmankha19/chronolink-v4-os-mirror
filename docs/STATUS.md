@@ -330,6 +330,35 @@ not.** Where another doc mentions a gap, this file has the detail.
 
 ## Implemented (working code)
 
+**SPI moved to the native SPI2 IOMUX pads (2026-12-12, firmware follow-up to the
+PCB change).** The updated V4 schematic puts the shared SPI bus on the pads the
+ESP32-S3 routes natively for SPI2 -- SCLK **IO12**, MOSI **IO11**, MISO **IO13**,
+display CS **IO10** (`components/esp_hal_gpspi/esp32s3/include/soc/spi_pins.h` in
+the installed framework) -- and the signals it displaced took the pads the move
+released: display DC IO10 -> **IO4**, touch INT IO11 -> **IO5**, and the RTC INT
+line, unwired until now, is on **IO6**. IO7 is free. `pdl_pins.h` carries the
+seven numbers; `main/Kconfig.projbuild` moved `BOARD_LCD_CS` 7 -> 10 and
+`BOARD_LCD_DC` 10 -> 4 in the same change because the display driver reads
+*those* and would otherwise keep driving the old pads -- `pdl_pins.h` alone moves
+only the three SPI signals. No logic changed anywhere.
+
+Two traps this change leaves in place. (a) **The effective CS/DC values come
+from `sdkconfig.single_mcu`, not from the Kconfig defaults** -- the persisted
+file still says 7/10 until it is deleted and regenerated, so a build made
+without that step keeps the panel on the old pads while `pdl_pins.h` claims
+otherwise. (b) `PDL_PIN_RTC_INT` went from `-1` to 6, which activates the three
+RTC branches in `pdl_board_init()` that were compiled out -- the `PINDBG` line,
+`validate_pdl_pins()`, and input + internal pull-up + `GPIO_INTR_NEGEDGE`. No
+GPIO ISR service exists anywhere in the tree, so the edge is latched at the
+peripheral and never dispatched: dormant, not broken, and nothing may read time
+off the square wave.
+
+**Bench gate (not yet run):** panel up at 20 MHz, a panel ID read that comes
+back over MISO (`RDDID`), and a touch tap accepted -- all in one boot. A
+transposed SCLK/MISO still "works" at 20 MHz, so the pass condition has to prove
+the bus is on the IOMUX route rather than the matrix; see
+[DEFERRED_WORK.md](DEFERRED_WORK.md) D1-D2 for what a swap costs.
+
 **Completed 2026-11-22 (follow-up review closed).** The Claude follow-up review
 of 21 Nov 2026 is fully addressed: every finding is merged and documented, and
 `docs/sessions/RESUME_6.8_1511.md` records each item as DONE. What remains open
@@ -398,16 +427,21 @@ is hardware verification only — see "Open verification" in that ledger.
   socket timeouts (upload ~10 s, OTA ~30 s) instead of looping forever;
   upload also checks `fwrite` and rejects short writes.
 - **PDL:** pin map, capability flags, pin validation and
-  pre-configuration. The map matches the final V4 PCB: MAX98357A SD_MODE on
-  IO2, WS2812B night-lamp DIN on IO1 (via R26, 100 R) and FT6336U touch
-  RST/INT on IO3/IO11 (`PDL_PIN_WS2812B_DIN`, `PDL_PIN_TOUCH_RST`,
-  `PDL_PIN_TOUCH_INT`, all defined in `pdl_pins.h`). The lamp pin now has a
+  pre-configuration. The map matches the updated V4 PCB: the shared SPI bus on
+  its native SPI2 IOMUX pads (MOSI IO11, MISO IO13, SCLK IO12, display CS
+  IO10), display DC on IO4, MAX98357A SD_MODE on IO2, WS2812B night-lamp DIN on
+  IO1 (via R26, 100 R), FT6336U touch RST/INT on IO3/IO5 and the DS3231M RTC
+  INT on IO6 -- `PDL_PIN_SPI_MOSI` / `_MISO` / `_SCLK`,
+  `PDL_PIN_SPI_CS_DISPLAY`, `PDL_PIN_DISPLAY_DC`, `PDL_PIN_WS2812B_DIN`,
+  `PDL_PIN_TOUCH_RST`, `PDL_PIN_TOUCH_INT`, all defined in `pdl_pins.h`. The
+  `BOARD_LCD_CS` / `BOARD_LCD_DC` Kconfig defaults carry the same two CS/DC
+  numbers because the display driver reads *those*. IO7 is free. The lamp pin now has a
   driver (next bullet): it is owned by the RMT peripheral rather than
   `pdl_board_init()` because `rmt_new_tx_channel()` routes the signal, so it
   stays out of the `PINDBG` dump and `validate_pdl_pins()` by design -- an
   invalid pin surfaces as that call failing. The two touch pins are owned the
   same way by the touch driver (`hal_touch_ft6336u.c`), which configures
-  GPIO3 as the reset output and GPIO11 as the polled INT input itself, so they
+  GPIO3 as the reset output and GPIO5 as the polled INT input itself, so they
   are absent from `PINDBG` / `validate_pdl_pins()` for the same reason: an
   unusable pad surfaces as `HAL_TOUCH_Init()` failing, not as a boot warning.
   The backlight pin (GPIO8) is no longer configured by `pdl_board_init()` at all:
@@ -427,7 +461,7 @@ is hardware verification only — see "Open verification" in that ledger.
   stream, copy encoder for the 300 us latch, 20 MHz resolution, channel
   mutex; initialised on first use, not by `HAL_Init()`), FT6336U capacitive
   touch (`hal_touch_ft6336u.c`: I2C0 at 0x38, RST GPIO3 with a 10 ms low /
-  300 ms settle reset, INT GPIO11, one 5-byte burst from `TD_STATUS` 0x02 per
+  300 ms settle reset, INT GPIO5, one 5-byte burst from `TD_STATUS` 0x02 per
   sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319,
   ACK-based presence probe on 0xA8/0xA3 with 3 attempts, every transfer
   through `HAL_I2C_Read`, polled -- no GPIO ISR because the bus mutex cannot
@@ -2645,7 +2679,7 @@ Known limitations (design decisions, not bugs):
   task's 20 ms deadline. If a consumer ever needs every MOVE sample, throttling
   belongs here, in this service, not in the consumer.
 - **Polled, not interrupt-driven.** `HAL_TOUCH_IsInterruptAsserted()` exists
-  but the HIL does not expose it, so INT (GPIO11) is unused for now. At 50 Hz
+  but the HIL does not expose it, so INT (GPIO5) is unused for now. At 50 Hz
   the cost is one 5-byte burst per 20 ms and the latency is at most 20 ms.
 - **No calibration** -- a capacitive panel needs none, and nothing in this
   component survives a reboot. The one piece of state it honours, the

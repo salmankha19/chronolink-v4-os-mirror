@@ -111,14 +111,15 @@ Peripheral map for the V4 PCB (copy of `pdl_pins.h`; **the header wins**):
 
 | Function | V4 GPIO | Rig |
 |---|---|---|
-| SPI SCLK / MOSI / MISO | 4 / 5 / 6 | different pads — see the rig's pinout notes |
-| TFT CS / DC / RST / BL | 7 / 10 / **16** / 8 | **no dedicated RST** |
+| SPI SCLK / MOSI / MISO | 12 / 11 / 13 (the SPI2 IOMUX set) | different pads — see the rig's pinout notes |
+| TFT CS / DC / RST / BL | 10 / 4 / **16** / 8 | **no dedicated RST** |
 | SD card CS | 9 (allocated, **no driver**) | microSD on SDMMC (1-bit), not wired to this firmware |
 | I2C SCL / SDA | 17 / 18 | different pads |
 | I2S BCLK / WS / DOUT | 47 / 48 / 21 | **ES8311 codec**, unsupported |
 | MAX98357A SD_MODE | 2 | n/a |
 | WS2812B DIN | 1 (through R26, 100 R) | not fitted |
-| Touch RST / INT | 3 / 11 | FT6336U on the rig's own pads |
+| Touch RST / INT | 3 / 5 | FT6336U on the rig's own pads |
+| RTC INT | 6 (input, pull-up, no consumer) | — |
 | BOOT button | 0 | 0 (BOOT strap) |
 
 Differences that change the *procedure*, not just the pin numbers:
@@ -279,10 +280,13 @@ item 7 below is the shipped path for both modes, not a bench harness.
    different value and that is *not* a failure — the driver logs the ID and never
    gates on it (`hal_display_st7796s.c`, "not fatal" comment).
 3. If the log says `Panel ID all zero -- SPI miswired, or no panel`, treat it as
-   a wiring fault, not a driver fault: check SCLK 4, MOSI 5, MISO 6, CS 7, DC 10
+   a wiring fault, not a driver fault: check SCLK 12, MOSI 11, MISO 13, CS 10, DC 4
    in that order (MISO is the usual culprit — the boot screen still draws
-   without it, which is why this is easy to miss). On the rig check the
-   equivalent pads from its pinout notes.
+   without it, which is why this is easy to miss). A good RDDID proves MISO is
+   connected, not that the bus is on the IOMUX route: SCLK and MISO transposed
+   in the *firmware* numbers, with the board wired to match, still returns an ID
+   — through the GPIO matrix. On the rig check the equivalent pads from its
+   pinout notes.
 4. Look at the panel. The UI draws nothing until `svc_time` has a snapshot: it
    logs `time not yet valid` once and skips the frame. The first real frame is
    marked by `time valid, producing`. A panel that stays blank for ever while
@@ -597,7 +601,7 @@ controller never ACKs at all.
   SDA 18. The bus runs at **400 kHz** (`HAL_I2C_FREQ_HZ` in
   `hal_i2c_esp32.c`); `CONFIG_PDL_I2C_FREQ_HZ` / `PIN_I2C_FREQ_HZ` (100 kHz) are
   **not** what the HAL uses, so do not assume 100 kHz timing.
-- **No GPIO interrupt** — INT (GPIO11) is polled, not an ISR, because the bus
+- **No GPIO interrupt** — INT (GPIO5) is polled, not an ISR, because the bus
   mutex cannot be taken from an ISR. Latency is at most one 20 ms poll; do not
   add an ISR to "fix" it.
 - **INT pull-up** — the driver enables the ESP32 internal one (~45 kR), fine for
@@ -957,8 +961,12 @@ I (...) svc_time: hourly correction: snapped system clock to RTC (drift ... s)
 - **One bus, one mutex** — touch polling takes the bus 50 times a second. A
   sensor that stretches the clock can surface as intermittent
   `hil_touch_read failed` instead of a sensor error.
-- **No RTC INT on the V4 board** (`PDL_PIN_RTC_INT` is `-1`); nothing may rely on
-  the square-wave output.
+- **RTC INT is wired but unclaimed** (`PDL_PIN_RTC_INT` is 6, not `-1`): the
+  board is on the updated PCB, `pdl_board_init()` configures IO6 as an input
+  with the internal pull-up and `GPIO_INTR_NEGEDGE`, and nothing installs a
+  GPIO ISR service, so the edge is latched at the peripheral and never
+  dispatched. Do not read time off the square wave — the line is a wake-up
+  hint at best, and no consumer exists yet.
 - **The backup cell** — a dead cell makes every power-up an OSF event, and the
   untrusted banner is then correct behaviour, not a bug.
 - **Don't "fix" the lux scale by scaling in `svc_led`** — the correction belongs

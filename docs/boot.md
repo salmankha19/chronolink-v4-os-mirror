@@ -406,7 +406,7 @@ to begin a 3 s hold. A factory reset is now requested only through
     to come out of reset and probes it on I2C0 at 0x38 — ~310 ms that belongs to
     the touch consumer's own start-up, not to every boot, and a board without a
     touch panel pays nothing. No GPIO interrupt is installed: the I2C bus mutex
-    cannot be taken from an ISR, so the consumer polls INT (GPIO11) as a level
+    cannot be taken from an ISR, so the consumer polls INT (GPIO5) as a level
     and reads the controller from its task. See [hal.md](hal.md) §4.
 11. **The LCD backlight is NOT configured here.** `HAL_Backlight_Init()`
     configures LEDC channel 0 / timer 0 (`LEDC_LOW_SPEED_MODE`, 5 kHz, 10-bit,

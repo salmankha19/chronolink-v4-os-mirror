@@ -603,7 +603,7 @@ driven LOW in `pdl_board_init()`), `hal_audio_max98357a.c`, `hal_audio.h`,
 
 **Pin number superseded by the final PCB.** Rev 5 recorded SD_MODE on IO1.
 The final V4 PCB moved it to **IO2**; IO1 now drives the WS2812B night lamp
-(`PDL_PIN_WS2812B_DIN`, series R26 100 R), and IO3/IO11 are the FT6336U touch
+(`PDL_PIN_WS2812B_DIN`, series R26 100 R), and IO3/IO5 are the FT6336U touch
 reset/interrupt (`PDL_PIN_TOUCH_RST` / `PDL_PIN_TOUCH_INT`). The electrical
 story — R15 pull-down, R21 DNP, firmware gating, >= 10 ms tON guard — is
 unchanged; only the GPIO number moved, and `pdl_pins.h` is the reference.

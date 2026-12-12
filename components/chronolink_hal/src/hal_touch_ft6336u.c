@@ -4,7 +4,7 @@
  * ChronoLink V4 OS -- FocalTech FT6336U capacitive touch controller
  *
  * The controller hangs off the shared I2C0 bus at 0x38 and adds the two touch
- * GPIOs from pdl_pins.h: RST (GPIO3, active-low output) and INT (GPIO11,
+ * GPIOs from pdl_pins.h: RST (GPIO3, active-low output) and INT (GPIO5,
  * active-low input).
  *
  * Layering: this file is HAL, so it may configure those two pads, but every

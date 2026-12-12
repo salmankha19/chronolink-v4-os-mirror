@@ -15,7 +15,7 @@ void HAL_GPIO_Init(void)
      * example. That is now pdl_board_init()'s job: GPIO2 is the
      * MAX98357A SD_MODE line (PDL_PIN_AUDIO_SD_MODE) and must be driven
      * low before any audio code runs. GPIO1 is the WS2812B night-lamp
-     * data line (PDL_PIN_WS2812B_DIN); GPIO3/GPIO11 are the FT6336U
+     * data line (PDL_PIN_WS2812B_DIN); GPIO3/GPIO5 are the FT6336U
      * touch reset/interrupt. This board has no status LED. */
 }
 
