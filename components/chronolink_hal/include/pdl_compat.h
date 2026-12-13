@@ -6,10 +6,11 @@
 /* Compatibility shim for legacy includes.
    Map old legacy header names to the new component headers. */
 
-#ifndef PDL_PINS_H
-#define PDL_PINS_H
+/* pdl_pins.h now owns the PDL_PINS_H include guard and dispatches to the
+   board header selected by -D BOARD_V4 / -D BOARD_ES3C40P_RIG. Do NOT
+   pre-define PDL_PINS_H here: doing so would make pdl_pins.h's own guard skip
+   its entire body and leave every PDL_PIN_* macro undefined. */
 #include "pdl_pins.h"
-#endif
 
 #ifndef PDL_CAPABILITIES_H
 #define PDL_CAPABILITIES_H

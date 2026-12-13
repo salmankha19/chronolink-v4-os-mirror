@@ -83,9 +83,16 @@ INC      = -I$(HAL)/include -I$(HAL)/src -I$(FE)/include -I../components/display
 # block COMPILED and -Wall/-Wextra-checked on every CI run: the firmware CI job
 # builds only [env:single_mcu] (firmware-ci.yml:63), where the block is absent by
 # design, so without this line nothing in CI would compile it at all.
+# Board selection for pdl_pins.h's dispatcher. test_gfx.cpp and
+# hal_display_st7796s.c both include board_pins.h -> pdl_pins.h, so the host
+# build must pick a board header exactly like the firmware does. This suite
+# targets the V4 PCB pin map. No CONFIG_* value is faked: stubs/sdkconfig.h
+# still mirrors only the five ST7796S symbols, and -DBOARD_V4 is the same
+# board-selection flag the firmware env sets (not a CONFIG_ override).
+BOARD_FLAGS = -DBOARD_V4
 TH_FLAGS = -DCHRONOLINK_TEST_HOOKS=1
-CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(TH_FLAGS) $(INC)
-CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(INC)
+CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(BOARD_FLAGS) $(TH_FLAGS) $(INC)
+CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(BOARD_FLAGS) $(INC)
 OUT ?= build
 
 # Windows: gcc appends .exe even when -o names the file without it, and `nm`

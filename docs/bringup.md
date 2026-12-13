@@ -101,6 +101,25 @@ USB-Serial-JTAG (`#error` under `!defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG)`),
 so a stale persisted `sdkconfig` cannot silently produce a board with no visible
 output. Do not compensate by probing J2 on a shipped board.
 
+### 0.1.1 Multi-board builds (V4 and the ES3C40P rig)
+
+The tree builds more than one hardware target from the same `src_dir`. Board
+selection is a PlatformIO `build_flags` decision (`-D BOARD_V4`,
+`-D BOARD_ES3C40P_RIG`) resolved by the dispatcher in
+`components/chronolink_hal/include/pdl_pins.h`; each board's pins live in their
+own header (`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`). The full model, the board
+table and the "add a new board" steps are in [boards.md](boards.md).
+
+In addition to the three V4-environment rows above, there are rig environments:
+`single_mcu_rig` and `single_mcu_rig_test` (`platformio.ini`), plus the
+dev-only `single_mcu_rig_debug` (`platformio.local.ini`).
+
+The rig environments **intentionally fail to compile** until the ES3C40P pinout
+is added -- `pdl_pins_es3c40p.h` is an `#error` placeholder so no GPIO number is
+invented. A `pio run -e single_mcu_rig` that stops with
+`#error "ES3C40P rig pins are not yet defined..."` is the guard working as
+designed, not a break; the V4 environments are unaffected and build normally.
+
 ### 0.2 Build gotchas that will bite during bring-up
 
 - Changing `platformio.ini` `build_flags` invalidates every object file: expect

@@ -53,6 +53,7 @@
 #include "svc_http.h"
 #include "svc_audio.h"
 #include "led_api.h"           /* A4: HIL fault indication, fatal path only */
+#include "pdl_pins.h"          /* PDL_BOARD_NAME — board identity for the boot banner */
 
 #ifdef CONFIG_AUDIO_TEST_ENABLE
 #include "audio_test.h"
@@ -75,6 +76,11 @@ static const char *TAG = "main";
 void app_main(void)
 {
     ESP_LOGI(TAG, "ChronoLink v4 OS - ESP32-S3 Starting");
+    /* Which hardware target this image was built for. PDL_BOARD_NAME comes from
+     * the board header selected by pdl_pins.h's dispatcher (-D BOARD_V4 or
+     * -D BOARD_ES3C40P_RIG in the env's build_flags; see docs/boards.md). Printed
+     * first so a log capture from a bench rig is unambiguous about its target. */
+    ESP_LOGI(TAG, "Board: %s", PDL_BOARD_NAME);
 
     if (boot_manager_init(0) != 0) {
         /* FATAL. boot_manager_init() returns -1 for a failed NVS init, FATFS

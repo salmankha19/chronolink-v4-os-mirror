@@ -58,7 +58,7 @@ while the source is present *is* duplication.
 |---|---|---|---|---|
 | **Runtime / user settings** | NVS records through `svc_config`, and JSON on `/storage` through `svc_timetable` | any time, from the web UI; **no rebuild**; survives OTA | time zone and location name (`svc_config`, NVS); the mosque timetable (`/storage/timetable.json`, `.bak` beside it); WiFi credentials (`svc_network`); brightness and volume are runtime values owned by `svc_backlight` / `svc_audio` | If a user can be expected to change it, it is **not** a Kconfig entry. Persist through `svc_config`/`svc_timetable`, never through a build-time knob. Range-check on the way in (`svc_http` validates before any integer cast). |
 | **Build-time product / hardware choices and feature gates** | Kconfig, consumed through `sdkconfig.h` | at build time, per firmware image | display backend choice; panel geometry, SPI host / clock / DMA chunk; `USE_MOCK_DISPLAY`; stub-backend and safe-mode policy (`ALLOW_STUB_BACKENDS`); `AUDIO_TEST_ENABLE` | One entry, one consumer chain. Give it a help text that says what turning it does. Never fake one with `-DCONFIG_X=1` in `build_flags`. |
-| **Fixed board facts and derived mappings** | `board_pins.h`, `pdl_pins.h`, driver headers | with a board revision, and then only after checking the schematic | the pin map; `ST7796S_WIDTH`/`_HEIGHT`; `HAL_SPI_MAX_TRANSFER_SZ` | These may **resolve** Kconfig intent and provide documented fallbacks, and they are the only place a GPIO fact may be stated. They must never become a second competing user knob. |
+| **Fixed board facts and derived mappings** | `board_pins.h`, `pdl_pins.h` (dispatcher) + per-board `pdl_pins_<board>.h`, driver headers | with a board revision, and then only after checking the schematic | the pin map; `ST7796S_WIDTH`/`_HEIGHT`; `HAL_SPI_MAX_TRANSFER_SZ` | These may **resolve** Kconfig intent and provide documented fallbacks, and they are the only place a GPIO fact may be stated. They must never become a second competing user knob. |
 | **CMake** | the component's `CMakeLists.txt` | when files, dependencies or include paths change | source selection per backend; `REQUIRES`; consuming the generated config | Build wiring only. It must not invent `CONFIG_*` values and must not duplicate a derived hardware macro that a header or Kconfig already produces. |
 | **Test stubs** | `*_host_tests/stubs/` | when the firmware configuration they mirror changes | `gfx_font_host_tests/stubs/sdkconfig.h` (the five `CHRONOLINK_HAL_ST7796S_*` defaults) | May mirror config names so a host build takes the same path as the firmware. Never product authority: a value that exists only in a stub must be labelled as a double, and must not be read by production code. |
 
@@ -69,8 +69,11 @@ while the source is present *is* duplication.
 A pin is simultaneously a board fact and, sometimes, a build-time choice. The
 rule that keeps those from becoming two sources:
 
-- A **fixed single-board GPIO fact** may live in a board header
-  (`pdl_pins.h` / `board_pins.h`).
+- A **fixed single-board GPIO fact** may live in a board header: the per-board
+  maps `pdl_pins_v4.h`, `pdl_pins_es3c40p.h`, ... selected by the `pdl_pins.h`
+  dispatcher, which itself holds no pin literal. The dispatcher includes the
+  board header named by the PlatformIO `-D BOARD_*` build flag and defines the
+  shared `PDL_STATIC_ASSERT` macro; `board_pins.h` is unchanged.
 - A **supported board-variant or wiring override** may live in Kconfig — but the
   board/PDL header is the **sole resolver**, and every consumer reads the
   resolved macro from that header. No driver may read `CONFIG_*_PIN_*` itself.
@@ -88,7 +91,7 @@ What the tree actually contains (audited 2026-12-08):
 
 | File | Symbols | Role | Status |
 |---|---|---|---|
-| `components/chronolink_hal/include/pdl_pins.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ` | **the reference pin map**; derives from `CONFIG_PDL_*`, literal is the documented fallback | authoritative |
+| `components/chronolink_hal/include/pdl_pins.h` + `pdl_pins_<board>.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ` | **the reference pin map**: `pdl_pins.h` is the dispatcher (board picked by the `-D BOARD_*` build flag, no literal of its own) and each `pdl_pins_<board>.h` holds one board's literals; the `PDL_*` I2C pins derive from `CONFIG_PDL_*`, literal is the documented fallback | authoritative |
 | `components/chronolink_hal/include/board_pins.h` | `BOARD_LCD_*` from `CONFIG_BOARD_LCD_*`; `BOARD_I2C_*` from `CONFIG_PDL_PIN_I2C_*` with the PCB literal as fallback | resolver for the LCD control pins | the `CONFIG_BOARD_I2C_*` arm was removed 2026-12-12: it was reachable only while the PDL symbols were absent, and the HAL Kconfig defines them unconditionally; see STATUS.md "the two neighbouring Kconfigs" |
 | `main/Kconfig.projbuild` | `BOARD_LCD_*`, `BOARD_AUDIO_*` | user-visible pin values | `BOARD_I2C_*` were removed 2026-12-12 (shadowed second source); `BOARD_AUDIO_*` are dead (known issue 12) |
 | `components/chronolink_hal/Kconfig` | `PDL_PIN_I2C_SCL/_SDA`, `PDL_I2C_FREQ_HZ` | the PDL pins as build-time choices | pins live; `PDL_I2C_FREQ_HZ` is derived and read by nobody (issue 2) |

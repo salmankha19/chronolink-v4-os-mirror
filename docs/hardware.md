@@ -26,15 +26,20 @@ may assume a PSRAM heap exists. §1.1 records why that is a decision rather than
 an omission and what would have to be true to revisit it; §1.2 records the pins
 the fitted PSRAM takes away permanently.
 
-The only remaining "runs on more than one board" constraint is a **platform**
-question, not a BOM one: the ES3C40P test rig is a generic ESP32-S3 dev board
-used for bring-up while no V4 board is on the bench
-([bringup.md](bringup.md) §1). Supporting it means a board definition, not a
-module choice -- `pdl_pins.h` / `board_pins.h` / `pdl_board_esp32.c`
-(`Architecture.md` layer 1, [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md)
-§3, `STATUS.md` open decision 2). No board-abstraction layer exists in the tree
-yet, so the rig is reached today by a pin-map edit, never by a build flag or a
-second `env`.
+The one "runs on more than one board" constraint is a **platform** question,
+not a BOM one: the ES3C40P test rig is a generic ESP32-S3 dev board used for
+bring-up while no V4 board is on the bench ([bringup.md](bringup.md) §1).
+Supporting it is a board definition, not a module choice -- and it is now a real
+one. The firmware uses **board-specific pin headers selected by PlatformIO
+build flags**: `components/chronolink_hal/include/pdl_pins.h` is a dispatcher
+that includes `pdl_pins_v4.h` or `pdl_pins_es3c40p.h` according to the
+environment's `-D BOARD_V4` / `-D BOARD_ES3C40P_RIG` in `build_flags`. Each
+board header is the only place that target's pin numbers are defined, and
+`board_pins.h` / `pdl_board_esp32.c` (`Architecture.md` layer 1,
+[CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) §3) read the resolved macros.
+Board selection is a build-flag choice, never a Kconfig entry and never a
+pin-map edit; the rig environments fail to compile with an `#error` until their
+pinout exists. See [boards.md](boards.md) for the full multi-board model.
 
 Consequence for the adhan path: `svc_audio`'s buffers and the libhelix decoder
 state are internal RAM only. Moving them into PSRAM is a feature change with a

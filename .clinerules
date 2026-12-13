@@ -128,12 +128,15 @@ The human's terminal is PowerShell on Windows.
 
 ## Pin sources
 
-`pdl_pins.h` is the reference for every physical pin. Duplication
-remains in `components/chronolink_hal/Kconfig`,
-`main/Kconfig.projbuild`, `board_pins.h`, `pdl_compat.h`, and
-`components/hil/include/pin_config.h`. (The `hal_audio_max98357a.c`
-fallback was removed in PR 3 and is no longer a source.)
-Do not add a new source. If asked to touch a pin, check all of the above first.
+**Pin sources:** `components/chronolink_hal/include/pdl_pins.h` is the
+**dispatcher** that includes the board-specific pin header based on the
+PlatformIO board flag (`BOARD_V4`, `BOARD_ES3C40P_RIG`, etc.). Board pin
+headers (`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`, etc.) are the only places
+hardware pin assignments are defined for each target. No other header or
+source file may `#define` a pin constant. All consumers must include
+`pdl_pins.h` directly or through `board_pins.h`. Board selection is a
+PlatformIO `build_flags` decision, never a Kconfig entry. See
+`docs/boards.md`.
 
 ---
 
