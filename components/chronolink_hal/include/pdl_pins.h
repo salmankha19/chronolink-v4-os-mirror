@@ -3,10 +3,26 @@
 
 #include "sdkconfig.h"
 
+/* C/C++ portable static assertion. These headers are compiled as C in the
+ * firmware and as C++ in the host suites (gfx_font_host_tests compiles
+ * board_pins.h with -std=gnu++20, and g++ rejects a bare _Static_assert at
+ * file scope). Defined once here; board_pins.h includes this header and must
+ * not carry a second copy. */
+#ifndef PDL_STATIC_ASSERT
+  #ifdef __cplusplus
+    #define PDL_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+  #else
+    #define PDL_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+  #endif
+#endif
+
 /* ChronoLink V4 PCB pin map — verified against the updated V4 schematic.
    Chip: ESP32-S3-WROOM-1 N16R8.
-   Avoid GPIO 35..37 (PSRAM-connected).
-   Avoid GPIO 43/44 (default console UART).
+   Avoid GPIO 33..37: octal PSRAM takes SPIIO4-7 + SPIDQS (GPIO 33-37), and
+   GPIO 33/34 are additionally not broken out on this 39-pin module.
+   Avoid GPIO 39-42: routed to J3 (JTAG, DNI) through R16-R19 (100 R).
+   Spare, unused on this board: GPIO 7, 14, 15, 38.
+   Avoid GPIO 43/44 (UART0; only on J2, DNI).
 
    Final PCB allocation (no pin appears twice):
      0  BOOT / safe-mode button        16  TFT ST7796S RST
@@ -36,10 +52,11 @@
    (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ), so a transposed SCLK/MISO
    degrades silently on the bench instead of failing.
 
-   Not available to the pin map: 19/20 (USB Serial/JTAG D-/D+, the
-   secondary console in sdkconfig.defaults), 26-32 (module SPI flash),
-   43/44 (UART0 console). GPIO45/46 are strapping pins (VDD_SPI select /
-   boot mode) and carry nothing on this board. */
+   Not available to the pin map: 19/20 (USB Serial/JTAG D-/D+ -- the only
+   populated serial path on this board; the console role is decided by
+   CONFIG_ESP_CONSOLE_*), 26-32 (module SPI flash), 43/44 (UART0; routed
+   only to J2, which is DNI -- no visible output). GPIO45/46 are strapping
+   pins (VDD_SPI select / boot mode) and carry nothing on this board. */
 
 /* --- Status LED: not present on v4 PCB.
        There is no status LED and no LED on IO2: IO2 drives the MAX98357A
@@ -183,7 +200,19 @@
  * dispatched; that is dormant, not broken, but it means the 1 Hz square wave
  * must not be used to read the clock -- time comes from the I2C register
  * read, and an alarm path has to install an ISR service before the edge
- * means anything. */
+ * means anything.
+ *
+ * Two DS3231 caveats for whoever writes that alarm path (register
+ * behaviour, not board wiring):
+ *   a) /INT/SQW is a shared pin. INTCN (register 0x0E, bit 2) must be 1 for
+ *      alarm-interrupt mode; with INTCN = 0 the square-wave output drives the
+ *      line and any future ISR would see a continuous edge storm.
+ *   b) /INT is latched low until A1F/A2F (register 0x0F) are cleared over
+ *      I2C, so no further falling edge arrives until firmware clears the
+ *      flag.
+ *
+ * Fitted part is DS3231SN; the M naming here and in hal_rtc_ds3231m.c is
+ * historical (see that file's header comment). */
 #define PDL_PIN_RTC_INT           6
 
 /* --- BOOT button on IO0 (active low). Development/recovery only:
@@ -195,5 +224,23 @@
 /* --- Legacy aliases --- */
 #define PDL_PIN_SPI_SCK          PDL_PIN_SPI_SCLK
 #define PDL_PIN_DISPLAY_CS       PDL_PIN_SPI_CS_DISPLAY
+
+/* --- Golden reference ------------------------------------------------------
+ * The map above is checked against the schematic, not against itself: an
+ * internal uniqueness check structurally cannot catch a self-consistent map
+ * that is wrong on the board, which is how the SPI/IOMUX drift survived.
+ * Golden reference: ChronoLink_v4_Hardware_Technical_Reference.docx Rev 1.0,
+ * section 3. These assert nothing new -- they fail the build when a #define
+ * moves away from that reference. --- */
+PDL_STATIC_ASSERT(PDL_PIN_SPI_SCLK == 12 && PDL_PIN_SPI_MOSI == 11 &&
+                  PDL_PIN_SPI_MISO == 13 && PDL_PIN_SPI_CS_DISPLAY == 10,
+                  "SPI2 must sit on the native FSPI IOMUX quartet (TRM 3)");
+PDL_STATIC_ASSERT(PDL_PIN_DISPLAY_DC == 4 && PDL_PIN_TOUCH_INT == 5 &&
+                  PDL_PIN_RTC_INT == 6,
+                  "Displaced signals must match TRM 3 (DC=4, CTP_INT=5, RTC_INT=6)");
+PDL_STATIC_ASSERT(PDL_PIN_DISPLAY_RST == 16 && PDL_PIN_DISPLAY_BL == 8 &&
+                  PDL_PIN_SD_CS == 9 && PDL_PIN_AUDIO_SD_MODE == 2 &&
+                  PDL_PIN_WS2812B_DIN == 1 && PDL_PIN_TOUCH_RST == 3,
+                  "Remaining V4 pins must match TRM 3");
 
 #endif /* CHRONOLINK_HAL_PDL_PINS_H */

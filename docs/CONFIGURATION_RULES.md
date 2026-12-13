@@ -89,8 +89,8 @@ What the tree actually contains (audited 2026-12-08):
 | File | Symbols | Role | Status |
 |---|---|---|---|
 | `components/chronolink_hal/include/pdl_pins.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ` | **the reference pin map**; derives from `CONFIG_PDL_*`, literal is the documented fallback | authoritative |
-| `components/chronolink_hal/include/board_pins.h` | `BOARD_LCD_*` from `CONFIG_BOARD_LCD_*`; `BOARD_I2C_*` via an `#elif` | resolver for the LCD control pins | the `BOARD_I2C_SDA/_SCL` arms are dead in practice — always shadowed by the PDL symbols; see DEFERRED_WORK A2 |
-| `main/Kconfig.projbuild` | `BOARD_LCD_*`, `BOARD_I2C_*`, `BOARD_AUDIO_*` | user-visible pin values | `BOARD_AUDIO_*` are dead (known issue 12) |
+| `components/chronolink_hal/include/board_pins.h` | `BOARD_LCD_*` from `CONFIG_BOARD_LCD_*`; `BOARD_I2C_*` from `CONFIG_PDL_PIN_I2C_*` with the PCB literal as fallback | resolver for the LCD control pins | the `CONFIG_BOARD_I2C_*` arm was removed 2026-12-12: it was reachable only while the PDL symbols were absent, and the HAL Kconfig defines them unconditionally; see STATUS.md "the two neighbouring Kconfigs" |
+| `main/Kconfig.projbuild` | `BOARD_LCD_*`, `BOARD_AUDIO_*` | user-visible pin values | `BOARD_I2C_*` were removed 2026-12-12 (shadowed second source); `BOARD_AUDIO_*` are dead (known issue 12) |
 | `components/chronolink_hal/Kconfig` | `PDL_PIN_I2C_SCL/_SDA`, `PDL_I2C_FREQ_HZ` | the PDL pins as build-time choices | pins live; `PDL_I2C_FREQ_HZ` is derived and read by nobody (issue 2) |
 | `components/hil/include/pin_config.h` | mirror of the above for the HIL band | HIL-side consumer view | must not drift; a third statement of the same literal is a bug |
 

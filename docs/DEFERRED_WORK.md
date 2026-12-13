@@ -79,10 +79,11 @@ Outcome:
   unconditionally (`hal_display.c:307-317` sits inside the `#if`), and with the
   knob off the `s_mutex` variable does not exist at all, so nothing is left
   silently unguarded. Default stays y.
-- **I2C pins — suspicion refuted, KEEP.** `pdl_pins.h:51-65` derives them from
-  `CONFIG_PDL_PIN_I2C_SCL`/`_SDA`, and `hal_i2c_esp32.c:69-70` feeds them to
-  `.sda_io_num`/`.scl_io_num`. `board_pins.h` prefers the same symbols and keeps
-  its literals only as the last fallback — it does not hardcode.
+- **I2C pins — suspicion refuted, KEEP.** `PDL_PIN_I2C_SCL` / `PDL_PIN_I2C_SDA`
+  in `pdl_pins.h` are the reference values (17 / 18), and `hal_i2c_esp32.c:69-70`
+  feeds them to `.sda_io_num` / `.scl_io_num`. `board_pins.h` prefers the same
+  symbols and keeps its literals only as the last fallback — it does not
+  hardcode.
 - **`PDL_I2C_FREQ_HZ` — WIRE, STILL OPEN.** Derived in three headers, consumed
   by none: `hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000`.
   The one-line fix is written out in STATUS.md. It is blocked on a decision, not
@@ -105,9 +106,10 @@ Outcome:
   `defined(CONFIG_CHRONOLINK_TEST_HOOKS)` alias arm in `svc_http.c` (the plain
   `CHRONOLINK_TEST_HOOKS` macro is what `env:single_mcu_test` defines, which is
   what .clinerules requires).
-- **Neighbouring Kconfigs:** `BOARD_LCD_*` live; `BOARD_I2C_SDA`/`_SCL` dead in
-  practice (always shadowed by the PDL symbols — a duplicate pin source, see
-  "Pin sources" in .clinerules); `BOARD_AUDIO_*` dead = known issue 12;
+- **Neighbouring Kconfigs:** `BOARD_LCD_*` live; `BOARD_I2C_SDA`/`_SCL`
+  **removed 2026-12-12** — they were always shadowed by the PDL symbols, so
+  they never fed a pin (see "Pin sources" in .clinerules and STATUS.md, "the
+  two neighbouring Kconfigs"); `BOARD_AUDIO_*` dead = known issue 12;
   `AUDIO_TEST_ENABLE` live.
 - Per-symbol register added to [hal.md](hal.md) section 8, as this item asked.
 
@@ -120,7 +122,7 @@ Neither is a defect in shipped behaviour.
 | Open decision | What changing it would move | Gate that unblocks it |
 |---|---|---|
 | **`PDL_I2C_FREQ_HZ` ownership** (wire, or delete and record 400 kHz) | Wiring it moves the bus from the driver's own 400 kHz to the Kconfig value — 100 kHz today — for the RTC, three sensors and the touch panel. Deleting it contradicts the pin map, which is why neither was done inside an audit. | A bench run of `bringup.md` stage 6 (sensors + RTC) **and** the touch poll at 100 kHz, plus a decision that the driver should stop owning its own rate. Then wire it (one line, `hal_i2c_esp32.c:46-47`) or delete the symbol and keep 400 kHz explicit. |
-| **Legacy pin-source consolidation** (`BOARD_I2C_SDA`/`_SCL`, then `BOARD_AUDIO_*` = issue 12) | Removing or renaming a Kconfig symbol changes what a user's persisted `sdkconfig` holds; a migration that silently re-defaults a pin is worse than the duplication. | A menu-tree migration (new symbol + `default` carrying the old value, old entry deprecated for one release) **and** a schematic/board check that the migrated defaults still match the KiCad pinout. Until then both sources stay and are documented as debt — never "already resolved". |
+| **Legacy pin-source consolidation** — `BOARD_I2C_SDA`/`_SCL` **removed 2026-12-12**; `BOARD_AUDIO_*` (= issue 12) remains | Removing or renaming a Kconfig symbol changes what a user's persisted `sdkconfig` holds; a migration that silently re-defaults a pin is worse than the duplication. | For the I2C half the gate was met without a deprecation release: the removed symbols never reached a pin (always shadowed by `CONFIG_PDL_PIN_I2C_*`), so no persisted value could re-default one, and the PDL symbols kept 17/18 unchanged. `BOARD_AUDIO_*` still needs the menu-tree migration (new symbol + `default` carrying the old value, old entry deprecated for one release) **and** a schematic/board check that the migrated defaults match the KiCad pinout. |
 
 **Follow-up registered — CI lint for this class of defect.** Not scheduled; add
 to CI when the build pipelines next change:
@@ -138,8 +140,10 @@ to CI when the build pipelines next change:
 
 1. Decide `PDL_I2C_FREQ_HZ`: wire it and bench it at 100 kHz, or delete it and
    record 400 kHz as the fixed value. Until then the knob lies.
-2. Remove `BOARD_I2C_SDA`/`_SCL` with a menu-tree migration note, or make
-   `pdl_pins.h` stop shadowing them. Do not introduce a third source.
+2. `BOARD_I2C_SDA`/`_SCL`: **done 2026-12-12** — removed from
+   `main/Kconfig.projbuild` together with the `#elif` arms in `board_pins.h`;
+   the PDL symbols and the 17/18 literals are unchanged. Do not introduce a
+   third source.
 3. Delete or wire `BOARD_AUDIO_*` (known issue 12).
 
 **Reconfigure reminder:** both code changes touch a *component*

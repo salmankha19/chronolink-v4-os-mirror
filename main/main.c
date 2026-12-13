@@ -58,6 +58,18 @@
 #include "audio_test.h"
 #endif
 
+/* Compile-time gate: the V4 PCB's only populated serial path is native
+ * USB-Serial-JTAG (IO19/20 -- USB-C J1 through U1). UART0 reaches IO43/44
+ * only on J2, which is DNI, so a UART primary console sends ROM,
+ * second-stage bootloader and app output into an unpopulated header and the
+ * board looks dead on the bench. sdkconfig.defaults selects
+ * CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG; if a persisted sdkconfig still holds
+ * CONFIG_ESP_CONSOLE_UART_DEFAULT (or NONE/USB_CDC), fail the build instead
+ * of shipping a silent image. TRM 4.1 / 4.5; docs/bringup.md 0.1. */
+#if !defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG)
+#error "Console must be USB-Serial-JTAG: UART0 (IO43/44) reaches only DNI J2. Keep CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y and regenerate sdkconfig.single_mcu*."
+#endif
+
 static const char *TAG = "main";
 
 void app_main(void)

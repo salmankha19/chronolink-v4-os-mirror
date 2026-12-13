@@ -54,3 +54,8 @@ CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
 # 3584 B overflows on the .rodata layout change from PR #145.
 # 8192 gives ~4.5 KB headroom.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# Console: V4 PCB and ES3C40P rig both use native USB-Serial-JTAG (IO19/20).
+# UART0 (IO43/44) is only on J2, which is DNI. Primary must be USB-Serial-JTAG
+# so ROM, bootloader and app output all reach USB-C. (TRM 4.1 / 4.5)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

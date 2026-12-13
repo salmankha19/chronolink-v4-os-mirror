@@ -33,20 +33,6 @@ config BOARD_LCD_BL
     help
         Backlight control pin for ST7796S display. PCB: IO8.
 
-config BOARD_I2C_SDA
-    int "I2C SDA GPIO"
-    range -1 48
-    default 18
-    help
-        SDA pin for HAL I2C master. PCB: IO18.
-
-config BOARD_I2C_SCL
-    int "I2C SCL GPIO"
-    range -1 48
-    default 17
-    help
-        SCL pin for HAL I2C master. PCB: IO17.
-
 config BOARD_AUDIO_I2S_BCLK
     int "Audio I2S BCLK GPIO"
     range -1 48

@@ -1,5 +1,7 @@
 #include "pdl_board.h"
 #include "pdl_pins.h"
+#include "board_pins.h"    /* always-built TU for board_pins.h's BOARD_LCD_*
+                              cross-layer asserts (Step 5) */
 #include "pdl_capabilities.h"
 #include "pdl_partitions.h"
 #include "hal.h"
@@ -247,6 +249,132 @@ static void log_pindbg_line(void)
              PINDBG_AUDIO_SD_MODE);
 }
 
+/* Every assigned pin on the board, including the pads board init does not
+ * configure. The touch RST/INT lines and the WS2812B DIN are owned by their
+ * drivers at runtime -- that is a statement about who writes the pad, not
+ * about whether two functions may share it. Two functions on one pad is a
+ * schematic error whichever layer drives it, so the duplicate check below
+ * covers them; they stay out of PINDBG and the validate_* range checks for
+ * the documented ownership reason. Pins defined as -1 (function not fitted)
+ * are skipped. */
+typedef struct {
+    int         pin;
+    const char *name;
+} pdl_pin_owner_t;
+
+static const pdl_pin_owner_t s_assigned_pins[] = {
+#ifdef PDL_PIN_I2C_SDA
+    { PDL_PIN_I2C_SDA,       "I2C_SDA"       },
+#endif
+#ifdef PDL_PIN_I2C_SCL
+    { PDL_PIN_I2C_SCL,       "I2C_SCL"       },
+#endif
+#ifdef PDL_PIN_SPI_MOSI
+    { PDL_PIN_SPI_MOSI,      "SPI_MOSI"      },
+#endif
+#ifdef PDL_PIN_SPI_MISO
+    { PDL_PIN_SPI_MISO,      "SPI_MISO"      },
+#endif
+#ifdef PDL_PIN_SPI_SCLK
+    { PDL_PIN_SPI_SCLK,      "SPI_SCLK"      },
+#endif
+#ifdef PDL_PIN_SPI_CS_DISPLAY
+    { PDL_PIN_SPI_CS_DISPLAY, "SPI_CS_DISPLAY" },
+#endif
+#ifdef PDL_PIN_DISPLAY_DC
+    { PDL_PIN_DISPLAY_DC,    "DISPLAY_DC"    },
+#endif
+#ifdef PDL_PIN_DISPLAY_RST
+    { PDL_PIN_DISPLAY_RST,   "DISPLAY_RST"   },
+#endif
+#ifdef PDL_PIN_DISPLAY_BL
+    { PDL_PIN_DISPLAY_BL,    "DISPLAY_BL"    },
+#endif
+#ifdef PDL_PIN_SD_CS
+    { PDL_PIN_SD_CS,         "SD_CS"         },
+#endif
+#ifdef PDL_PIN_AUDIO_SD_MODE
+    { PDL_PIN_AUDIO_SD_MODE, "AUDIO_SD_MODE" },
+#endif
+#ifdef PDL_PIN_WS2812B_DIN
+    { PDL_PIN_WS2812B_DIN,   "WS2812B_DIN"   },
+#endif
+#ifdef PDL_PIN_TOUCH_RST
+    { PDL_PIN_TOUCH_RST,     "TOUCH_RST"     },
+#endif
+#ifdef PDL_PIN_TOUCH_INT
+    { PDL_PIN_TOUCH_INT,     "TOUCH_INT"     },
+#endif
+#ifdef PDL_PIN_I2S_BCLK
+    { PDL_PIN_I2S_BCLK,      "I2S_BCLK"      },
+#endif
+#ifdef PDL_PIN_I2S_WS
+    { PDL_PIN_I2S_WS,        "I2S_WS"        },
+#endif
+#ifdef PDL_PIN_I2S_DOUT
+    { PDL_PIN_I2S_DOUT,      "I2S_DOUT"      },
+#endif
+#ifdef PDL_PIN_RTC_INT
+    { PDL_PIN_RTC_INT,       "RTC_INT"       },
+#endif
+#ifdef PDL_PIN_SAFE_MODE
+    { PDL_PIN_SAFE_MODE,     "SAFE_MODE"     },
+#endif
+#ifdef PDL_PIN_LED_STATUS
+    { PDL_PIN_LED_STATUS,    "LED_STATUS"    },
+#endif
+#ifdef PDL_PIN_DF_TX
+    { PDL_PIN_DF_TX,         "DF_TX"         },
+#endif
+#ifdef PDL_PIN_DF_RX
+    { PDL_PIN_DF_RX,         "DF_RX"         },
+#endif
+#ifdef PDL_PIN_DF_BUSY
+    { PDL_PIN_DF_BUSY,       "DF_BUSY"       },
+#endif
+#ifdef PDL_PIN_DF_RESET
+    { PDL_PIN_DF_RESET,      "DF_RESET"      },
+#endif
+#ifdef PDL_PIN_BUF_EN
+    { PDL_PIN_BUF_EN,        "BUF_EN"        },
+#endif
+#ifdef PDL_PIN_BUFFER_EN
+    { PDL_PIN_BUFFER_EN,     "BUFFER_EN"     },
+#endif
+#ifdef PDL_PIN_MOSFET_GATE
+    { PDL_PIN_MOSFET_GATE,   "MOSFET_GATE"   },
+#endif
+};
+
+/* O(n^2) over a table of tens of entries, once at boot. A collision is a
+ * schematic error, so it fails pdl_board_init() instead of warning. */
+static bool validate_pin_duplicates(void)
+{
+    const size_t n = sizeof(s_assigned_pins) / sizeof(s_assigned_pins[0]);
+    bool ok = true;
+
+    for (size_t i = 0; i < n; ++i) {
+        if (s_assigned_pins[i].pin < 0) {
+            continue;                   /* -1 = function not fitted */
+        }
+        for (size_t j = i + 1; j < n; ++j) {
+            if (s_assigned_pins[j].pin < 0) {
+                continue;
+            }
+            if (s_assigned_pins[i].pin != s_assigned_pins[j].pin) {
+                continue;
+            }
+            ESP_LOGE("PINCHK", "Pin %d assigned to both %s and %s",
+                     s_assigned_pins[i].pin,
+                     s_assigned_pins[i].name,
+                     s_assigned_pins[j].name);
+            ok = false;
+        }
+    }
+
+    return ok;
+}
+
 static esp_err_t validate_pdl_pins(void)
 {
     bool ok = true;
@@ -314,6 +442,12 @@ static esp_err_t validate_pdl_pins(void)
        output-capable. */
     ok = validate_output_pin(PDL_PIN_AUDIO_SD_MODE, "AUDIO_SD_MODE") && ok;
 #endif
+
+    /* Duplicate coverage is separate from range validity: a pad can be
+       perfectly valid and still carry two functions. This is the one check
+       that also covers the touch lines and the lamp pin -- see
+       s_assigned_pins for why ownership does not exempt them. */
+    ok = validate_pin_duplicates() && ok;
 
     if (!ok) {
         ESP_LOGE("HWINIT", "pdl_board_init failed: invalid pin(s)");

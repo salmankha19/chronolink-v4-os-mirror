@@ -1966,9 +1966,9 @@ Symbol by symbol (all paths relative to the repo root, verified 2026-12-08):
 | `CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` | int | 8 | **KEEP** (live) | `src/hal_display_st7796s.c:83-89` -> `FILL_CHUNK_PIXELS` (`:94`) -> `_Static_assert` (`:114-117`) | none |
 | `CHRONOLINK_HAL_ST7796S_WIDTH` | int | 320 | **KEEP** (live) | `include/hal_display_st7796s.h:42-48` | none |
 | `CHRONOLINK_HAL_ST7796S_HEIGHT` | int | 480 | **KEEP** (live) | `include/hal_display_st7796s.h:50-56` | none |
-| `PDL_PIN_I2C_SCL` | int | 17 | **KEEP — suspicion refuted** | `include/pdl_pins.h:51-57` -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback | none |
-| `PDL_PIN_I2C_SDA` | int | 18 | **KEEP — suspicion refuted** | `include/pdl_pins.h:59-65` -> `src/hal_i2c_esp32.c:69` -> `.sda_io_num` (`:110`); `include/board_pins.h:51-59` | none |
-| `PDL_I2C_FREQ_HZ` | int | 100000 | **WIRE (dead)** | derived in three headers (`include/pdl_pins.h:67-73`, `include/board_pins.h:74-82`, `components/hil/include/pin_config.h:39-42`) and consumed by **none**: `src/hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000` and `:114` uses that | see "proven wiring" below; this is known issue 2 |
+| `PDL_PIN_I2C_SCL` | int | 17 | **KEEP — suspicion refuted** | `include/pdl_pins.h` (`PDL_PIN_I2C_SCL`) -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback | none |
+| `PDL_PIN_I2C_SDA` | int | 18 | **KEEP — suspicion refuted** | `include/pdl_pins.h` (`PDL_PIN_I2C_SDA`) -> `src/hal_i2c_esp32.c:69` -> `.sda_io_num` (`:110`); `include/board_pins.h:51-59` | none |
+| `PDL_I2C_FREQ_HZ` | int | 100000 | **WIRE (dead)** | stated in three headers, anchored on the symbol rather than a line: `PDL_I2C_FREQ_HZ` in `include/pdl_pins.h`, `BOARD_I2C_FREQ_HZ` in `include/board_pins.h:74-82`, and the HIL mirror in `components/hil/include/pin_config.h:39-42`; consumed by **none** — `src/hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000` and `:114` uses that | see "proven wiring" below; this is known issue 2 |
 
 **`ALLOW_STUB_BACKENDS` gate — confirmed working.** A production build cannot
 select a refusing backend, and this is provable from the generated config rather
@@ -1997,8 +1997,8 @@ cannot be turned). All are harmless today; two are now gone:
 | Symbol(s) | File | Classification | Evidence |
 |---|---|---|---|
 | `BOARD_LCD_CS/DC/RST/BL` | `main/Kconfig.projbuild` | **KEEP** (live) | `include/board_pins.h:8-38` -> `src/hal_display_st7796s.c:205-213`, `:386-388`, `:465` (`.spics_io_num = BOARD_LCD_CS`), `components/hil/include/pin_config.h:31-34` |
-| `BOARD_I2C_SDA` / `BOARD_I2C_SCL` | `main/Kconfig.projbuild` | **SUSPECTED DEAD — proven dead in practice** | read only in the `#elif` at `include/board_pins.h:53`, `:65`, which `CONFIG_PDL_PIN_I2C_*` always shadows (the HAL Kconfig defines them unconditionally); and `hal_i2c_esp32.c` reads `pdl_pins.h`, never `board_pins.h`, for I2C. Second source for a pin that already has one |
-| `BOARD_AUDIO_I2S_BCLK/WS/DOUT`, `BOARD_AUDIO_SD_MODE` | `main/Kconfig.projbuild` | **dead, already recorded** | known issue 12; the only mentions are the comments at `include/pdl_pins.h:98` and `src/hal_audio_max98357a.c:34`. No driver reads them |
+| `BOARD_I2C_SDA` / `BOARD_I2C_SCL` | `main/Kconfig.projbuild` | **REMOVED 2026-12-12** | was a second source for a pin that already has one: read only in the `#elif` arms of `include/board_pins.h`, reachable only while `CONFIG_PDL_PIN_I2C_*` was absent, and the HAL Kconfig defines those unconditionally; `hal_i2c_esp32.c` reads `pdl_pins.h`, never `board_pins.h`, for I2C. Both `config` entries are gone, as are all three `#elif` arms (SDA, SCL, and `CONFIG_BOARD_I2C_FREQ_HZ` — a symbol no Kconfig ever declared). The macros `BOARD_I2C_SDA`/`_SCL` remain in `board_pins.h`, resolved from `CONFIG_PDL_PIN_I2C_SDA`/`_SCL` with 18/17 as literals fallback, so the generated `sdkconfig.h` still resolves SCL 17 / SDA 18 / 100000 Hz |
+| `BOARD_AUDIO_I2S_BCLK/WS/DOUT`, `BOARD_AUDIO_SD_MODE` | `main/Kconfig.projbuild` | **dead, already recorded** | known issue 12; the only mentions are the comments at `include/pdl_pins.h` (the `PDL_PIN_AUDIO_SD_MODE` block) and `src/hal_audio_max98357a.c:34`. No driver reads them |
 | `AUDIO_TEST_ENABLE` (+1) | `components/audio_test/Kconfig` | **KEEP** (live) | `components/audio_test/CMakeLists.txt:6`, `main/main.c:55`, `:262` |
 
 **The review's claim — verdict.** _"The ST7796S `target_compile_definitions`
@@ -3166,17 +3166,19 @@ stay stable.
    fitted, R21 DNP) but is superseded by the final PCB: SD_MODE is IO2
    there and IO1 drives the WS2812B night lamp. Regenerate from the
    final schematic; `pdl_pins.h` is the reference.
-6. **Console primary port (new 2026-12-12).** The persisted
-   `sdkconfig.single_mcu` still selects `CONFIG_ESP_CONSOLE_UART_DEFAULT=y` as
-   the **primary** console (`:1873`, UART0 115200, `:1895`), with
-   `CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y` (`:1885`) and
-   `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y` (`:1887`). On the V4 PCB UART0
-   (IO43/44) exists only on **J2, which is DNI**, and there is no USB-UART
-   bridge; USB-C J1's D+/D- reach IO19/20 through U1 (TRM 4.1 / 4.5). So
-   `esp_log` output is reachable over native USB-Serial-JTAG, but ROM and
-   second-stage bootloader output still leaves on an unpopulated header.
-   Moving the primary console is a firmware change for a later PR --
-   `docs/bringup.md` §0.1 and §1 carry the bench note. Needs an owner.
+6. **Console primary port — CLOSED 2026-12-12 (kept for traceability).**
+   `sdkconfig.defaults` now selects `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` as
+   the **primary** console, and all three persisted configs
+   (`sdkconfig.single_mcu`, `..._debug`, `..._test`) carry it: primary
+   USB-Serial-JTAG, `# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set`,
+   `CONFIG_ESP_CONSOLE_UART_NUM=-1`, `CONFIG_ESP_CONSOLE_ROM_SERIAL_PORT_NUM=4`
+   (verified 2026-12-12). On the V4 PCB and on the ES3C40P rig that path is
+   native USB (IO19/20 -- USB-C J1's D+/D- through U1; TRM 4.1 / 4.5), so ROM,
+   bootloader and app output all reach the populated connector; UART0
+   (IO43/44) exists only on **J2, which is DNI**. `main/main.c` now fails the
+   build when the primary console is anything else, so a stale persisted
+   `sdkconfig` cannot ship a silent image. Bench note: `docs/bringup.md` §0.1
+   and §1.
 
 ---
 
