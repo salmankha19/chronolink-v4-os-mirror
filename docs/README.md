@@ -34,7 +34,7 @@ commits, so a single place stays authoritative.
 | [hal.md](hal.md) | PDL + HAL reference: init order, APIs, status codes, pins, drivers |
 | [hil.md](hil.md) | HIL adapters (`components/hil`) — the API services use |
 | [partitions.md](partitions.md) | Flash layout, explained. Authoritative file is `../partitions.csv` |
-| [hardware.md](hardware.md) | Module variants (bench N16R8 / production N16R2), I2S + MAX98357A wiring, SD_MODE firmware control (GPIO2), WS2812B night lamp, FT6336U capacitive touch, LCD backlight |
+| [hardware.md](hardware.md) | Module (single variant: ESP32-S3-WROOM-1-N16R8, LCSC C2913202) and the PSRAM deferral, I2S + MAX98357A wiring, SD_MODE firmware control (GPIO2), the single-LED WS2812B night lamp, FT6336U capacitive touch, LCD backlight, DS3231SN RTC |
 | [bringup.md](bringup.md) | Bench bring-up checklist: eight gated stages (power & boot, display/backlight, touch, night lamp, audio, sensors/RTC, network/OTA, persistence) for the V4 PCB and the ES3C40P rig, each with procedure, expected serial lines, pass criteria, risks and a result block |
 | [night-lamp-design.md](night-lamp-design.md) | Agreed design for the WS2812B night lamp automation (OFF / MANUAL / AUTO, Maghrib -> sunrise window, lux hysteresis, colour phases). **No code yet** |
 | [CHRONOLINK_CONSTITUTION.md](CHRONOLINK_CONSTITUTION.md) | Mandatory rules, including documented exceptions |

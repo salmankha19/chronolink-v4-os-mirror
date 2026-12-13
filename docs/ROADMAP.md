@@ -23,7 +23,7 @@ what was set aside and why.
 | Boot | Firmware boots on the ESP32-S3 devkit; every soft-fail behaves as documented (audio, RTC absent, sensor probes). |
 | Network | WiFi station connects and gets an IP; on the guest network NTP is reachable and a sync completes. |
 | Event bus | `event_dispatch_task` drains the kernel queue; `event_bus_subscribe()` fans out per type (16 subscriber slots since 2026-11-29, up from 8 which was already one short of the tree's 9 rules; 10 are live today). |
-| `svc_time` | First event-bus subscriber. NTP syncs, the DS3231M write path soft-fails on a bare devkit, POSIX TZ (default UK `GMT0BST,M3.5.0/1,M10.5.0`), 1 Hz tick on the snapshot, publishes `EVENT_TIME_UPDATE`. |
+| `svc_time` | First event-bus subscriber. NTP syncs, the DS3231SN write path soft-fails on a bare devkit, POSIX TZ (default UK `GMT0BST,M3.5.0/1,M10.5.0`), 1 Hz tick on the snapshot, publishes `EVENT_TIME_UPDATE`. |
 | `ui_producer` | 250 ms poll task on core 0; builds a single-string `dm_frame_t` (one `draw_text_scaled` for the clock, one for the 16-column lamp badge, one outline + one label for the corner SET button, up to two date lines, plus an optional 3-command red banner when RTC is untrusted) only when the rendered string changes. Also the first `EVENT_TOUCH_INPUT` consumer: Slice 1's lamp badge plus Slice 2c's two pages — the face's SET button opens a five-row CONTROL page (lamp mode, lamp brightness −/+, lamp cycle, backlight AUTO, BACK), all six hit-tested in display space. First frame (and any page switch) adds a clear. |
 | `display_manager` | Frame queue. Frames dispatch at 1 Hz on the devkit -- verified on hardware against the PR 6 boot log. (The `display_manager_frames_dispatched()` counter was removed in #137a: it had no observer.) |
 | Panel | None wired. The ST7796S HAL initialises, RDDID returns all-zero (non-fatal by design), frames write into the void: no crash, no log spam. |
@@ -44,7 +44,7 @@ Phase 2 (prayer engine + scheduler) and Phase 4 are complete; Phase 3
 Phase 1, Phase 2 and Phase 3 shipped (gamma and hardware verification remain;
 panel Slices 2a, 2b and 2c are in the tree).
 Phase 5 (OTA pull-based) and
-Phase 8 (polish) remain, with Phase 6 (DS3231 INT wake),
+Phase 8 (polish) remain, with Phase 6 (DS3231SN INT wake),
 Phase 7 (per-prayer DST offset) and Phase 9 (dynamic frequency scaling,
 power management) listed as follow-ups.
 
@@ -177,7 +177,7 @@ Goal: firmware updates over the network.
 
 Goal: stop waking the CPU every second just to compare a clock.
 
-- Drive `svc_scheduler` from the DS3231 INT / SQW output (alarm 1 + alarm 2)
+- Drive `svc_scheduler` from the DS3231SN INT / SQW output (alarm 1 + alarm 2)
   instead of the 1 Hz poll, waking the SoC only for the next prayer instant.
   No correctness change is needed for the switch-over: matching is by epoch
   and `last_fired_epoch[]` only moves forward, so a late or missed wake

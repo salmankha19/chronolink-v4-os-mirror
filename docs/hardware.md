@@ -10,22 +10,92 @@ file are the items that checklist closes.
 
 ---
 
-## 1. Module variants (bench vs production)
+## 1. Module and platform
 
-| Board | Module | Flash | PSRAM |
-|---|---|---|---|
-| Bench | ESP32-S3-WROOM-1-**N16R8** | 16 MB | 8 MB present, **disabled** |
-| Production BOM | ESP32-S3-WROOM-1-**N16R2** | 16 MB | 2 MB present, **disabled** |
+The ChronoLink V4 PCB carries **exactly one** module (lead architect, TRM Rev
+1.0, 2026-12-12):
 
-PSRAM stays disabled in `sdkconfig.defaults`, so **one image runs on both**
-modules and no code may assume PSRAM exists. `docs/boot.md` and `docs/STATUS.md`
-record the variant question; this table is the answer for the audio/prayer
-work: the bench part is an R8, production is an R2, and the firmware does not
-care because nothing allocates from PSRAM.
+| Board | Module | Flash | PSRAM | LCSC |
+|---|---|---|---|---|
+| ChronoLink V4 PCB | ESP32-S3-WROOM-1-**N16R8** | 16 MB | **8 MB octal present, not enabled** | **C2913202** |
+
+There is **no second module variant** and no 2 MB-PSRAM part in this project, so
+the N16R8 **is** the production part -- it is not "bench only". PSRAM is fitted
+and deliberately unused: `sdkconfig.defaults` sets no SPIRAM symbol, so no code
+may assume a PSRAM heap exists. §1.1 records why that is a decision rather than
+an omission and what would have to be true to revisit it; §1.2 records the pins
+the fitted PSRAM takes away permanently.
+
+The only remaining "runs on more than one board" constraint is a **platform**
+question, not a BOM one: the ES3C40P test rig is a generic ESP32-S3 dev board
+used for bring-up while no V4 board is on the bench
+([bringup.md](bringup.md) §1). Supporting it means a board definition, not a
+module choice -- `pdl_pins.h` / `board_pins.h` / `pdl_board_esp32.c`
+(`Architecture.md` layer 1, [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md)
+§3, `STATUS.md` open decision 2). No board-abstraction layer exists in the tree
+yet, so the rig is reached today by a pin-map edit, never by a build flag or a
+second `env`.
 
 Consequence for the adhan path: `svc_audio`'s buffers and the libhelix decoder
-state are internal RAM only. Do not "optimise" them into PSRAM later without
-re-testing on the N16R2 production part.
+state are internal RAM only. Moving them into PSRAM is a feature change with a
+bench run attached (§1.1), not a tidy-up.
+
+### 1.1 PSRAM: deliberate deferral (2026-12-12)
+
+**Not a defect.** The N16R8's 8 MB **octal** PSRAM is fitted and deliberately
+unused.
+
+- **What the module carries.** ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202):
+  16 MB flash + **8 MB octal PSRAM**. There is no other module variant.
+- **What the build resolves.** `platformio.ini` selects `board =
+  esp32-s3-devkitc-1`, and the PlatformIO 7.0.1 board manifest resolves it as
+  **"Espressif ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)"**
+  (`~/.platformio/platforms/espressif32/boards/esp32-s3-devkitc-1.json`). Every
+  build prints that name at the `PLATFORM:` line (local, git-ignored logs --
+  `pio_scheduler_build.log:5` is the most recent). `board_upload.flash_size =
+  16MB` corrects only the flash size -- it does not enable PSRAM. That board
+  name is the one stale fact in the build, not a variant decision.
+- **What the image actually configures.** `sdkconfig.defaults` sets no SPIRAM
+  symbol, so the option takes its default (off). The persisted build artifact
+  `sdkconfig.single_mcu` (git-ignored; regenerated from the defaults) has
+  `# CONFIG_SPIRAM is not set` at `:1845`, inside the group that starts at
+  `:1842`, so no PSRAM heap is linked and `esp_heap_caps` can never return a
+  PSRAM block. `CONFIG_SOC_SPIRAM_SUPPORTED=y` (`:364`) is a SoC-capability
+  fact, not a setting.
+- **No production code asks for it.** `MALLOC_CAP_SPIRAM` appears nowhere under
+  `components/` or `main/`; the only occurrence in the tree is the host double
+  `gfx_font_host_tests/stubs/esp_heap_caps.h:27`. The display path's only heap
+  allocations are `heap_caps_malloc(..., MALLOC_CAP_DMA)` at
+  `components/chronolink_hal/src/hal_display_st7796s.c:359` and `:409`, and
+  `MALLOC_CAP_DMA` resolves to **internal SRAM** -- it would **not** be served
+  from PSRAM even with `CONFIG_SPIRAM=y`. `hal_gfx.c`, `display_manager`,
+  `ui_producer` and `display_faces` make no heap allocations; `font_engine.c`
+  mentions `malloc` only in a comment.
+- **Therefore enabling PSRAM is a feature decision, not a correctness fix.**
+  What it buys is a full framebuffer, double buffering or larger assets
+  (`DEFERRED_WORK.md` D3: 480x480 RGB565 is 460 KB, more than the S3's 320 KB
+  of internal SRAM). **Deferred** -- do not enable it inside a bug fix, and do
+  not move an existing internal-RAM buffer into it without a bench run.
+- **If revisited:** the fitted PSRAM is octal, so `CONFIG_SPIRAM_MODE_OCT` is
+  the correct and unambiguous mode -- no quad mode and no auto-detect, the part
+  is 8 MB octal. `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`
+  (`sdkconfig.single_mcu:582`) couples the flash and PSRAM clocks, so the flash
+  mode/speed, the 16 MB size override and the panel's 20 MHz SPI clock must be
+  re-validated together on the bench. No allocation policy may assume 8 MB
+  without that run.
+- **Pins.** The fitted PSRAM owns IO35/36/37 whether or not firmware enables it
+  -- §1.2.
+
+### 1.2 IO35/36/37 are never available
+
+The N16R8's octal PSRAM is wired to **IO35, IO36 and IO37** inside the module
+(Espressif's module datasheet lists GPIO33-GPIO37 as connected to the integrated
+flash/PSRAM on octal-PSRAM variants, "not recommended for other uses"). PSRAM
+being disabled in firmware does **not** free those pads: the wiring is in the
+module, not in `sdkconfig`. There is no PSRAM-less part on this board on which
+they would become usable, so the prohibition is unconditional -- not "usable
+only on a no-PSRAM part". Keep them out of `pdl_pins.h`, out of every Kconfig
+pin list and off the PCB netlist.
 
 ---
 
@@ -114,6 +184,18 @@ DIN is `PDL_PIN_WS2812B_DIN` (GPIO1) through **R26, 100 R**, in series at the
 ESP32 end of the data line -- the resistor damps the reflection at the first
 LED so the pulse train stays clean.
 
+**One LED, not a strip (TRM 4.5).** The board carries a **single** WS2812B,
+**LED1**; its `DOUT` is **NC**, so a chain is physically impossible on this PCB
+-- there is no far end. The firmware default is `HIL_NIGHTLAMP_LED_COUNT` =
+**8** (`components/hil/include/led_api.h:22`), so every frame clocks eight
+pixels; with one pixel fitted the seven extras leave LED1 through the
+unconnected `DOUT` and are discarded, so the drive is harmless today but the
+constant does not describe the board. Whether the default becomes 1 or stays 8
+(for a strip clipped onto the ES3C40P rig) is a **pending decision** --
+`DEFERRED_WORK.md` A6 lists every dependent site. The constant has **not** been
+changed. `main/main.c`'s "the whole WS2812B strip" wording is about the HIL's
+whole-strip broadcast policy, not about the fitted count.
+
 ### 4.1 Firmware path (implemented)
 
 1. `HAL_WS2812B_Init()` (`components/chronolink_hal/src/hal_ws2812b.c`)
@@ -134,10 +216,11 @@ LED so the pulse train stays clean.
    second frame would land on the wrong LEDs).
 4. The HIL (`components/hil/include/led_api.h`, `hil_nightlamp_*`) converts
    `0xRRGGBB` to **G,R,B** and broadcasts one colour to all
-   `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8; override with
+   `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8 -- on this board the seven extras
+   are clocked out of LED1's NC `DOUT` and discarded; override with
    `-DHIL_NIGHTLAMP_LED_COUNT=n`). The frame buffer is static, because
    `rmt_transmit()` rejects payloads outside internal RAM.
-5. The strip stays dark until the first valid frame: `pdl_board_init()` drives
+5. The lamp stays dark until the first valid frame: `pdl_board_init()` drives
    only GPIO2 (SD_MODE) and leaves GPIO1 as an undriven input, and a WS2812B
    latches a level only after a reset pulse. The 300 us latch after every frame
    is what commits the colour.
@@ -145,8 +228,9 @@ LED so the pulse train stays clean.
 **Unverified on hardware:** WS2812B `VIH` is specified around 0.7·VDD (3.5 V at
 a 5 V supply), above the ESP32-S3's 3.3 V logic high. The parts used on this
 build switch well below that threshold and the 100 R series resistor keeps the
-edge clean, but the first strip test must confirm it. Noise or wrong colours at
-the far end of the strip is a level-shift question, not a firmware one.
+edge clean, but the first lamp test must confirm it. A wrong colour or flicker
+on LED1 is a level-shift question, not a firmware one. (A strip clipped onto the
+rig adds a far-end question on top; the V4 board has one LED and no chain.)
 
 **Automation (planned, no code):** the lamp's modes, the Maghrib -> sunrise
 window, the lux hysteresis and the colour phases are designed in
@@ -244,7 +328,7 @@ the panel's own contrast curve.
 **Where these numbers live (2026-12-02):** the portal's **Screen Brightness**
 card deliberately states none of this — it describes what the setting does for
 the person reading the time, in plain language. The rate, the bit depth and the
-pin stay here (§6 for the panel, §4 for the strip on `PDL_PIN_WS2812B_DIN`,
+pin stay here (§6 for the panel, §4 for the lamp on `PDL_PIN_WS2812B_DIN`,
 §5 for the touch mapping). Do not move them back into
 `components/svc_http/www/index.html`; §6.1, §4.1 and §5.1 are the firmware path
 those numbers describe.
@@ -291,4 +375,21 @@ does; (b) the dimming curve below ~10 %, which is non-linear on most panels and
 may need a lookup table rather than a straight duty ratio; (c) that the module
 carries no backlight driver of its own with an enable threshold, which would
 clip the bottom of the duty range.
+
+---
+
+## 7. RTC (DS3231SN, U6)
+
+The board fits a **DS3231SN** (TRM 4.3 / U6): the **±2 ppm** grade, about
+**63 s per year** worst case. It is **not** the DS3231M (±5 ppm, about 158 s per
+year). Those are different orderable parts, so a BOM substitution to the M grade
+would roughly double the uncorrected drift -- BOM-relevant, not cosmetic. The
+hourly `svc_time` correction hides either grade while the network is up; the
+grade decides how well the clock holds time with no NTP.
+
+Driver naming (code wins; rename queued in a later PR): the HAL driver is
+`components/chronolink_hal/src/hal_rtc_ds3231m.c`, its symbols are `DS3231M_*`
+and `PDL_HAS_RTC_DS3231M`, its log tag is `HAL_RTC`, and its log strings read
+`DS3231M ready` / `DS3231M not detected at 0x68`. Those names describe the
+driver, not the fitted part; they do not change the DS3231SN above.
 
