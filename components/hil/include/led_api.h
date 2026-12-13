@@ -13,13 +13,17 @@ extern "C" {
    set to one colour -- there is no per-LED API yet because nothing above
    this layer addresses individual pixels.
 
-   LED count of the strip. The colour block is broadcast to all of them.
-   Override with a build flag (e.g. -DHIL_NIGHTLAMP_LED_COUNT=30) if the
-   installation uses a longer strip. Deliberately NOT a Kconfig entry:
-   Kconfig in this project is for pins and driver selection, and the strip
-   length is an installation property, not a board one. */
+   LED count. The colour block is broadcast to all of them. Default 1: the V4
+   PCB fits exactly one WS2812B (LED1) and its DOUT is NC, so no chain is
+   possible and a longer count would only clock phantom pixels into an
+   unconnected pad. The guard stays so an installation with a longer strip -- a
+   strip clipped onto the ES3C40P rig, or a future board that routes DOUT -- can
+   override the default with a build flag (e.g.
+   -DHIL_NIGHTLAMP_LED_COUNT=30). Deliberately NOT a Kconfig entry: Kconfig in
+   this project is for pins and driver selection, and the strip length is an
+   installation property, not a board one. */
 #ifndef HIL_NIGHTLAMP_LED_COUNT
-#define HIL_NIGHTLAMP_LED_COUNT 8
+#define HIL_NIGHTLAMP_LED_COUNT 1
 #endif
 
 /* Brings the RMT TX channel up on first use. Like audio, the lamp does not

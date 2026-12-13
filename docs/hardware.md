@@ -222,14 +222,12 @@ LED so the pulse train stays clean.
 **One LED, not a strip (TRM 4.5).** The board carries a **single** WS2812B,
 **LED1**; its `DOUT` is **NC**, so a chain is physically impossible on this PCB
 -- there is no far end. The firmware default is `HIL_NIGHTLAMP_LED_COUNT` =
-**8** (`components/hil/include/led_api.h:22`), so every frame clocks eight
-pixels; with one pixel fitted the seven extras leave LED1 through the
-unconnected `DOUT` and are discarded, so the drive is harmless today but the
-constant does not describe the board. Whether the default becomes 1 or stays 8
-(for a strip clipped onto the ES3C40P rig) is a **pending decision** --
-`DEFERRED_WORK.md` A6 lists every dependent site. The constant has **not** been
-changed. `main/main.c`'s "the whole WS2812B strip" wording is about the HIL's
-whole-strip broadcast policy, not about the fitted count.
+**1** (`components/hil/include/led_api.h:26`), so one frame is a single 24-bit
+pixel: three bytes on the wire, describing exactly the fitted hardware. It stays
+an `#ifndef` default, so a longer strip (clipped onto the ES3C40P rig, or a
+future board that routes `DOUT`) overrides it with
+`-DHIL_NIGHTLAMP_LED_COUNT=n` plus a rebuild. `main/main.c`'s "whole lamp"
+wording is about the HIL's broadcast policy, not about the fitted count.
 
 ### 4.1 Firmware path (implemented)
 
@@ -251,9 +249,9 @@ whole-strip broadcast policy, not about the fitted count.
    second frame would land on the wrong LEDs).
 4. The HIL (`components/hil/include/led_api.h`, `hil_nightlamp_*`) converts
    `0xRRGGBB` to **G,R,B** and broadcasts one colour to all
-   `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8 -- on this board the seven extras
-   are clocked out of LED1's NC `DOUT` and discarded; override with
-   `-DHIL_NIGHTLAMP_LED_COUNT=n`). The frame buffer is static, because
+   `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 1 -- the single fitted LED1, so a
+   frame is 3 bytes; override with `-DHIL_NIGHTLAMP_LED_COUNT=n` for a strip
+   clipped onto the rig). The frame buffer is static, because
    `rmt_transmit()` rejects payloads outside internal RAM.
 5. The lamp stays dark until the first valid frame: `pdl_board_init()` drives
    only GPIO2 (SD_MODE) and leaves GPIO1 as an undriven input, and a WS2812B
