@@ -522,7 +522,7 @@ keep the block compiled and warning-checked (firmware CI builds only
   | `PDL_PIN_I2C_SCL` / `_SDA` | the pins `HAL_I2C_Init()` hands to the driver | KEEP |
   | `PDL_I2C_FREQ_HZ` | nothing yet — the driver uses its own 400 kHz (`hal_i2c_esp32.c:46`) | WIRE (known issue 2) |
   | `BOARD_LCD_CS` / `_DC` / `_RST` / `_BL` (`main/Kconfig.projbuild`) | the panel's control pins | KEEP |
-  | `BOARD_I2C_SDA` / `_SCL` | nothing — always shadowed by `PDL_PIN_I2C_*` | dead (duplicate pin source) |
+  | `BOARD_I2C_SDA` / `_SCL` (`main/Kconfig.projbuild`) | nothing — always shadowed by `PDL_PIN_I2C_*` | **removed 2026-12-12** (duplicate pin source; the `board_pins.h` macros remain, resolved from the PDL symbols) |
   | `BOARD_AUDIO_I2S_*` / `BOARD_AUDIO_SD_MODE` | nothing | dead (known issue 12) |
 
 - Ownership rules for any **new** setting — where it may live, the single
