@@ -3166,17 +3166,19 @@ stay stable.
    fitted, R21 DNP) but is superseded by the final PCB: SD_MODE is IO2
    there and IO1 drives the WS2812B night lamp. Regenerate from the
    final schematic; `pdl_pins.h` is the reference.
-6. **Console primary port (new 2026-12-12).** The persisted
-   `sdkconfig.single_mcu` still selects `CONFIG_ESP_CONSOLE_UART_DEFAULT=y` as
-   the **primary** console (`:1873`, UART0 115200, `:1895`), with
-   `CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y` (`:1885`) and
-   `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y` (`:1887`). On the V4 PCB UART0
-   (IO43/44) exists only on **J2, which is DNI**, and there is no USB-UART
-   bridge; USB-C J1's D+/D- reach IO19/20 through U1 (TRM 4.1 / 4.5). So
-   `esp_log` output is reachable over native USB-Serial-JTAG, but ROM and
-   second-stage bootloader output still leaves on an unpopulated header.
-   Moving the primary console is a firmware change for a later PR --
-   `docs/bringup.md` §0.1 and §1 carry the bench note. Needs an owner.
+6. **Console primary port — CLOSED 2026-12-12 (kept for traceability).**
+   `sdkconfig.defaults` now selects `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` as
+   the **primary** console, and all three persisted configs
+   (`sdkconfig.single_mcu`, `..._debug`, `..._test`) carry it: primary
+   USB-Serial-JTAG, `# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set`,
+   `CONFIG_ESP_CONSOLE_UART_NUM=-1`, `CONFIG_ESP_CONSOLE_ROM_SERIAL_PORT_NUM=4`
+   (verified 2026-12-12). On the V4 PCB and on the ES3C40P rig that path is
+   native USB (IO19/20 -- USB-C J1's D+/D- through U1; TRM 4.1 / 4.5), so ROM,
+   bootloader and app output all reach the populated connector; UART0
+   (IO43/44) exists only on **J2, which is DNI**. `main/main.c` now fails the
+   build when the primary console is anything else, so a stale persisted
+   `sdkconfig` cannot ship a silent image. Bench note: `docs/bringup.md` §0.1
+   and §1.
 
 ---
 

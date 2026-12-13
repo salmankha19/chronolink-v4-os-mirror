@@ -3,6 +3,10 @@
  *
  * ChronoLink V4 OS -- DS3231M RTC Driver (I2C)
  *
+ * Named DS3231M historically. The fitted part is DS3231SN (TRM 4.3 / U6,
+ * +/-2 ppm). The identifier is retained deliberately; it is not a BOM
+ * claim.
+ *
  * Address: 0x68
  * Time registers: 0x00-0x06 (BCD)
  *

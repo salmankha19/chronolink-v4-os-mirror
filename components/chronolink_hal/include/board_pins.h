@@ -77,3 +77,14 @@
     #define BOARD_I2C_FREQ_HZ 100000
   #endif
 #endif
+
+/* Cross-layer agreement: the Kconfig-overridable LCD control pins must still
+ * carry the pin map's numbers. These live here, not in pdl_pins.h, because
+ * BOARD_* only exists after the resolution above (and pdl_pins.h is included
+ * at the top, so BOARD_* would be undefined there). When they disagree the
+ * Kconfig value is what the panel actually gets and pdl_pins.h is the one
+ * that lies -- see docs/CONFIGURATION_RULES.md section 3. */
+PDL_STATIC_ASSERT(BOARD_LCD_CS == PDL_PIN_SPI_CS_DISPLAY,
+                  "Kconfig BOARD_LCD_CS disagrees with pdl_pins.h (CONFIGURATION_RULES 3)");
+PDL_STATIC_ASSERT(BOARD_LCD_DC == PDL_PIN_DISPLAY_DC,
+                  "Kconfig BOARD_LCD_DC disagrees with pdl_pins.h (CONFIGURATION_RULES 3)");

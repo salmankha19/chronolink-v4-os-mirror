@@ -81,21 +81,25 @@ Console ports:
 | V4 | Native USB-Serial-JTAG on IO19/20 (USB-C **J1** -> **U1** -> IO19/20; there is **no USB-UART bridge** on the board) | appears as a COM port; the baud rate is ignored by the CDC path. A reset re-enumerates the device |
 | ES3C40P rig | Native USB-Serial-JTAG (GPIO19/20) | same path, same behaviour; a reset re-enumerates the device |
 
-**Current firmware state (2026-12-12) -- open issue.** The persisted
-`sdkconfig.single_mcu` still makes **UART0 the primary console**:
-`CONFIG_ESP_CONSOLE_UART_DEFAULT=y` (`:1873`, 115200 8N1, `:1895`), with
-`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y` (`:1885`) and
-`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y` (`:1887`). On V4 that primary
-reaches IO43/44 only through **J2, which is DNI** (TRM 4.1 / 4.5). Consequences
-today:
+**Current firmware state (2026-12-12) -- resolved.** **USB-Serial-JTAG is the
+primary console on both boards.** `sdkconfig.defaults` ends with
+`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` (change dated 2026-12-12), which yields
+`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y`,
+`CONFIG_ESP_CONSOLE_UART_NUM=-1` and
+`CONFIG_ESP_CONSOLE_ROM_SERIAL_PORT_NUM=4`. Verified in all three persisted
+configs (`sdkconfig.single_mcu`, `..._debug`, `..._test`); UART is off, so ROM,
+bootloader and app output all leave on the USB-C path (J1 -> U1 -> IO19/20, TRM
+4.1 / 4.5) and nothing is routed to UART0 on the unpopulated J2.
 
-- `esp_log` output (everything from `app_main` on) **is** visible on the
-  USB-Serial-JTAG COM port, through the secondary console;
-- **ROM and second-stage bootloader output is not** -- it leaves on UART0 into
-  the unpopulated J2 header.
+- `esp_log` output (everything from `app_main` on) is visible on the
+  USB-Serial-JTAG COM port, through the **primary** console;
+- **ROM and second-stage bootloader output is too** -- it used to leave on UART0
+  into the unpopulated J2 header.
 
-A fix (primary = USB-Serial-JTAG) is a firmware change for a **later PR**; it has
-**not** been applied. Do not compensate by probing J2 on a shipped board.
+`main/main.c` fails the build when the primary console is anything but
+USB-Serial-JTAG (`#error` under `!defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG)`),
+so a stale persisted `sdkconfig` cannot silently produce a board with no visible
+output. Do not compensate by probing J2 on a shipped board.
 
 ### 0.2 Build gotchas that will bite during bring-up
 
@@ -145,11 +149,11 @@ Differences that change the *procedure*, not just the pin numbers:
 | Display reset | Dedicated `PDL_PIN_DISPLAY_RST` (GPIO16), pulsed by the driver | **None** — the panel is reset by board power-on only | The driver tolerates `BOARD_LCD_RST < 0` and skips the reset pulse, so the panel must be cleanly powered each time; a warm MCU reset can leave a wedged panel (`Panel ID read failed` / blank screen) — power-cycle the rig instead |
 | Audio | MAX98357A, I2S + SD_MODE on GPIO2 | **ES8311 codec** (I2C control + I2S), no SD_MODE | Stage 4 is **V4 only**. There is no ES8311 driver in the tree; `MAX98357A I2S ready` cannot appear on the rig. Do not "make it work" by editing the HAL |
 | SD storage | None used: FATFS lives on the internal `storage` partition | microSD wired to SDMMC | Ignore it. The firmware has no SD driver and must not grow one for bring-up; `/storage` is the internal FATFS partition on both boards |
-| Console | Native USB-Serial-JTAG (IO19/20, USB-C J1 through U1); **no USB-UART bridge** | Native USB-Serial-JTAG (GPIO19/20) | **Same console path on both boards.** The port re-enumerates on reset, so the monitor may need reconnecting; no baud sensitivity. UART0 (IO43/44) is on **DNI J2** and firmware still lists it as the *primary* console — see §0.1 (open issue) |
+| Console | Native USB-Serial-JTAG (IO19/20, USB-C J1 through U1); **no USB-UART bridge** | Native USB-Serial-JTAG (GPIO19/20) | **Same console path on both boards.** The port re-enumerates on reset, so the monitor may need reconnecting; no baud sensitivity. UART0 (IO43/44) is on **DNI J2**; **USB-Serial-JTAG is the *primary* console on both boards**, so the re-enumeration-on-reset behaviour above applies to both (§0.1) |
 | Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** | Never add a pull-up/pull-down or drive these on the rig before checking its notes; they are sampled at reset and decide flash voltage / download mode. GPIO0 and GPIO3 are strapping on both boards |
 | BOOT/EN buttons | SW1/SW2, inside the case | Available | Needed for flash-mode recovery on the rig |
 | Night lamp | **One** WS2812B, LED1, DIN on GPIO1 through R26; `DOUT` -> NC, so no chain | Not fitted | The lamp work is **V4 only**; `HIL_NIGHTLAMP_LED_COUNT` is 8 in firmware (harmless — 7 pixels leave LED1's NC `DOUT`) and changing it to 1 is **pending** (`DEFERRED_WORK.md` A6). A strip can be clipped onto the rig if it has a free 5 V rail and one GPIO |
-| Module / PSRAM | ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202), 8 MB octal PSRAM **not enabled** | The rig's own module — check the marking, never assume the V4's | **No module variant exists on the V4**; the rig is a different *platform*, not a second BOM part. No code may assume a PSRAM heap. **IO35/36/37 are never available** — the fitted octal PSRAM owns them whether or not `CONFIG_SPIRAM` is set |
+| Module / PSRAM | ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202), 8 MB octal PSRAM **not enabled** | The rig's own module — check the marking, never assume the V4's | **No module variant exists on the V4**; the rig is a different *platform*, not a second BOM part. No code may assume a PSRAM heap. **IO33-IO37 are never available** — the fitted octal PSRAM owns them whether or not `CONFIG_SPIRAM` is set (IO33/IO34 are not even broken out on the module); **IO39-IO42** are reserved for the DNI J3 JTAG header through R16-R19 (100 R) |
 
 **Provenance note.** The rig rows above come from the ES3C40P pinout notes kept
 outside this repository; they are not verifiable from the tree. Before wiring

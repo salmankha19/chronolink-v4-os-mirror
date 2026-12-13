@@ -13,7 +13,7 @@ file are the items that checklist closes.
 ## 1. Module and platform
 
 The ChronoLink V4 PCB carries **exactly one** module (lead architect, TRM Rev
-1.0, 2026-12-12):
+1.0, December 2026):
 
 | Board | Module | Flash | PSRAM | LCSC |
 |---|---|---|---|---|
@@ -83,19 +83,54 @@ unused.
   mode/speed, the 16 MB size override and the panel's 20 MHz SPI clock must be
   re-validated together on the bench. No allocation policy may assume 8 MB
   without that run.
-- **Pins.** The fitted PSRAM owns IO35/36/37 whether or not firmware enables it
-  -- §1.2.
+- **Pins.** The fitted PSRAM occupies IO35/36/37 whether or not firmware enables
+  it; §1.2 widens the blanket prohibition to IO33-IO37 (IO33/IO34 have no module
+  pad at all) and reserves IO39-IO42 for the DNI J3 header.
 
-### 1.2 IO35/36/37 are never available
+### 1.2 IO33-IO37 and IO39-IO42 are never available
 
-The N16R8's octal PSRAM is wired to **IO35, IO36 and IO37** inside the module
-(Espressif's module datasheet lists GPIO33-GPIO37 as connected to the integrated
-flash/PSRAM on octal-PSRAM variants, "not recommended for other uses"). PSRAM
-being disabled in firmware does **not** free those pads: the wiring is in the
-module, not in `sdkconfig`. There is no PSRAM-less part on this board on which
-they would become usable, so the prohibition is unconditional -- not "usable
-only on a no-PSRAM part". Keep them out of `pdl_pins.h`, out of every Kconfig
-pin list and off the PCB netlist.
+The N16R8's octal PSRAM is wired to **IO33-IO37** inside the module (Espressif's
+module datasheet lists GPIO33-GPIO37 as connected to the integrated flash/PSRAM
+on octal-PSRAM variants, "not recommended for other uses"; the S3 IO_MUX assigns
+that whole span to the octal bus, SPIIO4-SPIIO7 + SPIDQS). PSRAM being disabled
+in firmware does **not** free any of those pads: the wiring is in the module, not
+in `sdkconfig`. The two sub-cases differ in why:
+
+- **IO35/36/37** carry the fitted PSRAM's own data/termination lines, so the
+  pads are occupied by the part rather than by firmware.
+- **IO33/IO34** are additionally **not broken out at all** -- the WROOM-1 pin
+  list has no pad for them, so they cannot be reached even with a module rework.
+
+There is no PSRAM-less part on this board on which they would become usable, so
+the prohibition is unconditional -- not "usable only on a no-PSRAM part". Keep
+them out of `pdl_pins.h`, out of every Kconfig pin list and off the PCB netlist.
+
+**IO39-IO42 are reserved for J3** (`JTAG_01x06`, **DNI**), reached through
+**R16-R19 (100 R)**. The ESP32-S3 also exposes JTAG over the same native USB
+used for the console (§1.3), so a fitted J3 is redundant -- and firmware must
+not claim these four pads for a function, or a populated J3 plus probe would
+contend with it. Keep them out of `pdl_pins.h` and every Kconfig pin list too.
+
+### 1.3 Serial and debug connectors
+
+Three connectors exist on the V4 PCB and **exactly one is populated**.
+
+| Ref | Part | State | Signals | Notes |
+|---|---|---|---|---|
+| J1 | USB-C 16P | **fitted** | D+/D-, CC1/CC2 | CC1/CC2 are pulled to GND through **R1/R2 (5.1 kR)** each -- the sink advertisement. D+/D- reach **IO20 / IO19** through **U1** |
+| J2 | `UART_01x04` | **DNI** | IO44 (RX) / IO43 (TX) | No bridge feeds it. Using it requires populating J2 **and** an external USB-TTL adapter |
+| J3 | `JTAG_01x06` | **DNI** | IO39-IO42 | Through **R16-R19 (100 R)**. Optional: the SoC exposes JTAG on native USB as well (§1.2) |
+
+U1 is a **TPD2EUSB30A** -- a low-capacitance TVS array for ESD protection, and
+**only** that. It is **not** a USB-UART bridge, so nothing translates USB traffic
+to a UART: D+/D- are the SoC's own USB PHY pins (TRM 4.1 / 4.5), which is why
+the console and JTAG both appear as a native USB device.
+
+**Consequence: USB-Serial-JTAG on IO19/IO20 is the only populated serial path.**
+Every serial function -- console output, log capture, flashing, debugging --
+leaves the board through J1. J2 is not a fallback unless it is populated and a
+USB-TTL adapter is wired in, and J3 is not needed for JTAG because the same port
+is already on J1.
 
 ---
 
