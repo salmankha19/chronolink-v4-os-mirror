@@ -14,8 +14,11 @@ code, the code wins - fix the document.
 **PDL (Platform/Board Definition)** - pin numbers, board identity,
 capability flags, pin validation, initial pin direction and level.
 
-Files: `pdl_pins.h`, `pdl_capabilities.h`, `pdl_partitions.h`,
-`pdl_board.h`, `pdl_compat.h`, `board_pins.h`, `pdl_board_esp32.c`.
+Files: `pdl_pins.h` (the board **dispatcher**), the board headers it selects
+(`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`, ...), `pdl_capabilities.h`,
+`pdl_partitions.h`, `pdl_board.h`, `pdl_compat.h`, `board_pins.h`,
+`pdl_board_esp32.c`. Board selection is a PlatformIO `-D BOARD_*` build flag;
+see [boards.md](boards.md).
 
 **HAL (Hardware Abstraction Layer)** - drivers that touch hardware.
 Never calls services, kernel, or application code.
