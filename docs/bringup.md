@@ -46,7 +46,7 @@ date**.
 ```powershell
 pio run -e single_mcu               # production-like image
 pio run -e single_mcu -t upload
-pio device monitor                  # 115200 8N1 on V4 (UART0)
+pio device monitor                  # the USB-Serial-JTAG COM port (V4 and rig)
 ```
 
 Use the **PlatformIO-penv** core for all of these
@@ -78,8 +78,24 @@ Console ports:
 
 | Board | Console | Notes |
 |---|---|---|
-| V4 | UART0 on GPIO43/44 via the on-board USB-serial bridge | 115200 8N1; GPIO43/44 are not in the pin map for this reason |
-| ES3C40P rig | USB-Serial-JTAG (native USB, GPIO19/20) | appears as a COM port; the baud rate is ignored by the CDC path. A reset re-enumerates the device, so the monitor may need reconnecting |
+| V4 | Native USB-Serial-JTAG on IO19/20 (USB-C **J1** -> **U1** -> IO19/20; there is **no USB-UART bridge** on the board) | appears as a COM port; the baud rate is ignored by the CDC path. A reset re-enumerates the device |
+| ES3C40P rig | Native USB-Serial-JTAG (GPIO19/20) | same path, same behaviour; a reset re-enumerates the device |
+
+**Current firmware state (2026-12-12) -- open issue.** The persisted
+`sdkconfig.single_mcu` still makes **UART0 the primary console**:
+`CONFIG_ESP_CONSOLE_UART_DEFAULT=y` (`:1873`, 115200 8N1, `:1895`), with
+`CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y` (`:1885`) and
+`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y` (`:1887`). On V4 that primary
+reaches IO43/44 only through **J2, which is DNI** (TRM 4.1 / 4.5). Consequences
+today:
+
+- `esp_log` output (everything from `app_main` on) **is** visible on the
+  USB-Serial-JTAG COM port, through the secondary console;
+- **ROM and second-stage bootloader output is not** -- it leaves on UART0 into
+  the unpopulated J2 header.
+
+A fix (primary = USB-Serial-JTAG) is a firmware change for a **later PR**; it has
+**not** been applied. Do not compensate by probing J2 on a shipped board.
 
 ### 0.2 Build gotchas that will bite during bring-up
 
@@ -129,11 +145,11 @@ Differences that change the *procedure*, not just the pin numbers:
 | Display reset | Dedicated `PDL_PIN_DISPLAY_RST` (GPIO16), pulsed by the driver | **None** — the panel is reset by board power-on only | The driver tolerates `BOARD_LCD_RST < 0` and skips the reset pulse, so the panel must be cleanly powered each time; a warm MCU reset can leave a wedged panel (`Panel ID read failed` / blank screen) — power-cycle the rig instead |
 | Audio | MAX98357A, I2S + SD_MODE on GPIO2 | **ES8311 codec** (I2C control + I2S), no SD_MODE | Stage 4 is **V4 only**. There is no ES8311 driver in the tree; `MAX98357A I2S ready` cannot appear on the rig. Do not "make it work" by editing the HAL |
 | SD storage | None used: FATFS lives on the internal `storage` partition | microSD wired to SDMMC | Ignore it. The firmware has no SD driver and must not grow one for bring-up; `/storage` is the internal FATFS partition on both boards |
-| Console | UART0 (GPIO43/44) over the USB bridge | Native USB-Serial-JTAG (GPIO19/20) | Different monitor port, re-enumeration on reset, no baud sensitivity |
+| Console | Native USB-Serial-JTAG (IO19/20, USB-C J1 through U1); **no USB-UART bridge** | Native USB-Serial-JTAG (GPIO19/20) | **Same console path on both boards.** The port re-enumerates on reset, so the monitor may need reconnecting; no baud sensitivity. UART0 (IO43/44) is on **DNI J2** and firmware still lists it as the *primary* console — see §0.1 (open issue) |
 | Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** | Never add a pull-up/pull-down or drive these on the rig before checking its notes; they are sampled at reset and decide flash voltage / download mode. GPIO0 and GPIO3 are strapping on both boards |
 | BOOT/EN buttons | SW1/SW2, inside the case | Available | Needed for flash-mode recovery on the rig |
-| Night lamp | 8-LED WS2812B on GPIO1 | Not fitted | Stage 3 is **V4 only** (a strip can be clipped on if the rig has a free 5 V rail and one GPIO) |
-| Module / PSRAM | Bench N16R8, production N16R2; PSRAM **disabled** | Check the module marking | One image must run on both: no code may assume PSRAM, and GPIO35–37 are usable only on a no-PSRAM part. Do not use them |
+| Night lamp | **One** WS2812B, LED1, DIN on GPIO1 through R26; `DOUT` -> NC, so no chain | Not fitted | The lamp work is **V4 only**; `HIL_NIGHTLAMP_LED_COUNT` is 8 in firmware (harmless — 7 pixels leave LED1's NC `DOUT`) and changing it to 1 is **pending** (`DEFERRED_WORK.md` A6). A strip can be clipped onto the rig if it has a free 5 V rail and one GPIO |
+| Module / PSRAM | ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202), 8 MB octal PSRAM **not enabled** | The rig's own module — check the marking, never assume the V4's | **No module variant exists on the V4**; the rig is a different *platform*, not a second BOM part. No code may assume a PSRAM heap. **IO35/36/37 are never available** — the fitted octal PSRAM owns them whether or not `CONFIG_SPIRAM` is set |
 
 **Provenance note.** The rig rows above come from the ES3C40P pinout notes kept
 outside this repository; they are not verifiable from the tree. Before wiring
@@ -154,9 +170,9 @@ these and the per-stage result blocks; the detail lives in each section.
 | 0 | Power & silent boot | Rails, current, no whine, boot log reaches the end | required | required | none directly — proves the PDL and `boot_manager` rows still hold | |
 | 1 | Display / backlight | Panel ACKs, init sequence accepted, orientation recorded, backlight sane | required | required | `display router + ST7796S`; `backlight LEDC` | |
 | 2 | Touch | FT6336U ACKs, DOWN/MOVE/UP behave, rotation x mirror chosen | required | required | `touch FT6336U`; `svc_touch`; the SET button + control page in `ui_producer` | |
-| 3 | Night lamp | Strip lights, colours correct at the far end, modes + palette + web round-trip | required | N/A unless a strip is clipped on | `WS2812B (RMT)`; `svc_led` | |
+| 3 | Night lamp | LED1 lights correctly (V4 fits one LED — no far end), modes + palette + web round-trip | required | N/A unless a strip is clipped on | `WS2812B (RMT)`; `svc_led` | |
 | 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | N/A (ES8311 unsupported) | `audio MAX98357A` / `svc_audio` — the `audio-adhan-design.md` §7 figures | |
-| 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach via I2C header, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231M` | |
+| 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach via I2C header, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231SN` | |
 | 6 | Network / provisioning / OTA | AP join, portal, STA, NTP, token gating, OTA | required | required | `svc_network` (provisioning "hardware verification open"); `svc_http` OTA path | |
 | 7 | Persistence | NVS round-trip, factory reset | required | required | `svc_config` re-check; `boot_manager` factory-reset path | |
 
@@ -179,14 +195,14 @@ quiet?".
    module footprint. Record both; add a scope reading of 3.3 V ripple if you
    have one (20 MHz bandwidth limit).
 2. Fit the module, power up, and record the current draw at 5 V in three states:
-   (a) idle after boot, no lamp; (b) backlight on (the default); (c) strip lit at
+   (a) idle after boot, no lamp; (b) backlight on (the default); (c) lamp lit at
    full white (V4 only). Use a bench supply with the limit raised above the
    expected peak — a 500 mA USB default will sag and mask a real fault.
 3. Listen and watch at power-up: the MAX98357A must be silent (SD_MODE held low
    from board init, 0.6 uA shutdown — [hardware.md](hardware.md) §2), the
-   WS2812B strip must stay dark ([hardware.md](hardware.md) §4.1 item 5), and
-   the panel backlight must come on with the boot screen (GPIO8 is driven high
-   by `pdl_board_init()` before the panel is initialised).
+   WS2812B lamp (LED1) must stay dark ([hardware.md](hardware.md) §4.1 item 5),
+   and the panel backlight must come on with the boot screen (GPIO8 is driven
+   high by `pdl_board_init()` before the panel is initialised).
 4. Capture the whole boot log to a file and check the milestones below against
    it. The times are **targets**, not measurements: only the order is
    contractual.
@@ -202,7 +218,7 @@ quiet?".
 | **0.5 s** | `ChronoLink v4 OS - ESP32-S3 Starting` | `main/main.c` |
 | 0.5 s | `Log level configured`, `NVS initialized`, `FATFS mounted at /storage` | `boot_manager` |
 | 0.7 s | `HWINIT pdl_board_init start` followed by the `PINDBG` pin dump | PDL |
-| 0.8 s | `I2C pins SDA=18 SCL=17`, then `DS3231M ready` or `DS3231M not detected at 0x68` | HAL |
+| 0.8 s | `I2C pins SDA=18 SCL=17`, then `DS3231M ready` or `DS3231M not detected at 0x68` on tag `HAL_RTC` (driver strings still name the older grade — `hardware.md` §7) | HAL |
 | 0.9 s | `ST7796S backend init start` -> `Panel ID (RDDID): .. .. .. ..` -> `ST7796S backend initialized` | HAL display |
 | 1.0 s | `Core OS init complete`, `event_dispatch_task started`, `Core OS start complete, tasks running` | `core_os` (handoff ~**1.2 s**) |
 | 1.2 s | `UI producer started (... touch ...)`, `HTTP Server started on port 80` | UI / `svc_http` |
@@ -222,13 +238,13 @@ That is correct behaviour, not a stage-0 failure — see [boot.md](boot.md)
   and (c): no sag that trips the brownout detector.
 - The boot log reaches `ChronoLink initialized successfully` **once**, in order,
   with no `Brownout`, no `rst:` loop, no `abort()` / `Guru Meditation`.
-- Nothing audible at 10 cm in a quiet room at power-up, and no strip flash.
+- Nothing audible at 10 cm in a quiet room at power-up, and no lamp flash.
 - Current recorded for all three states, so stages 3 and 4 can be compared later.
 
 ### Known risk points
 
 - **Bench supply limit** — a 500 mA default on a USB port will brown out during
-  an 8-LED full-white test or an adhan, and it looks exactly like a crash.
+  a full-white lamp test or an adhan, and it looks exactly like a crash.
 - **Persisted sdkconfig** — `sdkconfig.single_mcu` still says 160 MHz until it is
   deleted and regenerated, while `sdkconfig.defaults` says 240. Record which
   frequency was actually in force; every timing figure above assumes 240 MHz.
@@ -239,8 +255,8 @@ That is correct behaviour, not a stage-0 failure — see [boot.md](boot.md)
   leave `single_mcu_debug` flashed on a device in use.
 - **Rig straps** — leave GPIO45/46 alone. An accidental pull changes VDD_SPI
   selection or boot mode and the board simply stops booting, with no log.
-- **USB-CDC monitor** — on the rig the port disappears on reset. A monitor that
-  lost its COM port is not proof of a hang.
+- **USB-CDC monitor** — on both boards the port disappears on reset (the CDC
+  path re-enumerates). A monitor that lost its COM port is not proof of a hang.
 
 ### Record
 
@@ -249,7 +265,7 @@ That is correct behaviour, not a stage-0 failure — see [boot.md](boot.md)
 | Result (PASS / FAIL / N/A) | | |
 | Date / operator | | |
 | 5 V / 3.3 V measured | | |
-| Idle / backlight / strip current | | |
+| Idle / backlight / lamp current | | |
 | Time to `ChronoLink initialized successfully` | | |
 | Audible or visible artefact (describe) | | |
 | Notes (CPU frequency in force, reset reason) | | |
@@ -597,7 +613,7 @@ controller never ACKs at all.
   frame. One of the two is wrong for the fitted module and this sweep settles
   which. Do not "fix" it by editing `HIL_TOUCH_MAX_X/Y` before the grid is
   filled — a swapped clamp changes what every cell means.
-- **Shared I2C0** — the FT6336U, the DS3231M and all sensors share SCL 17 /
+- **Shared I2C0** — the FT6336U, the DS3231SN and all sensors share SCL 17 /
   SDA 18. The bus runs at **400 kHz** (`HAL_I2C_FREQ_HZ` in
   `hal_i2c_esp32.c`); `CONFIG_PDL_I2C_FREQ_HZ` / `PIN_I2C_FREQ_HZ` (100 kHz) are
   **not** what the HAL uses, so do not assume 100 kHz timing.
@@ -632,10 +648,11 @@ controller never ACKs at all.
 
 ## Stage 3 — night lamp (WS2812B)
 
-**Goal.** The strip lights, every LED shows the same colour, the far end is not
-wrong (the `VIH` question), and OFF / MANUAL / AUTO, lux hysteresis, the palette
-cycle, brightness and the web round-trip all behave. Closes the matrix rows
-`chronolink_hal — WS2812B (RMT)` and `svc_led`, and items 1–14 of the
+**Goal.** The lamp lights: on V4 that is **one** LED1 -- the board has no chain
+and no far end (`hardware.md` §4) -- and it must show the commanded colour and
+stay steady (the `VIH` question). OFF / MANUAL / AUTO, lux hysteresis, the
+palette cycle, brightness and the web round-trip all behave. Closes the matrix
+rows `chronolink_hal — WS2812B (RMT)` and `svc_led`, and items 1–14 of the
 [night-lamp-design.md](night-lamp-design.md) §10 checklist. Item 12 also needs
 stages 1 and 2 (a tap needs a panel); item 7 is re-checked in stage 7; item 8 is a
 CPU measurement that may have to be recorded as "not measured" if the bench has
@@ -643,13 +660,19 @@ no profiler.
 
 ### Procedure
 
-1. Before power: DIN from GPIO1 through **R26 (100 R)**, strip on the **5 V**
-   rail (not 3.3 V), grounds common. Confirm the fitted LED count matches
-   `HIL_NIGHTLAMP_LED_COUNT` (default **8**, override at build time with
-   `-DHIL_NIGHTLAMP_LED_COUNT=n`) — a mismatch shows as the tail of the strip
-   showing stale colours. Budget the current: 8 LEDs at 60 mA worst case is
-   close to 0.5 A, on the same 1.5 A PTC as the panel and the amplifier.
-2. Boot: the strip must stay **dark**, and no `WS2812B on GPIO1: RMT TX ...`
+1. Before power: LED1's DIN comes from GPIO1 through **R26 (100 R)**, the LED is
+   on the **5 V** rail (not 3.3 V) and grounds are common. The V4 board fits
+   **one** WS2812B, LED1, with `DOUT` -> NC (TRM 4.5), so there is no chain to
+   count. The firmware still clocks `HIL_NIGHTLAMP_LED_COUNT` = **8** pixels;
+   the seven extras leave LED1 through the NC `DOUT` and are discarded, which is
+   harmless. Changing the constant to 1 is **pending** (`DEFERRED_WORK.md` A6);
+   do not pass `-DHIL_NIGHTLAMP_LED_COUNT` for this board during the run.
+   Budget the current: one WS2812B at full white is ~60 mA worst case (the
+   firmware's 8-pixel frame draws no more than the single fitted LED), on the
+   same 1.5 A PTC as the panel and the amplifier. A strip clipped onto the rig
+   is the only place a count mismatch can show itself: a chain **longer** than
+   the constant leaves its tail stale, a **shorter** one is harmless.
+2. Boot: the lamp must stay **dark**, and no `WS2812B on GPIO1: RMT TX ...`
    line appears — the RMT channel is claimed lazily on the first colour, so
    silence here is the pass condition (design §10 item 1).
 3. From the portal's **Night Lamp card**, set mode MANUAL and a colour. Expect
@@ -657,12 +680,11 @@ no profiler.
    `WS2812B on GPIO1: RMT TX @ ... Hz, T0H=... T0L=... T1H=... T1L=... ticks`,
    and `lamp ON (MANUAL ...)`. The change lands within about a second, no reboot
    (item 2).
-4. Look at the strip: all LEDs identical, no flicker, and **check the far end
-   specifically** for colour shifts, ghosting or a flickering last LED. That is
-   the `VIH` question — WS2812B wants ~0.7 x VDD (3.5 V at 5 V) and the ESP32-S3
-   drives 3.3 V ([hardware.md](hardware.md) §4). If the far end misbehaves the
-   fix is a level shifter (e.g. 74AHCT1G125), not a pull-up and not a timing
-   tweak.
+4. Look at LED1: correct colour, steady, no flicker. That is the `VIH` question —
+   WS2812B wants ~0.7 x VDD (3.5 V at 5 V) and the ESP32-S3 drives 3.3 V
+   ([hardware.md](hardware.md) §4). If LED1 misbehaves the fix is a level shifter
+   (e.g. 74AHCT1G125), not a pull-up and not a timing tweak. On a strip clipped
+   onto the rig, the far end is the additional question.
 5. Brightness 100 -> 50 -> 10 -> 0 %. At 50 % the latched frame is half of
    `led_color` per channel; at 0 % the lamp fades to black and the channel is
    released (`WS2812B released (the strip keeps its last latched colour)`) while
@@ -675,7 +697,7 @@ no profiler.
    `palette[n] #...... -> #......`, visible stepping every ~0.3 s, loop in 5 min,
    and the phase restarting at entry 1 (item 14).
 7. OFF: the lamp fades out, `lamp OFF`, then the channel is released (item 9).
-   After release the strip must **stay black** — a latched frame, not a floating
+   After release the lamp must **stay black** — a latched frame, not a floating
    data line.
 8. AUTO needs a trusted snapshot and a trusted clock:
    - with a snapshot: `prayer window in use (Maghrib -> sunrise)`, lamp on after
@@ -689,7 +711,7 @@ no profiler.
    least 5 s apart, and a 2 s shadow does not switch the lamp on. Watch for
    `lux read failed (...) -- holding lamp state`: a failed read must hold, not
    flip.
-10. Web round-trip (item 13, doable without a strip): the Night Lamp card saves
+10. Web round-trip (item 13, doable without the lamp): the Night Lamp card saves
     `led_mode` / `led_color` / `led_brightness` / `led_cycle_enable` / the manual
     window / palette / period, a reload returns the new values, a POST without the
     token is 403, and each out-of-range case returns `400 partial_apply` with that
@@ -727,8 +749,9 @@ storm), `config led_mode %u out of range -- treating as OFF`.
 
 ### Pass criteria
 
-- Strip dark at boot, dark after OFF and dark after channel release.
-- All LEDs identical at 100 %, 50 % and 10 %; the far end of the strip is clean.
+- Lamp dark at boot, dark after OFF and dark after channel release.
+- LED1 correct at 100 %, 50 % and 10 %; on a rig strip every LED is identical and
+  the far end is clean (V4 has no far end).
 - MANUAL and AUTO reachable from the web and from a tap, applied within ~1 s, no
   reboot.
 - Hysteresis and the 5 s dwell hold; a 2 s shadow does not light the lamp.
@@ -737,12 +760,17 @@ storm), `config led_mode %u out of range -- treating as OFF`.
 ### Known risk points
 
 - **`VIH` (3.3 V logic into a 5 V part)** — the documented open question
-  (`hardware.md` §4). Only the far end of the strip answers it. Do not raise the
-  data-line voltage or move the strip to 3.3 V to compensate.
-- **Supply sag** — a full-white 8-LED frame plus the panel plus the amplifier can
-  brown out. Measure at the strip, not at the PSU.
-- **Wrong LED count** — `HIL_NIGHTLAMP_LED_COUNT` is a build-time define; changing
-  it is a rebuild (`build_flags`), and a mismatch silently shadows the tail.
+  (`hardware.md` §4). On V4 only LED1 answers it; a clipped-on rig strip adds
+  the far end. Do not raise the data-line voltage or move the lamp to 3.3 V to
+  compensate.
+- **Supply sag** — full-white LED1 plus the panel plus the amplifier can brown
+  out. Measure at the LED, not at the PSU.
+- **LED count mismatch** — `HIL_NIGHTLAMP_LED_COUNT` is a build-time define
+  (default 8, `components/hil/include/led_api.h:22`); changing it is a rebuild.
+  On V4 the mismatch against the single fitted LED1 is harmless (the extras
+  leave the NC `DOUT`). On a clipped-on rig strip a chain longer than the
+  constant silently shadows its tail; a shorter one is harmless. Changing the
+  default to 1 is **pending**, `DEFERRED_WORK.md` A6.
 - **RMT channel discipline** — one TX channel, claimed on first use and released
   when the lamp goes dark; two frames never interleave (`SetPixels` holds the
   channel mutex, and a WS2812B shifts one continuous stream).
@@ -760,7 +788,7 @@ storm), `config led_mode %u out of range -- treating as OFF`.
 | Result (PASS / FAIL / N/A) | | |
 | Date / operator | | |
 | LED count fitted / HIL count | | |
-| Far-end behaviour (clean / shifted / flicker) | | |
+| Far-end behaviour (rig strip only — V4 has no far end) | | |
 | Lowest usable brightness | | |
 | Cycle observed (step interval, loop time) | | |
 | Hysteresis + dwell (fresh / covered / uncovered) | | |
@@ -884,10 +912,10 @@ I (...) max98357a: MAX98357A I2S deinitialized
 
 ## Stage 5 — sensors and RTC
 
-**Goal.** The DS3231M and each fitted sensor ACK on I2C0, the lux scale is
+**Goal.** The DS3231SN and each fitted sensor ACK on I2C0, the lux scale is
 measured (the ~16x question), and RTC trust behaves: an untrusted clock blocks
 prayer times, an NTP sync corrects the RTC and clears the flag. Closes the
-`SHT4x / BME280 / VEML7700` matrix row and re-checks `RTC DS3231M`.
+`SHT4x / BME280 / VEML7700` matrix row and re-checks `RTC DS3231SN`.
 
 ### Procedure
 
@@ -896,7 +924,9 @@ prayer times, an NTP sync corrects the RTC and clears the flag. Closes the
    or `Init FAIL: <name> (<code>)` for one that does not answer. Which drivers
    are registered is decided by `pdl_capabilities.h`, so a part that is fitted
    but absent from that list will never be probed.
-2. `DS3231M ready` or `DS3231M not detected at 0x68`. If the bus itself is down
+2. `DS3231M ready` or `DS3231M not detected at 0x68` on tag `HAL_RTC` (the
+   driver's strings still name the M grade; the fitted part is a **DS3231SN**,
+   `hardware.md` §7). If the bus itself is down
    the log shows `Invalid I2C pins from pdl_pins.h ...` and both the RTC and the
    sensors are skipped — fix the bus first (stage 2 already proves it if touch
    works).
@@ -936,7 +966,7 @@ I (...) hal_sensors: Registered sensor 'veml7700' caps=0x..
 I (...) hal_sensors: Init OK: sht4x
 I (...) hal_sensors: Init OK: bme280
 I (...) hal_sensors: Init OK: veml7700
-I (...) ds3231m: DS3231M ready
+I (...) HAL_RTC: DS3231M ready
 I (...) svc_led: lamp ON (AUTO, 12.4 lux...)          <- the only visible lux value
 I (...) svc_time: NTP sync ok (...): UTC ....
 I (...) svc_time: hourly correction: snapped system clock to RTC (drift ... s)
@@ -1213,7 +1243,7 @@ rows below are the record.
 | 2 | `chronolink_hal — touch FT6336U`, `svc_touch`, and the "SET button + control page" part of `ui_producer` | [hardware.md](hardware.md) §5 (a)–(e) |
 | 3 | `chronolink_hal — WS2812B (RMT)` and `svc_led` | [hardware.md](hardware.md) §4, [night-lamp-design.md](night-lamp-design.md) §10 items 1–14 |
 | 4 | `chronolink_hal — audio MAX98357A`, `svc_audio` | [audio-adhan-design.md](audio-adhan-design.md) §7 |
-| 5 | `chronolink_hal — SHT4x / BME280 / VEML7700` (probe + ~16x lux) and `RTC DS3231M` | [hardware.md](hardware.md) §5, `STATUS.md` "Known issues" 1 |
+| 5 | `chronolink_hal — SHT4x / BME280 / VEML7700` (probe + ~16x lux) and `RTC DS3231SN` | [hardware.md](hardware.md) §5, §7, `STATUS.md` "Known issues" 1 |
 | 6 | `svc_network` (provisioning "hardware verification open"), `svc_http` (OTA) | [boot.md](boot.md) provisioning section; the design doc's checklist |
 | 7 | `svc_config`, `boot_manager` (factory reset) | [boot.md](boot.md) "Reset mechanisms" |
 
@@ -1263,7 +1293,7 @@ unit:
 - **RF and antenna behaviour** — range, throughput, coexistence. The PCB antenna
   area and the case are the usual culprits; ESP-IDF's own RF test tooling applies.
 - **EMC / pre-compliance**, including the WS2812B and I2S edges.
-- **Thermal soak** — hours at 100 % backlight plus a lit strip plus an adhan, in
+- **Thermal soak** — hours at 100 % backlight plus a lit lamp plus an adhan, in
   a closed case, measuring the regulator's temperature.
 - **Mechanical fit** — panel, touch layer, diffuser, buttons, cable routing.
 - **Long-term RTC drift** — the hourly correction exists; measuring it is a

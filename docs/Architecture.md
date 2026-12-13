@@ -15,7 +15,7 @@ it, through their public headers.
 |---|---|---|---|
 | 0 | Flash layout | `partitions.csv` (root) | Partition table, OTA slots, `/storage` FATFS |
 | 1 | PDL - Platform/Board Definition | `pdl_*.h`, `board_pins.h`, `pdl_board_esp32.c` (inside `chronolink_hal`) | Pin map, board identity, capability flags, pin validation, initial pin configuration |
-| 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231M), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A) |
+| 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231SN), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A) |
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
 | 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
@@ -485,7 +485,7 @@ The firmware operates on a resilient, always-on state machine that prioritizes k
 
 **Hourly Fallback (ESP32 Internal Clock Correction - No Wi-Fi Needed):**
 - Once per clock hour — on the first `svc_time` tick of each clock hour, guarded by `s_last_hourly_correction_key = yyyymmddhh` — `svc_time` reads the hardware RTC.
-- If the ESP32's internal clock has drifted from the RTC by more than **1 second**, the internal clock snaps to the RTC time via `settimeofday()`. (The DS3231M RTC is highly accurate, drifting only ~1 second per year, while the ESP32's internal oscillator drifts by seconds per day.)
+- If the ESP32's internal clock has drifted from the RTC by more than **1 second**, the internal clock snaps to the RTC time via `settimeofday()`. (The DS3231SN RTC is rated ±2 ppm -- about 63 s per year worst case; the DS3231M grade is ±5 ppm, about 158 s/year -- while the ESP32's internal oscillator drifts by seconds per day. `hardware.md` §7 keeps the BOM distinction.)
 - The trigger is edge-detection on the clock hour, not an exact-`XX:00:00` match, so a tick that lands a second or two late still fires exactly once. If the RTC read fails or returns an invalid timestamp, the check is skipped (logged at DEBUG) and the system clock is left unchanged.
 
 **23:00 Daily Sync (RTC Drift Correction - Wi-Fi Needed):**

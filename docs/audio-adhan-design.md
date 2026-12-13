@@ -587,9 +587,11 @@ rather than standby (340–400 uA). The amplifier's state is therefore explicit
 in firmware, not dependent on the clock-stop behaviour, and the two mechanisms
 reinforce each other instead of one substituting for the other.
 
-**(d) Module variants.** The bench board is an **ESP32-S3-WROOM-1-N16R8**; the
-production BOM is **N16R2**. PSRAM stays disabled in `sdkconfig.defaults`, so
-one image runs on both — see `docs/hardware.md`.
+**(d) Module.** The V4 PCB carries exactly one module, **ESP32-S3-WROOM-1-N16R8**
+(LCSC C2913202, 16 MB flash + 8 MB octal PSRAM); there is no second variant.
+PSRAM is not enabled (`sdkconfig.defaults` sets no SPIRAM symbol; deliberate
+deferral, `docs/hardware.md` §1.1), so the audio path stays in internal RAM --
+where it already is, because `MALLOC_CAP_DMA` is never served from PSRAM.
 
 **(e) SD_MODE strap — RESOLVED in rev 5: the amplifier is under firmware
 control.** AMEND-4 was right: **R15 (10 kR) is fitted, R21 is DNP, and an

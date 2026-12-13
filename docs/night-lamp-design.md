@@ -390,10 +390,11 @@ queue timeout and the remaining time to the next step:
 
 Everything the task does is bounded: one I2C read (a few hundred microseconds),
 integer lerp arithmetic, or one `hil_nightlamp_set_color()` that blocks for one
-frame (240 us of bit stream plus the 300 us latch for 8 LEDs). The only cadence
-that is not 1 Hz, 30 s or 3516 ms is a **fade in progress**, which drives the
-loop at 50 ms until the fade completes (10 steps for the ~500 ms on/off fade)
-and then drops back.
+frame (240 us of bit stream plus the 300 us latch for 8 LEDs -- the constant;
+the V4 board fits one LED1, `hardware.md` §4 and `DEFERRED_WORK.md` A6). The
+only cadence that is not 1 Hz, 30 s or 3516 ms is a **fade in progress**, which
+drives the loop at 50 ms until the fade completes (10 steps for the ~500 ms
+on/off fade) and then drops back.
 
 ---
 

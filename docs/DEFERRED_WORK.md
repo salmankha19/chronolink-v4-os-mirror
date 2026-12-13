@@ -210,6 +210,63 @@ current code does neither — it calls the rollback directly and libapp_update
 itself decides whether a candidate exists, returning the reason via
 `esp_err_to_name()` in the halt line.
 
+### A5. PSRAM disabled — deliberate deferral (2026-12-12)
+
+**Not a defect, and not correctness work.** The V4 PCB's single module is the
+ESP32-S3-WROOM-1-N16R8 (LCSC C2913202), so 8 MB of **octal** PSRAM is fitted and
+deliberately not enabled. The evidence, the resolver/consumer chain and the
+conditions for revisiting it are recorded in [hardware.md](hardware.md) §1.1 so
+this register does not state them twice. Short form: `platformio.ini` resolves
+the board manifest as "ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)",
+`sdkconfig.single_mcu:1845` has `# CONFIG_SPIRAM is not set`, no production
+source requests `MALLOC_CAP_SPIRAM`, and the display path's only heap
+allocations are `MALLOC_CAP_DMA` -- internal SRAM, which PSRAM could not serve
+even with `CONFIG_SPIRAM=y`. Enabling PSRAM would buy a full framebuffer /
+double buffering / larger assets (D3) -- a feature, not a fix. IO35/36/37 stay
+reserved to the fitted PSRAM either way ([hardware.md](hardware.md) §1.2).
+
+**What unblocks it:** a product decision to spend the RAM, then a bench run
+(octal mode, `CONFIG_SPIRAM_MODE_OCT`; flash and PSRAM share the MSPI core
+clock, `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`,
+`sdkconfig.single_mcu:582`). There is no second module to re-check against.
+**Do not enable it as part of an unrelated change.**
+
+### A6. Night-lamp LED count: 8 in firmware vs one LED in the TRM (flagged 2026-12-12)
+
+`HIL_NIGHTLAMP_LED_COUNT` is **8** (`components/hil/include/led_api.h:22`), and
+the board's TRM specifies a single WS2812B (LED1) whose `DOUT` is NC -- a chain
+is physically impossible on the V4 PCB, so there is no far end there. A strip
+can only exist clipped onto the ES3C40P rig. The mismatch is harmless — the
+extra seven pixels shift out of the unconnected `DOUT` and are discarded — but
+the default no longer describes the fitted hardware, and `main/main.c:108` calls
+it "the whole WS2812B strip".
+
+**Every dependent site** (the constant is a plain `#ifndef` default, not a
+Kconfig entry, so there is no second source; no `-D` exists in
+`platformio.ini` or `platformio.local.ini`):
+
+| Site | Use |
+|---|---|
+| `components/hil/include/led_api.h:17` | documented override example (`-D...=30`) |
+| `components/hil/include/led_api.h:21-22` | default definition, value 8 |
+| `components/hil/src/led_api.c:22-25` | `_Static_assert` range checks (>0, <=300) |
+| `components/hil/src/led_api.c:29` | `s_grb[]` static frame-buffer size (`count * 3`) |
+| `components/hil/src/led_api.c:41,45` | broadcast loop bound and its comment |
+| `main/main.c:122` | comment: why the app must not duplicate the constant |
+| `main/main.c:142` | fault log `"strip solid red (%d LEDs)"` |
+| `docs/hardware.md` §4.1 item 4 | "default 8" |
+| `docs/bringup.md:664-675,769-775` | bench text: fitted count, single-LED current budget |
+| `docs/hal.md:182-185`, `docs/hil.md:42`, `docs/night-lamp-design.md:46,393-397,510,514,639`, `docs/STATUS.md:483-484` | "default 8" restated in prose and frame-timing arithmetic |
+
+`svc_led` does **not** reference the constant (it only calls
+`hil_nightlamp_*`), so no service logic depends on it.
+
+**Do not change it without approval.** Changing 8 -> 1 is a one-line edit in
+`led_api.h` plus the doc restatements above; it also changes the frame buffer
+and bit-stream length (24 bytes for 8 LEDs becomes 3 bytes for 1) and the
+current budget in `bringup.md`. That is a hardware-matching decision, not a bug
+fix.
+
 ---
 
 ## B. Remaining review items, in priority order
@@ -480,12 +537,17 @@ and the run to the LCD connector had to stay short and over solid ground.
 Firmware cost was exactly what was predicted: seven numbers in `pdl_pins.h`, two
 Kconfig defaults, and one comment-only stub for the host test — no logic moved.
 
-### D3. Module choice matters more than SPI pins for a larger screen
+### D3. Module choice matters more than SPI pins for a larger screen — module DONE, PSRAM enablement open
 
 A larger panel needs a framebuffer. 480x480 RGB565 = 460 KB > the S3's entire
-320 KB internal SRAM. That means PSRAM, which means WROOM-1 **N16R8** instead of
-N8, which CONSUMES IO35/36/37 (currently NC, marked PSRAM). Nothing breaks today,
-but decide the module before ordering if a bigger display is on the roadmap.
+320 KB internal SRAM, so the RAM has to come from PSRAM. **The hardware half is
+closed (2026-12-12):** the V4 PCB carries exactly one module, ESP32-S3-WROOM-1
+**N16R8** (LCSC C2913202), so the 8 MB octal PSRAM is already on the board -- no
+module change, no re-order, nothing to decide at BOM level. What remains
+deferred is the firmware half: `CONFIG_SPIRAM` is off (A5) and enabling it is a
+feature decision behind a bench gate (octal mode; flash and PSRAM share the MSPI
+core clock). IO35/36/37 stay reserved to the fitted PSRAM in the meantime
+(`hardware.md` §1.2).
 
 ### D4. SD_MODE has no pull resistor — add one
 

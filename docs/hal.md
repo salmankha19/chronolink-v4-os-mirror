@@ -51,7 +51,8 @@ typedef enum {
    substituted; the error is logged, the bus stays down, and the boot
    continues with the RTC and I2C sensors skipped
 4. `HAL_SPI_Init()` - **fatal on failure**
-5. `HAL_RTC_Init()` - soft-fail if no DS3231M; skipped when I2C is down
+5. `HAL_RTC_Init()` - soft-fail if no DS3231SN answers (the driver and its log
+   strings keep the older DS3231M name); skipped when I2C is down
 6. `HAL_Display_Init()` - **fatal on configured backend failure**
 7. Sensor registration (per `pdl_capabilities.h`) + `HAL_Sensors_Init()`
 8. Audio is **not** initialised here. `svc_audio` (HIL `audio_init` ->
@@ -111,7 +112,7 @@ Full per-step rationale is in [boot.md](boot.md).
 | | INT | 5 |
 | BOOT / safe-mode button | | 0 (active low, dev only) |
 | Status LED | | none (-1) |
-| RTC INT (DS3231M) | | 6 (input, internal pull-up, falling edge; no consumer yet) |
+| RTC INT (DS3231SN) | | 6 (input, internal pull-up, falling edge; no consumer yet) |
 
 SPI2 sits on the ESP32-S3 **direct IOMUX** pads for that bus, which are fixed in
 silicon rather than chosen: CS0 10, MOSI 11, SCLK 12, MISO 13
@@ -179,15 +180,17 @@ that Wi-Fi can delay.
   channel exists only while the lamp is in use, the same discipline
   `svc_audio` applies to I2S.
 - The HIL (`led_api.h`, `hil_nightlamp_*`) converts `0xRRGGBB` to GRB and
-  broadcasts one colour to `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8).
+  broadcasts one colour to `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8; the V4
+  board fits **one** LED1, so seven are clocked out of its NC `DOUT` and
+  discarded -- `hardware.md` §4).
 - A board with no lamp pin (`PDL_PIN_WS2812B_DIN < 0`) gets `HAL_ERR_DEV` from
   Init rather than a silent `HAL_OK`.
 - **Unverified on hardware:** WS2812B `VIH` is ~0.7·VDD (3.5 V at a 5 V
   supply), above the ESP32-S3's 3.3 V logic high. The parts used on this build
   switch well below that, and the 100 R series resistor plus a short run keeps
-  the edge clean, but the first strip test has to confirm it. A strip that
-  shows colour noise at the far end is a level-shift question, not a firmware
-  one.
+  the edge clean, but the first lamp test has to confirm it. Colour noise on a
+  multi-LED strip at the far end is a level-shift question, not a firmware one
+  (V4 fits a single LED and has no far end -- `hardware.md` §4).
 
 ### Capacitive touch FT6336U (GPIO3 / GPIO5, I2C 0x38)
 
@@ -289,7 +292,7 @@ LCD, I2C, audio). `pdl_pins.h` wins for the audio pins.
 
 Treat `pdl_pins.h` as the reference until this is consolidated.
 
-**I2C device addresses:** DS3231M `0x68`, SHT4x `0x44`, VEML7700 `0x10`,
+**I2C device addresses:** DS3231SN `0x68`, SHT4x `0x44`, VEML7700 `0x10`,
 BME280 `0x76`, FT6336U touch `0x38`.
 
 ---
@@ -300,7 +303,7 @@ Compile-time only. There is no runtime presence query.
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `PDL_HAS_RTC_DS3231M` | 1 | DS3231M RTC present |
+| `PDL_HAS_RTC_DS3231M` (symbol keeps the DS3231M name) | 1 | DS3231SN RTC present |
 | `PDL_HAS_DISPLAY_ST7796` | 1 | ST7796S display panel present |
 | `PDL_HAS_DISPLAY_MAX7219` | 0 | MAX7219 chain not present |
 | `PDL_HAS_WIFI` | 1 | Wi-Fi hardware available |
@@ -323,7 +326,7 @@ the flag controls whether the driver is *registered* at boot.
 | GPIO | `hal_gpio.h`, `hal_gpio_safe.h` | `HAL_GPIO_Write/Read`; `board_gpio_*` range-checking wrappers |
 | I2C | `hal_i2c.h` | One bus (I2C0), mutex-guarded, 100 ms transfer timeout, 200 ms lock timeout. Register read/write plus raw transmit / receive / transmit-receive |
 | SPI | `hal_spi.h` | One shared bus (SPI2), mutex-guarded, 4 device slots, 8192-byte max transfer. `HAL_SPI_Transfer` is chip-select-addressed |
-| RTC | `hal_rtc.h` | DS3231M: get/set time, oscillator-stop (battery loss) detection and clear. Soft-fails at init if absent |
+| RTC | `hal_rtc.h` | DS3231SN (driver `hal_rtc_ds3231m.c`, symbols `DS3231M_*`): get/set time, oscillator-stop (battery loss) detection and clear. Soft-fails at init if absent |
 | Display | `hal_display.h` | Router + backends - see below |
 | Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. `HAL_GFX_Blit()` / `HAL_GFX_BlitRect()` send an unclipped bitmap as **one** `HAL_Display_BlitRect()` (one address window, native RGB565, no RGB888 round trip); a horizontally clipped bitmap, a `src_x != 0` sub-rectangle, or any bitmap on a backend whose ops table has no `blit_rect` (presence resolved once in `HAL_GFX_Init()` via `HAL_Display_HasBlitRect()`, and never counted as a failure) falls back to the per-row `BlitRow` path -- see "Rect blit" below. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`, but only when `bool HAL_GFX_EverDrawn()` says this incarnation of the panel has drawn at least once (set by any routed success, cleared by `HAL_GFX_ClearFailureState()`, which a re-init calls -- the init's own full-screen clear is backend-internal and does **not** set it, so the bit is re-armed by the repaint that the generation bump forces, not by the re-init) -- a backend that has never drawn is a capability/build problem a re-init cannot fix, so it is declined with one `W` line instead of an endless cycle, and a re-init that succeeds is one shot per successful-draw epoch (if no draw follows, the next 8-failure run is declined; the ladder stays unbounded only while the re-init itself fails). Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |

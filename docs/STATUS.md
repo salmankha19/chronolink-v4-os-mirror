@@ -430,7 +430,7 @@ is hardware verification only — see "Open verification" in that ledger.
   pre-configuration. The map matches the updated V4 PCB: the shared SPI bus on
   its native SPI2 IOMUX pads (MOSI IO11, MISO IO13, SCLK IO12, display CS
   IO10), display DC on IO4, MAX98357A SD_MODE on IO2, WS2812B night-lamp DIN on
-  IO1 (via R26, 100 R), FT6336U touch RST/INT on IO3/IO5 and the DS3231M RTC
+  IO1 (via R26, 100 R), FT6336U touch RST/INT on IO3/IO5 and the DS3231SN RTC
   INT on IO6 -- `PDL_PIN_SPI_MOSI` / `_MISO` / `_SCLK`,
   `PDL_PIN_SPI_CS_DISPLAY`, `PDL_PIN_DISPLAY_DC`, `PDL_PIN_WS2812B_DIN`,
   `PDL_PIN_TOUCH_RST`, `PDL_PIN_TOUCH_INT`, all defined in `pdl_pins.h`. The
@@ -452,7 +452,7 @@ is hardware verification only — see "Open verification" in that ledger.
   therefore undriven from reset until `svc_backlight_start()` applies a level --
   a window of a few milliseconds, not a fault.
 - **HAL:** GPIO, I2C (mutex-guarded), shared SPI (mutex-guarded),
-  DS3231M RTC with oscillator-stop detection and ISO-8601 weekday
+  DS3231SN RTC with oscillator-stop detection and ISO-8601 weekday
   computation on write, RTC-absent short-circuit, and hour/date/year
   validation on set, display router, ST7796S
   backend, `hal_gfx`, sensor registry with SHT4x/BME280/VEML7700
@@ -647,7 +647,7 @@ is hardware verification only — see "Open verification" in that ledger.
   treated as missed -- marked fired without being published -- so a stalled
   or stopped task cannot produce a burst of five catch-up adhans. Within
   the cap the old catch-up semantics are unchanged. Out of scope in v1:
-  jamat firing, DS3231 INT wake (ROADMAP Phase 6), audio (Phase 3).
+  jamat firing, DS3231SN INT wake (ROADMAP Phase 6), audio (Phase 3).
   **Known limitation:** `tz_offset_minutes` is the offset at noon of the
   target date, so on a spring-forward / fall-back day a prayer before the
   transition can fire up to 1 h early / late (ROADMAP Phase 7). Fixing it
@@ -2371,7 +2371,7 @@ frame log alongside it rather than removing it.
 
 The design decisions below are the contract:
 
-- **RTC stores UTC.** The DS3231M register is written with UTC and
+- **RTC stores UTC.** The DS3231SN register is written with UTC and
   read as UTC. It is never written with a DST-adjusted or local-time
   value -- the register would then be meaningless without out-of-band
   metadata, and a device that missed a DST transition while offline
@@ -2705,7 +2705,7 @@ this, and is it proven?"
 |---|---|---|---|
 | 0 | `partitions.csv` (root) | yes (build input) | OTA slot selection exercised by an upload |
 | 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
-| 2 | `chronolink_hal` — RTC DS3231M | yes | verified — read/write, OSF, write-verify |
+| 2 | `chronolink_hal` — RTC DS3231SN | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
 | 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them, and the has-drawn bit that gates recovery (`HAL_GFX_EverDrawn()`) |
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
@@ -2918,7 +2918,7 @@ Verify each against hardware or datasheet before fixing.
     rest. Added to `sdkconfig.defaults` by PR 5b-2, but a stale
     `sdkconfig.single_mcu` silently keeps `1`; `svc_time` logs the clamp.
 14. **The `svc_time` tick relies on picolibc's `time()` / `localtime_r`**
-    (via the HRT systimer). DS3231M drift is not corrected during a boot
+    (via the HRT systimer). DS3231SN drift is not corrected during a boot
     unless NTP resyncs; the RTC is re-read every tick when present. A
     resync that IDF runs on its own 1 h cycle
     (`CONFIG_LWIP_SNTP_UPDATE_DELAY`) steps the system clock without
@@ -3142,10 +3142,20 @@ Additional issues:
 
 Work that was consciously **postponed** -- with the reason, the evidence and what
 unblocks it -- is registered in [DEFERRED_WORK.md](DEFERRED_WORK.md). This
-section keeps only decisions that are still open here.
+section keeps only decisions that are still open here; an item marked **CLOSED**
+is kept for traceability and deliberately keeps its number so cross-references
+stay stable.
 
-1. **Module variant:** N16R2 or N16R8? Affects PSRAM and GPIO 35–37
-   usage. Currently PSRAM is off in `sdkconfig`.
+1. **Module variant — CLOSED 2026-12-12 (kept for traceability).** The V4 PCB
+   carries exactly one module, ESP32-S3-WROOM-1-N16R8 (LCSC C2913202): 16 MB
+   flash + 8 MB octal PSRAM (`docs/hardware.md` §1). There is no other part and
+   no second variant to test against -- the N16R8 **is** the production part.
+   PSRAM stays **off** as a deliberate deferral, not a defect
+   (`docs/hardware.md` §1.1, `DEFERRED_WORK.md` A5). The fitted octal PSRAM
+   reserves IO35/36/37 permanently (`docs/hardware.md` §1.2), so the old
+   "usable only on a no-PSRAM part" note is gone. The "one image on both"
+   constraint that used to sit here was a **platform** question -- V4 vs the
+   ES3C40P rig -- not a BOM one. Nothing here needs an owner.
 2. **Pin source of truth:** `pdl_pins.h` only, or Kconfig-overridable?
 3. **Service access to display:** allow services to use the display
    HAL directly, or add a HIL graphics adapter?
@@ -3156,6 +3166,17 @@ section keeps only decisions that are still open here.
    fitted, R21 DNP) but is superseded by the final PCB: SD_MODE is IO2
    there and IO1 drives the WS2812B night lamp. Regenerate from the
    final schematic; `pdl_pins.h` is the reference.
+6. **Console primary port (new 2026-12-12).** The persisted
+   `sdkconfig.single_mcu` still selects `CONFIG_ESP_CONSOLE_UART_DEFAULT=y` as
+   the **primary** console (`:1873`, UART0 115200, `:1895`), with
+   `CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y` (`:1885`) and
+   `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y` (`:1887`). On the V4 PCB UART0
+   (IO43/44) exists only on **J2, which is DNI**, and there is no USB-UART
+   bridge; USB-C J1's D+/D- reach IO19/20 through U1 (TRM 4.1 / 4.5). So
+   `esp_log` output is reachable over native USB-Serial-JTAG, but ROM and
+   second-stage bootloader output still leaves on an unpopulated header.
+   Moving the primary console is a firmware change for a later PR --
+   `docs/bringup.md` §0.1 and §1 carry the bench note. Needs an owner.
 
 ---
 
