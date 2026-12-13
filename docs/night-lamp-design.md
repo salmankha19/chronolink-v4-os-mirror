@@ -43,7 +43,7 @@ The light itself is done and is not part of this design:
 |---|---|
 | Wiring | `PDL_PIN_WS2812B_DIN` = **GPIO1** through R26 (100 R). `pdl_board_init()` leaves the pad undriven, so the strip stays dark until the first frame |
 | HAL | `hal_ws2812b.c`: one RMT TX channel on first use, `rmt_bytes_encoder` for GRB, `rmt_copy_encoder` for the 300 us latch, 20 MHz resolution (divider 4 from the 80 MHz APB), channel mutex, static internal-RAM frame buffer, blocking on `rmt_tx_wait_all_done()` |
-| HIL | `led_api.h`: `hil_nightlamp_init`, `_deinit`, `_set_color(r,g,b)`, `_off`; `0xRRGGBB` converted to wire order **G,R,B**; whole strip (`HIL_NIGHTLAMP_LED_COUNT`, default 8) at one colour |
+| HIL | `led_api.h`: `hil_nightlamp_init`, `_deinit`, `_set_color(r,g,b)`, `_off`; `0xRRGGBB` converted to wire order **G,R,B**; whole strip (`HIL_NIGHTLAMP_LED_COUNT`, default 1 -- the single fitted LED1) at one colour |
 | Unverified on hardware | WS2812B `VIH` ~0.7·VDD against 3.3 V logic (`docs/hardware.md` §4) |
 
 Consequences the service inherits: the frame buffer is **static**, so only one
@@ -390,8 +390,8 @@ queue timeout and the remaining time to the next step:
 
 Everything the task does is bounded: one I2C read (a few hundred microseconds),
 integer lerp arithmetic, or one `hil_nightlamp_set_color()` that blocks for one
-frame (240 us of bit stream plus the 300 us latch for 8 LEDs -- the constant;
-the V4 board fits one LED1, `hardware.md` §4 and `DEFERRED_WORK.md` A6). The
+frame (30 us of bit stream plus the 300 us latch for the one fitted LED --
+`HIL_NIGHTLAMP_LED_COUNT` = 1, the constant; `hardware.md` §4). The
 only cadence that is not 1 Hz, 30 s or 3516 ms is a **fade in progress**, which
 drives the loop at 50 ms until the fade completes (10 steps for the ~500 ms
 on/off fade) and then drops back.
@@ -508,23 +508,23 @@ and wake the task. The count stays four: it is the geometry above, not a setting
 ### 7.3 Load rationale — RMT does the work
 
 The fade is cheap because the ESP32-S3's RMT peripheral generates the entire
-WS2812B waveform in hardware: the task hands over a 24-byte GRB buffer (8 LEDs)
+WS2812B waveform in hardware: the task hands over a 3-byte GRB buffer (one LED)
 plus the latch symbol and then **blocks** in `rmt_tx_wait_all_done()` while the
 peripheral shifts it out. No bit-banging, no busy-wait, no per-bit GPIO toggles.
 
-Per frame for 8 LEDs at 800 kHz: `8 × 24 × 1.25 us ≈ 240 us` of bit stream plus
-the `300 us` latch `≈ 0.54 ms` of *elapsed* time, of which the CPU is idle for
-almost all of it.
+Per frame for the one fitted LED at 800 kHz: `24 × 1.25 us = 30 us` of bit
+stream plus the `300 us` latch `≈ 0.33 ms` of *elapsed* time, of which the CPU
+is idle for almost all of it.
 
 | Cadence | Frames/hour | CPU (upper bound: blocking time counted as CPU) |
 |---|---|---|
-| Phase 2, one step per 3516 ms (as built) | 1024 | ~0.55 s/hour ≈ **0.015 %** |
-| Phase 2 at 1 step/s (worst case, not used) | 3600 | ~1.9 s/hour ≈ **0.05 %** |
+| Phase 2, one step per 3516 ms (as built) | 1024 | ~0.34 s/hour ≈ **0.009 %** |
+| Phase 2 at 1 step/s (worst case, not used) | 3600 | ~1.2 s/hour ≈ **0.033 %** |
 | Phase 1, static colour | 0 | 0 % |
 
 The cost is dominated by *decisions*, not by LED output — which is why this
 design spends its effort on when to publish a frame rather than on making the
-frame cheap. The `~0.05 % CPU` figure from the agreement is the 1 Hz worst case,
+frame cheap. The `~0.033 % CPU` figure from the agreement is the 1 Hz worst case,
 which the shipped cycle does not use: one step every 3516 ms is **one frame per
 step** (the ≤2 LSB rule in §7.1), not the ten a fade would take, so the real
 figure is 1024 frames/hour. A fade (on/off, colour, brightness) is 10 frames over
@@ -637,7 +637,7 @@ gamma/colour correction, and the panel's positioned buttons (§3.1, §11).
 | `hil_nightlamp_init()` fails (no RMT channel) | `svc_led` starts, stays dark, logs the error and retries on the next tick that would light the lamp. Non-fatal to every other service, like `svc_touch` |
 | Config read fails / NVS empty | Factory default: OFF, warm amber `0x280F00`, brightness 100 %, defaults for the manual window, cycle off, the factory four-colour palette and a 3600 s loop. `svc_led` logs once and keeps its own defaults until a read succeeds; a single corrupt palette entry falls back to its factory colour, the other three are kept |
 | No trusted clock at all (`svc_time_get_epoch()` fails) | No window can be computed, so nothing lights: the lamp stays dark and one warning is logged per transition into that state |
-| Frame takes longer than the tick | `hil_nightlamp_set_color()` is blocking with a bounded worst case (~0.5 ms for 8 LEDs); the next mailbox wait sees the elapsed time and returns immediately, so the cadence recovers |
+| Frame takes longer than the tick | `hil_nightlamp_set_color()` is blocking with a bounded worst case (~0.33 ms for the one fitted LED); the next mailbox wait sees the elapsed time and returns immediately, so the cadence recovers |
 | The lux reading is valid but the sensor is wrong (e.g. the ~16x scale issue in `STATUS.md`) | Not detectable here: the thresholds are absolute lux values, so a mis-scaled sensor shifts the effective light level. Recorded as a hardware-verification item, not a code guard |
 | Two writers (web + panel) at the same instant | Last config write wins; the service re-reads on the wake and applies one colour. No partial colour is possible: the HIL takes a whole `0xRRGGBB` and the frame buffer is static |
 
@@ -670,7 +670,7 @@ amount of code reading settles them, exactly as with `svc_touch`.
    the same look; with the cycle on it restarts at palette entry 1 rather than
    resuming mid-hue (position is not persisted, §7.2).
 8. **CPU** (code-complete, measured on target once the strip is verified): the
-   cycle transmits 1024 frames/hour (one per 3516 ms step, §7.3, ≈0.015 % of one
+   cycle transmits 1024 frames/hour (one per 3516 ms step, §7.3, ≈0.009 % of one
    core at the upper bound); a static colour transmits zero.
 9. **Channel release** (code-complete, pending hardware): the lamp fades to black,
    `hil_nightlamp_off()` latches it, then the RMT channel is freed -- and the strip

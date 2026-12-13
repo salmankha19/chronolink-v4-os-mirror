@@ -481,9 +481,10 @@ is hardware verification only — see "Open verification" in that ledger.
   custom display driver.
 - **HIL adapters** for display, RTC, sensors, audio, night lamp (`led_api.h`:
   RGB -> GRB conversion, whole-strip colour, `HIL_NIGHTLAMP_LED_COUNT`
-  default 8), touch (`touch_api.h`: FT6336U one-sample read with the event
-  flattened to 0..3, outputs zeroed on failure, cached `hil_touch_pressed`
-  flag), backlight (`backlight_api.h`: LCD backlight PWM on GPIO8, percent
+  default 1, the single fitted LED1), touch (`touch_api.h`: FT6336U one-sample
+  read with the event flattened to 0..3, outputs zeroed on failure, cached
+  `hil_touch_pressed` flag), backlight (`backlight_api.h`: LCD backlight PWM on
+  GPIO8, percent
   0..100 with the clamp left in the HAL, no cached or persisted level, no fade --
   `svc_backlight` is its only caller, and the level itself lives in
   `svc_config` as `backlight_percent`), GPIO, I2C, SPI.

@@ -180,9 +180,8 @@ that Wi-Fi can delay.
   channel exists only while the lamp is in use, the same discipline
   `svc_audio` applies to I2S.
 - The HIL (`led_api.h`, `hil_nightlamp_*`) converts `0xRRGGBB` to GRB and
-  broadcasts one colour to `HIL_NIGHTLAMP_LED_COUNT` LEDs (default 8; the V4
-  board fits **one** LED1, so seven are clocked out of its NC `DOUT` and
-  discarded -- `hardware.md` §4).
+  broadcasts one colour to `HIL_NIGHTLAMP_LED_COUNT` LEDs (default **1**,
+  matching the single fitted LED1 -- `hardware.md` §4).
 - A board with no lamp pin (`PDL_PIN_WS2812B_DIN < 0`) gets `HAL_ERR_DEV` from
   Init rather than a silent `HAL_OK`.
 - **Unverified on hardware:** WS2812B `VIH` is ~0.7·VDD (3.5 V at a 5 V

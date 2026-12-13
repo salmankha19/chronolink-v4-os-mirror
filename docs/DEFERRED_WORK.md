@@ -235,41 +235,50 @@ clock, `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`,
 `sdkconfig.single_mcu:582`). There is no second module to re-check against.
 **Do not enable it as part of an unrelated change.**
 
-### A6. Night-lamp LED count: 8 in firmware vs one LED in the TRM (flagged 2026-12-12)
+### A6. Night-lamp LED count: 8 in firmware vs one LED in the TRM — CLOSED 2026-12-12
 
-`HIL_NIGHTLAMP_LED_COUNT` is **8** (`components/hil/include/led_api.h:22`), and
-the board's TRM specifies a single WS2812B (LED1) whose `DOUT` is NC -- a chain
-is physically impossible on the V4 PCB, so there is no far end there. A strip
-can only exist clipped onto the ES3C40P rig. The mismatch is harmless — the
-extra seven pixels shift out of the unconnected `DOUT` and are discarded — but
-the default no longer describes the fitted hardware, and `main/main.c:108` calls
-it "the whole WS2812B strip".
+`HIL_NIGHTLAMP_LED_COUNT` defaulted to **8** while the board's TRM specifies a
+single WS2812B (LED1) whose `DOUT` is NC — a chain is physically impossible on
+the V4 PCB, so there is no far end there and a strip can only exist clipped onto
+the ES3C40P rig. The drive was harmless (the seven extras shifted out of the
+unconnected `DOUT` and were discarded), but the constant did not describe the
+fitted hardware, and `app_main()`'s fault path called it "the whole WS2812B
+strip".
 
-**Every dependent site** (the constant is a plain `#ifndef` default, not a
-Kconfig entry, so there is no second source; no `-D` exists in
-`platformio.ini` or `platformio.local.ini`):
+**Closed on branch `fix/nightlamp-led-count` (2026-12-12):** the default is now
+**1** (`components/hil/include/led_api.h:26`). The `#ifndef` guard is kept, so a
+strip clipped onto the rig — or a future board that routes `DOUT` — still
+overrides it with `-DHIL_NIGHTLAMP_LED_COUNT=n`. There is still no `-D` in
+`platformio.ini` or `platformio.local.ini`, and the constant remains a plain
+`#ifndef` default rather than a Kconfig entry, so there is no second source.
+
+The one-line edit also moves the derived numbers, all restated in the same
+change: frame buffer 24 -> 3 bytes, bit stream 240 -> 30 us, blocking time
+0.54 -> 0.33 ms, and the §7.3 load table with its dependants 0.015 % -> 0.009 %
+(as built) and 0.05 % -> 0.033 % (1 Hz worst case). The current budget in
+`bringup.md` is unchanged in substance: the single fitted LED dominates it.
+
+Dependent sites, all verified after the change:
 
 | Site | Use |
 |---|---|
-| `components/hil/include/led_api.h:17` | documented override example (`-D...=30`) |
-| `components/hil/include/led_api.h:21-22` | default definition, value 8 |
+| `components/hil/include/led_api.h:16-24` | comment: why 1, and the override route |
+| `components/hil/include/led_api.h:25-27` | `#ifndef` guard and default definition, now 1 |
 | `components/hil/src/led_api.c:22-25` | `_Static_assert` range checks (>0, <=300) |
-| `components/hil/src/led_api.c:29` | `s_grb[]` static frame-buffer size (`count * 3`) |
+| `components/hil/src/led_api.c:29` | `s_grb[]` static frame-buffer size (now 3 bytes) |
 | `components/hil/src/led_api.c:41,45` | broadcast loop bound and its comment |
-| `main/main.c:122` | comment: why the app must not duplicate the constant |
-| `main/main.c:142` | fault log `"strip solid red (%d LEDs)"` |
-| `docs/hardware.md` §4.1 item 4 | "default 8" |
-| `docs/bringup.md:664-675,769-775` | bench text: fitted count, single-LED current budget |
-| `docs/hal.md:182-185`, `docs/hil.md:42`, `docs/night-lamp-design.md:46,393-397,510,514,639`, `docs/STATUS.md:483-484` | "default 8" restated in prose and frame-timing arithmetic |
+| `main/main.c:120-125` | fault-path comment: why the app must not duplicate the constant |
+| `main/main.c:155-157` | fault log `"night lamp solid red (%d LED%s)"` — prints `1 LED` |
+| `docs/hardware.md` §4 lead, §4.1 item 4 | "default 1", 3-byte frame |
+| `docs/bringup.md:155,670-677,772-776` | module row, Stage 3 step 1, LED-count risk |
+| `docs/hal.md:182-184`, `docs/hil.md:42` | "default 1" |
+| `docs/night-lamp-design.md:46,393-394,511-521,640,673` | prose, frame timing, load table |
+| `docs/STATUS.md:482-484` | HIL adapter summary |
 
 `svc_led` does **not** reference the constant (it only calls
-`hil_nightlamp_*`), so no service logic depends on it.
-
-**Do not change it without approval.** Changing 8 -> 1 is a one-line edit in
-`led_api.h` plus the doc restatements above; it also changes the frame buffer
-and bit-stream length (24 bytes for 8 LEDs becomes 3 bytes for 1) and the
-current budget in `bringup.md`. That is a hardware-matching decision, not a bug
-fix.
+`hil_nightlamp_*`), so no service logic depended on it and `svc_led` was not
+touched by this change. Hardware verification of the lamp output is unaffected
+and still pending (`bringup.md` Stage 3).
 
 ---
 

@@ -152,7 +152,7 @@ Differences that change the *procedure*, not just the pin numbers:
 | Console | Native USB-Serial-JTAG (IO19/20, USB-C J1 through U1); **no USB-UART bridge** | Native USB-Serial-JTAG (GPIO19/20) | **Same console path on both boards.** The port re-enumerates on reset, so the monitor may need reconnecting; no baud sensitivity. UART0 (IO43/44) is on **DNI J2**; **USB-Serial-JTAG is the *primary* console on both boards**, so the re-enumeration-on-reset behaviour above applies to both (§0.1) |
 | Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** | Never add a pull-up/pull-down or drive these on the rig before checking its notes; they are sampled at reset and decide flash voltage / download mode. GPIO0 and GPIO3 are strapping on both boards |
 | BOOT/EN buttons | SW1/SW2, inside the case | Available | Needed for flash-mode recovery on the rig |
-| Night lamp | **One** WS2812B, LED1, DIN on GPIO1 through R26; `DOUT` -> NC, so no chain | Not fitted | The lamp work is **V4 only**; `HIL_NIGHTLAMP_LED_COUNT` is 8 in firmware (harmless — 7 pixels leave LED1's NC `DOUT`) and changing it to 1 is **pending** (`DEFERRED_WORK.md` A6). A strip can be clipped onto the rig if it has a free 5 V rail and one GPIO |
+| Night lamp | **One** WS2812B, LED1, DIN on GPIO1 through R26; `DOUT` -> NC, so no chain | Not fitted | The lamp work is **V4 only**; `HIL_NIGHTLAMP_LED_COUNT` is **1**, matching the single fitted LED1 (`DOUT` -> NC, so a chain is impossible). A strip can be clipped onto the rig if it has a free 5 V rail and one GPIO, but that needs a rebuild with `-DHIL_NIGHTLAMP_LED_COUNT=n` |
 | Module / PSRAM | ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202), 8 MB octal PSRAM **not enabled** | The rig's own module — check the marking, never assume the V4's | **No module variant exists on the V4**; the rig is a different *platform*, not a second BOM part. No code may assume a PSRAM heap. **IO33-IO37 are never available** — the fitted octal PSRAM owns them whether or not `CONFIG_SPIRAM` is set (IO33/IO34 are not even broken out on the module); **IO39-IO42** are reserved for the DNI J3 JTAG header through R16-R19 (100 R) |
 
 **Provenance note.** The rig rows above come from the ES3C40P pinout notes kept
@@ -667,15 +667,14 @@ no profiler.
 1. Before power: LED1's DIN comes from GPIO1 through **R26 (100 R)**, the LED is
    on the **5 V** rail (not 3.3 V) and grounds are common. The V4 board fits
    **one** WS2812B, LED1, with `DOUT` -> NC (TRM 4.5), so there is no chain to
-   count. The firmware still clocks `HIL_NIGHTLAMP_LED_COUNT` = **8** pixels;
-   the seven extras leave LED1 through the NC `DOUT` and are discarded, which is
-   harmless. Changing the constant to 1 is **pending** (`DEFERRED_WORK.md` A6);
-   do not pass `-DHIL_NIGHTLAMP_LED_COUNT` for this board during the run.
-   Budget the current: one WS2812B at full white is ~60 mA worst case (the
-   firmware's 8-pixel frame draws no more than the single fitted LED), on the
+   count. The firmware clocks `HIL_NIGHTLAMP_LED_COUNT` = **1** pixel, which is
+   the fitted count: one frame is 3 bytes and nothing is clocked into a dangling
+   pad. Do not pass `-DHIL_NIGHTLAMP_LED_COUNT` for this board during the run.
+   Budget the current: one WS2812B at full white is ~60 mA worst case, on the
    same 1.5 A PTC as the panel and the amplifier. A strip clipped onto the rig
-   is the only place a count mismatch can show itself: a chain **longer** than
-   the constant leaves its tail stale, a **shorter** one is harmless.
+   is the only place a count mismatch can show itself, and it needs a rebuild
+   with the strip's length: a chain **longer** than the constant leaves its tail
+   stale, a **shorter** one is harmless.
 2. Boot: the lamp must stay **dark**, and no `WS2812B on GPIO1: RMT TX ...`
    line appears — the RMT channel is claimed lazily on the first colour, so
    silence here is the pass condition (design §10 item 1).
@@ -731,7 +730,7 @@ no profiler.
     from NVS, so the lamp returns with the same look; with the cycle on it
     restarts at palette entry 1 rather than resuming mid-hue (the phase is not
     persisted). CPU cost (item 8): with the cycle running the lamp transmits
-    roughly 1024 frames per hour (one per step, ~0.015 % of one core at the upper
+    roughly 1024 frames per hour (one per step, ~0.009 % of one core at the upper
     bound) and a static colour transmits nothing — measure it, or record that the
     bench could not.
 
@@ -770,11 +769,11 @@ storm), `config led_mode %u out of range -- treating as OFF`.
 - **Supply sag** — full-white LED1 plus the panel plus the amplifier can brown
   out. Measure at the LED, not at the PSU.
 - **LED count mismatch** — `HIL_NIGHTLAMP_LED_COUNT` is a build-time define
-  (default 8, `components/hil/include/led_api.h:22`); changing it is a rebuild.
-  On V4 the mismatch against the single fitted LED1 is harmless (the extras
-  leave the NC `DOUT`). On a clipped-on rig strip a chain longer than the
-  constant silently shadows its tail; a shorter one is harmless. Changing the
-  default to 1 is **pending**, `DEFERRED_WORK.md` A6.
+  (default **1**, `components/hil/include/led_api.h:26`); changing it is a
+  rebuild. V4 cannot mismatch: one fitted LED and a default of 1. On a
+  clipped-on rig strip a chain longer than the constant silently shadows its
+  tail; a shorter one is harmless -- count the strip before the run and pass its
+  length.
 - **RMT channel discipline** — one TX channel, claimed on first use and released
   when the lamp goes dark; two frames never interleave (`SetPixels` holds the
   channel mutex, and a WS2812B shifts one continuous stream).

@@ -8,10 +8,10 @@
  *      FATAL: app_main() publishes a banner, calls
  *      esp_ota_mark_app_invalid_rollback_and_reboot() -- which reverts to the
  *      previous OTA slot and does not return when one exists -- and, when that
- *      does return (no rollback candidate), drives the WS2812B strip solid red
- *      through the HIL and halts in a delay loop. No service is started and the
- *      image is never marked valid on this path. Rationale at the call site and
- *      in docs/DEFERRED_WORK.md A4.
+ *      does return (no rollback candidate), drives the WS2812B night lamp
+ *      solid red through the HIL and halts in a delay loop. No service is
+ *      started and the image is never marked valid on this path. Rationale at
+ *      the call site and in docs/DEFERRED_WORK.md A4.
  *   2. font_engine_register() — Register built-in 8×8 font (id = 0)
  *   3. svc_config_start()   — Configuration service (NVS namespace "config")
  *   4. svc_backlight_start() — LCD backlight: LEDC owns GPIO8, persisted level
@@ -117,9 +117,11 @@ void app_main(void)
                       "serial recovery (USB reflash) required",
                  esp_err_to_name(rollback_err));
 
-        /* Visible fault indication: the whole WS2812B strip solid red. The
+        /* Visible fault indication: the WS2812B night lamp solid red. On the V4
+           PCB that is the single fitted LED1 (DOUT is NC, so one LED is the
+           whole lamp); a strip clipped onto the rig gets the same frame. The
            console lines above are enough on a bench, but a deployed clock in
-           an enclosure that halts with a dark panel and a dark strip is
+           an enclosure that halts with a dark panel and a dark lamp is
            indistinguishable from a dead power supply -- and this is the last
            code that will ever run on this device, so the state has to be
            something a person can see.
@@ -148,14 +150,15 @@ void app_main(void)
         if (!hil_nightlamp_init()) {
             ESP_LOGE(TAG, "Fault indication unavailable: WS2812B init failed");
         } else if (!hil_nightlamp_set_color(255, 0, 0)) {
-            ESP_LOGE(TAG, "Fault indication unavailable: strip write failed");
+            ESP_LOGE(TAG, "Fault indication unavailable: lamp write failed");
         } else {
-            ESP_LOGE(TAG, "Fault indication: strip solid red (%d LEDs)",
-                     (int)HIL_NIGHTLAMP_LED_COUNT);
+            ESP_LOGE(TAG, "Fault indication: night lamp solid red (%d LED%s)",
+                     (int)HIL_NIGHTLAMP_LED_COUNT,
+                     HIL_NIGHTLAMP_LED_COUNT == 1 ? "" : "s");
         }
 
         /* Deliberate halt, not a silent spin: the lines above and the banner
-           are on the console, the strip shows red, the panel never gets a
+           are on the console, the lamp shows red, the panel never gets a
            frame, and nothing else runs. No restart here -- with no candidate
            every restart fails identically, so it would only hide the failure.
            Alternatives in DEFERRED_WORK A4. */
