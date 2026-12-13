@@ -6,7 +6,7 @@
 /* ChronoLink V4 PCB pin map — verified against the updated V4 schematic.
    Chip: ESP32-S3-WROOM-1 N16R8.
    Avoid GPIO 35..37 (PSRAM-connected).
-   Avoid GPIO 43/44 (default console UART).
+   Avoid GPIO 43/44 (UART0; only on J2, DNI).
 
    Final PCB allocation (no pin appears twice):
      0  BOOT / safe-mode button        16  TFT ST7796S RST
@@ -36,10 +36,11 @@
    (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ), so a transposed SCLK/MISO
    degrades silently on the bench instead of failing.
 
-   Not available to the pin map: 19/20 (USB Serial/JTAG D-/D+, the
-   secondary console in sdkconfig.defaults), 26-32 (module SPI flash),
-   43/44 (UART0 console). GPIO45/46 are strapping pins (VDD_SPI select /
-   boot mode) and carry nothing on this board. */
+   Not available to the pin map: 19/20 (USB Serial/JTAG D-/D+ -- the only
+   populated serial path on this board; the console role is decided by
+   CONFIG_ESP_CONSOLE_*), 26-32 (module SPI flash), 43/44 (UART0; routed
+   only to J2, which is DNI -- no visible output). GPIO45/46 are strapping
+   pins (VDD_SPI select / boot mode) and carry nothing on this board. */
 
 /* --- Status LED: not present on v4 PCB.
        There is no status LED and no LED on IO2: IO2 drives the MAX98357A
