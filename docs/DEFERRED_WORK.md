@@ -226,7 +226,7 @@ the board manifest as "ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)",
 source requests `MALLOC_CAP_SPIRAM`, and the display path's only heap
 allocations are `MALLOC_CAP_DMA` -- internal SRAM, which PSRAM could not serve
 even with `CONFIG_SPIRAM=y`. Enabling PSRAM would buy a full framebuffer /
-double buffering / larger assets (D3) -- a feature, not a fix. IO35/36/37 stay
+double buffering / larger assets (D3) -- a feature, not a fix. IO33-IO37 stay
 reserved to the fitted PSRAM either way ([hardware.md](hardware.md) §1.2).
 
 **What unblocks it:** a product decision to spend the RAM, then a bench run
@@ -559,7 +559,7 @@ closed (2026-12-12):** the V4 PCB carries exactly one module, ESP32-S3-WROOM-1
 module change, no re-order, nothing to decide at BOM level. What remains
 deferred is the firmware half: `CONFIG_SPIRAM` is off (A5) and enabling it is a
 feature decision behind a bench gate (octal mode; flash and PSRAM share the MSPI
-core clock). IO35/36/37 stay reserved to the fitted PSRAM in the meantime
+core clock). IO33-IO37 stay reserved to the fitted PSRAM in the meantime
 (`hardware.md` §1.2).
 
 ### D4. SD_MODE has no pull resistor — add one

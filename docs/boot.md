@@ -13,7 +13,7 @@ Target: ESP32-S3 module on the ChronoLink V4 PCB, 16 MB flash.
 > an ESP32-S3-WROOM-1-N16R8 (LCSC C2913202, 16 MB flash + 8 MB octal PSRAM).
 > PSRAM is not enabled (`sdkconfig.defaults` sets no SPIRAM symbol) -- a
 > deliberate deferral, `docs/hardware.md` §1.1 -- and the fitted PSRAM reserves
-> IO35/36/37 permanently (`docs/hardware.md` §1.2). The only second board in the
+> IO33-IO37 permanently (`docs/hardware.md` §1.2). The only second board in the
 > project is the ES3C40P bring-up rig: a platform question, not a module variant
 > (`docs/bringup.md` §1).
 

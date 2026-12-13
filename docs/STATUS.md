@@ -3153,7 +3153,7 @@ stay stable.
    no second variant to test against -- the N16R8 **is** the production part.
    PSRAM stays **off** as a deliberate deferral, not a defect
    (`docs/hardware.md` §1.1, `DEFERRED_WORK.md` A5). The fitted octal PSRAM
-   reserves IO35/36/37 permanently (`docs/hardware.md` §1.2), so the old
+   reserves IO33-IO37 permanently (`docs/hardware.md` §1.2), so the old
    "usable only on a no-PSRAM part" note is gone. The "one image on both"
    constraint that used to sit here was a **platform** question -- V4 vs the
    ES3C40P rig -- not a BOM one. Nothing here needs an owner.
