@@ -104,25 +104,25 @@ menu "ST7796S Driver"
         default 480
 endmenu
 
-menu "Chronolink HAL Pin Overrides"
-
-config PDL_PIN_I2C_SCL
-    int "I2C SCL pin"
-    default 17
-    help
-      GPIO number for I2C SCL. PCB: IO17.
-
-config PDL_PIN_I2C_SDA
-    int "I2C SDA pin"
-    default 18
-    help
-      GPIO number for I2C SDA. PCB: IO18.
+menu "Chronolink HAL I2C Bus"
 
 config PDL_I2C_FREQ_HZ
     int "I2C frequency (Hz)"
     default 100000
     help
-      I2C clock frequency.
+      I2C clock frequency. Derived into PDL_I2C_FREQ_HZ by the selected
+      board header (pdl_pins_v4.h / pdl_pins_es3c40p.h) and mirrored as
+      BOARD_I2C_FREQ_HZ / PIN_I2C_FREQ_HZ. The I2C driver does not consume
+      it yet -- hal_i2c_esp32.c runs at its own 400 kHz -- so this value has
+      no effect on the bus today. Known issue 2; see docs/DEFERRED_WORK.md
+      A2 for the bench gate that has to pass before it is wired.
+
+      The two pin symbols that used to sit beside this entry
+      (PDL_PIN_I2C_SCL / PDL_PIN_I2C_SDA) were removed 2026-12-14: a GPIO
+      number is a fixed board fact and now lives only in the board header
+      selected by the -D BOARD_* build flag (docs/CONFIGURATION_RULES.md
+      section 3). Values are unchanged: V4 SCL 17 / SDA 18, rig SCL 15 /
+      SDA 16.
 
 endmenu
 

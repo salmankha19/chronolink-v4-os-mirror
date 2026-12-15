@@ -51,9 +51,18 @@ static volatile bool s_stop_requested = false;
    uses to decide whether it may drive the pin low again. That is the third
    pair of the discipline svc_audio applies one layer up: disable iff we
    enabled. s_amp_gpio_ready caches the one-time gpio_config() so a second
-   playback does not re-run it. */
+   playback does not re-run it.
+
+   Both exist only on a board that has a firmware-controlled SD_MODE pin.
+   The only readers/writers are inside HAL_Audio_AmpSetEnabled() and
+   amp_release(), each already under the same guard below, so on a board with
+   PDL_PIN_AUDIO_SD_MODE = -1 (the ES3C40P rig) there are neither variables
+   nor references to them -- an unused static is a -Wunused-variable error,
+   and the honest fix is that the state does not exist, not a cast to void. */
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
 static bool s_amp_enabled = false;
 static bool s_amp_gpio_ready = false;
+#endif
 
 /* Drive SD_MODE and maintain s_amp_enabled. See hal_audio.h for the full
    contract; this is the only place that writes the pin after board init. */

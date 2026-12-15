@@ -1,18 +1,198 @@
 #ifndef PDL_PINS_ES3C40P_H
 #define PDL_PINS_ES3C40P_H
 
+#include "sdkconfig.h"
+
 /* ES3C40P bring-up rig — board-specific pin header.
    Selected by pdl_pins.h's dispatcher when the build defines
    -D BOARD_ES3C40P_RIG (the single_mcu_rig* environments in platformio.ini;
-   docs/boards.md). The physical dev board and its pinout are not available
-   yet, so this header deliberately fails the build instead of guessing GPIO
-   numbers: a wrong pin here would drive real hardware. When the rig arrives,
-   populate the pin map and golden-reference asserts below and delete the
-   #error. Do NOT invent pin numbers. */
+   docs/boards.md). Every rig pin lives here and nowhere else; the HAL drivers
+   read the PDL_PIN_* macros and stay board-agnostic.
 
+   Provenance. Every number below comes from the ES3C40P specification
+   section 4.2 (IO allocation table), the manufacturer's IO-allocation
+   worksheet and the board_connections.json / board_connections.md net list.
+   The manufacturer's published example configurations are NOT a source: they
+   disagree with the net list (one puts the LCD reset on GPIO18, which on this
+   board is the touch controller's reset, and the Arduino User_Setup.h does
+   not reflect that GPIO15/GPIO16 are the I2C pair). Do not re-derive a pin
+   from an example project.
+
+   A macro of -1 is a sentinel, not a missing entry: the function is not
+   available on this board, the driver's own >= 0 guard skips it, and the
+   golden-reference asserts below pin the sentinel so it cannot drift into a
+   real GPIO by accident. Never turn one into a number without a bench check.
+
+   Module: the rig's own ESP32-S3 dev board. GPIO15/GPIO16 are the
+   XTAL_32K_P/XTAL_32K_N pads and are used here as the I2C pair because no
+   32.768 kHz crystal is fitted; GPIO45 and GPIO46 are strapping pins (VDD_SPI
+   select / boot mode) and carry the display's backlight and D/C lines, so no
+   external pull may be added to either net. */
+
+/* Board identity, printed at boot by app_main() and shown by docs/boards.md. */
 #define PDL_BOARD_NAME "ES3C40P Rig"
 
-/* ES3C40P Bring-up Rig pin map (awaiting hardware arrival) */
-#error "ES3C40P rig pins are not yet defined. Awaiting dev board arrival and pinout documentation."
+/* Board id for pdl_board_get_info(). The enum lives in pdl_board.h; the macro
+ * is only ever expanded in pdl_board_esp32.c, which includes pdl_board.h
+ * before pdl_pins.h. */
+#define PDL_BOARD_ID   PDL_BOARD_ES3C40P_RIG
+
+/* --- Board capabilities ----------------------------------------------------
+ * Same macro names as pdl_pins_v4.h, same meaning: 1 = fitted, 0 = not fitted.
+ * All four are 0 because the RTC/sensor breakout is not fitted on the bare
+ * rig (the RTC interrupt line is the matching -1 sentinel below). The RTC
+ * driver still probes 0x68 and soft-fails if nothing answers; the sensor
+ * drivers are not registered at all while these are 0 (hal_init.c:143-151),
+ * so wiring the breakout to the I2C header needs these flipped to 1 and a
+ * rebuild. That is the board-header edit, not a Kconfig change.
+ * docs/bringup.md stage 5. */
+#define PDL_HAS_RTC_DS3231M      0
+#define PDL_HAS_SENSOR_SHT4X     0
+#define PDL_HAS_SENSOR_BME280    0
+#define PDL_HAS_SENSOR_VEML7700  0
+#define PDL_HAS_DFPLAYER         0
+
+/* --- Status LED: not present on the rig.
+       -1 = no LED, so pdl_board_init() skips the output configuration and the
+       PINDBG line prints -1. The WS2812B below is the night lamp, not a
+       status LED. --- */
+#define PDL_PIN_LED_STATUS       (-1)
+
+/* --- SPI bus (shared: ST7796S TFT) ---
+ * The native SPI2 IOMUX pads (FSPICLK/FSPID/FSPIQ/FSPICS0), the same quartet
+ * the V4 board uses. These are not interchangeable: a transposed pair still
+ * works through the GPIO matrix at roughly half the clock. The panel runs at
+ * 20 MHz (CONFIG_CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ). */
+#define PDL_PIN_SPI_MOSI         11
+#define PDL_PIN_SPI_MISO         13
+#define PDL_PIN_SPI_SCLK         12
+
+/* --- TFT ST7796S control ---
+ *   CS   GPIO10   SPI2 FSPICS0
+ *   DC   GPIO46   strapping pin (boot mode) -- see the note at the top
+ *   RST  -1       sentinel: the panel's RESET is tied to the module's
+ *                 CHIP_PU/enable line, not to a controllable GPIO, so
+ *                 st7796s_hard_reset() skips the pulse and
+ *                 HAL_Display_ST7796S_Init() issues a software reset (SWRESET
+ *                 + the datasheet delay) instead of driving a pin
+ *   BL   GPIO45   strapping pin (VDD_SPI select), driven by LEDC ch0
+ *                 (HAL_Backlight_Init) exactly as on the V4 board */
+#define PDL_PIN_SPI_CS_DISPLAY   10
+#define PDL_PIN_DISPLAY_DC       46
+#define PDL_PIN_DISPLAY_RST      (-1)
+#define PDL_PIN_DISPLAY_BL       45
+
+/* --- SD card: not usable by this firmware. -1 is the sentinel.
+       The rig routes the microSD slot to SDIO in 4-bit mode (stage 2 work,
+       no driver in the tree). The GPIO numbers for that slot are deliberately
+       not stated here: a -1 keeps pdl_board_init() from validating or dumping
+       a pin nothing drives. docs/bringup.md stage 1 records this as "ignore
+       it". --- */
+#define PDL_PIN_SD_CS            (-1)
+
+/* --- I2C (touch now; RTC/sensors when the breakout is fitted) ---
+ * SCL on the XTAL_32K_P pad (GPIO15), SDA on XTAL_32K_N (GPIO16). No 32 kHz
+ * crystal is fitted on this board, so the pads are free for GPIO. The order
+ * follows the specification section 4.2 table (SCL first, then SDA).
+ * PDL_I2C_FREQ_HZ is derived exactly as on V4 -- the Kconfig symbol when
+ * present, the documented literal otherwise -- and is still not consumed by
+ * the I2C driver (docs/DEFERRED_WORK.md A2). */
+#define PDL_PIN_I2C_SCL          15
+#define PDL_PIN_I2C_SDA          16
+
+#ifndef PDL_I2C_FREQ_HZ
+#ifdef CONFIG_PDL_I2C_FREQ_HZ
+#define PDL_I2C_FREQ_HZ CONFIG_PDL_I2C_FREQ_HZ
+#else
+#define PDL_I2C_FREQ_HZ      100000
+#endif
+#endif
+
+/* --- Audio: ES8311 codec -> FM8002E amplifier, gate NOT under firmware
+ *     control ---
+ * The rig's audio chain is two different chips in series, both fitted (user
+ * manual 3.1 items 16/18, 3.2 items 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 /
+ * DOUT 6)-> ES8311 codec (I2C 0x18 on the shared bus, MIC ADC in) -analog->
+ * FM8002E amplifier -> speaker. Neither chip has a driver in the tree; the
+ * pins below are the codec link, the FM8002E is fed by the codec's analog
+ * output, not by the ESP32. The FM8002E /SHUTDOWN input is active LOW and
+ * sits on GPIO1 with a pull-up (R26), so the amplifier is ENABLED whenever
+ * that line is high. PDL_PIN_AUDIO_SD_MODE is therefore the
+ * -1 sentinel: firmware does not drive GPIO1 at all. That is what keeps
+ * pdl_board_config_pins() from writing a level to it and makes
+ * HAL_Audio_AmpSetEnabled() give the honest answer -- "SD_MODE not under
+ * firmware control", HAL_ERR_DEV -- instead of pretending a write took
+ * effect. Writing 1 here would drive the pin high and enable the amplifier
+ * permanently (the driver's model is the MAX98357A's active-high SD_MODE,
+ * which is the wrong polarity for this part). Do not put a number here
+ * without a bench check. */
+#define PDL_PIN_I2S_BCLK         5
+#define PDL_PIN_I2S_WS           7
+#define PDL_PIN_I2S_DOUT         6
+#define PDL_PIN_AUDIO_SD_MODE    (-1)
+
+/* --- WS2812B night lamp ---
+ * Data input on GPIO42, driven by one RMT TX channel from hal_ws2812b.c; the
+ * HIL side is hil_nightlamp_* in led_api.h. GPIO42 is an MTMS/JTAG pad, free
+ * because JTAG is not used on this board. HIL_NIGHTLAMP_LED_COUNT is 1 for the
+ * rig environments (platformio.ini): the rig has a single fitted pixel, the
+ * same count as V4. */
+#define PDL_PIN_WS2812B_DIN      42
+
+/* --- Capacitive touch: FT6336U on the shared I2C bus ---
+ * RST on GPIO18 (output, active low), INT on GPIO17 (input, internal
+ * pull-up, polled -- no GPIO ISR). Both are configured by
+ * hal_touch_ft6336u.c, not by pdl_board_init(), the same ownership split as
+ * on V4. Note that the manufacturer's example configuration had the LCD reset
+ * on GPIO18; on this board GPIO18 is the touch controller's reset (net list). */
+#define PDL_PIN_TOUCH_RST        18
+#define PDL_PIN_TOUCH_INT        17
+
+/* --- RTC interrupt: not connected. -1 is the sentinel.
+ * The DS3231 breakout that would carry INT/SQW is not fitted on the rig
+ * (PDL_HAS_RTC_DS3231M is 0 above). With -1 the three RTC paths in
+ * pdl_board_init() -- the PINDBG line, validate_pdl_pins() and the pin
+ * configuration -- all skip the line instead of configuring an unused pad. */
+#define PDL_PIN_RTC_INT          (-1)
+
+/* --- BOOT button on IO0 (active low). Development/recovery only: the ROM
+       bootloader samples GPIO0 at reset to enter serial-download mode. No
+       firmware path reads it; kept so PDL pin validation and the pin debug
+       dump still cover GPIO0.
+       Provenance: spec section 4.2 ("Button IO0"), board_connections.json
+       ("boot_active_low": 0) and the manufacturer's IO worksheet (GPIO0 =
+       BOOT key). "Not exposed on the header" means there is no pin to wire,
+       not that the strap is absent. docs/bringup.md section 1. --- */
+#define PDL_PIN_SAFE_MODE        0
+
+/* --- Legacy aliases --- */
+#define PDL_PIN_SPI_SCK          PDL_PIN_SPI_SCLK
+#define PDL_PIN_DISPLAY_CS       PDL_PIN_SPI_CS_DISPLAY
+
+/* --- Golden reference ------------------------------------------------------
+ * Checked against the ES3C40P specification section 4.2 and the net list, not
+ * against this file: an internal uniqueness check cannot catch a
+ * self-consistent map that is wrong on the board. These assert nothing new --
+ * they fail the build when a #define moves away from that reference. --- */
+PDL_STATIC_ASSERT(PDL_PIN_SPI_SCLK == 12 && PDL_PIN_SPI_MOSI == 11 &&
+                  PDL_PIN_SPI_MISO == 13 && PDL_PIN_SPI_CS_DISPLAY == 10,
+                  "Rig SPI2 must stay on the native FSPI IOMUX quartet (12/11/13/10)");
+PDL_STATIC_ASSERT(PDL_PIN_DISPLAY_DC == 46 && PDL_PIN_DISPLAY_BL == 45 &&
+                  PDL_PIN_DISPLAY_RST == -1,
+                  "Rig TFT control must be DC=46, BL=45, RST sentinel (tied to CHIP_PU)");
+PDL_STATIC_ASSERT(PDL_PIN_I2C_SCL == 15 && PDL_PIN_I2C_SDA == 16,
+                  "Rig I2C must be SCL=15, SDA=16 (XTAL_32K_P/N pads)");
+PDL_STATIC_ASSERT(PDL_PIN_TOUCH_RST == 18 && PDL_PIN_TOUCH_INT == 17,
+                  "Rig touch must be RST=18, INT=17");
+PDL_STATIC_ASSERT(PDL_PIN_I2S_BCLK == 5 && PDL_PIN_I2S_WS == 7 &&
+                  PDL_PIN_I2S_DOUT == 6 && PDL_PIN_AUDIO_SD_MODE == -1,
+                  "Rig I2S must be BCLK=5, WS=7, DOUT=6; amp gate is not firmware-owned (-1)");
+PDL_STATIC_ASSERT(PDL_PIN_WS2812B_DIN == 42,
+                  "Rig night lamp DIN must be GPIO42");
+PDL_STATIC_ASSERT(PDL_PIN_LED_STATUS == -1 && PDL_PIN_SD_CS == -1 &&
+                  PDL_PIN_RTC_INT == -1,
+                  "Rig sentinels: no status LED, no SD driver, no RTC INT");
+PDL_STATIC_ASSERT(PDL_PIN_SAFE_MODE == 0,
+                  "Rig BOOT button must stay on GPIO0 (spec 4.2 Button IO0, board_connections boot_active_low)");
 
 #endif /* PDL_PINS_ES3C40P_H */

@@ -11,6 +11,7 @@ typedef enum {
     PDL_BOARD_UNKNOWN = 0,
     PDL_BOARD_ESP32S3_DEVKIT,
     PDL_BOARD_CHRONOLINK_V4,
+    PDL_BOARD_ES3C40P_RIG,
 } pdl_board_id_t;
 
 typedef struct {

@@ -10,6 +10,9 @@ sdkconfig.old
 sdkconfig.single_mcu
 sdkconfig.single_mcu_test
 sdkconfig.single_mcu_debug
+sdkconfig.single_mcu_rig
+sdkconfig.single_mcu_rig_test
+sdkconfig.single_mcu_rig_debug
 sdkconfig.split_mcu_main
 sdkconfig.display_mcu
 sdkconfig.esp32s3

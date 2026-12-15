@@ -1,8 +1,8 @@
 #include "pdl_board.h"
-#include "pdl_pins.h"
+#include "pdl_pins.h"      /* pins, PDL_BOARD_NAME/PDL_BOARD_ID and the
+                              PDL_HAS_* capability flags for this board */
 #include "board_pins.h"    /* always-built TU for board_pins.h's BOARD_LCD_*
                               cross-layer asserts (Step 5) */
-#include "pdl_capabilities.h"
 #include "pdl_partitions.h"
 #include "hal.h"
 #include "hal_gpio_safe.h"
@@ -139,15 +139,23 @@ static const char *TAG = "pdl_board";
 
 /* ------------------------------------------------------------------ */
 /* Board info table — ported from legacy src/platformDependentLayer/  */
-/* pdl_board.c. This is the single source of truth for board identity */
-/* and feature flags.                                                 */
+/* pdl_board.c.                                                       */
+/*                                                                    */
+/* Every field is derived from the selected board header; nothing    */
+/* here is a literal, so a new board cannot forget to update this     */
+/* table (2026-12-14). The values come from the same macros the      */
+/* rest of the HAL reads: PDL_BOARD_ID / PDL_BOARD_NAME next to the   */
+/* pins in pdl_pins_<board>.h, and the PDL_HAS_* capability flags     */
+/* that hal_init.c also uses for sensor registration.                 */
 /* ------------------------------------------------------------------ */
 static const pdl_board_info_t g_board_info = {
-    .id = PDL_BOARD_CHRONOLINK_V4,
-    .name = "ChronoLink V4 (ESP32-S3)",
-    .has_rtc = true,
-    .has_dfplayer = false,      /* v4 PCB has no DFPlayer */
-    .has_sensors = true,
+    .id = PDL_BOARD_ID,
+    .name = PDL_BOARD_NAME,
+    .has_rtc = PDL_HAS_RTC_DS3231M != 0,
+    .has_dfplayer = PDL_HAS_DFPLAYER != 0,
+    .has_sensors = (PDL_HAS_SENSOR_SHT4X != 0) ||
+                   (PDL_HAS_SENSOR_BME280 != 0) ||
+                   (PDL_HAS_SENSOR_VEML7700 != 0),
 };
 
 const pdl_board_info_t *pdl_board_get_info(void)
@@ -203,6 +211,13 @@ static bool validate_pin_optional(int pin, const char *name)
 /* safe_pin_mask: return 0 for invalid pins and log a warning
  * Prevents shifting by negative or out-of-range values which produces
  * huge masks that later cause gpio_config/gpio_set_level errors.
+ *
+ * Caller contract: every call is written inside a preprocessor
+ * `#if (PIN >= 0)` region. The runtime check here is a second line of
+ * defence, not the first: a board header's -1 sentinel is a literal, and a
+ * literal shift count can be folded and diagnosed (-Wshift-count-negative,
+ * fatal under -Werror) before this check has any say. A new call site for a
+ * pin that is -1 on any board must use the same #if.
  */
 static uint64_t safe_pin_mask(int pin, const char *name)
 {
@@ -403,10 +418,15 @@ static esp_err_t validate_pdl_pins(void)
 #ifdef PDL_PIN_DISPLAY_DC
     ok = validate_output_pin(PDL_PIN_DISPLAY_DC, "DISPLAY_DC") && ok;
 #endif
-#ifdef PDL_PIN_DISPLAY_RST
+#if defined(PDL_PIN_DISPLAY_RST) && (PDL_PIN_DISPLAY_RST >= 0)
+    /* -1 is the documented sentinel for a board whose panel RESET is tied to
+       CHIP_PU (the ES3C40P rig): nothing to range-check, and the display
+       driver issues SWRESET instead of a GPIO pulse. On V4 this is 16. */
     ok = validate_output_pin(PDL_PIN_DISPLAY_RST, "DISPLAY_RST") && ok;
 #endif
-#ifdef PDL_PIN_DISPLAY_BL
+#if defined(PDL_PIN_DISPLAY_BL) && (PDL_PIN_DISPLAY_BL >= 0)
+    /* Optional, like LED_STATUS: a board without a backlight pin is legal
+       (hal_backlight.c returns HAL_ERR_DEV for it). On V4 this is 8. */
     ok = validate_output_pin(PDL_PIN_DISPLAY_BL, "DISPLAY_BL") && ok;
 #endif
 #if defined(PDL_PIN_RTC_INT) && (PDL_PIN_RTC_INT >= 0)
@@ -484,8 +504,14 @@ static esp_err_t pdl_board_config_pins(void)
     }
 #endif
 
-    /* I2C pins (SDA, SCL) - leave as inputs if not used by driver init */
-#if defined(PDL_PIN_I2C_SDA) && defined(PDL_PIN_I2C_SCL)
+    /* I2C pins (SDA, SCL) - leave as inputs if not used by driver init.
+       The `>= 0` terms are compile-time, not a runtime skip: the mask helpers
+       below shift by their pin argument, and a -1 sentinel literal passed to
+       them would be folded into `1ULL << -1` by the compiler even with a
+       runtime range check inside the helper (-Werror fails the target). A
+       board with no I2C bus carries the -1 sentinel and must compile. */
+#if defined(PDL_PIN_I2C_SDA) && (PDL_PIN_I2C_SDA >= 0) && \
+    defined(PDL_PIN_I2C_SCL) && (PDL_PIN_I2C_SCL >= 0)
     memset(&io_conf, 0, sizeof(io_conf));
     {
         uint64_t sda_mask = safe_pin_mask_optional(PDL_PIN_I2C_SDA, "I2C_SDA");
@@ -504,8 +530,12 @@ static esp_err_t pdl_board_config_pins(void)
     }
 #endif
 
-    /* SPI pins */
-#ifdef PDL_PIN_SPI_MOSI
+    /* SPI pins. Same compile-time reasoning as the I2C block above: all three
+       masks come from safe_pin_mask() with a macro literal, so each pin needs
+       the preprocessor `>= 0` test to keep a -1 sentinel out of the shift. */
+#if defined(PDL_PIN_SPI_MOSI) && (PDL_PIN_SPI_MOSI >= 0) && \
+    defined(PDL_PIN_SPI_MISO) && (PDL_PIN_SPI_MISO >= 0) && \
+    defined(PDL_PIN_SPI_SCLK) && (PDL_PIN_SPI_SCLK >= 0)
     memset(&io_conf, 0, sizeof(io_conf));
     {
         uint64_t mosi_mask = safe_pin_mask(PDL_PIN_SPI_MOSI, "SPI_MOSI");
@@ -524,15 +554,27 @@ static esp_err_t pdl_board_config_pins(void)
     }
 #endif
 
-    /* Display control pins */
-#ifdef PDL_PIN_DISPLAY_DC
+    /* Display control pins. D/C is required; RST is optional -- a board that
+       ties the panel's RESET to CHIP_PU (ES3C40P rig) carries the -1 sentinel
+       here, and the display driver resets the panel over SPI instead. The
+       mask is built from whichever pins exist so the rig's gpio_config()
+       never sees a shift of a negative value. Both pins use the preprocessor
+       `>= 0` test for the reason given at safe_pin_mask(): a sentinel literal
+       must never reach the shift, even guarded only by a runtime check. */
+#if defined(PDL_PIN_DISPLAY_DC) && (PDL_PIN_DISPLAY_DC >= 0)
     memset(&io_conf, 0, sizeof(io_conf));
     {
         uint64_t dc_mask = safe_pin_mask(PDL_PIN_DISPLAY_DC, "DISPLAY_DC");
-        uint64_t rst_mask = safe_pin_mask(PDL_PIN_DISPLAY_RST, "DISPLAY_RST");
-        if (dc_mask == 0 || rst_mask == 0) {
+        if (dc_mask == 0) {
             return ESP_ERR_INVALID_ARG;
         }
+        uint64_t rst_mask = 0;
+#if defined(PDL_PIN_DISPLAY_RST) && (PDL_PIN_DISPLAY_RST >= 0)
+        rst_mask = safe_pin_mask(PDL_PIN_DISPLAY_RST, "DISPLAY_RST");
+        if (rst_mask == 0) {
+            return ESP_ERR_INVALID_ARG;
+        }
+#endif
         io_conf.pin_bit_mask = dc_mask | rst_mask;
         io_conf.mode = GPIO_MODE_OUTPUT;
         io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
@@ -540,13 +582,16 @@ static esp_err_t pdl_board_config_pins(void)
         io_conf.intr_type = GPIO_INTR_DISABLE;
         ESP_LOGD(TAG, "Config display ctrl mask=0x%llx", (unsigned long long)io_conf.pin_bit_mask);
         gpio_config(&io_conf);
+#if defined(PDL_PIN_DISPLAY_RST) && (PDL_PIN_DISPLAY_RST >= 0)
         board_gpio_set_level(PDL_PIN_DISPLAY_RST, 1, "PDL_PIN_DISPLAY_RST");
+#endif
     }
 #endif
 
     /* Backlight: deliberately NOT configured here.
      *
-     * GPIO8 (PDL_PIN_DISPLAY_BL) belongs to LEDC channel 0 / timer 0, which
+     * PDL_PIN_DISPLAY_BL (GPIO8 on V4, GPIO45 on the ES3C40P rig) belongs to
+     * LEDC channel 0 / timer 0, which
      * `HAL_Backlight_Init()` (through hil_backlight_init() from
      * svc_backlight_start()) sets up: ledc_channel_config() routes the PWM
      * signal onto the pad and enables its output. Configuring it as a plain
@@ -647,13 +692,15 @@ esp_err_t pdl_board_init(void)
 
 #if PDL_HAS_RTC_DS3231M
     ESP_LOGI(TAG, "RTC DS3231M capability enabled");
-    /* RTC driver init is handled by hal_rtc_ds3231m.c */
+    /* RTC driver init is handled by hal_rtc_ds3231m.c. Informational only: the
+       driver probes 0x68 either way and soft-fails when nothing answers, so a
+       0 here does not stop a breakout that is actually wired from working. */
 #endif
 
-#if PDL_HAS_DISPLAY_ST7796
-    ESP_LOGI(TAG, "ST7796 display capability enabled");
-    /* Display driver init handled by hal_display_st7796s.c */
-#endif
+    /* No display capability log: the panel is selected by the Kconfig display
+       backend choice (CHRONOLINK_HAL_DISPLAY_BACKEND_*), not by a PDL_HAS_*
+       flag. PDL_HAS_DISPLAY_ST7796 was deleted on 2026-12-14 with the other
+       zero-consumer capability flags (see pdl_pins_v4.h). */
 
     ESP_LOGI("HWINIT", "pdl_board_init done");
     return ESP_OK;

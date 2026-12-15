@@ -974,27 +974,6 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
-# ChronoLink HAL Board Pins
-#
-# default:
-CONFIG_BOARD_LCD_CS=10
-# default:
-CONFIG_BOARD_LCD_DC=4
-# default:
-CONFIG_BOARD_LCD_RST=16
-# default:
-CONFIG_BOARD_LCD_BL=8
-# default:
-CONFIG_BOARD_AUDIO_I2S_BCLK=47
-# default:
-CONFIG_BOARD_AUDIO_I2S_WS=48
-# default:
-CONFIG_BOARD_AUDIO_I2S_DOUT=21
-# default:
-CONFIG_BOARD_AUDIO_SD_MODE=2
-# end of ChronoLink HAL Board Pins
-
-#
 # Compiler options
 #
 # default:
@@ -3630,15 +3609,11 @@ CONFIG_CHRONOLINK_HAL_ST7796S_HEIGHT=480
 # end of ST7796S Driver
 
 #
-# Chronolink HAL Pin Overrides
+# Chronolink HAL I2C Bus
 #
 # default:
-CONFIG_PDL_PIN_I2C_SCL=17
-# default:
-CONFIG_PDL_PIN_I2C_SDA=18
-# default:
 CONFIG_PDL_I2C_FREQ_HZ=100000
-# end of Chronolink HAL Pin Overrides
+# end of Chronolink HAL I2C Bus
 # end of ChronoLink HAL options
 
 #

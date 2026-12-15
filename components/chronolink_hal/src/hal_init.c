@@ -8,7 +8,8 @@
 #include "hal_sensor_bme280.h"
 #include "hal_sensor_sht4x.h"
 #include "hal_sensor_veml7700.h"
-#include "pdl_capabilities.h"
+#include "pdl_pins.h"      /* PDL_HAS_SENSOR_* -- board capabilities live in
+                              the board header the dispatcher selects */
 #include "pdl_compat.h"
 #include "esp_log.h"
 #include "esp_err.h"
@@ -137,8 +138,9 @@ hal_status_t HAL_Init(void)
 #endif
 
     /* Sensors (optional) — only register drivers for hardware actually
-       present on this board, per pdl_capabilities.h. Registering a driver
-       for a chip that isn't populated wastes a registry slot and produces
+       present on this board, per the PDL_HAS_SENSOR_* flags in the board
+       header (pdl_pins.h -> pdl_pins_<board>.h). Registering a driver for a
+       chip that isn't populated wastes a registry slot and produces
        misleading "Init FAIL" log noise every boot. */
 #if PDL_HAS_SENSOR_BME280
     (void)HAL_Sensor_Register(&HAL_SENSOR_BME280_DRIVER);
