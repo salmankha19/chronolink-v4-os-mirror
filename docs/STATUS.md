@@ -2344,8 +2344,9 @@ headers**, reached through `pdl_pins.h`. Live flags moved unchanged
 `_VEML7700` 1/0). Zero-consumer flags **deleted, not moved**:
 `PDL_HAS_DISPLAY_ST7796` (its only reader was a log line, `pdl_board_esp32.c:653`),
 `PDL_HAS_DISPLAY_MAX7219`, `PDL_HAS_WIFI`, `PDL_HAS_BLE`,
-`PDL_HAS_AUDIO_MAX98357A`. New `PDL_HAS_DFPLAYER` (0/0) feeds
-`g_board_info.has_dfplayer`. `g_board_info` now derives every field from the
+`PDL_HAS_AUDIO_MAX98357A`. `PDL_HAS_DFPLAYER` (0/0) was added here to feed
+`g_board_info.has_dfplayer` and removed again on 2026-12-15 (no reader; no
+board carries a DFPlayer). `g_board_info` now derives every field from the
 board header plus `PDL_BOARD_ID` / `PDL_BOARD_NAME` (no literals); `name` is
 `PDL_BOARD_NAME` (`"ChronoLink V4"`, was `"ChronoLink V4 (ESP32-S3)"`, and
 nothing reads it). `PDL_BOARD_ES3C40P_RIG` added to `pdl_board_id_t`.
@@ -2441,6 +2442,28 @@ Supported boards at this snapshot:
 Deferred (stage 2): ES8311 codec driver (and the FM8002E amp gate), SDIO
 support, RTC/sensor breakout wiring, and display backend unification into the
 board headers -- details in [boards.md](boards.md) "Stage-2 Deferrals".
+
+### `PDL_HAS_DFPLAYER` capability chain removed (2026-12-15, branch `chore/remove-dfplayer-capability`)
+
+Tree-wide case-insensitive search for "dfplayer" (excluding `.git`/`.pio`):
+four definition sites and doc references only. No code read the macro or
+`g_board_info.has_dfplayer`; the struct is initialised with designated
+initializers only, so removing a field cannot shift another one. Same failure
+class as `PDL_HAS_AUDIO_MAX98357A` (deleted 2026-12-14): the DFPlayer is a
+phantom from an older hardware generation; V4 uses the MAX98357A with software
+MP3 decoding.
+
+Removed: `#define PDL_HAS_DFPLAYER` in `pdl_pins_v4.h` and
+`pdl_pins_es3c40p.h`, the `bool has_dfplayer;` field from `pdl_board_info_t`
+(`pdl_board.h` keeps a dated comment explaining why), and the
+`.has_dfplayer = PDL_HAS_DFPLAYER != 0,` initializer in `pdl_board_esp32.c`.
+No other capability flag was touched. Docs: [boards.md](boards.md) and
+[hal.md](hal.md) drop the table row, the template line and the `g_board_info`
+field lists; `g_board_info` line refs updated `151-159` -> `151-158`;
+"all five `PDL_HAS_*`" corrected to "all four" in [boards.md](boards.md) and
+[bringup.md](bringup.md).
+
+Gate (pending, human): `pio run -e single_mcu`, `pio run -e single_mcu_rig`.
 
 ### Test Harness (v1)
 

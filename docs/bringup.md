@@ -136,7 +136,7 @@ omissions are board facts, not missing firmware: the rig's audio chain is an
 ES8311 codec feeding an FM8002E amplifier, neither of which has a driver, and
 the FM8002E `/SHUTDOWN` line is not firmware-owned (`PDL_PIN_AUDIO_SD_MODE = -1`);
 the microSD slot is wired to SDMMC in 4-bit mode with no SD driver
-(`PDL_PIN_SD_CS = -1`); and the RTC/sensor breakout is not fitted (all five
+(`PDL_PIN_SD_CS = -1`); and the RTC/sensor breakout is not fitted (all four
 `PDL_HAS_*` flags are 0, `PDL_PIN_RTC_INT = -1`). The drivers that need a
 sentinel pin answer `HAL_ERR_DEV` rather than driving a guessed GPIO -- see
 [boards.md](boards.md) "Stage-2 Deferrals" for what unblocks each one.

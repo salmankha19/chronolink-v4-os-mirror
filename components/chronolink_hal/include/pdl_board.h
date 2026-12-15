@@ -14,11 +14,12 @@ typedef enum {
     PDL_BOARD_ES3C40P_RIG,
 } pdl_board_id_t;
 
+/* has_dfplayer was removed on 2026-12-15: no reader; DFPlayer is not fitted to
+ * any board (V4 uses the MAX98357A amplifier). */
 typedef struct {
     pdl_board_id_t id;
     const char *name;
     bool has_rtc;
-    bool has_dfplayer;
     bool has_sensors;
 } pdl_board_info_t;
 

@@ -152,7 +152,6 @@ static const pdl_board_info_t g_board_info = {
     .id = PDL_BOARD_ID,
     .name = PDL_BOARD_NAME,
     .has_rtc = PDL_HAS_RTC_DS3231M != 0,
-    .has_dfplayer = PDL_HAS_DFPLAYER != 0,
     .has_sensors = (PDL_HAS_SENSOR_SHT4X != 0) ||
                    (PDL_HAS_SENSOR_BME280 != 0) ||
                    (PDL_HAS_SENSOR_VEML7700 != 0),

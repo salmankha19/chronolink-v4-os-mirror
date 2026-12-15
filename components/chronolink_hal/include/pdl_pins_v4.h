@@ -81,7 +81,6 @@
 #define PDL_HAS_SENSOR_SHT4X     1   /* SHT4x temperature/humidity */
 #define PDL_HAS_SENSOR_BME280    0   /* footprint not populated on V4 */
 #define PDL_HAS_SENSOR_VEML7700  1   /* ambient light */
-#define PDL_HAS_DFPLAYER         0   /* no DFPlayer on the V4 PCB */
 
 /* --- Status LED: not present on v4 PCB.
        There is no status LED and no LED on IO2: IO2 drives the MAX98357A

@@ -101,7 +101,7 @@ components/chronolink_hal/include/
   `pdl_pins.h` (or `board_pins.h` for the `BOARD_LCD_*` / `BOARD_I2C_*` aliases)
   and the board header supplies the values. `validate_pdl_pins()` checks the
   ones that exist at boot.
-- `g_board_info` (`pdl_board_esp32.c:151-159`) is derived from the same macros,
+- `g_board_info` (`pdl_board_esp32.c:151-158`) is derived from the same macros,
   never hardcoded; `main/main.c` prints `PDL_BOARD_NAME` at boot.
 - Adding a board is a new header + dispatcher `#elif` + `pdl_board.h` enum value
   + PlatformIO env(s). Step-by-step procedure: [boards.md](boards.md). The
