@@ -50,7 +50,6 @@
 #define PDL_HAS_SENSOR_SHT4X     0
 #define PDL_HAS_SENSOR_BME280    0
 #define PDL_HAS_SENSOR_VEML7700  0
-#define PDL_HAS_DFPLAYER         0
 
 /* --- Status LED: not present on the rig.
        -1 = no LED, so pdl_board_init() skips the output configuration and the

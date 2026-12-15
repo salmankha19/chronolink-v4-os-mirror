@@ -337,7 +337,6 @@ the same names.
 | `PDL_HAS_SENSOR_SHT4X` | 1 | 0 | SHT4x sensor fitted |
 | `PDL_HAS_SENSOR_BME280` | 0 | 0 | BME280 not populated |
 | `PDL_HAS_SENSOR_VEML7700` | 1 | 0 | VEML7700 sensor fitted |
-| `PDL_HAS_DFPLAYER` | 0 | 0 | DFPlayer fitted (feeds `g_board_info.has_dfplayer`) |
 
 `hal_init.c` registers a sensor driver only when its flag is 1. Driver
 **source files compile unconditionally**; the flag controls whether the driver
@@ -350,7 +349,8 @@ Deleted with the move (zero consumers): `PDL_HAS_DISPLAY_ST7796`,
 never a capability flag), `PDL_HAS_WIFI`, `PDL_HAS_BLE` (SoC facts, identical
 on both boards) and `PDL_HAS_AUDIO_MAX98357A` (nothing read it; the amp's
 power gate is the pin `PDL_PIN_AUDIO_SD_MODE`, `-1` when firmware does not own
-it).
+it). `PDL_HAS_DFPLAYER` was removed on 2026-12-15 for the same reason: nothing
+read `g_board_info.has_dfplayer`, and no board carries a DFPlayer.
 
 The rig has all four fitted-part flags at 0 because the RTC/sensor breakout is
 not fitted there. The RTC driver still probes `0x68` and soft-fails when
@@ -537,7 +537,7 @@ keep the block compiled and warning-checked (firmware CI builds only
   `-D BOARD_*` flag selects the board header ([boards.md](boards.md)); the
   header carries pins and `PDL_HAS_*` together (section 5). `hal_init.c:145-151`
   registers sensor drivers under `#if PDL_HAS_SENSOR_<x>`, and `g_board_info`
-  (`pdl_board_esp32.c:151-159`) derives every field from the same macros.
+  (`pdl_board_esp32.c:151-158`) derives every field from the same macros.
   Kconfig holds only build-time preferences that apply to every board.
 - Kconfig: `components/chronolink_hal/Kconfig` (display backend choice,
   mutex, ST7796S parameters, `PDL_I2C_FREQ_HZ`). It is the only local Kconfig

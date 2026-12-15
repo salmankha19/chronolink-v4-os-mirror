@@ -35,9 +35,9 @@ components/chronolink_hal/include/
 - **Board header** -- `pdl_pins_<board>.h` is the single definition site for
   that target: `PDL_PIN_*` pin literals, `PDL_HAS_*` capability flags,
   `PDL_BOARD_NAME`, `PDL_BOARD_ID`, and the golden-reference asserts.
-- **`g_board_info` is derived, never hardcoded** -- `pdl_board_esp32.c:151-159`
+- **`g_board_info` is derived, never hardcoded** -- `pdl_board_esp32.c:151-158`
   fills `.id` / `.name` from `PDL_BOARD_ID` / `PDL_BOARD_NAME` and `.has_rtc` /
-  `.has_dfplayer` / `.has_sensors` from `PDL_HAS_*`. There is no table a new
+  `.has_sensors` from `PDL_HAS_*`. There is no table a new
   board can forget to update.
 - **Consumers** -- HAL drivers read the `PDL_PIN_*` macros and stay
   board-agnostic; `board_pins.h` aliases `BOARD_LCD_*` / `BOARD_I2C_*` onto them
@@ -86,7 +86,7 @@ flag with `build_unflags = -D BOARD_V4` (see "Per-board configuration").
 | Board | Flag | PlatformIO envs | Status | Key differences |
 |-------|------|-----------------|--------|-----------------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test` (`platformio.ini`); `single_mcu_debug` (dev-only, `platformio.local.ini`) | Production | MAX98357A I2S amplifier, SD_MODE firmware-owned (GPIO2); DS3231SN RTC + SHT4x + VEML7700 fitted (`PDL_HAS_RTC_DS3231M` / `_SENSOR_SHT4X` / `_SENSOR_VEML7700` = 1); TFT RST GPIO16, BL GPIO8; SD CS GPIO9 (no driver); I2C 17/18; WS2812B GPIO1; touch RST/INT 3/5; RTC INT GPIO6 |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending** | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all five `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1` |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending** | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1` |
 
 Rig pin map (see `pdl_pins_es3c40p.h` for the WHY comments): SPI2 IOMUX
 SCLK/MOSI/MISO/CS `12/11/13/10`, TFT DC `46`, backlight `45`, TFT RST `-1`
@@ -169,7 +169,6 @@ through `pdl_pins.h`; do not re-define it here.
 #define PDL_HAS_SENSOR_SHT4X     0
 #define PDL_HAS_SENSOR_BME280    0
 #define PDL_HAS_SENSOR_VEML7700  0
-#define PDL_HAS_DFPLAYER         0
 
 /* Pin definitions (from the board schematic). -1 = function not present. */
 #define PDL_PIN_SPI_SCLK        <GPIO>
@@ -349,14 +348,13 @@ in every board header:
 | `PDL_HAS_SENSOR_SHT4X` | 1 | 0 | SHT4x sensor fitted |
 | `PDL_HAS_SENSOR_BME280` | 0 | 0 | BME280 not populated on either board |
 | `PDL_HAS_SENSOR_VEML7700` | 1 | 0 | VEML7700 ambient light fitted |
-| `PDL_HAS_DFPLAYER` | 0 | 0 | DFPlayer fitted (feeds `g_board_info.has_dfplayer`) |
 
 - `hal_init.c:145-151` registers a sensor driver only under
   `#if PDL_HAS_SENSOR_<x>`. The driver source files still compile
   unconditionally; the flag decides whether it is registered at boot.
-- `g_board_info` (`pdl_board_esp32.c:151-159`) derives every field from the
+- `g_board_info` (`pdl_board_esp32.c:151-158`) derives every field from the
   board header: `.id` / `.name` from `PDL_BOARD_ID` / `PDL_BOARD_NAME`,
-  `.has_rtc` / `.has_dfplayer` / `.has_sensors` from the flags above.
+  `.has_rtc` / `.has_sensors` from the flags above.
   `pdl_board_init()` logs the RTC capability (`:693-698`) informationally only.
 - **Runtime probes complement the compile-time flags.** The RTC driver probes
   I2C `0x68` and soft-fails when nothing answers, so a rig breakout that is
@@ -368,7 +366,9 @@ in every board header:
   `PDL_HAS_DISPLAY_ST7796`, `PDL_HAS_DISPLAY_MAX7219` (the panel is the Kconfig
   display backend choice, never a capability flag), `PDL_HAS_WIFI`,
   `PDL_HAS_BLE` (SoC facts) and `PDL_HAS_AUDIO_MAX98357A` (the amp's power gate
-  is the pin `PDL_PIN_AUDIO_SD_MODE`).
+  is the pin `PDL_PIN_AUDIO_SD_MODE`). `PDL_HAS_DFPLAYER` followed on
+  2026-12-15: `g_board_info.has_dfplayer` had no reader and no board carries a
+  DFPlayer (V4 uses the MAX98357A).
 
 ## Stage-2 Deferrals
 
@@ -379,7 +379,7 @@ each item:
 |------|-------------|------------------|
 | **ES8311 audio codec** (and the FM8002E amplifier behind it) | No driver for either chip. The rig routes I2S BCLK/WS/DOUT `5/7/6` into the ES8311 (I2C `0x18`, MIC ADC in); the codec's analog output feeds the FM8002E, not the ESP32. `PDL_PIN_AUDIO_SD_MODE = -1` because the FM8002E `/SHUTDOWN` (GPIO1, active low) is not firmware-owned, so `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV`. Bring-up stage 4 is V4 only | An ES8311 HAL driver plus a board-header capability/pin decision for the amp gate; do not put a GPIO in `PDL_PIN_AUDIO_SD_MODE` without a bench check of the active-low polarity |
 | **SDIO support** | The rig's microSD slot is wired to SDMMC in 4-bit mode; `PDL_PIN_SD_CS = -1` and no SD driver exists. `/storage` is the internal FATFS partition on both boards; the V4 pin map owns SD CS GPIO9 only as an allocation with no driver | An SD/MMC driver and board-header pins for that slot (stage 2) |
-| **RTC / sensor breakout** | Not fitted on the rig: all five `PDL_HAS_*` = 0, `PDL_PIN_RTC_INT = -1`. The RTC driver still probes `0x68` and soft-fails; the sensor drivers are not registered while their flags are 0 | Wire the breakout to I2C 15/16 and flip the relevant `PDL_HAS_*` flags to 1 in `pdl_pins_es3c40p.h` (a board-header edit, not Kconfig). If the RTC interrupt line is wired, give `PDL_PIN_RTC_INT` a real GPIO and update its golden assert |
+| **RTC / sensor breakout** | Not fitted on the rig: all four `PDL_HAS_*` = 0, `PDL_PIN_RTC_INT = -1`. The RTC driver still probes `0x68` and soft-fails; the sensor drivers are not registered while their flags are 0 | Wire the breakout to I2C 15/16 and flip the relevant `PDL_HAS_*` flags to 1 in `pdl_pins_es3c40p.h` (a board-header edit, not Kconfig). If the RTC interrupt line is wired, give `PDL_PIN_RTC_INT` a real GPIO and update its golden assert |
 | **Display backend unification** | The panel is still selected at build time by the Kconfig display-backend choice (`CHRONOLINK_HAL_DISPLAY_BACKEND_*`, `components/chronolink_hal/Kconfig`), not by a board header; `PDL_HAS_DISPLAY_ST7796` / `_MAX7219` were deleted as zero-consumer flags. Moving backend selection into the board headers is deferred | A later change that makes the panel a board fact without adding a second switch beside the Kconfig choice |
 
 ## Per-board configuration
@@ -421,10 +421,10 @@ the env extends a V4 env but did not remove the inherited `-D BOARD_V4`.
 
 **Cause:** both board headers must define the same capability macro set,
 because `hal_init.c:145-152` and the `g_board_info` initializer in
-`pdl_board_esp32.c:151-159` use them unconditionally for whichever board is
+`pdl_board_esp32.c:151-158` use them unconditionally for whichever board is
 selected. `PDL_HAS_DISPLAY_*`, `PDL_HAS_WIFI`, `PDL_HAS_BLE` and
-`PDL_HAS_AUDIO_MAX98357A` were deleted on 2026-12-14 and are **not** part of
-the set.
+`PDL_HAS_AUDIO_MAX98357A` were deleted on 2026-12-14, and `PDL_HAS_DFPLAYER`
+was removed on 2026-12-15; none of them is part of the set.
 **Fix:** add the missing macro (0 or 1) to the board header — never a
 fallback `#define` in a shared header.
 
