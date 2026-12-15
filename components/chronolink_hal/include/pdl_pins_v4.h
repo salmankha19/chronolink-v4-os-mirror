@@ -52,6 +52,37 @@
 /* Board identity, printed at boot by app_main() and shown by docs/boards.md. */
 #define PDL_BOARD_NAME "ChronoLink V4"
 
+/* Board id for pdl_board_get_info(). The enum lives in pdl_board.h; the macro
+ * is only ever expanded in pdl_board_esp32.c, which includes pdl_board.h
+ * before pdl_pins.h. Board identity travels with the pin map, so a new board
+ * header must define this next to PDL_BOARD_NAME. */
+#define PDL_BOARD_ID   PDL_BOARD_CHRONOLINK_V4
+
+/* --- Board capabilities ----------------------------------------------------
+ * Compile-time board facts, 1 = fitted / 0 = not fitted. They moved here from
+ * the deleted pdl_capabilities.h (2026-12-14): a capability is a board fact
+ * and belongs in the same per-board header as the pins, reached through
+ * pdl_pins.h's dispatcher. Consumers: hal_init.c registers a sensor driver
+ * only when its flag is 1 (hal_init.c:143-151); pdl_board_esp32.c derives
+ * g_board_info from these (pdl_board_esp32.c:145).
+ *
+ * Four flags that had no consumer were deleted with the move instead of being
+ * carried along:
+ *   - PDL_HAS_DISPLAY_ST7796 / PDL_HAS_DISPLAY_MAX7219: the panel is chosen by
+ *     the Kconfig display backend choice (CHRONOLINK_HAL_DISPLAY_BACKEND_*),
+ *     never by a capability flag; a second switch could disagree with it.
+ *   - PDL_HAS_WIFI / PDL_HAS_BLE: SoC facts of the ESP32-S3, identical on
+ *     every board this firmware builds for -- not a board capability.
+ *   - PDL_HAS_AUDIO_MAX98357A: nothing read it; the audio driver compiles
+ *     unconditionally and the amplifier's power gate is the pin
+ *     (PDL_PIN_AUDIO_SD_MODE, -1 when firmware does not own it).
+ * -------------------------------------------------------------------------- */
+#define PDL_HAS_RTC_DS3231M      1   /* DS3231SN fitted (driver keeps the "M" name) */
+#define PDL_HAS_SENSOR_SHT4X     1   /* SHT4x temperature/humidity */
+#define PDL_HAS_SENSOR_BME280    0   /* footprint not populated on V4 */
+#define PDL_HAS_SENSOR_VEML7700  1   /* ambient light */
+#define PDL_HAS_DFPLAYER         0   /* no DFPlayer on the V4 PCB */
+
 /* --- Status LED: not present on v4 PCB.
        There is no status LED and no LED on IO2: IO2 drives the MAX98357A
        SD_MODE line (see the audio block below), and the TFT backlight is
@@ -68,13 +99,15 @@
 #define PDL_PIN_SPI_SCLK         12
 
 /* --- TFT ST7796S control ---
- * CS and DC are the two pins on this board that also have a live Kconfig
- * source: the display driver reads BOARD_LCD_CS / BOARD_LCD_DC
- * (main/Kconfig.projbuild, resolved in board_pins.h) because a wiring
- * override is allowed to exist there. Those defaults must carry these same
- * numbers -- when they disagree, the Kconfig value is what the panel
- * actually gets and this header is the one that lies. See
- * docs/CONFIGURATION_RULES.md section 3. */
+ * This header is the only source of these four numbers. Until 2026-12-14 the
+ * display driver read BOARD_LCD_CS / DC / RST / BL, which board_pins.h
+ * resolved from CONFIG_BOARD_LCD_* (main/Kconfig.projbuild). Those Kconfig
+ * entries were removed: a Kconfig default cannot follow the -D BOARD_* flag,
+ * so on the ES3C40P rig they would have driven V4 pads (GPIO16 is the rig's
+ * I2C SDA). board_pins.h still resolves BOARD_LCD_* -- now from these macros
+ * -- and its PDL_STATIC_ASSERTs keep failing the build if a stale persisted
+ * sdkconfig ever supplies a CONFIG_BOARD_LCD_* that disagrees with this map.
+ * See docs/CONFIGURATION_RULES.md section 3. */
 #define PDL_PIN_SPI_CS_DISPLAY   10
 #define PDL_PIN_DISPLAY_DC        4
 #define PDL_PIN_DISPLAY_RST      16
@@ -83,22 +116,18 @@
 /* --- SD card --- */
 #define PDL_PIN_SD_CS             9
 
-/* --- I2C (sensors + RTC) --- */
-#ifndef PDL_PIN_I2C_SCL
-#ifdef CONFIG_PDL_PIN_I2C_SCL
-#define PDL_PIN_I2C_SCL CONFIG_PDL_PIN_I2C_SCL
-#else
+/* --- I2C (sensors + RTC + touch) ---
+ * Plain board facts since 2026-12-14. PDL_PIN_I2C_SCL/SDA used to be
+ * overridable through CONFIG_PDL_PIN_I2C_SCL/_SDA (components/chronolink_hal
+ * Kconfig, menu "Chronolink HAL Pin Overrides"). Those two entries were
+ * removed: the pin is the same fixed board fact as every other line in this
+ * map, and a Kconfig default could not follow the -D BOARD_* flag either
+ * (same reason as the LCD block above; docs/CONFIGURATION_RULES.md section 3).
+ * The values are unchanged: SCL 17, SDA 18. PDL_I2C_FREQ_HZ below stays on its
+ * Kconfig symbol -- it is a frequency, not a pin, and is still unconsumed
+ * (docs/DEFERRED_WORK.md A2). */
 #define PDL_PIN_I2C_SCL          17
-#endif
-#endif
-
-#ifndef PDL_PIN_I2C_SDA
-#ifdef CONFIG_PDL_PIN_I2C_SDA
-#define PDL_PIN_I2C_SDA CONFIG_PDL_PIN_I2C_SDA
-#else
 #define PDL_PIN_I2C_SDA          18
-#endif
-#endif
 
 #ifndef PDL_I2C_FREQ_HZ
 #ifdef CONFIG_PDL_I2C_FREQ_HZ
@@ -130,9 +159,9 @@
  * driving it during board init is safe.
  *
  * This header is the ONLY place this pin is defined. The pin debug dump in
- * pdl_board_esp32.c and docs/hal.md / docs/hardware.md are generated from it;
- * CONFIG_BOARD_AUDIO_SD_MODE in main/Kconfig.projbuild is a legacy duplicate
- * that nothing reads. */
+ * pdl_board_esp32.c and docs/hal.md / docs/hardware.md are generated from it.
+ * The legacy CONFIG_BOARD_AUDIO_* duplicates in main/Kconfig.projbuild were
+ * deleted on 2026-12-14 (known issue 12); that file no longer exists. */
 #define PDL_PIN_I2S_BCLK         47
 #define PDL_PIN_I2S_WS           48
 #define PDL_PIN_I2S_DOUT         21

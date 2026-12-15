@@ -2,9 +2,9 @@
 
 **Status: canonical.** This document owns exactly one question: *where may a
 setting live, and which code is allowed to read it?* It does not restate what
-the settings are — that is `components/*/Kconfig`, `main/Kconfig.projbuild`,
-`components/chronolink_hal/include/pdl_pins.h` and the pin table in
-[hal.md](hal.md) section 4 — and it does not restate the evidence that the
+the settings are — that is `components/*/Kconfig` (the HAL one only, since
+2026-12-14), `components/chronolink_hal/include/pdl_pins.h` and the pin table
+in [hal.md](hal.md) section 4 — and it does not restate the evidence that the
 current symbols work, which is in [STATUS.md](STATUS.md) under "Kconfig audit".
 
 Every other document and rule file (`.clinerules`,
@@ -32,7 +32,7 @@ required shape, and each link may be a different file:
 ```
 menuconfig (intent)  -> sdkconfig.h -> hal_display_st7796s.h (resolver)  -> driver (consumer)
 web UI (intent)      -> POST /api/config -> svc_config (resolver)        -> faces, scheduler (consumer)
-schematic (intent)   -> pdl_pins.h (resolver)                            -> hal_i2c_esp32.c (consumer)
+schematic (intent)   -> pdl_pins.h -> pdl_pins_<board>.h (resolver)     -> hal_i2c_esp32.c (consumer)
 ```
 
 **Duplication is exactly two things:**
@@ -49,6 +49,22 @@ A fallback is **not** duplication when it is documented, ordered, and reachable
 only while the source is absent — the `#ifndef` -> `#ifdef CONFIG_...` ->
 literal pattern in `hal_display_st7796s.h`. A fallback that can still be reached
 while the source is present *is* duplication.
+
+### Board selection
+
+Board selection is a **PlatformIO `build_flags` decision, not a Kconfig one**.
+The environment sets exactly one `-D BOARD_*` flag (`BOARD_V4`,
+`BOARD_ES3C40P_RIG`); `components/chronolink_hal/include/pdl_pins.h` is the
+dispatcher that includes the matching `pdl_pins_<board>.h`. That board header
+is the one resolution point for the board's pins, its identity
+(`PDL_BOARD_NAME`, `PDL_BOARD_ID`) and its capabilities (`PDL_HAS_*`). Kconfig
+cannot be the source: its defaults are per build tree, and a default cannot
+follow a flag that changes per environment -- the deleted `CONFIG_BOARD_LCD_*`
+defaults would have driven V4 pads on the ES3C40P rig, where GPIO16 is the I2C
+SDA. Kconfig is for build-time preferences that apply to every board (console,
+display backend choice, `PDL_I2C_FREQ_HZ`). Adding a board is a build-flag +
+header change, never a Kconfig entry: see [boards.md](boards.md) "How to Add a
+New Board (Step-by-Step)".
 
 ---
 
@@ -77,6 +93,10 @@ rule that keeps those from becoming two sources:
 - A **supported board-variant or wiring override** may live in Kconfig — but the
   board/PDL header is the **sole resolver**, and every consumer reads the
   resolved macro from that header. No driver may read `CONFIG_*_PIN_*` itself.
+  Today no pin does: the last two Kconfig pin entries (`PDL_PIN_I2C_SCL/_SDA`)
+  and the `main/Kconfig.projbuild` board-pin menu were removed 2026-12-14
+  because a Kconfig default cannot follow the `-D BOARD_*` build flag that
+  selects the board.
 - **Never add a third independent pin source**, and never add an alias whose
   default differs from the one it aliases.
 - The `PDL_*` / `BOARD_*` overlap that exists today is **legacy debt**, recorded
@@ -87,19 +107,30 @@ rule that keeps those from becoming two sources:
   Kconfig default agreeing with the header is **not evidence that the pin is
   correct** — both can be wrong together.
 
-What the tree actually contains (audited 2026-12-08):
+What the tree actually contains (audited 2026-12-08, updated 2026-12-14):
 
 | File | Symbols | Role | Status |
 |---|---|---|---|
-| `components/chronolink_hal/include/pdl_pins.h` + `pdl_pins_<board>.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ` | **the reference pin map**: `pdl_pins.h` is the dispatcher (board picked by the `-D BOARD_*` build flag, no literal of its own) and each `pdl_pins_<board>.h` holds one board's literals; the `PDL_*` I2C pins derive from `CONFIG_PDL_*`, literal is the documented fallback | authoritative |
-| `components/chronolink_hal/include/board_pins.h` | `BOARD_LCD_*` from `CONFIG_BOARD_LCD_*`; `BOARD_I2C_*` from `CONFIG_PDL_PIN_I2C_*` with the PCB literal as fallback | resolver for the LCD control pins | the `CONFIG_BOARD_I2C_*` arm was removed 2026-12-12: it was reachable only while the PDL symbols were absent, and the HAL Kconfig defines them unconditionally; see STATUS.md "the two neighbouring Kconfigs" |
-| `main/Kconfig.projbuild` | `BOARD_LCD_*`, `BOARD_AUDIO_*` | user-visible pin values | `BOARD_I2C_*` were removed 2026-12-12 (shadowed second source); `BOARD_AUDIO_*` are dead (known issue 12) |
-| `components/chronolink_hal/Kconfig` | `PDL_PIN_I2C_SCL/_SDA`, `PDL_I2C_FREQ_HZ` | the PDL pins as build-time choices | pins live; `PDL_I2C_FREQ_HZ` is derived and read by nobody (issue 2) |
-| `components/hil/include/pin_config.h` | mirror of the above for the HIL band | HIL-side consumer view | must not drift; a third statement of the same literal is a bug |
+| `components/chronolink_hal/include/pdl_pins.h` + `pdl_pins_<board>.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ`, `PDL_BOARD_NAME`, `PDL_BOARD_ID`, `PDL_HAS_*` | **the reference pin map and the board's identity/capability facts**: `pdl_pins.h` is the dispatcher (board picked by the `-D BOARD_*` build flag, no literal of its own) and each `pdl_pins_<board>.h` holds one board's literals; every I2C pin is a plain literal since 2026-12-14; `PDL_I2C_FREQ_HZ` still derives from `CONFIG_PDL_I2C_FREQ_HZ` with 100000 as the fallback | authoritative |
+| `components/chronolink_hal/include/board_pins.h` | `BOARD_LCD_*`, `BOARD_I2C_*` | aliases over the resolved `PDL_*` macros; the `#ifndef CONFIG_BOARD_LCD_*` fallback stays so the two `PDL_STATIC_ASSERT`s at its end can catch a stale persisted `sdkconfig` | the `CONFIG_BOARD_I2C_*` arm was removed 2026-12-12 and the `CONFIG_PDL_PIN_I2C_*` arm 2026-12-14; both were dead or duplicated a board fact |
+| ~~`main/Kconfig.projbuild`~~ | ~~`BOARD_LCD_*`, `BOARD_AUDIO_*`~~ | — | **file deleted 2026-12-14.** `BOARD_AUDIO_*` were dead (known issue 12); `BOARD_LCD_*` were live through `board_pins.h` but are V4 pin facts now owned by `pdl_pins_v4.h` — a Kconfig default cannot follow the `-D BOARD_*` flag (on the rig it would have driven CS 10 / DC 4 / RST 16 / BL 8, and GPIO16 is the rig's I2C SDA). V4 effective values unchanged: 10 / 4 / 16 / 8 |
+| `components/chronolink_hal/Kconfig` | `PDL_I2C_FREQ_HZ` | the I2C frequency as a build-time choice | `PDL_PIN_I2C_SCL/_SDA` **removed 2026-12-14** (values unchanged: 17 / 18); `PDL_I2C_FREQ_HZ` is derived and read by nobody (issue 2) |
+| `components/hil/include/pin_config.h` | mirror of the above for the HIL band | HIL-side consumer view | must not drift; `PIN_I2C_FREQ_HZ` now aliases `BOARD_I2C_FREQ_HZ` instead of restating `CONFIG_PDL_I2C_FREQ_HZ` and the literal |
 
 Consumers read the header, not Kconfig: `hal_i2c_esp32.c` includes
 `pdl_pins.h` (never `board_pins.h`) for I2C, and `hal_display_st7796s.c`
-includes `board_pins.h` for `BOARD_LCD_*`.
+includes `board_pins.h` for `BOARD_LCD_*`. There is **no Kconfig pin menu any
+more**: a pin is a board fact, and the board is chosen by a build flag the
+Kconfig tree cannot see.
+
+The board headers are now the single source for every pin: the Kconfig pin
+entries are deleted (`main/Kconfig.projbuild` and `PDL_PIN_I2C_SCL/_SDA`),
+`pdl_pins.h` is a dispatcher with no literal of its own, and a board's pins and
+capabilities travel together in its `pdl_pins_<board>.h`. Adding a new board
+(the only way a new fixed-board-fact source may appear) is a documented
+procedure, not a new knob: follow [boards.md](boards.md) "How to Add a New
+Board (Step-by-Step)", then run the section 7 checklist for every pin or
+capability value it carries.
 
 ---
 
@@ -197,10 +228,18 @@ Five findings, one per shape in this document. The evidence is in
 | Symbol | Verdict | Why it matters here |
 |---|---|---|
 | `CHRONOLINK_HAL_DISPLAY_MUTEX` | **live — suspicion refuted** | All five references sit inside the `#if`. With the knob off, `s_mutex` does not exist, so nothing is silently unguarded. "Guarded code" is not "dead code". |
-| `PDL_PIN_I2C_SCL` / `_SDA` | **live** | `pdl_pins.h` -> `board_pins.h` -> `hal_i2c_esp32.c`: chain, not duplication. Suspicion came from `board_pins.h` appearing to hardcode; it prefers the `CONFIG_` symbol and keeps the literal only as fallback. |
+| `PDL_PIN_I2C_SCL` / `_SDA` | **live then, removed 2026-12-14** | `pdl_pins.h` -> `board_pins.h` -> `hal_i2c_esp32.c`: chain, not duplication. The suspicion was refuted in 2026-12-08; the two Kconfig entries were still removed six days later for a different reason — once a second board existed, a Kconfig default could not follow the `-D BOARD_*` build flag, so the pin became a board-header literal (17 / 18 unchanged). |
 | `CHRONOLINK_USE_MOCK_DISPLAY` | **live and deliberate** | Read by CMake (`:38`) and source; `hal_display.c:247-248` returns the mock ops **first** when enabled. It looked unread only because the host suite uses its own double instead. |
 | `PDL_I2C_FREQ_HZ` | **dead — deferred, not silently fixed** | Derived in three headers, read by nobody; the I2C driver uses its own 400 kHz. Wiring it changes the effective value from 400 kHz to 100 kHz for the RTC, three sensors and the touch panel. That is a bench gate (checklist f), so it stays in DEFERRED_WORK with the gate named. |
 | ST7796S `target_compile_definitions` | **second derivation route — removed after a value-equivalence proof** | The block set the *derived* `ST7796S_*` macros from the same Kconfig symbols the header/driver already read. Proof: `-E -dM` with and without the five `-D`s; then every one of the 18 TUs that had carried them compiled without them (exit 0, 0 diagnostics); then both host suites re-run. |
+
+The same discipline applies when a **new fixed-board-fact source** is added by
+adding a board: follow the step-by-step procedure in [boards.md](boards.md)
+("How to Add a New Board (Step-by-Step)") -- a new `pdl_pins_<board>.h`, a
+dispatcher `#elif` in `pdl_pins.h`, a `PDL_BOARD_<ENUM>` value in `pdl_board.h`,
+and PlatformIO env(s) with `build_unflags = -D BOARD_V4` -- and run the section 7
+checklist for every pin or capability value it carries. A new board is never a
+new Kconfig entry.
 
 The lesson to carry forward is the delta, not the symbols: a knob nobody reads
 and a name nothing defines are the *same* defect seen from two sides, and

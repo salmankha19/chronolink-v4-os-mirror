@@ -74,6 +74,44 @@ events -- a mode switch is a config write, and the task polls that at 1 Hz (the
 service setters also wake it, so the switch is immediate). Requires `hil` +
 `svc_config` + `freertos` only.
 
+### 1.1 Multi-board architecture (dispatcher pattern)
+
+One firmware tree builds for more than one hardware target -- today the
+production **ChronoLink V4 PCB** and the **ES3C40P bring-up rig**. The board is
+chosen at build time by a PlatformIO `build_flags` flag (`-D BOARD_V4` or
+`-D BOARD_ES3C40P_RIG`); **no Kconfig entry selects a board**, because a Kconfig
+default cannot follow a per-environment flag. The PDL layer uses one header per
+board plus a dispatcher:
+
+```
+components/chronolink_hal/include/
+  pdl_pins.h (dispatcher)
+    ├─ pdl_pins_v4.h       (V4 pins + capabilities)
+    └─ pdl_pins_es3c40p.h  (rig pins + capabilities)
+```
+
+- `pdl_pins.h` holds no pin literal. It includes the board header named by the
+  `-D BOARD_*` flag, defines the shared `PDL_STATIC_ASSERT` macro, and `#error`s
+  on zero or multiple board flags.
+- Each `pdl_pins_<board>.h` is the single definition site for that target:
+  `PDL_PIN_*` pin literals (with `-1` sentinels for absent functions),
+  `PDL_HAS_*` capability flags, `PDL_BOARD_ID` / `PDL_BOARD_NAME`, and
+  golden-reference `PDL_STATIC_ASSERT`s against the schematic.
+- HAL drivers stay board-agnostic: they read the `PDL_PIN_*` macros through
+  `pdl_pins.h` (or `board_pins.h` for the `BOARD_LCD_*` / `BOARD_I2C_*` aliases)
+  and the board header supplies the values. `validate_pdl_pins()` checks the
+  ones that exist at boot.
+- `g_board_info` (`pdl_board_esp32.c:151-159`) is derived from the same macros,
+  never hardcoded; `main/main.c` prints `PDL_BOARD_NAME` at boot.
+- Adding a board is a new header + dispatcher `#elif` + `pdl_board.h` enum value
+  + PlatformIO env(s). Step-by-step procedure: [boards.md](boards.md). The
+  ownership rule for a fixed board fact: [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md)
+  section 1 "Board selection".
+
+The rig build omits audio, SD and RTC by board fact (`PDL_PIN_AUDIO_SD_MODE = -1`,
+`PDL_PIN_SD_CS = -1`, all `PDL_HAS_*` = 0); the deferred work is listed in
+[boards.md](boards.md) "Stage-2 Deferrals".
+
 ---
 
 ## 2. Rules (short form)
@@ -774,7 +812,7 @@ stay.
 | Dev | The app band calls the HAL directly, bypassing HIL | `display_manager` calls `HAL_GFX_*` / `HAL_Display_*` | Route through a HIL graphics adapter, or formally allow the app band to use the display HAL |
 | Dev | `hal_gfx` (drawing primitives) lives in the HAL | `chronolink_hal/src/hal_gfx.c` | Move to its own graphics component above the HAL |
 | Exc | `boot_manager` calls `HAL_Init()` | `boot_manager.c` | Accepted exception; provisioning step only. The BOOT-pin read that used to be here was removed in `refactor/remove-boot-button` |
-| Dev | HAL reads pin settings from `main/Kconfig.projbuild` | `board_pins.h` uses `CONFIG_BOARD_*` | Move the pin Kconfig into `chronolink_hal`. Ownership rule and migration gate: [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) section 3 |
+| Dev | HAL read pin settings from `main/Kconfig.projbuild` | `board_pins.h` used `CONFIG_BOARD_*` | **Closed 2026-12-14**: the Kconfig pin menu and `PDL_PIN_I2C_SCL/_SDA` were deleted and the pins resolved from the board headers selected by `-D BOARD_*`. Ownership rule: [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) section 3 |
 | Dev | `chronolink_driver_sdk` includes HAL headers privately | its `CMakeLists.txt` | Extract shared types into a small common component |
 
 ---
@@ -792,9 +830,14 @@ stay.
   entirely is allowed too: `HAL_Display_HasBlitRect()` then reports false and
   `hal_gfx` takes its row path from `HAL_GFX_Init()` on, so dense blits cost
   h address windows instead of one -- but never a failure tick.
-- **A new sensor** - implement a `hal_sensor_driver_t`, add a
-  capability flag in `pdl_capabilities.h`, register it in `hal_init.c`
-  under that flag.
+- **A new board** - add `pdl_pins_<board>.h` (pins + `PDL_HAS_*` + identity +
+  golden asserts), a dispatcher `#elif` in `pdl_pins.h`, a `PDL_BOARD_<ENUM>`
+  value in `pdl_board.h`, and the PlatformIO env(s) extending the V4 ones with
+  `build_unflags = -D BOARD_V4`. Never a Kconfig entry. Full steps, pitfalls and
+  verification: [boards.md](boards.md).
+- **A new sensor** - implement a `hal_sensor_driver_t`, add a `PDL_HAS_SENSOR_*`
+  capability flag to each board header (`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`,
+  ...), register it in `hal_init.c` under that flag.
 - **A new service** - new component; depend on `hil` (not
   `chronolink_hal`); talk to other services through the event bus.
       Prefix the component name with `svc_` (e.g. `svc_config`,

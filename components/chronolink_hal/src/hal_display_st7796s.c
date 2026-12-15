@@ -442,9 +442,23 @@ static esp_err_t st7796s_send_cmd_with_data(uint8_t cmd, const uint8_t *buf, siz
 static void st7796s_gpio_init(void)
 {
     uint64_t mask = 0;
-    if ((int)BOARD_LCD_DC >= 0 && (int)BOARD_LCD_DC <= 63) mask |= (1ULL << BOARD_LCD_DC);
-    if ((int)BOARD_LCD_RST >= 0 && (int)BOARD_LCD_RST <= 63) mask |= (1ULL << BOARD_LCD_RST);
-    if ((int)BOARD_LCD_BL >= 0 && (int)BOARD_LCD_BL <= 63) mask |= (1ULL << BOARD_LCD_BL);
+    /* Preprocessor guards, not runtime `if`s. A runtime check does not stop the
+       compiler folding `1ULL << PIN` for a board whose pin is the -1 sentinel
+       literal: the shift is evaluated while the statement is folded, long
+       before dead-code elimination, so -Wshift-count-negative fires under
+       -Werror and the whole target fails to compile. Only a #if removes the
+       expression. DC, RST and BL are all treated the same here: DC is required
+       (the #error above rejects an out-of-range DC), RST is the -1 sentinel on
+       the ES3C40P rig, and a future board with BL = -1 must compile too. */
+#if defined(BOARD_LCD_DC) && (BOARD_LCD_DC >= 0) && (BOARD_LCD_DC <= 63)
+    mask |= (1ULL << BOARD_LCD_DC);
+#endif
+#if defined(BOARD_LCD_RST) && (BOARD_LCD_RST >= 0) && (BOARD_LCD_RST <= 63)
+    mask |= (1ULL << BOARD_LCD_RST);
+#endif
+#if defined(BOARD_LCD_BL) && (BOARD_LCD_BL >= 0) && (BOARD_LCD_BL <= 63)
+    mask |= (1ULL << BOARD_LCD_BL);
+#endif
 
     if (mask == 0) {
         ESP_LOGW(TAG, "No control pins defined for ST7796S");
@@ -468,7 +482,12 @@ static void st7796s_gpio_init(void)
 static void st7796s_hard_reset(void)
 {
     if ((int)BOARD_LCD_RST < 0 || (int)BOARD_LCD_RST > 63) {
-        ESP_LOGW(TAG, "RST pin not defined, skipping hardware reset");
+        /* No reset GPIO on this board (BOARD_LCD_RST is the -1 sentinel: the
+           panel's RESET is tied to CHIP_PU on the ES3C40P rig). Nothing to
+           pulse here; HAL_Display_ST7796S_Init() issues a software reset once
+           the SPI device exists. */
+        ESP_LOGW(TAG, "RST pin not defined (BOARD_LCD_RST %d), skipping hardware reset",
+                 (int)BOARD_LCD_RST);
         return;
     }
     gpio_set_level((gpio_num_t)BOARD_LCD_RST, 0);
@@ -735,6 +754,30 @@ hal_status_t HAL_Display_ST7796S_Init(void)
     if (hs != HAL_OK) {
         ESP_LOGE(TAG, "SPI init failed");
         return hs;
+    }
+
+    /* Software reset when the panel's RESET is not on a controllable GPIO.
+     *
+     * BOARD_LCD_RST < 0 (or out of range) means st7796s_hard_reset() above had
+     * nothing to pulse: the panel is reset only by board power-on, so a warm
+     * MCU reset can leave it wedged. The ST7796S answers command 0x01
+     * (SWRESET) on the SPI bus, and the datasheet gives the controller up to
+     * 120 ms to come back before the next command -- that full wait is why
+     * this is not left to the SWRESET + 10 ms inside
+     * st7796s_run_init_sequence().
+     *
+     * V4 (BOARD_LCD_RST = 16) does not enter this branch: the GPIO pulse above
+     * and st7796s_run_init_sequence() are unchanged, and no extra byte is put
+     * on the bus. A SWRESET failure here is fatal (HAL_ERR_INIT) -- a panel
+     * that was never reset must not be reported as initialised. */
+    if ((int)BOARD_LCD_RST < 0 || (int)BOARD_LCD_RST > 63) {
+        esp_err_t sw = st7796s_send_command_raw(ST7796S_SWRESET);
+        if (sw != ESP_OK) {
+            ESP_LOGE(TAG, "SWRESET (no RST pin) failed: %s", esp_err_to_name(sw));
+            return HAL_ERR_INIT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(120));
+        ESP_LOGI(TAG, "No RST pin: software reset via SWRESET, waited 120 ms");
     }
 
     if (st7796s_run_init_sequence() != HAL_OK) {

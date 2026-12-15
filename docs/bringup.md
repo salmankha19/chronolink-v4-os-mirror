@@ -13,9 +13,11 @@ pass criteria, known risks, and a result block to fill in **on the bench, with a
 date**.
 
 > **Authority.** If this document disagrees with the code, the code wins; fix
-> this document. Pin numbers here are copied from
-> `components/chronolink_hal/include/pdl_pins.h`, which is the only pin source
-> (`.clinerules` "Pin sources"). Peripheral behaviour is documented in
+> this document. Pin numbers here are copied from the selected board header
+> (`pdl_pins_v4.h` or `pdl_pins_es3c40p.h`), reached through the dispatcher
+> `components/chronolink_hal/include/pdl_pins.h`; those headers are the only pin
+> source (`.clinerules` "Pin sources", [boards.md](boards.md)).
+> Peripheral behaviour is documented in
 > [hardware.md](hardware.md), [hal.md](hal.md), [hil.md](hil.md) and
 > [boot.md](boot.md); this file only sequences the bench work.
 
@@ -101,24 +103,56 @@ USB-Serial-JTAG (`#error` under `!defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG)`),
 so a stale persisted `sdkconfig` cannot silently produce a board with no visible
 output. Do not compensate by probing J2 on a shipped board.
 
-### 0.1.1 Multi-board builds (V4 and the ES3C40P rig)
+### 0.1.1 Multi-Board Builds (V4 and the ES3C40P rig)
 
 The tree builds more than one hardware target from the same `src_dir`. Board
 selection is a PlatformIO `build_flags` decision (`-D BOARD_V4`,
 `-D BOARD_ES3C40P_RIG`) resolved by the dispatcher in
-`components/chronolink_hal/include/pdl_pins.h`; each board's pins live in their
-own header (`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`). The full model, the board
-table and the "add a new board" steps are in [boards.md](boards.md).
+`components/chronolink_hal/include/pdl_pins.h`; each board's pins -- and since
+2026-12-14 its `PDL_HAS_*` capability flags and `PDL_BOARD_ID`/`PDL_BOARD_NAME`
+-- live in their own header (`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`). The full
+model, the board table and the "add a new board" steps are in
+[boards.md](boards.md). There is no `pdl_capabilities.h` and no Kconfig pin
+menu any more (`main/Kconfig.projbuild` was deleted 2026-12-14).
+
+Pick the board by selecting its environment -- never by editing a pin, a
+Kconfig default or `sdkconfig.*`:
+
+```powershell
+pio run -e single_mcu            # V4 production
+pio run -e single_mcu_test       # V4 + test hooks
+pio run -e single_mcu_debug      # V4 dev-only (platformio.local.ini)
+pio run -e single_mcu_rig        # ES3C40P rig
+pio run -e single_mcu_rig_test   # rig + test hooks
+pio run -e single_mcu_rig_debug  # rig dev-only (platformio.local.ini)
+```
+
+The first lines of the boot log after the version banner name the target:
+`Board: ChronoLink V4` or `Board: ES3C40P Rig` (`main/main.c` logs
+`PDL_BOARD_NAME`).
+
+**Why the rig build intentionally omits audio, SD and RTC (stage 1).** The
+omissions are board facts, not missing firmware: the rig's audio chain is an
+ES8311 codec feeding an FM8002E amplifier, neither of which has a driver, and
+the FM8002E `/SHUTDOWN` line is not firmware-owned (`PDL_PIN_AUDIO_SD_MODE = -1`);
+the microSD slot is wired to SDMMC in 4-bit mode with no SD driver
+(`PDL_PIN_SD_CS = -1`); and the RTC/sensor breakout is not fitted (all five
+`PDL_HAS_*` flags are 0, `PDL_PIN_RTC_INT = -1`). The drivers that need a
+sentinel pin answer `HAL_ERR_DEV` rather than driving a guessed GPIO -- see
+[boards.md](boards.md) "Stage-2 Deferrals" for what unblocks each one.
 
 In addition to the three V4-environment rows above, there are rig environments:
 `single_mcu_rig` and `single_mcu_rig_test` (`platformio.ini`), plus the
-dev-only `single_mcu_rig_debug` (`platformio.local.ini`).
-
-The rig environments **intentionally fail to compile** until the ES3C40P pinout
-is added -- `pdl_pins_es3c40p.h` is an `#error` placeholder so no GPIO number is
-invented. A `pio run -e single_mcu_rig` that stops with
-`#error "ES3C40P rig pins are not yet defined..."` is the guard working as
-designed, not a break; the V4 environments are unaffected and build normally.
+dev-only `single_mcu_rig_debug` (`platformio.local.ini`). The rig pin map is
+populated (2026-12-14) from ES3C40P spec §4.2 / the IO-allocation worksheet /
+`board_connections`, with `-1` sentinels for the functions the rig does not
+have and golden-reference asserts on every value. It has **not been verified on
+a real rig yet**. The rig's `sdkconfig` is regenerated on the first build; a
+stale `sdkconfig.single_mcu*` still carrying `CONFIG_BOARD_LCD_*` fails the two
+asserts in `board_pins.h` -- delete it and rebuild. The rig's BOOT key is on
+**GPIO0** (`PDL_PIN_SAFE_MODE`; ES3C40P spec §4.2 "Button IO0",
+`board_connections.json` `"boot_active_low": 0`, IO worksheet GPIO0 = BOOT),
+development/recovery only.
 
 ### 0.2 Build gotchas that will bite during bring-up
 
@@ -146,40 +180,48 @@ designed, not a break; the V4 environments are unaffected and build normally.
 
 ## 1. V4 vs ES3C40P — what differs on the bench
 
-Peripheral map for the V4 PCB (copy of `pdl_pins.h`; **the header wins**):
+Peripheral map for the V4 PCB vs the rig (copy of `pdl_pins_v4.h` /
+`pdl_pins_es3c40p.h`, reached through `pdl_pins.h`; **the board headers win**):
 
 | Function | V4 GPIO | Rig |
 |---|---|---|
-| SPI SCLK / MOSI / MISO | 12 / 11 / 13 (the SPI2 IOMUX set) | different pads — see the rig's pinout notes |
-| TFT CS / DC / RST / BL | 10 / 4 / **16** / 8 | **no dedicated RST** |
-| SD card CS | 9 (allocated, **no driver**) | microSD on SDMMC (1-bit), not wired to this firmware |
-| I2C SCL / SDA | 17 / 18 | different pads |
-| I2S BCLK / WS / DOUT | 47 / 48 / 21 | **ES8311 codec**, unsupported |
-| MAX98357A SD_MODE | 2 | n/a |
-| WS2812B DIN | 1 (through R26, 100 R) | not fitted |
-| Touch RST / INT | 3 / 5 | FT6336U on the rig's own pads |
-| RTC INT | 6 (input, pull-up, no consumer) | — |
-| BOOT button | 0 | 0 (BOOT strap) |
+| SPI SCLK / MOSI / MISO / CS | 12 / 11 / 13 / 10 (the SPI2 IOMUX set) | 12 / 11 / 13 / 10 (same quartet) |
+| TFT DC / BL | 4 / 8 | 46 / 45 (both strapping pins) |
+| TFT RST | 16 | `-1` (tied to CHIP_PU — the driver uses SWRESET instead) |
+| SD card CS | 9 (allocated, **no driver**) | `-1` (SDIO 4-bit, stage 2, no driver) |
+| I2C SCL / SDA | 17 / 18 | 15 / 16 (the XTAL_32K_P/N pads) |
+| I2S BCLK / WS / DOUT | 47 / 48 / 21 | 5 / 7 / 6 (into the **ES8311 codec**; no driver) |
+| Audio chain | MAX98357A, I2S + SD_MODE on GPIO2 | ESP32-S3 -I2S-> **ES8311** codec (I2C 0x18, MIC ADC in) -analog-> **FM8002E** amp -> speaker. Two different chips in series, **both** fitted (user manual §3.1 items 16/18, §3.2 items 4/16); neither has a driver |
+| MAX98357A SD_MODE | 2 | `-1` (FM8002E `/SHUTDOWN` on GPIO1, active low, R26 pull-up — not firmware-owned) |
+| WS2812B DIN | 1 (through R26, 100 R) | 42 |
+| Touch RST / INT | 3 / 5 | 18 / 17 |
+| RTC INT | 6 (input, pull-up, no consumer) | `-1` (breakout unfitted) |
+| Status LED | `-1` (none) | `-1` (none) |
+| BOOT / safe-mode button | 0 (development/recovery only, no firmware path reads it) | 0 — the BOOT key on GPIO0 (spec §4.2 "Button IO0", `board_connections.json` `"boot_active_low": 0`, IO worksheet GPIO0 = BOOT); "not exposed on the header" means no pin to wire, not absent |
 
 Differences that change the *procedure*, not just the pin numbers:
 
 | Topic | ChronoLink V4 | ES3C40P rig | Consequence for bring-up |
 |---|---|---|---|
-| Display reset | Dedicated `PDL_PIN_DISPLAY_RST` (GPIO16), pulsed by the driver | **None** — the panel is reset by board power-on only | The driver tolerates `BOARD_LCD_RST < 0` and skips the reset pulse, so the panel must be cleanly powered each time; a warm MCU reset can leave a wedged panel (`Panel ID read failed` / blank screen) — power-cycle the rig instead |
-| Audio | MAX98357A, I2S + SD_MODE on GPIO2 | **ES8311 codec** (I2C control + I2S), no SD_MODE | Stage 4 is **V4 only**. There is no ES8311 driver in the tree; `MAX98357A I2S ready` cannot appear on the rig. Do not "make it work" by editing the HAL |
+| Display reset | Dedicated `PDL_PIN_DISPLAY_RST` (GPIO16), pulsed by the driver | **None** — `BOARD_LCD_RST` is the `-1` sentinel; the panel's RESET is tied to CHIP_PU | The driver skips the GPIO pulse and, since 2026-12-14, issues a software reset (`SWRESET` 0x01 + the datasheet's 120 ms) after SPI init when `BOARD_LCD_RST < 0`. V4's GPIO pulse path is unchanged. If the rig still shows `Panel ID read failed` / a blank screen after a warm reset, power-cycle it |
+| Audio | MAX98357A, I2S + SD_MODE on GPIO2 | Two chips in series, **both** fitted, **not** one substituted for the other (user manual §3.1 items 16/18, §3.2 items 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 / DOUT 6)-> **ES8311** codec (I2C 0x18 on the shared bus, MIC ADC in) -analog-> **FM8002E** amplifier -> speaker. The codec's analog output feeds the amp (the FM8002E is not on the I2S bus); the FM8002E `/SHUTDOWN` is active low on GPIO1 (R26 pull-up) and is **not** firmware-owned (`PDL_PIN_AUDIO_SD_MODE` = `-1` sentinel) | Stage 4 is **V4 only**. There is no ES8311 driver and no FM8002E driver in the tree; on the rig `HAL_Audio_AmpSetEnabled()` answers `HAL_ERR_DEV` ("SD_MODE not under firmware control") instead of driving GPIO1, and `MAX98357A I2S ready` cannot appear. Do not "make it work" by putting a GPIO in `PDL_PIN_AUDIO_SD_MODE` |
 | SD storage | None used: FATFS lives on the internal `storage` partition | microSD wired to SDMMC | Ignore it. The firmware has no SD driver and must not grow one for bring-up; `/storage` is the internal FATFS partition on both boards |
 | Console | Native USB-Serial-JTAG (IO19/20, USB-C J1 through U1); **no USB-UART bridge** | Native USB-Serial-JTAG (GPIO19/20) | **Same console path on both boards.** The port re-enumerates on reset, so the monitor may need reconnecting; no baud sensitivity. UART0 (IO43/44) is on **DNI J2**; **USB-Serial-JTAG is the *primary* console on both boards**, so the re-enumeration-on-reset behaviour above applies to both (§0.1) |
-| Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** | Never add a pull-up/pull-down or drive these on the rig before checking its notes; they are sampled at reset and decide flash voltage / download mode. GPIO0 and GPIO3 are strapping on both boards |
+| Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** — and the rig pin map puts the TFT **backlight** on GPIO45 (LEDC ch0) and the TFT **D/C** line on GPIO46 (ES3C40P spec §4.2) | Neither net may hold the pin at a level that changes the reset-time strap before the first firmware write: GPIO45 high at reset selects 1.8 V VDD_SPI, GPIO46 participates in download-mode selection. `pdl_board_init()` configures DC as an output (idle low) and leaves the backlight pad to LEDC (`HAL_Backlight_Init`, duty 0). Check the reset levels with a scope before trusting a rig that will not boot. GPIO0 and GPIO3 are strapping on both boards |
 | BOOT/EN buttons | SW1/SW2, inside the case | Available | Needed for flash-mode recovery on the rig |
-| Night lamp | **One** WS2812B, LED1, DIN on GPIO1 through R26; `DOUT` -> NC, so no chain | Not fitted | The lamp work is **V4 only**; `HIL_NIGHTLAMP_LED_COUNT` is **1**, matching the single fitted LED1 (`DOUT` -> NC, so a chain is impossible). A strip can be clipped onto the rig if it has a free 5 V rail and one GPIO, but that needs a rebuild with `-DHIL_NIGHTLAMP_LED_COUNT=n` |
-| Module / PSRAM | ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202), 8 MB octal PSRAM **not enabled** | The rig's own module — check the marking, never assume the V4's | **No module variant exists on the V4**; the rig is a different *platform*, not a second BOM part. No code may assume a PSRAM heap. **IO33-IO37 are never available** — the fitted octal PSRAM owns them whether or not `CONFIG_SPIRAM` is set (IO33/IO34 are not even broken out on the module); **IO39-IO42** are reserved for the DNI J3 JTAG header through R16-R19 (100 R) |
+| Night lamp | **One** WS2812B, LED1, DIN on GPIO1 through R26; `DOUT` -> NC, so no chain | One WS2812B pixel, DIN on GPIO42 (ES3C40P spec §4.2) | `HIL_NIGHTLAMP_LED_COUNT` is **1** on both boards (`platformio.ini` sets it explicitly for every rig env, matching the single fitted pixel). A strip can be clipped on if the rig has a free 5 V rail and the GPIO42 line, but that needs a rebuild with `-DHIL_NIGHTLAMP_LED_COUNT=n` |
+| Module / PSRAM | ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202), 8 MB octal PSRAM **not enabled** | The rig's own module — check the marking, never assume the V4's | **No module variant exists on the V4**; the rig is a different *platform*, not a second BOM part. No code may assume a PSRAM heap. **IO33-IO37 are never available** — the fitted octal PSRAM owns them whether or not `CONFIG_SPIRAM` is set (IO33/IO34 are not even broken out on the module); **IO39-IO42** are reserved for the DNI J3 JTAG header through R16-R19 (100 R). That last reservation is a **V4-module** fact: on the rig GPIO42 is the night-lamp data line (`PDL_PIN_WS2812B_DIN`) and the rig map also uses GPIO45/46, so re-check the rig module's marking before assuming any pad is free or taken |
 
-**Provenance note.** The rig rows above come from the ES3C40P pinout notes kept
-outside this repository; they are not verifiable from the tree. Before wiring
-anything to the rig, confirm each row against those notes or the silkscreen, and
-correct this table if it is wrong. Any firmware change needed to run on the rig
-is a `pdl_pins.h` edit (the only pin source) — not a new pin file, not a
-`build_flags` override (`.clinerules` "Pin sources").
+**Provenance note.** The rig rows above are now also the contents of
+`components/chronolink_hal/include/pdl_pins_es3c40p.h` (2026-12-14), whose
+source is the ES3C40P specification §4.2, the manufacturer's IO-allocation
+worksheet and `board_connections.json/md` — not the manufacturer's example
+configurations, which disagree with the net list. They are still **unverified
+on real hardware**: before wiring anything to the rig, confirm each row against
+those documents or the silkscreen, and correct both this table and the header
+if it is wrong. Any firmware change needed to run on the rig is an edit to
+`pdl_pins_es3c40p.h` (or `pdl_pins_v4.h`) — not a `build_flags` override
+(`.clinerules` "Pin sources").
 
 ---
 
@@ -193,9 +235,9 @@ these and the per-stage result blocks; the detail lives in each section.
 | 0 | Power & silent boot | Rails, current, no whine, boot log reaches the end | required | required | none directly — proves the PDL and `boot_manager` rows still hold | |
 | 1 | Display / backlight | Panel ACKs, init sequence accepted, orientation recorded, backlight sane | required | required | `display router + ST7796S`; `backlight LEDC` | |
 | 2 | Touch | FT6336U ACKs, DOWN/MOVE/UP behave, rotation x mirror chosen | required | required | `touch FT6336U`; `svc_touch`; the SET button + control page in `ui_producer` | |
-| 3 | Night lamp | LED1 lights correctly (V4 fits one LED — no far end), modes + palette + web round-trip | required | N/A unless a strip is clipped on | `WS2812B (RMT)`; `svc_led` | |
-| 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | N/A (ES8311 unsupported) | `audio MAX98357A` / `svc_audio` — the `audio-adhan-design.md` §7 figures | |
-| 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach via I2C header, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231SN` | |
+| 3 | Night lamp | LED1 lights correctly (V4 fits one LED — no far end), modes + palette + web round-trip | required | required (one pixel on GPIO42), or N/A if the rig's pixel is not populated | `WS2812B (RMT)`; `svc_led` | |
+| 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | N/A (ES8311 codec + FM8002E amp in series; no driver for either, amp gate not firmware-owned) | `audio MAX98357A` / `svc_audio` — the `audio-adhan-design.md` §7 figures | |
+| 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach the breakout to I2C 15/16 and flip the rig `PDL_HAS_*` flags to 1, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231SN` | |
 | 6 | Network / provisioning / OTA | AP join, portal, STA, NTP, token gating, OTA | required | required | `svc_network` (provisioning "hardware verification open"); `svc_http` OTA path | |
 | 7 | Persistence | NVS round-trip, factory reset | required | required | `svc_config` re-check; `boot_manager` factory-reset path | |
 
@@ -224,14 +266,17 @@ quiet?".
 3. Listen and watch at power-up: the MAX98357A must be silent (SD_MODE held low
    from board init, 0.6 uA shutdown — [hardware.md](hardware.md) §2), the
    WS2812B lamp (LED1) must stay dark ([hardware.md](hardware.md) §4.1 item 5),
-   and the panel backlight must come on with the boot screen (GPIO8 is driven
-   high by `pdl_board_init()` before the panel is initialised).
+   and the panel backlight must come on shortly after boot: `pdl_board_init()`
+   does not touch the backlight pad, and `HAL_Backlight_Init()` leaves it dark
+   (duty 0) until `svc_backlight_start()` applies the persisted level
+   ([hardware.md](hardware.md) §6.1).
 4. Capture the whole boot log to a file and check the milestones below against
    it. The times are **targets**, not measurements: only the order is
    contractual.
-5. On a board with no panel (typical for the rig), build `single_mcu_debug` so
-   the AP passphrase and API token appear on the serial line; without that flag
-   a headless board cannot be provisioned (see stage 6).
+5. On a board with no panel (typical for the rig), build the matching debug env
+   -- `single_mcu_debug` for V4, `single_mcu_rig_debug` for the rig -- so the AP
+   passphrase and API token appear on the serial line; without that flag a
+   headless board cannot be provisioned (see stage 6).
 
 ### Expected serial observations
 
@@ -239,9 +284,10 @@ quiet?".
 |---|---|---|
 | 0.2 s | bootloader banner, `rst:0x1 (POWERON)` / `rst:0xc` after a software reset | ROM / 2nd stage |
 | **0.5 s** | `ChronoLink v4 OS - ESP32-S3 Starting` | `main/main.c` |
+| 0.5 s | `Board: ChronoLink V4` / `Board: ES3C40P Rig` | `main/main.c` (`PDL_BOARD_NAME` -- confirm the target before judging anything below) |
 | 0.5 s | `Log level configured`, `NVS initialized`, `FATFS mounted at /storage` | `boot_manager` |
 | 0.7 s | `HWINIT pdl_board_init start` followed by the `PINDBG` pin dump | PDL |
-| 0.8 s | `I2C pins SDA=18 SCL=17`, then `DS3231M ready` or `DS3231M not detected at 0x68` on tag `HAL_RTC` (driver strings still name the older grade — `hardware.md` §7) | HAL |
+| 0.8 s | `I2C pins SDA=18 SCL=17` (V4) / `SDA=16 SCL=15` (rig), then `DS3231M ready` or `DS3231M not detected at 0x68` on tag `HAL_RTC` (driver strings still name the older grade — `hardware.md` §7; the rig has no RTC fitted, so "not detected" is expected there) | HAL |
 | 0.9 s | `ST7796S backend init start` -> `Panel ID (RDDID): .. .. .. ..` -> `ST7796S backend initialized` | HAL display |
 | 1.0 s | `Core OS init complete`, `event_dispatch_task started`, `Core OS start complete, tasks running` | `core_os` (handoff ~**1.2 s**) |
 | 1.2 s | `UI producer started (... touch ...)`, `HTTP Server started on port 80` | UI / `svc_http` |
@@ -651,8 +697,9 @@ controller never ACKs at all.
 - **Rotation mid-gesture** — changing the rotation while a finger is down moves
   that press's `UP` into the new frame. Harmless for a tap, worth knowing for a
   drag; wait for the lift between cells.
-- **Rig pin map** — if the rig's touch pads differ, the change is a `pdl_pins.h`
-  edit (the only pin source). Do not add a second pin header.
+- **Rig pin map** — if the rig's touch pads differ, the change is an edit to `pdl_pins_es3c40p.h`
+  (reached through `pdl_pins.h`; the board headers are the only pin source). Do
+  not add a second pin header or a Kconfig pin entry.
 
 ### Record
 
@@ -825,10 +872,16 @@ configured volume, the amplifier returns to shutdown afterwards, and the
 resource figures in [audio-adhan-design.md](audio-adhan-design.md) §7 stop being
 "pending build". Closes the `audio MAX98357A` / `svc_audio` rows.
 
-> **Not applicable to the ES3C40P rig.** It carries an **ES8311** codec (I2C
-> control + I2S), and there is no ES8311 driver in the tree: `MAX98357A I2S
-> ready`, `SD_MODE ...` and any adhan audio simply cannot happen there. Record
-> **N/A**. Porting the HAL to ES8311 is a feature, not bring-up.
+> **Not applicable to the ES3C40P rig.** Its audio chain is two different
+> chips in series, **both** fitted (user manual §3.1 items 16/18, §3.2 items
+> 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 / DOUT 6)-> **ES8311** codec (I2C 0x18,
+> MIC ADC in) -analog-> **FM8002E** amplifier -> speaker. Neither chip has a
+> driver in the tree: the FM8002E is fed by the codec's analog output, not by
+> I2S, and its `/SHUTDOWN` is active low on GPIO1 (R26 pull-up) and is not
+> firmware-owned (`PDL_PIN_AUDIO_SD_MODE` = `-1`). `MAX98357A I2S ready`,
+> `SD_MODE ...` and any adhan audio simply cannot happen there. Record
+> **N/A**. Porting the HAL to the ES8311 + FM8002E chain (and owning the amp
+> gate) is a feature, not bring-up.
 
 ### Procedure
 
@@ -944,8 +997,11 @@ prayer times, an NTP sync corrects the RTC and clears the flag. Closes the
 1. Boot and read the registry:
    `Registered sensor '<name>' caps=0x..` then `Init OK: <name>` for each part,
    or `Init FAIL: <name> (<code>)` for one that does not answer. Which drivers
-   are registered is decided by `pdl_capabilities.h`, so a part that is fitted
-   but absent from that list will never be probed.
+   are registered is decided by the `PDL_HAS_SENSOR_*` flags in the selected
+   board header (`pdl_pins.h` -> `pdl_pins_v4.h` / `pdl_pins_es3c40p.h`), so a
+   part that is fitted but absent from that list will never be probed. All four
+   rig flags are 0 today; flip them (board-header edit + rebuild) before
+   attaching the breakout on the rig.
 2. `DS3231M ready` or `DS3231M not detected at 0x68` on tag `HAL_RTC` (the
    driver's strings still name the M grade; the fitted part is a **DS3231SN**,
    `hardware.md` §7). If the bus itself is down
@@ -979,7 +1035,7 @@ prayer times, an NTP sync corrects the RTC and clears the flag. Closes the
    `hourly correction: snapped system clock to RTC (drift ... s)`.
 8. On the rig, sensors and RTC exist only if they are wired to the I2C header;
    record **N/A** otherwise. The rig's own I2C devices (if any) are not in the
-   V4 pin map — pins come from `pdl_pins.h` only.
+   V4 pin map — pins come from the selected board header (`pdl_pins_v4.h` / `pdl_pins_es3c40p.h`) through `pdl_pins.h` only.
 
 ### Expected serial observations
 
@@ -1327,7 +1383,7 @@ unit:
   feature, not bring-up.
 - **Prayer-time accuracy** — that is settled by the host tests and the AlAdhan
   comparison in `STATUS.md`, not on the bench.
-- **ES8311 audio, gamma-corrected dimming, per-LED effects, a palette longer than
+- **ES8311 codec / FM8002E amp audio, gamma-corrected dimming, per-LED effects, a palette longer than
   four entries** — planned work, see [ROADMAP.md](ROADMAP.md) and
   [STATUS.md](STATUS.md).
 

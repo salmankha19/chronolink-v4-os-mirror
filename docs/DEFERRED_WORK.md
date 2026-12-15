@@ -106,11 +106,19 @@ Outcome:
   `defined(CONFIG_CHRONOLINK_TEST_HOOKS)` alias arm in `svc_http.c` (the plain
   `CHRONOLINK_TEST_HOOKS` macro is what `env:single_mcu_test` defines, which is
   what .clinerules requires).
-- **Neighbouring Kconfigs:** `BOARD_LCD_*` live; `BOARD_I2C_SDA`/`_SCL`
-  **removed 2026-12-12** — they were always shadowed by the PDL symbols, so
-  they never fed a pin (see "Pin sources" in .clinerules and STATUS.md, "the
-  two neighbouring Kconfigs"); `BOARD_AUDIO_*` dead = known issue 12;
-  `AUDIO_TEST_ENABLE` live.
+- **Neighbouring Kconfigs:** `BOARD_I2C_SDA`/`_SCL` **removed 2026-12-12** —
+  they were always shadowed by the PDL symbols, so they never fed a pin (see
+  "Pin sources" in .clinerules and STATUS.md, "the two neighbouring Kconfigs").
+  **All four `BOARD_LCD_*` and all four `BOARD_AUDIO_*` entries, and with them
+  the whole `main/Kconfig.projbuild` file, were removed 2026-12-14** together
+  with `PDL_PIN_I2C_SCL/_SDA` in the HAL Kconfig: once the ES3C40P rig became
+  a second board, a Kconfig default could no longer follow the `-D BOARD_*`
+  flag that selects the board (on the rig those defaults would have driven
+  V4 pads — GPIO16 is the rig's I2C SDA). V4 effective values are unchanged
+  (10 / 4 / 16 / 8 for the LCD control pins, 17 / 18 for I2C).
+  `AUDIO_TEST_ENABLE` and `PDL_I2C_FREQ_HZ` are live/kept; see the STATUS.md
+  entry "ES3C40P rig pin map + board capabilities folded into the board
+  headers".
 - Per-symbol register added to [hal.md](hal.md) section 8, as this item asked.
 
 **The rule is now codified, the two decisions are not.**
@@ -122,7 +130,7 @@ Neither is a defect in shipped behaviour.
 | Open decision | What changing it would move | Gate that unblocks it |
 |---|---|---|
 | **`PDL_I2C_FREQ_HZ` ownership** (wire, or delete and record 400 kHz) | Wiring it moves the bus from the driver's own 400 kHz to the Kconfig value — 100 kHz today — for the RTC, three sensors and the touch panel. Deleting it contradicts the pin map, which is why neither was done inside an audit. | A bench run of `bringup.md` stage 6 (sensors + RTC) **and** the touch poll at 100 kHz, plus a decision that the driver should stop owning its own rate. Then wire it (one line, `hal_i2c_esp32.c:46-47`) or delete the symbol and keep 400 kHz explicit. |
-| **Legacy pin-source consolidation** — `BOARD_I2C_SDA`/`_SCL` **removed 2026-12-12**; `BOARD_AUDIO_*` (= issue 12) remains | Removing or renaming a Kconfig symbol changes what a user's persisted `sdkconfig` holds; a migration that silently re-defaults a pin is worse than the duplication. | For the I2C half the gate was met without a deprecation release: the removed symbols never reached a pin (always shadowed by `CONFIG_PDL_PIN_I2C_*`), so no persisted value could re-default one, and the PDL symbols kept 17/18 unchanged. `BOARD_AUDIO_*` still needs the menu-tree migration (new symbol + `default` carrying the old value, old entry deprecated for one release) **and** a schematic/board check that the migrated defaults match the KiCad pinout. |
+| **Legacy pin-source consolidation** — **CLOSED 2026-12-14**: `BOARD_I2C_SDA`/`_SCL` removed 2026-12-12; `BOARD_LCD_*`, `BOARD_AUDIO_*` and the whole `main/Kconfig.projbuild` removed 2026-12-14 with `PDL_PIN_I2C_SCL/_SDA` | Removing or renaming a Kconfig symbol changes what a user's persisted `sdkconfig` holds. | Met without a deprecation release because the removed symbols either never reached a pin (always shadowed by a PDL macro) or carried a default equal to the board-header value they are now resolved from — so no persisted value could re-default a pin. The three persisted `sdkconfig.single_mcu*` files and the tracked `sdkconfig.single_mcu_rig` were deleted in the same change, and `board_pins.h`'s two `PDL_STATIC_ASSERT`s remain as a tripwire for a restored stale file. Any local menuconfig override of the old `BOARD_LCD_*` pins must be re-expressed as a board-header edit. |
 
 **Follow-up registered — CI lint for this class of defect.** Not scheduled; add
 to CI when the build pipelines next change:
@@ -144,7 +152,8 @@ to CI when the build pipelines next change:
    `main/Kconfig.projbuild` together with the `#elif` arms in `board_pins.h`;
    the PDL symbols and the 17/18 literals are unchanged. Do not introduce a
    third source.
-3. Delete or wire `BOARD_AUDIO_*` (known issue 12).
+3. `BOARD_AUDIO_*` (known issue 12): **done 2026-12-14** — deleted with
+   `main/Kconfig.projbuild`; no driver ever read them.
 
 **Reconfigure reminder:** both code changes touch a *component*
 `CMakeLists.txt`, which PlatformIO's `is_cmake_reconfigure_required()` does not

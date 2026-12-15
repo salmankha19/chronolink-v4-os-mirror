@@ -27,8 +27,10 @@ document. Do not leave the disagreement in place.
   success (Constitution §12).
 - Keep boot order: logging, factory-reset check, NVS, FATFS, OTA log,
   `HAL_Init`, `core_os_init`, `core_os_start`.
-- Pins come from `pdl_pins.h`. Do not invent pins or add a second
-  Kconfig entry for a pin that already has one.
+- Pins come from the board header (`pdl_pins_<board>.h`) reached through
+  the `pdl_pins.h` dispatcher. Do not invent pins, add a second pin header,
+  or add a Kconfig entry for a pin. Board selection is a PlatformIO `-D BOARD_*`
+  build flag, never a Kconfig entry (`docs/boards.md`).
 - Config-driven behaviour: the intended user-facing control path is
   the web UI (not built). Buttons on the PCB are development-only.
 

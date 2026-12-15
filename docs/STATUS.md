@@ -1967,8 +1967,8 @@ Symbol by symbol (all paths relative to the repo root, verified 2026-12-08):
 | `CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` | int | 8 | **KEEP** (live) | `src/hal_display_st7796s.c:83-89` -> `FILL_CHUNK_PIXELS` (`:94`) -> `_Static_assert` (`:114-117`) | none |
 | `CHRONOLINK_HAL_ST7796S_WIDTH` | int | 320 | **KEEP** (live) | `include/hal_display_st7796s.h:42-48` | none |
 | `CHRONOLINK_HAL_ST7796S_HEIGHT` | int | 480 | **KEEP** (live) | `include/hal_display_st7796s.h:50-56` | none |
-| `PDL_PIN_I2C_SCL` | int | 17 | **KEEP — suspicion refuted** | `include/pdl_pins.h` (`PDL_PIN_I2C_SCL`) -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback | none |
-| `PDL_PIN_I2C_SDA` | int | 18 | **KEEP — suspicion refuted** | `include/pdl_pins.h` (`PDL_PIN_I2C_SDA`) -> `src/hal_i2c_esp32.c:69` -> `.sda_io_num` (`:110`); `include/board_pins.h:51-59` | none |
+| `PDL_PIN_I2C_SCL` | int | 17 | **REMOVED 2026-12-14** (was KEEP — suspicion refuted) | `include/pdl_pins.h` (`PDL_PIN_I2C_SCL`) -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback. Now a plain literal in the board header (V4 17, rig 15) | none |
+| `PDL_PIN_I2C_SDA` | int | 18 | **REMOVED 2026-12-14** (was KEEP — suspicion refuted) | `include/pdl_pins.h` (`PDL_PIN_I2C_SDA`) -> `src/hal_i2c_esp32.c:69` -> `.sda_io_num` (`:110`); `include/board_pins.h:51-59`. Now a plain literal in the board header (V4 18, rig 16) | none |
 | `PDL_I2C_FREQ_HZ` | int | 100000 | **WIRE (dead)** | stated in three headers, anchored on the symbol rather than a line: `PDL_I2C_FREQ_HZ` in `include/pdl_pins.h`, `BOARD_I2C_FREQ_HZ` in `include/board_pins.h:74-82`, and the HIL mirror in `components/hil/include/pin_config.h:39-42`; consumed by **none** — `src/hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000` and `:114` uses that | see "proven wiring" below; this is known issue 2 |
 
 **`ALLOW_STUB_BACKENDS` gate — confirmed working.** A production build cannot
@@ -1997,9 +1997,9 @@ cannot be turned). All are harmless today; two are now gone:
 
 | Symbol(s) | File | Classification | Evidence |
 |---|---|---|---|
-| `BOARD_LCD_CS/DC/RST/BL` | `main/Kconfig.projbuild` | **KEEP** (live) | `include/board_pins.h:8-38` -> `src/hal_display_st7796s.c:205-213`, `:386-388`, `:465` (`.spics_io_num = BOARD_LCD_CS`), `components/hil/include/pin_config.h:31-34` |
-| `BOARD_I2C_SDA` / `BOARD_I2C_SCL` | `main/Kconfig.projbuild` | **REMOVED 2026-12-12** | was a second source for a pin that already has one: read only in the `#elif` arms of `include/board_pins.h`, reachable only while `CONFIG_PDL_PIN_I2C_*` was absent, and the HAL Kconfig defines those unconditionally; `hal_i2c_esp32.c` reads `pdl_pins.h`, never `board_pins.h`, for I2C. Both `config` entries are gone, as are all three `#elif` arms (SDA, SCL, and `CONFIG_BOARD_I2C_FREQ_HZ` — a symbol no Kconfig ever declared). The macros `BOARD_I2C_SDA`/`_SCL` remain in `board_pins.h`, resolved from `CONFIG_PDL_PIN_I2C_SDA`/`_SCL` with 18/17 as literals fallback, so the generated `sdkconfig.h` still resolves SCL 17 / SDA 18 / 100000 Hz |
-| `BOARD_AUDIO_I2S_BCLK/WS/DOUT`, `BOARD_AUDIO_SD_MODE` | `main/Kconfig.projbuild` | **dead, already recorded** | known issue 12; the only mentions are the comments at `include/pdl_pins.h` (the `PDL_PIN_AUDIO_SD_MODE` block) and `src/hal_audio_max98357a.c:34`. No driver reads them |
+| `BOARD_LCD_CS/DC/RST/BL` | `main/Kconfig.projbuild` | **REMOVED 2026-12-14** (was KEEP — live) | **live** at the audit: `include/board_pins.h:8-38` -> `src/hal_display_st7796s.c` (`.spics_io_num = BOARD_LCD_CS`, DC/RST/BL). Removed six days later for a different reason — a Kconfig default cannot follow the `-D BOARD_*` flag: on the rig it would have driven CS 10 / DC 4 / RST 16 / BL 8, and GPIO16 is the rig's I2C SDA. `board_pins.h` still resolves `BOARD_LCD_*` from `PDL_PIN_*` and its two asserts catch a stale persisted sdkconfig. V4 effective values unchanged: 10 / 4 / 16 / 8. See "ES3C40P rig pin map + board capabilities…" |
+| `BOARD_I2C_SDA` / `BOARD_I2C_SCL` | `main/Kconfig.projbuild` | **REMOVED 2026-12-12** | was a second source for a pin that already has one: read only in the `#elif` arms of `include/board_pins.h`, reachable only while `CONFIG_PDL_PIN_I2C_*` was absent, and the HAL Kconfig defines those unconditionally; `hal_i2c_esp32.c` reads `pdl_pins.h`, never `board_pins.h`, for I2C. Both `config` entries are gone, as are all three `#elif` arms (SDA, SCL, and `CONFIG_BOARD_I2C_FREQ_HZ` — a symbol no Kconfig ever declared). The macros `BOARD_I2C_SDA`/`_SCL` remain in `board_pins.h`, resolved from `CONFIG_PDL_PIN_I2C_SDA`/`_SCL` with 18/17 as literals fallback, so the generated `sdkconfig.h` still resolves SCL 17 / SDA 18 / 100000 Hz. Since 2026-12-14 they alias `PDL_PIN_I2C_SDA`/`_SCL` directly (the `CONFIG_PDL_PIN_I2C_*` symbols are gone too) |
+| `BOARD_AUDIO_I2S_BCLK/WS/DOUT`, `BOARD_AUDIO_SD_MODE` | `main/Kconfig.projbuild` | **REMOVED 2026-12-14** (was: dead, known issue 12 — closed) | deleted with the whole file `main/Kconfig.projbuild`. No driver ever read them; the audio HAL reads `PDL_PIN_I2S_*` / `PDL_PIN_AUDIO_SD_MODE` from the board header |
 | `AUDIO_TEST_ENABLE` (+1) | `components/audio_test/Kconfig` | **KEEP** (live) | `components/audio_test/CMakeLists.txt:6`, `main/main.c:55`, `:262` |
 
 **The review's claim — verdict.** _"The ST7796S `target_compile_definitions`
@@ -2308,6 +2308,139 @@ sees what is handed *to* a builder: a producer that truncates the line itself
 first -- `face0_parchment.c`'s `snprintf` into `char[DF_CMD_TEXT_MAX + 1]`,
 `ui_producer.c`'s 15-character SSID -- is still silent, and bounding a producer's
 own formatting is a separate job.
+
+### ES3C40P rig pin map + board capabilities folded into the board headers (2026-12-14, branch `feat/es3c40p-stage1`)
+
+RIG Stage 1. The rig environments (`single_mcu_rig`, `single_mcu_rig_test`,
+`single_mcu_rig_debug`) compile again: `pdl_pins_es3c40p.h` is populated and
+its `#error` placeholder is gone. No V4 pin value changed.
+
+**Rig pin map** (source: ES3C40P spec §4.2, manufacturer IO-allocation
+worksheet, `board_connections.json/md`; the manufacturer's example configs are
+NOT a source — one puts the LCD reset on GPIO18, which is the touch reset).
+Golden-reference asserts pin every value and every sentinel:
+
+| Function | Rig value | Note |
+|---|---|---|
+| SPI SCLK / MOSI / MISO / CS | 12 / 11 / 13 / 10 | native SPI2 IOMUX quartet, as on V4 |
+| TFT DC / BL | 46 / 45 | both strapping pins (boot mode / VDD_SPI select) |
+| TFT RST | `-1` | sentinel: panel RESET tied to CHIP_PU; driver uses SWRESET |
+| SD CS | `-1` | sentinel: SDIO 4-bit, no driver (stage 2) |
+| I2C SCL / SDA | 15 / 16 | the XTAL_32K_P/N pads; no 32 kHz crystal fitted |
+| I2S BCLK / WS / DOUT | 5 / 7 / 6 | into the **ES8311** codec (I2C 0x18 on the shared bus, MIC ADC in); its analog output feeds the **FM8002E** amp -> speaker. Two chips in series, both fitted |
+| `PDL_PIN_AUDIO_SD_MODE` | `-1` | sentinel: FM8002E `/SHUTDOWN` on GPIO1 (active low, R26 pull-up) is not firmware-owned — `1` would enable the amp |
+| WS2812B DIN | 42 | |
+| Touch RST / INT | 18 / 17 | |
+| `PDL_PIN_LED_STATUS` / `PDL_PIN_RTC_INT` | `-1` | no status LED; RTC breakout unfitted |
+| `PDL_PIN_SAFE_MODE` | `0` | BOOT key on GPIO0 (spec §4.2 "Button IO0", `board_connections.json` `"boot_active_low": 0`, IO worksheet GPIO0 = BOOT); development/recovery only, no firmware path reads it — kept so validation and the PINDBG dump cover GPIO0 |
+
+Rig capabilities: all four fitted-part flags are 0 (breakout not fitted). The
+RTC driver still probes 0x68 and soft-fails; the sensor drivers are not
+registered until the flags are flipped to 1.
+
+**Capabilities moved from `pdl_capabilities.h` (deleted) into both board
+headers**, reached through `pdl_pins.h`. Live flags moved unchanged
+(`PDL_HAS_RTC_DS3231M` 1/0, `PDL_HAS_SENSOR_SHT4X` 1/0, `_BME280` 0/0,
+`_VEML7700` 1/0). Zero-consumer flags **deleted, not moved**:
+`PDL_HAS_DISPLAY_ST7796` (its only reader was a log line, `pdl_board_esp32.c:653`),
+`PDL_HAS_DISPLAY_MAX7219`, `PDL_HAS_WIFI`, `PDL_HAS_BLE`,
+`PDL_HAS_AUDIO_MAX98357A`. New `PDL_HAS_DFPLAYER` (0/0) feeds
+`g_board_info.has_dfplayer`. `g_board_info` now derives every field from the
+board header plus `PDL_BOARD_ID` / `PDL_BOARD_NAME` (no literals); `name` is
+`PDL_BOARD_NAME` (`"ChronoLink V4"`, was `"ChronoLink V4 (ESP32-S3)"`, and
+nothing reads it). `PDL_BOARD_ES3C40P_RIG` added to `pdl_board_id_t`.
+
+**Kconfig pin removal (CHECKLIST ANSWERS).** (a) class: fixed board facts.
+(b) intent source: the board schematic → resolver: the board header selected
+by `-D BOARD_*` → consumers: `hal_i2c_esp32.c` (`PDL_PIN_I2C_*`),
+`hal_display_st7796s.c` via `board_pins.h` (`BOARD_LCD_*`), `hil/pin_config.h`
+(`PIN_DISPLAY_*`, `PIN_I2C_*`); the audio pins are read only as
+`PDL_PIN_I2S_*` / `PDL_PIN_AUDIO_SD_MODE` by `hal_audio_max98357a.c`.
+(c) grep both directions found the expected
+duplicate, plus one **wrong expectation**: `BOARD_LCD_CS/DC/RST/BL` were *live*
+(`board_pins.h:8-38` → `hal_display_st7796s.c`), not dead. They were removed
+anyway, with `main/Kconfig.projbuild` (the whole file — its remaining entries
+were the dead `BOARD_AUDIO_*`), because a Kconfig default cannot follow the
+`-D BOARD_*` flag: on the rig those defaults would have driven CS 10 / DC 4 /
+RST 16 / BL 8 and **GPIO16 is the rig's I2C SDA**, and the CS/DC asserts would
+have failed the build. `components/chronolink_hal/Kconfig` lost
+`PDL_PIN_I2C_SCL/_SDA` (its menu is now "Chronolink HAL I2C Bus", holding only
+`PDL_I2C_FREQ_HZ`, which is kept and still unconsumed — issue 2).
+(d) no second source left; `board_pins.h` aliases straight onto the board
+header and keeps its two `PDL_STATIC_ASSERT`s as a stale-sdkconfig tripwire;
+`pin_config.h:39-41` now aliases `BOARD_I2C_FREQ_HZ` instead of restating
+`CONFIG_PDL_I2C_FREQ_HZ` + 100000. (e) **effective V4 values, before → after:**
+CS 10 → 10, DC 4 → 4, RST 16 → 16, BL 8 → 8, SCL 17 → 17, SDA 18 → 18, I2C
+frequency 100000 → 100000 (still unused by the driver). Persisted
+`sdkconfig.single_mcu`, `_test`, `_debug` and the tracked
+`sdkconfig.single_mcu_rig` were deleted (build artifacts; all four held the
+removed `CONFIG_BOARD_*` / `CONFIG_PDL_PIN_I2C_*` lines) and
+`sdkconfig.single_mcu_rig*` added to `.gitignore`. (f) no behaviour change on
+V4; the rig's behaviour is unverified by definition (**bench gate**: `pio run -e
+single_mcu_rig`, then `docs/bringup.md` stages 0/1/2). (g) docs updated:
+`boards.md`, `hardware.md`, `CONFIGURATION_RULES.md`, `hal.md`, `hil.md`,
+`boot.md`, `bringup.md`, `Architecture.md`, `DEFERRED_WORK.md`, this file.
+(h) no component `CMakeLists.txt` change.
+
+**Pin sentinel handling added so the rig boots.** `pdl_board_esp32.c`: the
+display pin block required a non-zero RST mask and returned
+`ESP_ERR_INVALID_ARG` for `-1` (boot halt); RST is now optional (mask built
+from whichever pins exist) and the `-1` sentinels are `>= 0`-guarded in
+`validate_pdl_pins()` (RST, and BL for consistency). `hal_display_st7796s.c`:
+when `BOARD_LCD_RST < 0` the init issues `SWRESET` (0x01) after SPI init and
+waits the datasheet's **120 ms** before `st7796s_run_init_sequence()`; the V4
+GPIO-reset path is unchanged and sends no extra byte. Verified by reading only
+— the host suites and both firmware envs still need a run (GATE).
+
+Night lamp: `HIL_NIGHTLAMP_LED_COUNT` is **1** (was 8) for all three rig envs,
+including the dev-only `single_mcu_rig_debug` in `platformio.local.ini`.
+
+### Multi-board dispatcher verified; docs promoted to authoritative reference (2026-12-15, branch `docs/multi-board-guide`)
+
+Multi-board dispatcher verified: **V4 byte-identical**, the rig environment
+builds clean, and the host suites pass (`gfx_font_host_tests` with
+`-DBOARD_V4`, `display_faces_host_tests`, `svc_backlight_host_tests`,
+`prayer_host_tests`). This change is documentation only; no code was touched.
+
+The docs are now the authoritative reference for anyone adding a board or
+reading the architecture:
+
+- [boards.md](boards.md) rewritten as the definitive guide: Architecture
+  Overview, Available Boards (with key differences), Building for a Board (all
+  six environments), a six-step "How to Add a New Board" procedure (header,
+  dispatcher, PlatformIO envs, `pdl_board.h` enum, docs, verify), Common
+  Pitfalls, Pin Validation, Capability System and Stage-2 Deferrals.
+- [hardware.md](hardware.md): board selection is a PlatformIO `-D BOARD_*`
+  flag; Kconfig holds build-time preferences (console, display backend,
+  `PDL_I2C_FREQ_HZ`), not the board. Pin-source wording corrected to the board
+  headers (`pdl_pins_v4.h` via `pdl_pins.h`).
+- [bringup.md](bringup.md): `0.1.1 Multi-Board Builds` explains the dispatcher,
+  the env selection commands and why the rig build omits audio/SD/RTC; the
+  expected serial table now includes `Board: <PDL_BOARD_NAME>`; the rig BOOT key
+  on GPIO0 is noted. Corrected two stale statements: the backlight is not driven
+  by `pdl_board_init()` (it is dark until `svc_backlight_start()` applies the
+  level), and the rig's headless debug env is `single_mcu_rig_debug`.
+- [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md): section 1 gains a "Board
+  selection" subsection; sections 3 and 8 cross-reference boards.md; section 3
+  states the board headers are the single pin source.
+- [hal.md](hal.md): dispatcher and board headers named in section 1, HAL drivers
+  documented as board-agnostic readers of `PDL_PIN_*` in section 3, section 4
+  pin table labelled as V4, section 8 notes the capability system is not
+  Kconfig.
+- [Architecture.md](Architecture.md) section 1.1: dispatcher pattern and file
+  tree; section 6 gains a "new board" bullet.
+- `.clinerules`: new "Board Selection" section.
+
+Supported boards at this snapshot:
+
+| Board | Flag | PlatformIO envs | Status |
+|-------|------|-----------------|--------|
+| ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test`, `single_mcu_debug` (dev-only) | Production; V4 byte-identical |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, **hardware verification pending** |
+
+Deferred (stage 2): ES8311 codec driver (and the FM8002E amp gate), SDIO
+support, RTC/sensor breakout wiring, and display backend unification into the
+board headers -- details in [boards.md](boards.md) "Stage-2 Deferrals".
 
 ### Test Harness (v1)
 
@@ -2705,7 +2838,7 @@ this, and is it proven?"
 | Layer | Component / driver | Built | Hardware verification |
 |---|---|---|---|
 | 0 | `partitions.csv` (root) | yes (build input) | OTA slot selection exercised by an upload |
-| 1 | PDL: `pdl_pins.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is) |
+| 1 | PDL: `pdl_pins.h` (dispatcher) + `pdl_pins_<board>.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is). V4 pin map verified; the ES3C40P rig map builds with golden asserts but is **pending** on real rig hardware |
 | 2 | `chronolink_hal` — RTC DS3231SN | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
 | 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them, and the has-drawn bit that gates recovery (`HAL_GFX_EverDrawn()`) |
@@ -2902,16 +3035,13 @@ Verify each against hardware or datasheet before fixing.
     time).
 11. **Build hygiene:** `IDF_PATH` include hacks in the HAL CMake,
     global `-I` in `platformio.ini`, coredump off.
-12. **main/Kconfig.projbuild `CONFIG_BOARD_AUDIO_*` entries are dead.**
-    BOARD_AUDIO_I2S_BCLK, BOARD_AUDIO_I2S_WS, BOARD_AUDIO_I2S_DOUT,
-    and BOARD_AUDIO_SD_MODE are not read by any driver. The HAL audio
-    driver reads pins from pdl_pins.h (PDL_PIN_I2S_*), not from these
-    Kconfig entries. Leave the entries in place for now (removing them
-    changes the menuconfig menu tree and would need a migration note);
-    either delete them or wire them into the HAL in a future PR.
-    BOARD_AUDIO_SD_MODE has been corrected to `2` (it defaulted to `-1`,
-    contradicting the pin map) and its help text now says it is a
-    legacy duplicate; the other three still carry their PCB values.
+12. **main/Kconfig.projbuild `CONFIG_BOARD_AUDIO_*` entries were dead
+    (CLOSED 2026-12-14).** BOARD_AUDIO_I2S_BCLK, BOARD_AUDIO_I2S_WS,
+    BOARD_AUDIO_I2S_DOUT, and BOARD_AUDIO_SD_MODE were not read by any driver
+    (the HAL audio driver reads pins from the board header, `PDL_PIN_I2S_*`).
+    Deleted together with the whole `main/Kconfig.projbuild` file, which had
+    nothing else left in it after the `BOARD_LCD_*` removal; see "ES3C40P rig
+    pin map + board capabilities folded into the board headers".
 
 13. **NTP needs `CONFIG_LWIP_SNTP_MAX_SERVERS=3`.** `svc_time` configures
     three servers (`time`/`ntp_server_0..2`); LwIP's SNTP keeps only
@@ -3157,7 +3287,12 @@ stay stable.
    "usable only on a no-PSRAM part" note is gone. The "one image on both"
    constraint that used to sit here was a **platform** question -- V4 vs the
    ES3C40P rig -- not a BOM one. Nothing here needs an owner.
-2. **Pin source of truth:** `pdl_pins.h` only, or Kconfig-overridable?
+2. **Pin source of truth — CLOSED 2026-12-14 (kept for traceability).** Fixed
+   board facts live in the per-board headers (`pdl_pins_v4.h`,
+   `pdl_pins_es3c40p.h`) selected by the `pdl_pins.h` dispatcher from the
+   PlatformIO `-D BOARD_*` flag; the Kconfig pin entries were deleted
+   (`docs/boards.md`, `docs/CONFIGURATION_RULES.md` section 3). Nothing here
+   needs an owner.
 3. **Service access to display:** allow services to use the display
    HAL directly, or add a HIL graphics adapter?
 4. **Degradation policy:** which devices are mandatory vs optional?
@@ -3166,7 +3301,8 @@ stay stable.
    It listed SD_MODE on IO1, which matched the pre-final revision (R15
    fitted, R21 DNP) but is superseded by the final PCB: SD_MODE is IO2
    there and IO1 drives the WS2812B night lamp. Regenerate from the
-   final schematic; `pdl_pins.h` is the reference.
+   final schematic; the board headers (`pdl_pins_v4.h` / `pdl_pins_es3c40p.h`,
+   reached through `pdl_pins.h`) are the reference.
 6. **Console primary port — CLOSED 2026-12-12 (kept for traceability).**
    `sdkconfig.defaults` now selects `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` as
    the **primary** console, and all three persisted configs

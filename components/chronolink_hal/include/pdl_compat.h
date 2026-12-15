@@ -12,10 +12,11 @@
    its entire body and leave every PDL_PIN_* macro undefined. */
 #include "pdl_pins.h"
 
-#ifndef PDL_CAPABILITIES_H
-#define PDL_CAPABILITIES_H
-#include "pdl_capabilities.h"
-#endif
+/* pdl_capabilities.h is gone (2026-12-14). The PDL_HAS_* capability flags
+   live in the board header that pdl_pins.h selects, so including pdl_pins.h
+   above is the one way to reach them -- there is no capability header to
+   include any more, and re-adding one would put a board fact back outside the
+   board header. */
 
 #ifndef PDL_PARTITIONS_H
 #define PDL_PARTITIONS_H

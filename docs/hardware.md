@@ -1,7 +1,8 @@
 # Hardware notes
 
-Facts here are copied from the tree (`components/chronolink_hal/include/pdl_pins.h`,
-`sdkconfig.defaults`, `docs/STATUS.md`) or are datasheet facts about the parts.
+Facts here are copied from the tree (`components/chronolink_hal/include/pdl_pins.h`
+and the selected board header, `pdl_pins_v4.h`, `sdkconfig.defaults`,
+`docs/STATUS.md`) or are datasheet facts about the parts.
 If a line disagrees with the schematic, the schematic wins — fix this file.
 
 The bench procedure that exercises everything below, in order and with pass
@@ -38,8 +39,17 @@ board header is the only place that target's pin numbers are defined, and
 `board_pins.h` / `pdl_board_esp32.c` (`Architecture.md` layer 1,
 [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) §3) read the resolved macros.
 Board selection is a build-flag choice, never a Kconfig entry and never a
-pin-map edit; the rig environments fail to compile with an `#error` until their
-pinout exists. See [boards.md](boards.md) for the full multi-board model.
+pin-map edit. Kconfig is for build-time preferences that apply to every board
+(the console, `CONFIG_ESP_CONSOLE_*`; the display backend choice; the I2C
+frequency `PDL_I2C_FREQ_HZ`), not for which board is being built. The header also carries the board's **capability facts**
+(`PDL_HAS_*`, `PDL_BOARD_ID`, `PDL_BOARD_NAME`) -- there is no
+`pdl_capabilities.h` since 2026-12-14 -- and there is no Kconfig pin menu
+either (`main/Kconfig.projbuild` was deleted the same day). Both headers are
+populated: the rig map comes from ES3C40P spec §4.2 / the IO-allocation
+worksheet / `board_connections`, with a `-1` sentinel for every function the
+rig does not have (TFT RST tied to CHIP_PU, SD CS, amp gate, status LED, RTC
+INT, safe-mode button); it has **not** been verified on real rig hardware yet.
+See [boards.md](boards.md) for the full multi-board model.
 
 Consequence for the adhan path: `svc_audio`'s buffers and the libhelix decoder
 state are internal RAM only. Moving them into PSRAM is a feature change with a
@@ -108,13 +118,13 @@ in `sdkconfig`. The two sub-cases differ in why:
 
 There is no PSRAM-less part on this board on which they would become usable, so
 the prohibition is unconditional -- not "usable only on a no-PSRAM part". Keep
-them out of `pdl_pins.h`, out of every Kconfig pin list and off the PCB netlist.
+them out of `pdl_pins_v4.h`, out of every Kconfig pin list and off the PCB netlist.
 
 **IO39-IO42 are reserved for J3** (`JTAG_01x06`, **DNI**), reached through
 **R16-R19 (100 R)**. The ESP32-S3 also exposes JTAG over the same native USB
 used for the console (§1.3), so a fitted J3 is redundant -- and firmware must
 not claim these four pads for a function, or a populated J3 plus probe would
-contend with it. Keep them out of `pdl_pins.h` and every Kconfig pin list too.
+contend with it. Keep them out of `pdl_pins_v4.h` and every Kconfig pin list too.
 
 ### 1.3 Serial and debug connectors
 
@@ -141,7 +151,8 @@ is already on J1.
 
 ## 2. Audio chain (MAX98357A)
 
-I2S pins (authoritative source: `pdl_pins.h`):
+I2S pins (authoritative source: `pdl_pins_v4.h`, reached through the
+`pdl_pins.h` dispatcher):
 
 | Signal | Pin | Notes |
 |---|---|---|
@@ -172,8 +183,8 @@ applies a 0.70 (-3.1 dB) software ceiling instead of digital full scale
 
 ### 2.1 Firmware SD_MODE control (implemented)
 
-1. `components/chronolink_hal/include/pdl_pins.h` defines
-   `PDL_PIN_AUDIO_SD_MODE 2`. **This is the only pin source**;
+1. `components/chronolink_hal/include/pdl_pins_v4.h` (via the `pdl_pins.h`
+   dispatcher) defines `PDL_PIN_AUDIO_SD_MODE 2`. **This is the only pin source**;
    `docs/hal.md` §4, `pdl_board_esp32.c`'s pin dump and this section follow it.
 2. `pdl_board_init()` (`pdl_board_esp32.c`) configures GPIO2 as an output and
    drives it low before anything else touches audio. It also validates the pin
@@ -228,9 +239,11 @@ LED so the pulse train stays clean.
 **LED1**; its `DOUT` is **NC**, so a chain is physically impossible on this PCB
 -- there is no far end. The firmware default is `HIL_NIGHTLAMP_LED_COUNT` =
 **1** (`components/hil/include/led_api.h:26`), so one frame is a single 24-bit
-pixel: three bytes on the wire, describing exactly the fitted hardware. It stays
-an `#ifndef` default, so a longer strip (clipped onto the ES3C40P rig, or a
-future board that routes `DOUT`) overrides it with
+pixel: three bytes on the wire, describing exactly the fitted hardware. The
+ES3C40P rig environments set the same value explicitly (`-D
+HIL_NIGHTLAMP_LED_COUNT=1`, `platformio.ini`), matching the single fitted
+pixel on the rig (DIN on GPIO42). It stays an `#ifndef` default, so a strip
+clipped onto a rig or a future board that routes `DOUT` overrides it with
 `-DHIL_NIGHTLAMP_LED_COUNT=n` plus a rebuild. `main/main.c`'s "whole lamp"
 wording is about the HIL's broadcast policy, not about the fitted count.
 
