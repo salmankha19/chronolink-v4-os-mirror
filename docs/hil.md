@@ -16,7 +16,8 @@ services, so services do not depend on HAL types or ESP-IDF headers.
 HIL here is a set of **thin adapters** over `chronolink_hal`. Each
 function converts `hal_status_t` into `bool` and, where needed,
 converts types. Which physical driver runs is decided by HAL Kconfig
-and `pdl_capabilities.h`, not by HIL.
+and the `PDL_HAS_*` capability flags in the selected board header
+(`pdl_pins.h`), not by HIL.
 
 It is **not**:
 
@@ -45,7 +46,7 @@ current behaviour.
 | `gpio_api.h` | `gpio_init`, `gpio_write`, `gpio_read` | Raw digital pins |
 | `i2c_api.h` | `i2c_init`, `i2c_write`, `i2c_read` | **Single bus only**; `bus_id` and `freq_hz` are ignored (non-zero `bus_id` logs a warning). Raw transfers without register addressing |
 | `spi_api.h` | `spi_init`, `spi_transfer` | Known limitation: `bus_id` is used as the chip-select pin and speed is the HAL default. Fine for one device; not a real multi-device API |
-| `pin_config.h` | `PIN_DISPLAY_*`, `PIN_I2C_*`, `PIN_AUDIO_*` | Aliases for the board pins. **Its fallback values for the audio pins (26/25/27) are wrong for this PCB** (should be 47/48/21). Those fallbacks are only reached if `CONFIG_BOARD_AUDIO_*` is undefined — if you ever see them in use, that is a Kconfig bug, not a working configuration |
+| `pin_config.h` | `PIN_DISPLAY_*`, `PIN_I2C_*` | Aliases for the board pins: `PIN_DISPLAY_CS/DC/RST/BL` from `BOARD_LCD_*`, `PIN_I2C_SDA/SCL` from `BOARD_I2C_*`, `PIN_I2C_FREQ_HZ` from `BOARD_I2C_FREQ_HZ` (one chain back to `pdl_pins_<board>.h`; 2026-12-14). The audio pins are **not** aliased here -- they are `PDL_PIN_I2S_*` / `PDL_PIN_AUDIO_SD_MODE` in the board header, and the old 26/25/27 fallbacks are gone with the `CONFIG_BOARD_AUDIO_*` entries they belonged to |
 
 ---
 

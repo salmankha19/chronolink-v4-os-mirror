@@ -15,10 +15,13 @@ code, the code wins - fix the document.
 capability flags, pin validation, initial pin direction and level.
 
 Files: `pdl_pins.h` (the board **dispatcher**), the board headers it selects
-(`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`, ...), `pdl_capabilities.h`,
-`pdl_partitions.h`, `pdl_board.h`, `pdl_compat.h`, `board_pins.h`,
-`pdl_board_esp32.c`. Board selection is a PlatformIO `-D BOARD_*` build flag;
-see [boards.md](boards.md).
+(`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`, ...), `pdl_partitions.h`,
+`pdl_board.h` (the `pdl_board_id_t` enum and `pdl_board_info_t`), `pdl_compat.h`,
+`board_pins.h`, `pdl_board_esp32.c`. Board
+selection is a PlatformIO `-D BOARD_*` build flag; see [boards.md](boards.md).
+The capability flags (`PDL_HAS_*`) live in the board headers since 2026-12-14
+(the separate `pdl_capabilities.h` was deleted); `PDL_BOARD_NAME` and
+`PDL_BOARD_ID` live there too.
 
 **HAL (Hardware Abstraction Layer)** - drivers that touch hardware.
 Never calls services, kernel, or application code.
@@ -57,7 +60,8 @@ typedef enum {
 5. `HAL_RTC_Init()` - soft-fail if no DS3231SN answers (the driver and its log
    strings keep the older DS3231M name); skipped when I2C is down
 6. `HAL_Display_Init()` - **fatal on configured backend failure**
-7. Sensor registration (per `pdl_capabilities.h`) + `HAL_Sensors_Init()`
+7. Sensor registration (per the `PDL_HAS_SENSOR_*` flags in the board header
+   reached through `pdl_pins.h`) + `HAL_Sensors_Init()`
 8. Audio is **not** initialised here. `svc_audio` (HIL `audio_init` ->
    `HAL_Audio_Init`) brings I2S up on its own task at the first adhan and
    `audio_deinit` takes it down afterwards, so no idle I2S channel exists
@@ -88,11 +92,27 @@ typedef enum {
     leaving it open for the uptime, and then creates its AUTO task (idle until
     `auto_brightness` is on). Costs no delay.
 
+**Board-agnostic HAL.** The init order above never names a GPIO: every HAL driver
+reads the `PDL_PIN_*` macros from the board header selected by `pdl_pins.h` --
+directly in `hal_i2c_esp32.c`, `hal_spi_esp32.c`, `hal_backlight.c`,
+`hal_ws2812b.c`, `hal_touch_ft6336u.c` and `hal_init.c`, and through
+`board_pins.h` in `hal_display_st7796s.c` and `hal_audio_max98357a.c`. The board
+header provides the values; a `-1` sentinel makes a driver return `HAL_ERR_DEV`
+for a pin it needs, or skip it where the hardware allows (the display skips the
+GPIO reset pulse and issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`). Pin
+validation is in section 4 and [boards.md](boards.md) "Pin Validation".
+
 Full per-step rationale is in [boot.md](boot.md).
 
 ---
 
-## 4. Pin map (from `pdl_pins.h`)
+## 4. Pin map (V4, from `pdl_pins_v4.h` via `pdl_pins.h`)
+
+The table is the V4 PCB map. The ES3C40P rig differs on many lines; its map is
+`pdl_pins_es3c40p.h` and the side-by-side comparison is in
+[bringup.md](bringup.md) §1. Both headers are reached through the `pdl_pins.h`
+dispatcher; the board header supplies the values and the HAL drivers stay
+board-agnostic.
 
 | Function | Signal | GPIO |
 |---|---|---|
@@ -128,11 +148,12 @@ SCLK/MISO would look perfect on the bench and silently remove the headroom.
 The three signals the move displaced took the pads it released: `DC` 10 -> 4,
 touch `INT` 11 -> 5, and the RTC `INT` line, previously unwired, is on 6.
 
-CS and DC are the only two pins above with a second live source:
-`BOARD_LCD_CS` / `BOARD_LCD_DC` in `main/Kconfig.projbuild`, resolved in
-`board_pins.h` and read by the display driver. Their defaults must equal
-`PDL_PIN_SPI_CS_DISPLAY` / `PDL_PIN_DISPLAY_DC`; see
-[CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) §3.
+CS and DC used to have a second source (`BOARD_LCD_CS` / `BOARD_LCD_DC` in
+`main/Kconfig.projbuild`). That file was deleted on 2026-12-14; `board_pins.h`
+resolves `BOARD_LCD_*` from `pdl_pins_v4.h` now and keeps its two
+`PDL_STATIC_ASSERT`s so a stale persisted `sdkconfig` cannot win. See
+[CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) §3 and
+[boards.md](boards.md).
 
 ### Audio SD_MODE (MAX98357A pin 4)
 
@@ -286,38 +307,56 @@ update call returns).
 I2C frequency: Kconfig default 100 kHz (`CONFIG_PDL_I2C_FREQ_HZ`).
 The I2C driver currently does not honour it - see STATUS.md.
 
-**Pin sources are split today.** Pins are defined in `pdl_pins.h`
-(hard-coded), overlaid by `CONFIG_PDL_PIN_I2C_*` (HAL Kconfig) and
-`CONFIG_BOARD_*` (`main/Kconfig.projbuild`, used by `board_pins.h` for
-LCD, I2C, audio). `pdl_pins.h` wins for the audio pins.
-`config/pins.example.json` is unused and lists different pins.
-
-Treat `pdl_pins.h` as the reference until this is consolidated.
+**Pin sources are consolidated (2026-12-14).** Every pin is a literal in
+exactly one board header (`pdl_pins_v4.h` or `pdl_pins_es3c40p.h`), chosen by
+the dispatcher in `pdl_pins.h` from the `-D BOARD_*` build flag. The Kconfig
+overrides that used to sit on top - `CONFIG_PDL_PIN_I2C_*` (HAL Kconfig) and
+`CONFIG_BOARD_*` (`main/Kconfig.projbuild`) - are gone, together with
+`main/Kconfig.projbuild` itself: a Kconfig default cannot follow a build flag
+that selects the board, and on the rig it would have driven V4 pads.
+`board_pins.h` now aliases `BOARD_LCD_*` / `BOARD_I2C_*` straight onto the
+resolved `PDL_*` macros and keeps two static asserts so a stale persisted
+`sdkconfig` cannot silently win. `config/pins.example.json` is unused and lists
+different pins.
 
 **I2C device addresses:** DS3231SN `0x68`, SHT4x `0x44`, VEML7700 `0x10`,
 BME280 `0x76`, FT6336U touch `0x38`.
 
 ---
 
-## 5. Capability flags (`pdl_capabilities.h`)
+## 5. Capability flags (board header, via `pdl_pins.h`)
 
-Compile-time only. There is no runtime presence query.
+Compile-time only. There is no runtime presence query. The flags live in the
+selected board header (`pdl_pins_v4.h`, `pdl_pins_es3c40p.h`) - the old
+`pdl_capabilities.h` was deleted on 2026-12-14 - and both headers must define
+the same names.
 
-| Flag | Value | Meaning |
-|---|---|---|
-| `PDL_HAS_RTC_DS3231M` (symbol keeps the DS3231M name) | 1 | DS3231SN RTC present |
-| `PDL_HAS_DISPLAY_ST7796` | 1 | ST7796S display panel present |
-| `PDL_HAS_DISPLAY_MAX7219` | 0 | MAX7219 chain not present |
-| `PDL_HAS_WIFI` | 1 | Wi-Fi hardware available |
-| `PDL_HAS_BLE` | 0 | BLE not used |
-| `PDL_HAS_SENSOR_SHT4X` | 1 | SHT4x sensor present |
-| `PDL_HAS_SENSOR_BME280` | 0 | BME280 not populated |
-| `PDL_HAS_SENSOR_VEML7700` | 1 | VEML7700 sensor present |
-| `PDL_HAS_AUDIO_MAX98357A` | 1 | MAX98357A amp present |
+| Flag | V4 | Rig | Meaning |
+|---|---|---|---|
+| `PDL_HAS_RTC_DS3231M` (symbol keeps the DS3231M name) | 1 | 0 | DS3231SN RTC fitted |
+| `PDL_HAS_SENSOR_SHT4X` | 1 | 0 | SHT4x sensor fitted |
+| `PDL_HAS_SENSOR_BME280` | 0 | 0 | BME280 not populated |
+| `PDL_HAS_SENSOR_VEML7700` | 1 | 0 | VEML7700 sensor fitted |
+| `PDL_HAS_DFPLAYER` | 0 | 0 | DFPlayer fitted (feeds `g_board_info.has_dfplayer`) |
 
-`hal_init.c` registers sensor drivers and initialises audio only when
-their flag is 1. Driver **source files compile unconditionally**;
-the flag controls whether the driver is *registered* at boot.
+`hal_init.c` registers a sensor driver only when its flag is 1. Driver
+**source files compile unconditionally**; the flag controls whether the driver
+is *registered* at boot. `pdl_board_esp32.c` derives every field of
+`g_board_info` from these flags plus `PDL_BOARD_ID` / `PDL_BOARD_NAME`, so a
+board cannot report a capability the rest of the HAL is not compiled for.
+
+Deleted with the move (zero consumers): `PDL_HAS_DISPLAY_ST7796`,
+`PDL_HAS_DISPLAY_MAX7219` (the panel is the Kconfig display backend choice,
+never a capability flag), `PDL_HAS_WIFI`, `PDL_HAS_BLE` (SoC facts, identical
+on both boards) and `PDL_HAS_AUDIO_MAX98357A` (nothing read it; the amp's
+power gate is the pin `PDL_PIN_AUDIO_SD_MODE`, `-1` when firmware does not own
+it).
+
+The rig has all four fitted-part flags at 0 because the RTC/sensor breakout is
+not fitted there. The RTC driver still probes `0x68` and soft-fails when
+nothing answers, so a wired breakout works without a rebuild; the sensor
+drivers need the flag flipped to 1 (a board-header edit) before they are
+registered.
 
 ---
 
@@ -453,9 +492,9 @@ Adding a backend: see [Architecture.md](Architecture.md) section 6.
 `HAL_Sensors_Read()` merges all initialised sensors into one struct,
 with a `valid` bitmask. A failed probe at boot is **not** retried.
 
-Sensor selection is done via `pdl_capabilities.h`. (Some older
-comments mention sensor Kconfig options; those options do not exist in
-the HAL Kconfig.)
+Sensor selection is done via the `PDL_HAS_SENSOR_*` flags in the board header
+(`hal_init.c:145-152`, reached through `pdl_pins.h`). Some older comments
+mention sensor Kconfig options; those options do not exist.
 
 ---
 
@@ -494,9 +533,20 @@ keep the block compiled and warning-checked (firmware CI builds only
 
 ## 8. Build configuration
 
+- **Board selection and capabilities are not Kconfig.** The PlatformIO
+  `-D BOARD_*` flag selects the board header ([boards.md](boards.md)); the
+  header carries pins and `PDL_HAS_*` together (section 5). `hal_init.c:145-151`
+  registers sensor drivers under `#if PDL_HAS_SENSOR_<x>`, and `g_board_info`
+  (`pdl_board_esp32.c:151-159`) derives every field from the same macros.
+  Kconfig holds only build-time preferences that apply to every board.
 - Kconfig: `components/chronolink_hal/Kconfig` (display backend choice,
-  mutex, ST7796S parameters, I2C pins/frequency) and
-  `main/Kconfig.projbuild` (`CONFIG_BOARD_*` pins).
+  mutex, ST7796S parameters, `PDL_I2C_FREQ_HZ`). It is the only local Kconfig
+  menu left that touches hardware: `main/Kconfig.projbuild` (`BOARD_LCD_*`,
+  `BOARD_AUDIO_*`) was deleted 2026-12-14 together with the two
+  `PDL_PIN_I2C_*` entries in the HAL Kconfig, because pins are board-header
+  facts and a Kconfig default cannot follow the `-D BOARD_*` board flag
+  (docs/boards.md). `components/audio_test/Kconfig` still exists for the
+  bench test tone.
 - The ST7796S settings reach the driver **one way** since 2026-12-08:
   `hal_display_st7796s.c` (SPI host / clock / DMA chunk) and
   `hal_display_st7796s.h` (width / height) derive `ST7796S_*` from
@@ -521,11 +571,11 @@ keep the block compiled and warning-checked (firmware CI builds only
   | `CHRONOLINK_USE_MOCK_DISPLAY` | compiles `hal_display_mock.c`; MOCK then wins the backend priority order | KEEP |
   | `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM` / `_SPI_CLOCK_MHZ` / `_DMA_CHUNK_KB` | `ST7796S_SPI_HOST`, `_SPI_CLOCK_HZ`, `_DMA_CHUNK_BYTES` in the driver | KEEP |
   | `CHRONOLINK_HAL_ST7796S_WIDTH` / `_HEIGHT` | `ST7796S_WIDTH`/`_HEIGHT`: panel size, address window, bounds checks | KEEP |
-  | `PDL_PIN_I2C_SCL` / `_SDA` | the pins `HAL_I2C_Init()` hands to the driver | KEEP |
+  | `PDL_PIN_I2C_SCL` / `_SDA` | were the pins `HAL_I2C_Init()` hands to the driver | **removed 2026-12-14** (board-header literal now: V4 SCL 17 / SDA 18, rig SCL 15 / SDA 16 — effective V4 values unchanged) |
   | `PDL_I2C_FREQ_HZ` | nothing yet — the driver uses its own 400 kHz (`hal_i2c_esp32.c:46`) | WIRE (known issue 2) |
-  | `BOARD_LCD_CS` / `_DC` / `_RST` / `_BL` (`main/Kconfig.projbuild`) | the panel's control pins | KEEP |
+  | `BOARD_LCD_CS` / `_DC` / `_RST` / `_BL` (`main/Kconfig.projbuild`) | were the panel's control pins | **removed 2026-12-14** with `main/Kconfig.projbuild`; `board_pins.h` resolves them from `PDL_PIN_DISPLAY_*` / `PDL_PIN_SPI_CS_DISPLAY` (V4 10 / 4 / 16 / 8, unchanged) and its two asserts still catch a stale persisted sdkconfig |
   | `BOARD_I2C_SDA` / `_SCL` (`main/Kconfig.projbuild`) | nothing — always shadowed by `PDL_PIN_I2C_*` | **removed 2026-12-12** (duplicate pin source; the `board_pins.h` macros remain, resolved from the PDL symbols) |
-  | `BOARD_AUDIO_I2S_*` / `BOARD_AUDIO_SD_MODE` | nothing | dead (known issue 12) |
+  | `BOARD_AUDIO_I2S_*` / `BOARD_AUDIO_SD_MODE` | nothing | **removed 2026-12-14** — dead (known issue 12), deleted with `main/Kconfig.projbuild` |
 
 - Ownership rules for any **new** setting — where it may live, the single
   resolution point, who may read it, and the mandatory change checklist:

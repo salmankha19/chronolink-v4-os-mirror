@@ -361,7 +361,7 @@ to begin a 3 s hold. A factory reset is now requested only through
    pins, SPI pins, display DC/RST/BL, optional RTC INT).
    **Failure is fatal.**
 2. `HAL_GPIO_Init()`
-3. `HAL_I2C_Init()` — pins come from `pdl_pins.h` only. An invalid
+3. `HAL_I2C_Init()` — pins come from the board header reached through `pdl_pins.h` only (no fallback is substituted). An invalid
    SDA/SCL (`-1`, or outside `0..GPIO_NUM_MAX-1`) logs an error and
    leaves the bus down; nothing is substituted. **Not fatal:** the boot
    continues, and `HAL_RTC_Init()` / `HAL_Sensors_Init()` are skipped.
@@ -372,9 +372,10 @@ to begin a 3 s hold. A factory reset is now requested only through
    entirely when the I2C bus is down.
 6. `HAL_Display_Init()` — headless build returns `HAL_OK`; a
    configured backend that fails to init is **fatal**.
-7. Register sensor drivers present on this board (per
-   `pdl_capabilities.h`), then `HAL_Sensors_Init()` (always returns
-   `HAL_OK`; per-sensor failures are only logged).
+7. Register sensor drivers present on this board (per the `PDL_HAS_SENSOR_*`
+   flags in the board header reached through `pdl_pins.h`), then
+   `HAL_Sensors_Init()` (always returns `HAL_OK`; per-sensor failures are only
+   logged).
 8. **Audio is NOT initialised here** (changed with `svc_audio` v1).
    `HAL_Init()` used to call `HAL_Audio_Init()`, which left an enabled
    I2S channel idle for the entire uptime. I2S is now brought up by

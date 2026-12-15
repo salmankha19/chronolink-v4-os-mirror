@@ -1,6 +1,7 @@
 # ChronoLink V4 OS — Documentation Index
 
-ChronoLink V4 OS is the firmware for the ChronoLink V4 clock.
+ChronoLink V4 OS is the firmware for the ChronoLink V4 clock and the ES3C40P
+bring-up rig (one tree, two boards -- see [boards.md](boards.md)).
 Target: ESP32-S3 module, ESP-IDF 6.0.1, built with PlatformIO, FATFS only.
 
 **If a document disagrees with the code, the code wins — the document is
@@ -33,6 +34,7 @@ commits, so a single place stays authoritative.
 | [boot.md](boot.md) | What `boot_manager` does at startup, exactly, in order |
 | [hal.md](hal.md) | PDL + HAL reference: init order, APIs, status codes, pins, drivers |
 | [hil.md](hil.md) | HIL adapters (`components/hil`) — the API services use |
+| [boards.md](boards.md) | Multi-board guide: the `pdl_pins.h` dispatcher, available boards, all six PlatformIO environments, how to add a new board, common pitfalls, pin validation, the capability system, stage-2 deferrals |
 | [partitions.md](partitions.md) | Flash layout, explained. Authoritative file is `../partitions.csv` |
 | [hardware.md](hardware.md) | Module (single variant: ESP32-S3-WROOM-1-N16R8, LCSC C2913202) and the PSRAM deferral, I2S + MAX98357A wiring, SD_MODE firmware control (GPIO2), the single-LED WS2812B night lamp, FT6336U capacitive touch, LCD backlight, DS3231SN RTC |
 | [bringup.md](bringup.md) | Bench bring-up checklist: eight gated stages (power & boot, display/backlight, touch, night lamp, audio, sensors/RTC, network/OTA, persistence) for the V4 PCB and the ES3C40P rig, each with procedure, expected serial lines, pass criteria, risks and a result block |

@@ -138,6 +138,24 @@ source file may `#define` a pin constant. All consumers must include
 PlatformIO `build_flags` decision, never a Kconfig entry. See
 `docs/boards.md`.
 
+## Board Selection
+
+- PlatformIO `build_flags` select the board with exactly one `-D BOARD_*` flag
+  (`BOARD_V4`, `BOARD_ES3C40P_RIG`). Never a Kconfig entry and never a
+  `sdkconfig.defaults` option.
+- `components/chronolink_hal/include/pdl_pins.h` is the dispatcher and holds no
+  pin literal. Each board has its own
+  `components/chronolink_hal/include/pdl_pins_<board>.h`.
+- Pins (`PDL_PIN_*`) and capabilities (`PDL_HAS_*`) live together in the board
+  header, along with `PDL_BOARD_NAME` / `PDL_BOARD_ID` and the golden-reference
+  asserts. `g_board_info` derives from them, never from a literal table.
+- Both board headers must define the same `PDL_HAS_*` macro set.
+- A new-board environment extends the V4 env and removes the inherited flag
+  with `build_unflags = -D BOARD_V4` (never `-U` inside `build_flags`).
+- Adding a board: follow `docs/boards.md` -- board header, dispatcher `#elif`,
+  PlatformIO envs, `pdl_board.h` enum value, verification. A pin-derived shift
+  or bit must be guarded with `#if (PIN >= 0)`, not a runtime `if`.
+
 ---
 
 ## Current project state
