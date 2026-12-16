@@ -119,7 +119,91 @@ _Static_assert(ST7796S_DMA_CHUNK_BYTES <= HAL_SPI_MAX_TRANSFER_SZ,
 
 
 #define ST7796S_COLMOD_RGB565 0x55
-#define ST7796S_DEFAULT_MADCTL (0x40 | 0x08) /* MX | BGR */
+
+/* --------------------------------------------------------------------------
+ * Orientation: panel-native geometry vs display frame
+ *
+ * Two facts, and only one of them changes with the case (docs/CONFIGURATION_
+ * RULES.md section 2):
+ *
+ *  - PANEL-NATIVE geometry is ST7796S_WIDTH x ST7796S_HEIGHT (320x480, Kconfig
+ *    via hal_display_st7796s.h). It is the glass's own scan frame -- what
+ *    MADCTL 0x48 (MX | BGR) addresses -- and it stays 320x480 on every board.
+ *  - DISPLAY FRAME geometry is ST7796S_FRAME_W x ST7796S_FRAME_H: what the rest
+ *    of the firmware draws in, what this driver clips against and programs its
+ *    address windows with, and what the two GetWidth/GetHeight accessors return.
+ *
+ * A board whose glass is mounted rotated declares that fixed board fact in its
+ * own pdl_pins_<board>.h, next to its pins and PDL_HAS_* flags:
+ *
+ *     #define PDL_DISPLAY_ORIENTATION_LANDSCAPE 1      (pdl_pins_es3c40p.h)
+ *
+ * It reaches this file through board_pins.h -> pdl_pins.h (included above),
+ * never through Kconfig and never through a build flag: the board is chosen by
+ * the -D BOARD_* flag and a Kconfig default cannot follow it (docs/boards.md).
+ * A board header that does not define it stays panel-native.
+ *
+ * With MV (bit 5) set the ST7796S swaps its address space, so the display frame
+ * is the panel-native pair transposed -- 480 x 320 on the ES3C40P rig. MV comes
+ * from the MADCTL table below and ST7796S_FRAME_W/H from the same #if, so the
+ * two cannot disagree: the _Static_assert under the #if fails the build if the
+ * active row does not carry the bit that transposes the frame.
+ *
+ * MADCTL is not a literal at a write site. kSt7796sOrientMadctl is the one place
+ * a MADCTL byte is stated; ST7796S_ORIENT_ROW picks the row, and both the init
+ * sequence and the cached value read it through ST7796S_DEFAULT_MADCTL.
+ *
+ * The rig row comes from the bench: POST /debug/panel on single_mcu_rig_test
+ * (docs/bringup.md "ES3C40P orientation: landscape display frame"). The probe
+ * of 2026-12-16 established that MV=1 swaps the controller's address space and
+ * the panel accepts it, and that BGR (bit 3) keeps the face's colours right, so
+ * both stay. The second pass the same day settled the MX/MY pair: with MV set
+ * the controller exchanges the axes, so the horizontal address order is MY and
+ * the vertical is MX. The seeded 0x68 (MX | MV | BGR) filled the 480x320 glass
+ * but drew it horizontally mirrored with the vertical correct; 0xE8
+ * (MY | MX | MV | BGR) is upright and unmirrored. Changing the answer is a row
+ * edit, never a call-site edit, and never re-derives the frame from the byte.
+ * -------------------------------------------------------------------------- */
+#define ST7796S_MADCTL_MY   0x80u   /* row address order    */
+#define ST7796S_MADCTL_MX   0x40u   /* column address order */
+#define ST7796S_MADCTL_MV   0x20u   /* row/column exchange  */
+#define ST7796S_MADCTL_BGR  0x08u   /* BGR panel order      */
+
+#define ST7796S_ORIENT_NATIVE     0u   /* panel-native: MV clear          */
+#define ST7796S_ORIENT_LANDSCAPE  1u   /* MV set: the frame is transposed */
+
+#define ST7796S_MADCTL_NATIVE     (ST7796S_MADCTL_MX | ST7796S_MADCTL_BGR)
+/* Landscape = MY | MX | MV | BGR (0xE8). MV transposes the frame; with MV set
+   the horizontal address order is MY and the vertical is MX, so both are set:
+   the seeded MX-only row (0x68 = MX | MV | BGR) filled the glass but drew it
+   horizontally mirrored. Measured on the rig 2026-12-16 (second bench pass). */
+#define ST7796S_MADCTL_LANDSCAPE  (ST7796S_MADCTL_MY | ST7796S_MADCTL_MX | ST7796S_MADCTL_MV | ST7796S_MADCTL_BGR)
+
+#if defined(PDL_DISPLAY_ORIENTATION_LANDSCAPE) && (PDL_DISPLAY_ORIENTATION_LANDSCAPE)
+#  define ST7796S_ORIENT_ROW ST7796S_ORIENT_LANDSCAPE
+#  define ST7796S_FRAME_W    ST7796S_HEIGHT   /* MV set: the axes are transposed */
+#  define ST7796S_FRAME_H    ST7796S_WIDTH
+#else
+#  define ST7796S_ORIENT_ROW ST7796S_ORIENT_NATIVE
+#  define ST7796S_FRAME_W    ST7796S_WIDTH
+#  define ST7796S_FRAME_H    ST7796S_HEIGHT
+#endif
+
+#if ST7796S_ORIENT_ROW == ST7796S_ORIENT_LANDSCAPE
+_Static_assert((ST7796S_MADCTL_LANDSCAPE & ST7796S_MADCTL_MV) != 0,
+               "landscape row must set MV: MV is what transposes ST7796S_FRAME_W/H");
+#else
+_Static_assert((ST7796S_MADCTL_NATIVE & ST7796S_MADCTL_MV) == 0,
+               "native row must leave MV clear: ST7796S_FRAME_W/H equal the panel-native size");
+#endif
+
+/* The orientation table: row = ST7796S_ORIENT_ROW; nothing else states a byte. */
+static const uint8_t kSt7796sOrientMadctl[] = {
+    [ST7796S_ORIENT_NATIVE]    = ST7796S_MADCTL_NATIVE,
+    [ST7796S_ORIENT_LANDSCAPE] = ST7796S_MADCTL_LANDSCAPE,
+};
+
+#define ST7796S_DEFAULT_MADCTL (kSt7796sOrientMadctl[ST7796S_ORIENT_ROW])
 
 /* --------------------------------------------------------------------------
  * ST7796S commands used
@@ -157,10 +241,14 @@ static spi_device_handle_t st7796s_spi = NULL;
 static bool st7796s_initialized = false;
 static uint16_t st7796s_win_x1 = 0;
 static uint16_t st7796s_win_y1 = 0;
-static uint16_t st7796s_win_x2 = ST7796S_WIDTH - 1;
-static uint16_t st7796s_win_y2 = ST7796S_HEIGHT - 1;
+static uint16_t st7796s_win_x2 = ST7796S_FRAME_W - 1;
+static uint16_t st7796s_win_y2 = ST7796S_FRAME_H - 1;
 
-static uint8_t st7796s_current_madctl = ST7796S_DEFAULT_MADCTL;
+/* 0xFF = no MADCTL written yet; the init sequence stores the orientation row
+   (ST7796S_DEFAULT_MADCTL). The initialiser is a non-zero constant on purpose:
+   it keeps the byte in .data, so the V4 image layout is untouched by the table
+   lookup -- the same byte the literal 0x48 used to occupy. */
+static uint8_t st7796s_current_madctl = 0xFF;
 
 /* Shared DMA scratch buffer, used by the init sequence's clear, Fill, FillRect,
    BlitRow and BlitRect.
@@ -807,7 +895,7 @@ static hal_status_t st7796s_run_init_sequence(void)
     if (e != ESP_OK) { ESP_LOGE(TAG, "GMCTRN1 data failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
 #endif /* BOARD_ES3C40P_RIG */
 
-    e = st7796s_set_address_window(0, 0, ST7796S_WIDTH - 1, ST7796S_HEIGHT - 1);
+    e = st7796s_set_address_window(0, 0, ST7796S_FRAME_W - 1, ST7796S_FRAME_H - 1);
     if (e != ESP_OK) return map_esp_err(e);
     e = st7796s_write_memory_prepare();
     if (e != ESP_OK) return map_esp_err(e);
@@ -819,7 +907,7 @@ static hal_status_t st7796s_run_init_sequence(void)
     if (!ensure_fill_dma_buf(chunk_bytes)) {
         ESP_LOGW(TAG, "Unable to allocate fill buffer; skipping clear");
     } else {
-        int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
+        int total_pixels = ST7796S_FRAME_W * ST7796S_FRAME_H;
 
         /* Write only the words that are actually transmitted. */
         st7796s_fill_scratch(0x0000u,
@@ -934,7 +1022,7 @@ hal_status_t HAL_Display_ST7796S_Init(void)
 hal_status_t HAL_Display_ST7796S_DrawPixel(uint16_t x, uint16_t y, uint32_t color)
 {
     if (!st7796s_initialized) return HAL_ERR_INIT;
-    if (x >= ST7796S_WIDTH || y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
+    if (x >= ST7796S_FRAME_W || y >= ST7796S_FRAME_H) return HAL_ERR_DEV;
 
     uint16_t rgb565 = rgb24_to_rgb565(color);
     uint8_t pix[2] = { (uint8_t)(rgb565 >> 8), (uint8_t)(rgb565 & 0xFF) };
@@ -955,7 +1043,7 @@ hal_status_t HAL_Display_ST7796S_Clear(void)
 hal_status_t HAL_Display_ST7796S_Fill(uint32_t color)
 {
     if (!st7796s_initialized) return HAL_ERR_INIT;
-    if (ST7796S_WIDTH <= 0 || ST7796S_HEIGHT <= 0) return HAL_ERR_DEV;
+    if (ST7796S_FRAME_W <= 0 || ST7796S_FRAME_H <= 0) return HAL_ERR_DEV;
 
     st7796s_scratch_claim();
 
@@ -965,14 +1053,14 @@ hal_status_t HAL_Display_ST7796S_Fill(uint32_t color)
     size_t chunk_bytes = chunk_pixels * 2;
     if (!ensure_fill_dma_buf(chunk_bytes)) return HAL_ERR_INIT;
 
-    int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
+    int total_pixels = ST7796S_FRAME_W * ST7796S_FRAME_H;
 
     /* Write only the words that are actually transmitted. */
     st7796s_fill_scratch(rgb565,
                          ((size_t)total_pixels < chunk_pixels)
                              ? (size_t)total_pixels : chunk_pixels);
 
-    esp_err_t addr_err = st7796s_set_address_window(0, 0, ST7796S_WIDTH - 1, ST7796S_HEIGHT - 1);
+    esp_err_t addr_err = st7796s_set_address_window(0, 0, ST7796S_FRAME_W - 1, ST7796S_FRAME_H - 1);
     if (addr_err != ESP_OK) return map_esp_err(addr_err);
     addr_err = st7796s_write_memory_prepare();
     if (addr_err != ESP_OK) return map_esp_err(addr_err);
@@ -1109,14 +1197,14 @@ hal_status_t HAL_Display_ST7796S_FillRect(uint16_t x, uint16_t y, uint16_t w, ui
 {
     if (!st7796s_initialized) return HAL_ERR_INIT;
     if (w == 0 || h == 0) return HAL_OK;
-    if (x >= ST7796S_WIDTH || y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
+    if (x >= ST7796S_FRAME_W || y >= ST7796S_FRAME_H) return HAL_ERR_DEV;
 
     st7796s_scratch_claim();
 
     uint32_t x2 = (uint32_t)x + (uint32_t)w - 1u;
     uint32_t y2 = (uint32_t)y + (uint32_t)h - 1u;
-    if (x2 >= (uint32_t)ST7796S_WIDTH)  x2 = (uint32_t)ST7796S_WIDTH - 1u;
-    if (y2 >= (uint32_t)ST7796S_HEIGHT) y2 = (uint32_t)ST7796S_HEIGHT - 1u;
+    if (x2 >= (uint32_t)ST7796S_FRAME_W)  x2 = (uint32_t)ST7796S_FRAME_W - 1u;
+    if (y2 >= (uint32_t)ST7796S_FRAME_H)  y2 = (uint32_t)ST7796S_FRAME_H - 1u;
 
     uint16_t rgb565 = rgb24_to_rgb565(color);
     size_t chunk_pixels = FILL_CHUNK_PIXELS;
@@ -1157,10 +1245,10 @@ hal_status_t HAL_Display_ST7796S_BlitRow(uint16_t x, uint16_t y, const uint32_t 
     if (!st7796s_initialized) return HAL_ERR_INIT;
     if (len == 0) return HAL_OK;
     if (!pixels24) return HAL_ERR_DEV;
-    if (y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
-    if (x >= ST7796S_WIDTH) return HAL_ERR_DEV;
+    if (y >= ST7796S_FRAME_H) return HAL_ERR_DEV;
+    if (x >= ST7796S_FRAME_W) return HAL_ERR_DEV;
 
-    uint32_t max_len = (uint32_t)ST7796S_WIDTH - (uint32_t)x;
+    uint32_t max_len = (uint32_t)ST7796S_FRAME_W - (uint32_t)x;
     if ((uint32_t)len > max_len) len = (uint16_t)max_len;
 
     st7796s_scratch_claim();
@@ -1215,17 +1303,17 @@ hal_status_t HAL_Display_ST7796S_BlitRect(uint16_t x, uint16_t y, uint16_t w, ui
     if (!st7796s_initialized) return HAL_ERR_INIT;
     if (w == 0 || h == 0) return HAL_OK;
     if (!pixels16_native) return HAL_ERR_DEV;
-    if (x >= ST7796S_WIDTH || y >= ST7796S_HEIGHT) return HAL_ERR_DEV;
+    if (x >= ST7796S_FRAME_W || y >= ST7796S_FRAME_H) return HAL_ERR_DEV;
 
     st7796s_scratch_claim();
 
-    /* Clip the destination window to the panel, exactly as FillRect does. The
-       source is always read with `w` as its row stride, so clipping columns
-       drops pixels without shearing the rows below them. */
+    /* Clip the destination window to the display frame, exactly as FillRect
+       does. The source is always read with `w` as its row stride, so clipping
+       columns drops pixels without shearing the rows below them. */
     uint32_t x2 = (uint32_t)x + (uint32_t)w - 1u;
     uint32_t y2 = (uint32_t)y + (uint32_t)h - 1u;
-    if (x2 >= (uint32_t)ST7796S_WIDTH)  x2 = (uint32_t)ST7796S_WIDTH - 1u;
-    if (y2 >= (uint32_t)ST7796S_HEIGHT) y2 = (uint32_t)ST7796S_HEIGHT - 1u;
+    if (x2 >= (uint32_t)ST7796S_FRAME_W)  x2 = (uint32_t)ST7796S_FRAME_W - 1u;
+    if (y2 >= (uint32_t)ST7796S_FRAME_H)  y2 = (uint32_t)ST7796S_FRAME_H - 1u;
 
     uint16_t vis_w = (uint16_t)(x2 - (uint32_t)x + 1u);
     uint16_t vis_h = (uint16_t)(y2 - (uint32_t)y + 1u);
@@ -1291,16 +1379,21 @@ hal_status_t HAL_Display_ST7796S_BlitRect(uint16_t x, uint16_t y, uint16_t w, ui
 }
 
 /* --------------------------------------------------------------------------
- * Runtime panel dimensions
+ * Runtime display-frame dimensions
+ *
+ * The resolved frame, not the panel-native size: 480x320 on a board whose
+ * header sets PDL_DISPLAY_ORIENTATION_LANDSCAPE (the ES3C40P rig), 320x480
+ * elsewhere (V4, host builds). See the orientation block at the top of this
+ * file. ST7796S_WIDTH/ST7796S_HEIGHT stay the panel's own 320x480.
  * -------------------------------------------------------------------------- */
 int HAL_Display_ST7796S_GetWidth(void)
 {
-    return ST7796S_WIDTH;
+    return ST7796S_FRAME_W;
 }
 
 int HAL_Display_ST7796S_GetHeight(void)
 {
-    return ST7796S_HEIGHT;
+    return ST7796S_FRAME_H;
 }
 
 /* --------------------------------------------------------------------------
@@ -1363,7 +1456,7 @@ hal_status_t HAL_Display_ST7796S_TestHook_RawFill(uint32_t rgb24, st7796s_probe_
     hal_status_t status = HAL_OK;
     const uint16_t rgb565 = rgb24_to_rgb565(rgb24);
     const size_t chunk_pixels = FILL_CHUNK_PIXELS;
-    const int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
+    const int total_pixels = ST7796S_FRAME_W * ST7796S_FRAME_H;
 
     if (!ensure_fill_dma_buf(chunk_pixels * 2)) {
         status = HAL_ERR_INIT;
@@ -1373,7 +1466,7 @@ hal_status_t HAL_Display_ST7796S_TestHook_RawFill(uint32_t rgb24, st7796s_probe_
                                  ? (size_t)total_pixels : chunk_pixels);
 
         esp_err_t e = st7796s_set_address_window(0, 0,
-                                                 ST7796S_WIDTH - 1, ST7796S_HEIGHT - 1);
+                                                 ST7796S_FRAME_W - 1, ST7796S_FRAME_H - 1);
         if (e == ESP_OK) e = st7796s_write_memory_prepare();
 
         int remaining = total_pixels;

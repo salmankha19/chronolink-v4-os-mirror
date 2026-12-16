@@ -267,7 +267,10 @@ two GPIOs of its own.
   display-space. The clamp bounds above are the 480x320 landscape frame; a module
   that reports in 320x480 portrait instead needs them swapped -- and then
   `touch_rotation` must be 0 or 2 if the published frame is to stay 320x480.
-  Unverified on hardware -- see `STATUS.md`.
+  Unverified on hardware -- see `STATUS.md`. On the ES3C40P rig the panel's
+  display frame is now 480x320 too (board header
+  `PDL_DISPLAY_ORIENTATION_LANDSCAPE`), so published frame and panel agree
+  there; V4 still publishes 480x320 over its 320x480 portrait panel.
 
 ### Backlight PWM (GPIO8)
 
@@ -399,7 +402,7 @@ real backend (the Kconfig help text says "in addition"; the code says
 
 | Backend | Status |
 |---|---|
-| ST7796S 320x480 (SPI, RGB565) | Implemented: fill, fill-rect, pixel, row blit, rect blit (one address window per rectangle, native RGB565), MADCTL, hardware scroll. Text rendering is not implemented in the backend (use the font layer) |
+| ST7796S 320x480 (SPI, RGB565) | Implemented: fill, fill-rect, pixel, row blit, rect blit (one address window per rectangle, native RGB565), MADCTL, hardware scroll. Panel-native 320x480; the **display frame** is 480x320 on a board whose header sets `PDL_DISPLAY_ORIENTATION_LANDSCAPE` (ES3C40P rig) — see "Orientation and the display frame" below. Text rendering is not implemented in the backend (use the font layer) |
 | MAX7219 | **Stub: returns `HAL_ERR_DEV`, draws nothing** — including `blit_rect`, so it advertises presence and each dense blit counts one failure (its `BlitRow` refuses too, so no bitmap could reach it) |
 | Remote | **Stub: returns `HAL_ERR_DEV`, sends nothing** — same presence caveat as MAX7219 |
 | Mock | For host-less builds (`CONFIG_CHRONOLINK_USE_MOCK_DISPLAY`) |
@@ -411,6 +414,37 @@ if not. Backlight brightness (`HAL_CAP_BRIGHTNESS`) is declared but not
 implemented by any backend, and the router has no brightness path at all:
 dimming is the separate module above (`hal_backlight.h`), which a
 consumer drives directly or through `hil/backlight_api.h`.
+
+### Orientation and the display frame
+
+Two facts, resolved in `hal_display_st7796s.c` from one board fact:
+
+- **Panel-native geometry** — `ST7796S_WIDTH`/`ST7796S_HEIGHT` (320x480,
+  Kconfig `CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH/_HEIGHT`, resolved in
+  `hal_display_st7796s.h`). The glass's own scan frame; it stays 320x480 on
+  every board.
+- **Display frame** — `ST7796S_FRAME_W`/`ST7796S_FRAME_H` inside the driver,
+  exposed upwards only through `HAL_Display_GetWidth/Height`
+  (`get_width`/`get_height` in the ops table). It is the panel-native pair
+  when the board header leaves `PDL_DISPLAY_ORIENTATION_LANDSCAPE` undefined
+  (V4, host builds) and the transposed pair — 480x320 — when the header sets
+  it to 1 (ES3C40P rig). `HAL_GFX_Init()`, `HAL_GFX_GetDisplayWidth/Height()`,
+  `display_manager` and `ui_producer` all read the getters, so nothing above
+  the HAL is board-aware.
+
+The MADCTL byte is not a literal at a write site: the single table
+`kSt7796sOrientMadctl` holds one row per orientation (native `0x48` =
+`MX | BGR`; landscape `0xE8` = `MY | MX | MV | BGR`, measured on the rig
+2026-12-16 — the seeded `0x68` was its horizontal mirror) and `ST7796S_ORIENT_ROW` —
+chosen by the same `#if` that transposes `ST7796S_FRAME_W/H` — picks the row.
+A `_Static_assert` fails the build if the active row does not carry MV, the bit
+that swaps the controller's address space. `HAL_Display_SetMadctl()` remains a
+raw write and does **not** re-resolve the frame; rotation is a board-header
+edit (`pdl_pins_<board>.h`), never a runtime setting and never a Kconfig entry
+(`docs/CONFIGURATION_RULES.md` section 2, `docs/boards.md`). The bench evidence
+and the MX/MY confirmation table are in `docs/bringup.md` "ES3C40P orientation:
+landscape display frame". Hardware scroll (`VSCRDEF`/`VSCSAD`) is untouched by
+this and has no caller.
 
 ### Rect blit
 
@@ -585,7 +619,7 @@ and `[env:single_mcu]` never had them.
   | `CHRONOLINK_HAL_DISPLAY_MUTEX` | the router's recursive mutex; off = the variable does not exist and the lock helpers are no-ops | KEEP |
   | `CHRONOLINK_USE_MOCK_DISPLAY` | compiles `hal_display_mock.c`; MOCK then wins the backend priority order | KEEP |
   | `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM` / `_SPI_CLOCK_MHZ` / `_DMA_CHUNK_KB` | `ST7796S_SPI_HOST`, `_SPI_CLOCK_HZ`, `_DMA_CHUNK_BYTES` in the driver | KEEP |
-  | `CHRONOLINK_HAL_ST7796S_WIDTH` / `_HEIGHT` | `ST7796S_WIDTH`/`_HEIGHT`: panel size, address window, bounds checks | KEEP |
+  | `CHRONOLINK_HAL_ST7796S_WIDTH` / `_HEIGHT` | `ST7796S_WIDTH`/`_HEIGHT`: **panel-native** size -- source of the display frame (via `ST7796S_FRAME_W/H`, transposed when the board header sets `PDL_DISPLAY_ORIENTATION_LANDSCAPE`), address window, bounds checks | KEEP |
   | `PDL_PIN_I2C_SCL` / `_SDA` | were the pins `HAL_I2C_Init()` hands to the driver | **removed 2026-12-14** (board-header literal now: V4 SCL 17 / SDA 18, rig SCL 15 / SDA 16 — effective V4 values unchanged) |
   | `PDL_I2C_FREQ_HZ` | nothing yet — the driver uses its own 400 kHz (`hal_i2c_esp32.c:46`) | WIRE (known issue 2) |
   | `BOARD_LCD_CS` / `_DC` / `_RST` / `_BL` (`main/Kconfig.projbuild`) | were the panel's control pins | **removed 2026-12-14** with `main/Kconfig.projbuild`; `board_pins.h` resolves them from `PDL_PIN_DISPLAY_*` / `PDL_PIN_SPI_CS_DISPLAY` (V4 10 / 4 / 16 / 8, unchanged) and its two asserts still catch a stale persisted sdkconfig |

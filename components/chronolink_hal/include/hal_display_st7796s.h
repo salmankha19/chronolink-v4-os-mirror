@@ -38,7 +38,16 @@ extern "C" {
    historical literal is used, so nothing changes for a build that does not use
    this panel. This is the ONLY route: until 2026-12-08 the HAL CMakeLists.txt
    also passed the same two values as -D defines, and that block was deleted
-   (docs/CONFIGURATION_RULES.md section 1 -- one source, one resolution point). */
+   (docs/CONFIGURATION_RULES.md section 1 -- one source, one resolution point).
+
+   These two are the PANEL-NATIVE size -- the glass's own 320x480 scan frame --
+   and they stay that on every board. The DISPLAY FRAME (what GetWidth/GetHeight
+   below return, and what the driver addresses, clips against and clears in) is
+   resolved in hal_display_st7796s.c from the board's orientation fact:
+   PDL_DISPLAY_ORIENTATION_LANDSCAPE in pdl_pins_<board>.h transposes it to
+   480x320 on the ES3C40P rig (MV set). A board header that does not define that
+   macro stays panel-native. See the orientation block at the top of the driver
+   and docs/bringup.md "ES3C40P orientation: landscape display frame". */
 #ifndef ST7796S_WIDTH
 #  ifdef CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH
 #    define ST7796S_WIDTH  CONFIG_CHRONOLINK_HAL_ST7796S_WIDTH
@@ -87,7 +96,9 @@ hal_status_t HAL_Display_ST7796S_SetScrollStart(uint16_t vss);
 /* Capability query */
 hal_status_t HAL_Display_ST7796S_HasCapability(hal_display_cap_t cap);
 
-/* Panel dimensions (runtime accessors) */
+/* Display-frame dimensions (runtime accessors): 320x480 panel-native, or
+   480x320 when the board header sets PDL_DISPLAY_ORIENTATION_LANDSCAPE.
+   ST7796S_WIDTH/ST7796S_HEIGHT above stay the panel's own size. */
 int HAL_Display_ST7796S_GetWidth(void);
 int HAL_Display_ST7796S_GetHeight(void);
 
