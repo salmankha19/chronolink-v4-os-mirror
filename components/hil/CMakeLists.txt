@@ -17,6 +17,7 @@ idf_component_register(
         "src/led_api.c"
         "src/touch_api.c"
         "src/backlight_api.c"
+        "src/hil_display_diag.c"
     INCLUDE_DIRS "include"
     REQUIRES
         driver

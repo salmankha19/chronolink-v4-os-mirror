@@ -318,7 +318,7 @@ static inline void dm_copy_text(char dst[DM_MAX_TEXT_LEN], const char *text) {
     if (text) {
 #ifdef CHRONOLINK_TEST_HOOKS
         /* Test-hook builds only: -DCHRONOLINK_TEST_HOOKS=1, i.e.
-           [env:single_mcu_test] (platformio.ini:31) and the two host suites that
+           [env:single_mcu_test] (platformio.ini:34) and the two host suites that
            include this header. An over-long string is cut to 31 characters
            below, which can hide a producer bug -- an unexpectedly long mosque
            label, SSID or date line -- behind a picture that still looks

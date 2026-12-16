@@ -529,6 +529,21 @@ compare -- while `gfx_font_host_tests` passes the same macro in its `CFLAGS` to
 keep the block compiled and warning-checked (firmware CI builds only
 `single_mcu`, so that suite is the only CI compile of it).
 
+The eight `HAL_Display_ST7796S_TestHook_*` **probe definitions** carry a tighter
+gate than the assert above: `#if defined(CHRONOLINK_TEST_HOOKS) &&
+defined(ESP_PLATFORM)`. `ESP_PLATFORM` is the ESP-IDF build system's own compile
+definition (`tools/cmakev2/project.cmake` appends it to every component's
+definitions; `tools/cmake/build.cmake` sets the same property), so it is present
+in every target translation unit and absent in any host build. The second half
+is load-bearing: `gfx_font_host_tests` compiles this source twice --
+`hal_display_st7796s.o` and `chunk4k_driver.c`, which `#include`s the same file
+for its 4 KB-chunk copy and renames only the `HAL_Display_ST7796S_*` family.
+The probes were not renamed, so both host objects defined them and the link
+failed on eight multiple definitions. A host build has no panel and no
+`/debug/panel`, so dropping the definitions there costs the suite nothing;
+`[env:single_mcu_test]` and `[env:single_mcu_rig_test]` still compile all eight,
+and `[env:single_mcu]` never had them.
+
 ---
 
 ## 8. Build configuration

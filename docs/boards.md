@@ -53,7 +53,7 @@ day. A pin number is a board fact; a Kconfig default cannot follow the
 ### How selection works
 
 1. A PlatformIO environment sets a board flag in `build_flags`:
-   `-D BOARD_V4` or `-D BOARD_ES3C40P_RIG` (`platformio.ini:13-15`, `:66-80`).
+   `-D BOARD_V4` or `-D BOARD_ES3C40P_RIG` (`platformio.ini:13-15`, `:68-82`).
 2. `pdl_pins.h` sees the flag and includes the matching board header:
    `#if defined(BOARD_V4) && defined(BOARD_ES3C40P_RIG) ... #elif defined(BOARD_V4)
    #include "pdl_pins_v4.h" #elif defined(BOARD_ES3C40P_RIG)
@@ -86,7 +86,7 @@ flag with `build_unflags = -D BOARD_V4` (see "Per-board configuration").
 | Board | Flag | PlatformIO envs | Status | Key differences |
 |-------|------|-----------------|--------|-----------------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test` (`platformio.ini`); `single_mcu_debug` (dev-only, `platformio.local.ini`) | Production | MAX98357A I2S amplifier, SD_MODE firmware-owned (GPIO2); DS3231SN RTC + SHT4x + VEML7700 fitted (`PDL_HAS_RTC_DS3231M` / `_SENSOR_SHT4X` / `_SENSOR_VEML7700` = 1); TFT RST GPIO16, BL GPIO8; SD CS GPIO9 (no driver); I2C 17/18; WS2812B GPIO1; touch RST/INT 3/5; RTC INT GPIO6 |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending** | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1` |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending**; panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`), bench confirmation pending | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1` |
 
 Rig pin map (see `pdl_pins_es3c40p.h` for the WHY comments): SPI2 IOMUX
 SCLK/MOSI/MISO/CS `12/11/13/10`, TFT DC `46`, backlight `45`, TFT RST `-1`
@@ -113,10 +113,10 @@ ones in the git-ignored `platformio.local.ini`.
 | Env | Board | Defined in | Purpose |
 |-----|-------|------------|---------|
 | `single_mcu` | V4 | `platformio.ini` (`:6-17`) | Production image (`default_envs`). This is what ships |
-| `single_mcu_test` | V4 | `platformio.ini` (`:28-32`) | Adds `-DCHRONOLINK_TEST_HOOKS=1` (the `GET /debug/ntp` hook in `svc_http`); no secrets printed |
+| `single_mcu_test` | V4 | `platformio.ini` (`:28-32`) | Adds `-DCHRONOLINK_TEST_HOOKS=1` (the `GET /debug/ntp` hook and the `POST /debug/panel` panel bring-up harness in `svc_http`); no secrets printed |
 | `single_mcu_debug` | V4 | `platformio.local.ini` (git-ignored) | `-DCHRONOLINK_DEBUG_PRINT_TOKEN=1`, `-DCHRONOLINK_TEST_HOOKS=1`, `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1`. Prints the API token and AP passphrase; **never ship** |
 | `single_mcu_rig` | Rig | `platformio.ini` (`:66-72`) | Rig bring-up image (`-D BOARD_ES3C40P_RIG`, `-D HIL_NIGHTLAMP_LED_COUNT=1`) |
-| `single_mcu_rig_test` | Rig | `platformio.ini` (`:74-80`) | Rig + `CHRONOLINK_TEST_HOOKS=1` |
+| `single_mcu_rig_test` | Rig | `platformio.ini` (`:74-80`) | Rig + `CHRONOLINK_TEST_HOOKS=1`: the env the panel bring-up harness (`POST /debug/panel`) is run from |
 | `single_mcu_rig_debug` | Rig | `platformio.local.ini` (git-ignored) | Rig debug build, extends `single_mcu_debug`; **never ship** |
 
 ```powershell
@@ -289,7 +289,7 @@ suite passes `-DBOARD_V4` (`gfx_font_host_tests/Makefile:92`) because it include
   before the check runs (fatal under `-Werror`). Every call site of
   `safe_pin_mask()` in `pdl_board_esp32.c` is wrapped in
   `#if defined(PDL_PIN_X) && (PDL_PIN_X >= 0)` (caller contract at
-  `pdl_board_esp32.c:211-229`; display mask at `hal_display_st7796s.c:453-461`),
+  `pdl_board_esp32.c:211-229`; display mask at `hal_display_st7796s.c:504-512`),
   and pin-derived module statics are compiled out the same way
   (`hal_audio_max98357a.c:62-65` on a board with `PDL_PIN_AUDIO_SD_MODE == -1`).
 - **Driver owns chip behaviour (polarity, timing); board header owns what's
@@ -335,6 +335,15 @@ pretending: `HAL_Backlight_Init()` returns `HAL_ERR_DEV` when
 `PDL_PIN_DISPLAY_BL < 0`, `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV` when
 `PDL_PIN_AUDIO_SD_MODE < 0`, and the display skips the GPIO reset pulse and
 issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`.
+
+The board flag can also select a driver's bring-up table where the fitted
+hardware requires it. `hal_display_st7796s.c` branches on `BOARD_ES3C40P_RIG`
+inside `st7796s_run_init_sequence()`: the rig's ST7796S glass only latches its
+extension registers after the CSCON unlock (`0xF0 0xC3` / `0xF0 0x96`), while
+V4's glass renders correctly from the legacy table, which that build keeps
+verbatim. Unifying the two tables is deferred until the V4 panel is on the
+bench -- see [bringup.md](bringup.md) "Rig panel bring-up: root cause and
+resolution".
 
 ## Capability System
 

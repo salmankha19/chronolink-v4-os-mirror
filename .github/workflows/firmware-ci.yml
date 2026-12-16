@@ -71,3 +71,13 @@ jobs:
           if strings .pio/build/single_mcu/firmware.elf | grep -q "debug/ntp"; then
             echo "::error::debug/ntp present in production image"; exit 1;
           fi
+
+      # Same invariant for the panel bring-up harness (docs/bringup.md,
+      # "Panel bring-up diagnostics"): the handler, the HIL adapter
+      # (hil_display_diag.c) and the ST7796S probe entry points are all behind
+      # CHRONOLINK_TEST_HOOKS, so the string must not be in production either.
+      - name: Production image must not expose /debug/panel
+        run: |
+          if strings .pio/build/single_mcu/firmware.elf | grep -q "debug/panel"; then
+            echo "::error::debug/panel present in production image"; exit 1;
+          fi

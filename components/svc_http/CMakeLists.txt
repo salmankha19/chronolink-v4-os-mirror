@@ -28,6 +28,11 @@ idf_component_register(
         # depend on a build flag, the handler itself does. Same rule as
         # svc_time above.
         event_bus
+        # HIL: POST /debug/panel (CHRONOLINK_TEST_HOOKS only) pauses the panel
+        # through the HIL adapter and calls display_get_width/height(). The
+        # adapter is an empty translation unit in production (its guard is the
+        # same macro as the handler's), so the dependency costs nothing there.
+        hil
         nvs_flash
         app_update
         log

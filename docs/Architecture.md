@@ -731,6 +731,15 @@ driver before `start()` runs again; without that the retry would die on
   `provisioning_exempt()` is defensive only -- it stops a future GET handler on
   one of the four exempt paths from inheriting a content-type requirement and
   locking browsers out of reading.
+  **The one unauthenticated write** is `POST /debug/panel` (the panel bring-up
+  harness, `CHRONOLINK_TEST_HOOKS` builds only -- `single_mcu_test` and
+  `single_mcu_rig_test`): it calls no `require_auth()`, because the rig test
+  image prints no token and the harness has to be usable straight after a flash
+  on a closed LAN. That is the same reason `/debug/ntp` is open, and it carries
+  the same condition: the route, the handler and the string are absent from
+  every production image (`[env:single_mcu]` and `[env:single_mcu_rig]` do not
+  define the macro; `firmware-ci.yml` greps the production ELF for both
+  strings). See [bringup.md](bringup.md), "Panel bring-up diagnostics".
 - API tokens are 16 hex characters (64-bit). This is typeable in debug mode
   while providing adequate security for local admin operations: the threat
   here is a drive-by CSRF or someone on the mosque WiFi, and that network is

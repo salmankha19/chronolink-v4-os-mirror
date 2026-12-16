@@ -64,7 +64,7 @@ Three environments matter here (from `platformio.ini` /
 |---|---|---|
 | `single_mcu` | none | every stage unless noted; this is what ships |
 | `single_mcu_debug` | `-DCHRONOLINK_DEBUG_PRINT_TOKEN=1`, `-DCHRONOLINK_TEST_HOOKS=1`, `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` | stage 0 on a board with no panel, stage 6 (AP passphrase + `GET /debug/ntp`), and the panel-recovery bench run (see `docs/STATUS.md`, "An absent panel is not a fault") |
-| `single_mcu_test` | `-DCHRONOLINK_TEST_HOOKS=1` | `GET /debug/ntp` without the passphrase print |
+| `single_mcu_test` | `-DCHRONOLINK_TEST_HOOKS=1` | `GET /debug/ntp` without the passphrase print; the panel harness is the rig's `single_mcu_rig_test` (see §0.1.1 and "Panel bring-up diagnostics" in stage 1) |
 
 `platformio.local.ini` is **git-ignored**, so `env:single_mcu_debug` exists only
 on a developer machine. `CHRONOLINK_DEBUG_PRINT_TOKEN` makes `svc_http` print
@@ -460,6 +460,158 @@ item 7 below is the shipped path for both modes, not a bench harness.
    clock allows it that high.
 9. Deinit is not exercised in normal operation (`ST7796S deinitialized` only
    appears if something calls deinit); note whether it does.
+
+### Panel bring-up diagnostics (`POST /debug/panel`)
+
+Use this when the backlight is on and the panel is **black** (the ES3C40P rig's
+symptom on 2026-12-16; root cause found the same day -- see "Rig panel bring-up:
+root cause and resolution" below). It exists to replace guesswork with a
+measurement: it reports what actually went on the SPI bus, not what the driver
+meant to send.
+
+**Build.** `pio run -e single_mcu_rig_test -t upload` -- the endpoint, the HIL
+adapter (`hil_display_diag.h`) and the driver probes exist **only** when
+`CHRONOLINK_TEST_HOOKS` is defined (`[env:single_mcu_test]` and its rig child;
+the production `single_mcu` image contains neither the handler nor the string,
+and CI greps for it). After the `hil` CMakeLists change, bump the root
+`CMakeLists.txt` mtime first -- see §0.2.
+
+**Why it pauses the pump.** The probe drives the panel from the HTTP task, not
+from the core-1 drawing task. Without quiescing, `display_manager` would repaint
+over the probe's pixels within 250 ms and the driver's test-build
+scratch-ownership assert would fire (the driver probe hooks hand the scratch
+over in `st7796s_probe_begin()`/`_end()`, and the one probe that goes through
+the production fill path, `gfx`, brackets `display_fill()` with
+`HAL_Display_ST7796S_TestHook_ReleaseScratch()`). The first probe therefore pauses the pump
+(`HAL_Display_TestHookPause`) and the pump **stays paused** until `resume` -- so
+a second probe is a like-for-like re-run. `resume` bumps the pump's panel
+generation, the same signal the panel-recovery path uses, so `ui_producer`
+repaints the whole face within 250 ms. Always finish the session with `resume`.
+
+**Parked is a handshake, not a delay.** The pause flag is sampled by the pump
+only at two stop points (`dm_pump()`'s top, and the boundary between two
+commands), so the flag alone says nothing about a command already on the bus --
+a full-panel fill is ~125 ms of synchronous SPI at 20 MHz. The pump therefore
+**acknowledges** from each stop point (`HAL_Display_TestHookAckPause()`), and the
+handler polls `hil_display_diag_pause_acked()` for up to **500 ms in 10 ms
+steps** before running anything. Only the ack means no frame is executing: no
+scratch claim and no bus transfer can follow until `resume`. If the ack does not
+arrive, the handler **refuses to probe** and answers **503** with
+`{"quiesced":false,"error":"pump did not park"}` -- a probe that overlapped a
+frame in flight would produce a torn report that looks exactly like evidence.
+The pump also caps its own park at 100 ms in test-hook builds (its idle
+`xQueueReceive()` timeout is 1 s), so the ack and `resume` are noticed within
+~100 ms instead of up to 1 s; the production image is untouched. `gfx` takes the
+router's display mutex, so it would wait up to ~125 ms behind a fill in flight;
+with the handshake the pump is parked and it returns at once.
+
+```sh
+IP=<board-ip>
+D() { curl -s -X POST "http://$IP/debug/panel?action=$1"; echo; }
+
+D raw?color=red        # full-panel fill straight through the ST7796S driver
+D gfx?color=green      # the same fill through display_fill() (HIL -> router)
+D id                   # RDDID readback  4 x FF = floating MISO
+D wake                 # SLPOUT, 120 ms, DISPON
+D reinit               # the whole HAL_Display_ST7796S_Init() sequence
+D madctl?val=48        # MADCTL (0x36), hex
+D colmod?val=55        # COLMOD (0x3A), hex; 0x55 = 16 bit/pixel
+D dc?level=0           # hold DC low for a multimeter (1 = high, omit = toggle)
+D resume               # release the pump, repaint the clock
+```
+
+No token: the harness is `CHRONOLINK_TEST_HOOKS`-gated and meant for a closed
+LAN, the same policy as `/debug/ntp`. Unknown action, missing or out-of-range
+operand -> **400** with a `reason`; a probe that fails returns **500** but still
+carries its report; a pump that does not acknowledge the pause -> **503** and no
+probe at all (see the handshake paragraph above).
+
+**Reading the report.** Every probe response repeats the wire report:
+
+| Field | Meaning |
+|---|---|
+| `cmds` | command bytes (DC low) in the order they were sent, e.g. `["0x2A","0x2B","0x2C"]` = CASET, RASET, RAMWR |
+| `window` | `[x1,y1,x2,y2]` of the last address window programmed -- must be `[0,0,319,479]` for a full fill |
+| `data_bytes` | payload bytes sent with DC high, every transfer counted: a full 320x480 RGB565 fill is **307208** (4+4 bytes of CASET/RASET parameters + 307200 pixel bytes) |
+| `pixels` | pixels the fill actually streamed (**153600** = complete; less = the transfer died mid-frame) |
+| `dc` | DC pad level after the probe (`-1` = never driven) -- compare with a multimeter on the pad |
+| `madctl` | the driver's cached MADCTL (`0x48` = MX + BGR, the default) |
+| `initialized` | the driver's init flag |
+| `readback` | RDDID bytes (`id` only) |
+| `paused` | pump state when the response was built -- `true` until `resume` |
+| `quiesced` | the pump acknowledged the pause before the probe ran: `true` on every probe of a healthy session, `false` on `resume` and on a 400. A probe report without `"quiesced":true` is not evidence |
+
+`gfx` reports `color`/`width`/`height` and no `cmds`: the frame path is the
+production one and the driver's probe log is not armed for it. Its evidence is
+the panel itself.
+
+#### Decision table
+
+Read the row that matches what you see on the glass and in the report. Apply
+**one** fix per row and re-run the same probe. Nothing in the driver is changed
+on the strength of a guess: the one driver change this harness has led to is the
+rig-gated init sequence (rows 4 and 5), and the `SWRESET -> 10 ms -> SLPOUT` gap
+that was suspected first was **not** the fault.
+
+| Observation | Verdict | Next step |
+|---|---|---|
+| `raw?color=red` fills, `gfx?color=green` does not | Driver and wiring are fine; the fault is **above** the driver (display router, `display_manager` pump, or the frame the producer submits) | Inspect the submit path: `DM_CMD_*` list built by `ui_producer`, `display_manager` pump, the "time not valid" skip |
+| Neither fill lights, `id` = 4 x `FF` | MISO is floating or unwired. The write path does not use MISO, so this alone is not the fault | Check MISO, then row 4 |
+| `cmds` lacks `0x2C`, or `pixels` far below 153600, or `status:error` with a `hal_status` | The transfer failed mid-way: a **bus** fault, not a panel fault | Check SCLK / MOSI / CS / DC continuity and the SPI host + pin map (`pdl_pins_es3c40p.h`); `dc?level=0` then `1` with a meter |
+| `cmds` = `2A,2B,2C`, `window` = `[0,0,319,479]`, `data_bytes` = 307208, `pixels` = 153600, `dc` = 1, glass **still** black | Every byte the driver can send reached the bus and the panel ignored them: the bus, DC, CS and the address window are **not** the fault; the panel's init state is | `wake`, then `raw?color=red` -- that is row 5. **Seen on the rig 2026-12-16, resolved**: the init sequence wrote the extension registers outside the CSCON unlock -- see "Rig panel bring-up: root cause and resolution" below |
+| Cold boot black, but `wake` + `raw?color=red` lights | The panel was asleep or wedged after init: it responds to SLPOUT/DISPON but the init sequence never left it in a drawing state | Raise the wait after the SWRESET in `st7796s_run_init_sequence()` to the datasheet's 120 ms (or drop the redundant second reset) and re-run stage 1. **On the rig (2026-12-16) the `wake` probe changed nothing**, which retired exactly that suspect: the panel was awake, and the fault was the init itself -- extension registers written outside the CSCON unlock. See "Rig panel bring-up: root cause and resolution" |
+| `reinit` + `raw?color=red` lights, cold boot does not | The same init sequence run from the HTTP task works, so a software reset is enough and the fault is **ordering** at cold boot. Note `PDL_PIN_DISPLAY_RST` is `-1` on the rig, so SWRESET is the **only** reset the panel gets | Compare the `reinit` report's `cmds` with the boot log: something between `HAL_Display_ST7796S_Init()` and the first frame is undoing the init |
+| `dc?level=0` -> ~0 V and `dc?level=1` -> ~3.3 V on a meter, yet every fill is black | DC is driven and CS is not the problem in the driver: the panel is not taking the data (CS stuck high at the glass, wrong SPI host, or the module's 3V3 missing while the backlight runs) | Scope CS and SCLK at the module; check the 3V3 rail at the panel |
+| `dc` does not move the pad at all | Wrong pin in the board header, or the pad is never driven | Compare `PDL_PIN_DISPLAY_DC` in `pdl_pins_es3c40p.h` with the rig wiring, then check the stage 0 `g_board_info` dump |
+| `madctl?val=` / `colmod?val=` accepted (`status:ok`) but nothing ever changes | Register writes reach nothing | Rows 3 and 7 |
+| A fill lights but colours are inverted or red/blue swapped | MADCTL bits (BGR / MX) -- a UI orientation setting, not a bring-up failure | Record it; `madctl?val=` tries the alternatives without a rebuild |
+
+#### Record
+
+Write the `IP`, the four probe reports (`raw`, `gfx`, `id`, `wake`), which rows
+of the table matched, and the photograph of any fill that lit the panel. Every
+report must read `"quiesced":true` -- one that does not is not evidence. That
+record is what justifies the following driver change (if any) and is attached to
+the PR.
+
+#### Rig panel bring-up: root cause and resolution (2026-12-16)
+
+The ES3C40P rig's glass stayed black with the backlight on. The evidence chain,
+in the order it was gathered:
+
+1. `raw?color=red` reported `"quiesced":true`, `status: ok`, `cmds` = `0x2A,
+   0x2B, 0x2C`, `window` = `[0,0,319,479]`, `data_bytes` = 307208, `pixels` =
+   153600 -- and the glass stayed blank. Every byte reached the bus and the
+   panel ignored them (row 4).
+2. `wake` (`0x11`, 120 ms, `0x29`) changed nothing, so the panel was not asleep
+   or wedged (row 5). That retired the `SWRESET -> 10 ms -> SLPOUT` timing
+   suspect the decision table opened with: the panel was awake all along.
+3. The manufacturer's factory demo rendered correctly on the same panel, FPC,
+   backlight and SPI wiring -- the hardware is healthy and the fault is in the
+   firmware's init sequence.
+4. Reading `st7796s_run_init_sequence()` against the ST7796S reference
+   (`TFT_eSPI/TFT_Drivers/ST7796_Init.h`, Waveshare-validated) found the fault:
+   the extension register set (`INVCTR` 0xB4, `DISFUNC` 0xB6, `DOCA` 0xE8,
+   `PWCTR2/3` 0xC1/0xC2, `VMCTR1` 0xC5, `GMCTRP1/N1` 0xE0/0xE1) is only honoured
+   after the `CSCON` unlock (`0xF0 0xC3`, `0xF0 0x96`), and the legacy sequence
+   never sent it. The legacy block wrote those registers with another glass's
+   values and this glass silently dropped every write -- so its LCD driver
+   circuitry was never powered up.
+
+**Fix.** `st7796s_run_init_sequence()` now has a `BOARD_ES3C40P_RIG` branch
+that sends the reference order -- CSCON unlock, `INVCTR` / `DISFUNC` / `DOCA`,
+`PWCTR2` / `PWCTR3` / `VMCTR1`, 120 ms, gamma +/- , 120 ms, CSCON lock --
+reusing the existing `gamma_pos[]`/`gamma_neg[]` tables, which were already
+byte-identical to the reference. `SWRESET` + its waits, `SLPOUT` + 120 ms,
+`MADCTL` 0x48, `COLMOD` 0x55, `INVON` and everything from the address window on
+(black clear, `NORON`, `DISPON`) stay shared.
+
+**Why gated, and what is deferred.** Only the rig's glass was benched: V4's
+panel renders correctly from its own legacy table, so the V4 branch keeps that
+text unchanged and `single_mcu` stays byte-identical. The gate is the board
+flag (`BOARD_ES3C40P_RIG`, the same dispatcher rule as the pin headers), not a
+Kconfig entry. Unifying the two glass tables -- one sequence or a per-panel
+table -- needs the V4 panel on the bench and is deferred to that session.
 
 ### Expected serial observations
 

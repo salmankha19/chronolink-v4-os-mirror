@@ -193,7 +193,7 @@ generated.
 - Under `.clinerules`, a faked `CONFIG_*` in `platformio.ini` `build_flags` is
   forbidden. That prohibition is about **product** builds; a test-only plain
   macro (`CHRONOLINK_TEST_HOOKS` in `[env:single_mcu_test]`,
-  `platformio.ini:31`) is the compliant way to switch test hooks on.
+  `platformio.ini:34`) is the compliant way to switch test hooks on.
 
 ---
 
