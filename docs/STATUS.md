@@ -1423,11 +1423,11 @@ for a refusing stub, which reports a real backend.
 - **The re-arm path is the repaint, not the re-init.** `HAL_Display_Init()`
   (`hal_display.c:290-344`) calls only `s_ops->init()`; the ST7796S init sequence
   clears the panel by writing RAMWR data itself
-  (`hal_display_st7796s.c:620+`, inside `st7796s_run_init_sequence()`, reached at
-  line 679). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
+  (`hal_display_st7796s.c:747+`, inside `st7796s_run_init_sequence()`, reached at
+  line 832). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
   clear does not set the bit** -- by design, or a re-init could certify its own
   success. The bit is cleared by `ClearFailureState()`
-  (`display_manager.c:339`), then `s_panel_generation++` (line 340) makes
+  (`display_manager.c:373`), then `s_panel_generation++` (line 374) makes
   `ui_producer` force a repaint on its next 250 ms poll, and the first routed draw
   that succeeds sets it. Until that happens the panel counts as "has not drawn".
 - **One shot per successful-draw epoch** -- a real semantic change, not a detail.
@@ -1964,7 +1964,7 @@ Symbol by symbol (all paths relative to the repo root, verified 2026-12-08):
 | `CHRONOLINK_HAL_DISPLAY_MUTEX` | bool | y (`sdkconfig.single_mcu:3630`) | **KEEP — the "dead and dangerous" suspicion is refuted** | all five references are inside the guard: `src/hal_display.c:31`, `:80-82` (the `s_mutex` variable itself), `:89-94`, `:99-101`, `:307-317` (creation) | none |
 | `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM` | int | 2 | **KEEP** (live) | `src/hal_display_st7796s.c:63-73` derives `ST7796S_SPI_HOST` from it | none |
 | `CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ` | int | 20 | **KEEP** (live) | `src/hal_display_st7796s.c:75-81` | none |
-| `CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` | int | 8 | **KEEP** (live) | `src/hal_display_st7796s.c:83-89` -> `FILL_CHUNK_PIXELS` (`:94`) -> `_Static_assert` (`:114-117`) | none |
+| `CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` | int | 8 | **KEEP** (live) | `src/hal_display_st7796s.c:84-89` -> `FILL_CHUNK_PIXELS` (`:95`) -> `_Static_assert` (`:115-118`) | none |
 | `CHRONOLINK_HAL_ST7796S_WIDTH` | int | 320 | **KEEP** (live) | `include/hal_display_st7796s.h:42-48` | none |
 | `CHRONOLINK_HAL_ST7796S_HEIGHT` | int | 480 | **KEEP** (live) | `include/hal_display_st7796s.h:50-56` | none |
 | `PDL_PIN_I2C_SCL` | int | 17 | **REMOVED 2026-12-14** (was KEEP — suspicion refuted) | `include/pdl_pins.h` (`PDL_PIN_I2C_SCL`) -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback. Now a plain literal in the board header (V4 17, rig 15) | none |
@@ -1991,7 +1991,7 @@ cannot be turned). All are harmless today; two are now gone:
 | `CONFIG_CHRONOLINK_V4_DISPLAY` | `hal_init.c` — `#ifdef` at 18 and a `#ifdef/#else/#endif` wrapping the display init (before the edit: lines 124 / 160 / 167) | no Kconfig defines it, so it was always false: only the `#else` branch ever compiled, and both branches called `HAL_Display_Init()` identically. **Removed 2026-12-08** |
 | `CONFIG_CHRONOLINK_GFX_WIDTH` / `_GFX_HEIGHT` | `hal_init.c` (before the edit: lines 141-142) | inside a commented-out block; never preprocessor-visible. Removed with that block |
 | `CONFIG_CHRONOLINK_HAL_SENSOR_BME280` / `_VEML7700` | `components/hil/include/sensor_api.h:25`, `:30` | comment text only; the real gate is `PDL_HAS_SENSOR_BME280` (`hal_init.c:143`). No action |
-| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829`, `:2184` | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:31`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:179` scratch-ownership assert and the `display_manager.h:319` `dm_copy_text()` truncation guard read the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
+| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829` (guard around the test hooks, closed at `:2503`), `:2522` (`max_uri_handlers`), `:2557` (the `/debug/*` routes) | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:34`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:179` scratch-ownership assert and the `display_manager.h:319` `dm_copy_text()` truncation guard read the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
 
 **The two neighbouring Kconfigs:**
 
@@ -2041,11 +2041,11 @@ scope. The census below is the whole repository, not just that component:
 
 | Macro | Every consumer |
 |---|---|
-| `ST7796S_SPI_HOST` | `hal_display_st7796s.c:439`, `:472`, `:478` — no other file |
-| `ST7796S_SPI_CLOCK_HZ` | `hal_display_st7796s.c:463`, `:478` — no other file |
-| `ST7796S_DMA_CHUNK_BYTES` | `hal_display_st7796s.c:434`, `:449`, `:452`, `:114` (`_Static_assert`); text only in `hal_spi.h:13` |
-| `FILL_CHUNK_PIXELS` (derived from the chunk) | `hal_display_st7796s.c:94`, `:253`, `:625`, `:741`, `:889`, `:994` |
-| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:42-56`; consumer `hal_display_st7796s.c` (address window `:620`, bounds, `:1059-1064`) plus a last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ — a consumer that never saw the `-D`s) |
+| `ST7796S_SPI_HOST` | `hal_display_st7796s.c:565`, `:598`, `:604` — no other file |
+| `ST7796S_SPI_CLOCK_HZ` | `hal_display_st7796s.c:589`, `:604` — no other file |
+| `ST7796S_DMA_CHUNK_BYTES` | `hal_display_st7796s.c:560`, `:575`, `:578`, `:115` (`_Static_assert`); text only in `hal_spi.h:13` |
+| `FILL_CHUNK_PIXELS` (derived from the chunk) | `hal_display_st7796s.c:95`, `:356`, `:754`, `:901`, `:1059`, `:1170` |
+| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:42-56`; consumer `hal_display_st7796s.c` (address window `:747`, bounds `:1049-1056`) plus a last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ — a consumer that never saw the `-D`s) |
 
 No other header exports them and no test double defines them: the stubs define
 the `CONFIG_*` names (`gfx_font_host_tests/stubs/sdkconfig.h`), which *is* the
@@ -2180,7 +2180,7 @@ before `st7796s_initialized = true`) and `Deinit()` after freeing the block. The
 on `core1_task`) is then a legal re-claim rather than a violation.
 
 The whole mechanism is gated on the plain `CHRONOLINK_TEST_HOOKS` macro
-(`-DCHRONOLINK_TEST_HOOKS=1` in `[env:single_mcu_test]`, `platformio.ini:31`),
+(`-DCHRONOLINK_TEST_HOOKS=1` in `[env:single_mcu_test]`, `platformio.ini:34`),
 never on `NDEBUG`: ESP-IDF 6 defines `NDEBUG` in no build, so an `NDEBUG` gate
 would have shipped the assert in every image -- which is what the first cut of
 this change did. With the hook macro absent (production `[env:single_mcu]`) the
@@ -2464,6 +2464,82 @@ field lists; `g_board_info` line refs updated `151-159` -> `151-158`;
 [bringup.md](bringup.md).
 
 Gate (pending, human): `pio run -e single_mcu`, `pio run -e single_mcu_rig`.
+
+### `POST /debug/panel` — ES3C40P panel bring-up harness (2026-12-16)
+
+The rig panel is powered (backlight on via `svc_backlight`) but draws **nothing**,
+and no log line can say whether the fault is the init sequence, the address
+window, MADCTL/COLMOD, or the wiring. This change adds a
+`CHRONOLINK_TEST_HOOKS`-gated diagnostic endpoint that measures instead of
+guessing. **No driver behaviour changed** -- the harness ships first, the
+`SWRESET -> 10 ms -> SLPOUT` gap ([hal_display_st7796s.c](../components/chronolink_hal/src/hal_display_st7796s.c)
+`st7796s_run_init_sequence()`) stays as it is until probe output says it is wrong.
+
+Layers, top to bottom: `POST /debug/panel` in `svc_http` -> `hil_display_diag.h`
+(new, `components/hil/src/hil_display_diag.c`, thin forwarders, one call per
+action) -> `HAL_Display_ST7796S_TestHook_*` probes in the ST7796S driver (raw SPI
+stays in the driver, as it must) -> the panel. `HAL_Display_TestHookPause/Paused`
+(`hal_display.c`) is the quiesce request: the flag lives in the router, so
+`display_manager` can honour it without naming a driver. While paused, `dm_pump()`
+drops queued frames (`xQueueReset`) and stops a frame in flight at its next
+command boundary; on resume it bumps `s_panel_generation`, which is the existing
+panel-recovery signal, so `ui_producer` repaints everything on its next 250 ms
+poll.
+
+Quiesce is a handshake, not a delay. The pump **acknowledges** from each stop
+point (`HAL_Display_TestHookAckPause()`, three sites in `dm_pump()`: the paused
+early-return, the per-command break, the post-loop abandon), the handler polls
+`hil_display_diag_pause_acked()` (`HAL_Display_TestHookPauseAcked()` = paused AND
+acked) for **500 ms in 10 ms steps** -- `DEBUG_PANEL_ACK_TIMEOUT_MS` /
+`DEBUG_PANEL_ACK_STEP_MS`, file-scope constants where the 150 ms settle macro
+used to be; no Kconfig -- and **refuses to probe** with **503**
+and `{"quiesced":false,"error":"pump did not park"}` when the ack never arrives.
+Every response carries `quiesced`. `TestHookPause()` clears the ack *before*
+publishing the request, and clears it on release as well, so a pump that acks
+between the two stores cannot have its ack wiped and no stale ack survives into
+the next session. Why the ack and not the flag: the flag is sampled only at stop
+points, and a full-panel fill is ~125 ms of synchronous SPI at 20 MHz, so
+`paused == true` alone does not mean "nothing in flight" -- `quiesced == true`
+does. The pump also caps its own park at 100 ms in test-hook builds (its idle
+`xQueueReceive()` timeout is 1 s), otherwise an idle pump would miss the 500 ms
+budget; the same cap cuts `resume` latency from up to ~1 s to ~100 ms. The
+handler then runs the probe on the **HTTP task**; the driver's test-build
+scratch assert is satisfied by the release/claim pair in
+`st7796s_probe_begin()/_end()`, and -- for `gfx`, the one probe that goes through
+the production `display_fill()` path, which claims the scratch and keeps it -- by
+`HAL_Display_ST7796S_TestHook_ReleaseScratch()` before and after that call
+(`hil_display_diag_gfx_fill`); release is an unconditional, idempotent store and
+the ownership assert lives only in the claim, so that sequence is sound. `gfx`
+also takes the router's display mutex, which used to mean waiting up to ~125 ms
+behind a fill in flight; with the pump parked that wait is gone.
+
+Actions: `raw?color=`, `gfx?color=` (`display_fill()`, the production path),
+`wake` (SLPOUT + 120 ms + DISPON), `reinit` (the whole `Init()`), `madctl?val=`,
+`colmod?val=` (hex), `dc?level=0|1|toggle`, `id` (RDDID), `resume`. Colours are
+`red|green|blue|white|black`. Every probe returns the wire report: command bytes
+in order, address window, payload bytes, pixels streamed, DC level (driven-pad
+shadow -- the pad is output-only, so `gpio_get_level` is not readable),
+driver-cached MADCTL, init flag, any readback, and the achieved `quiesced`
+state. Decision table and the bench
+procedure: [bringup.md](bringup.md) "Panel bring-up diagnostics".
+
+Gating and cost: the handler, the HIL adapter, the driver probes and the pause
+request/ack are all under `#ifdef CHRONOLINK_TEST_HOOKS` -- the plain macro defined by
+`[env:single_mcu_test]` (`platformio.ini:34`) and inherited by
+`[env:single_mcu_rig_test]` (`platformio.ini:76`), which is the env the bench
+flashes for this endpoint. `single_mcu`, `single_mcu_rig` and their debug
+siblings never define it (`CONFIG_CHRONOLINK_TEST_HOOKS` does not exist as a
+Kconfig symbol; it survives only as a legacy alias in the
+`#if defined(...) || defined(...)` guards, never as a second source).
+`hil_display_diag.c` compiles to an empty translation unit in production, and
+`max_uri_handlers` is 18 only in the hooked build (16, unchanged, otherwise).
+`svc_http`'s `REQUIRES` gained `hil`.
+
+Gate (pending, human): `pio run -e single_mcu` (expect **no** `debug/panel`
+string in the ELF -- CI greps for it), `pio run -e single_mcu_rig` and
+`pio run -e single_mcu_rig_test`; the `hil` CMakeLists change needs the root
+`CMakeLists.txt` mtime bump first ([bringup.md](bringup.md) §0.2).
+Hardware verification of the harness is the bring-up session itself.
 
 ### Test Harness (v1)
 
