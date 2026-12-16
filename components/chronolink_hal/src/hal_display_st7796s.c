@@ -153,14 +153,16 @@ _Static_assert(ST7796S_DMA_CHUNK_BYTES <= HAL_SPI_MAX_TRANSFER_SZ,
  * a MADCTL byte is stated; ST7796S_ORIENT_ROW picks the row, and both the init
  * sequence and the cached value read it through ST7796S_DEFAULT_MADCTL.
  *
- * The rig row was seeded from the bench probe of 2026-12-16 (POST /debug/panel
- * on single_mcu_rig_test, docs/bringup.md "ES3C40P orientation: landscape
- * display frame"): MV=1 swaps the controller's address space and the panel
- * accepts it, and BGR (bit 3) keeps the face's colours right, so both stay. MX
- * is carried over from the V4 baseline 0x48, which scans in the same direction.
- * Which of MX / MY is right for the rig's mounting (0x68, 0xA8, 0x28) is the one
- * bit the second bench pass still decides: change the rig row, never a call
- * site, and never re-derive the frame from it.
+ * The rig row comes from the bench: POST /debug/panel on single_mcu_rig_test
+ * (docs/bringup.md "ES3C40P orientation: landscape display frame"). The probe
+ * of 2026-12-16 established that MV=1 swaps the controller's address space and
+ * the panel accepts it, and that BGR (bit 3) keeps the face's colours right, so
+ * both stay. The second pass the same day settled the MX/MY pair: with MV set
+ * the controller exchanges the axes, so the horizontal address order is MY and
+ * the vertical is MX. The seeded 0x68 (MX | MV | BGR) filled the 480x320 glass
+ * but drew it horizontally mirrored with the vertical correct; 0xE8
+ * (MY | MX | MV | BGR) is upright and unmirrored. Changing the answer is a row
+ * edit, never a call-site edit, and never re-derives the frame from the byte.
  * -------------------------------------------------------------------------- */
 #define ST7796S_MADCTL_MY   0x80u   /* row address order    */
 #define ST7796S_MADCTL_MX   0x40u   /* column address order */
@@ -171,7 +173,11 @@ _Static_assert(ST7796S_DMA_CHUNK_BYTES <= HAL_SPI_MAX_TRANSFER_SZ,
 #define ST7796S_ORIENT_LANDSCAPE  1u   /* MV set: the frame is transposed */
 
 #define ST7796S_MADCTL_NATIVE     (ST7796S_MADCTL_MX | ST7796S_MADCTL_BGR)
-#define ST7796S_MADCTL_LANDSCAPE  (ST7796S_MADCTL_MX | ST7796S_MADCTL_MV | ST7796S_MADCTL_BGR)
+/* Landscape = MY | MX | MV | BGR (0xE8). MV transposes the frame; with MV set
+   the horizontal address order is MY and the vertical is MX, so both are set:
+   the seeded MX-only row (0x68 = MX | MV | BGR) filled the glass but drew it
+   horizontally mirrored. Measured on the rig 2026-12-16 (second bench pass). */
+#define ST7796S_MADCTL_LANDSCAPE  (ST7796S_MADCTL_MY | ST7796S_MADCTL_MX | ST7796S_MADCTL_MV | ST7796S_MADCTL_BGR)
 
 #if defined(PDL_DISPLAY_ORIENTATION_LANDSCAPE) && (PDL_DISPLAY_ORIENTATION_LANDSCAPE)
 #  define ST7796S_ORIENT_ROW ST7796S_ORIENT_LANDSCAPE

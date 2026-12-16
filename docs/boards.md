@@ -86,7 +86,7 @@ flag with `build_unflags = -D BOARD_V4` (see "Per-board configuration").
 | Board | Flag | PlatformIO envs | Status | Key differences |
 |-------|------|-----------------|--------|-----------------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test` (`platformio.ini`); `single_mcu_debug` (dev-only, `platformio.local.ini`) | Production | MAX98357A I2S amplifier, SD_MODE firmware-owned (GPIO2); DS3231SN RTC + SHT4x + VEML7700 fitted (`PDL_HAS_RTC_DS3231M` / `_SENSOR_SHT4X` / `_SENSOR_VEML7700` = 1); TFT RST GPIO16, BL GPIO8; SD CS GPIO9 (no driver); I2C 17/18; WS2812B GPIO1; touch RST/INT 3/5; RTC INT GPIO6 |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending**; panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`), bench confirmation pending; display frame resolved to 480x320 landscape from the board header (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`, 2026-12-16), second bench pass pending | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1`; **display mounted landscape** (`PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, display frame 480x320, landscape MADCTL row `0x68`) |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending**; panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`), bench confirmation pending; display frame resolved to 480x320 landscape from the board header (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`, 2026-12-16), second bench pass passed 2026-12-16 (full glass, UI reflowed, upright at the rig row `0xE8`) | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1`; **display mounted landscape** (`PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, display frame 480x320, landscape MADCTL row `0xE8`) |
 
 Rig pin map (see `pdl_pins_es3c40p.h` for the WHY comments): SPI2 IOMUX
 SCLK/MOSI/MISO/CS `12/11/13/10`, TFT DC `46`, backlight `45`, TFT RST `-1`
@@ -103,10 +103,12 @@ Display mounting on the rig is **landscape**: the board header sets
 `PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, which the ST7796S driver reads through
 `board_pins.h -> pdl_pins.h` to resolve the display frame to 480x320
 (`ST7796S_FRAME_W/H`, the panel-native pair transposed because MV is set) and to
-select the landscape row of its MADCTL table (`0x68`, `MX | MV | BGR`).
-`ST7796S_WIDTH`/`ST7796S_HEIGHT` stay the panel's own 320x480. V4 does not
-define the macro and stays panel-native 320x480 at `0x48` (`MX | BGR`) — see
-`docs/bringup.md` "ES3C40P orientation: landscape display frame".
+select the landscape row of its MADCTL table (`0xE8`, `MY | MX | MV | BGR` —
+measured on the rig 2026-12-16: the seeded `0x68` filled the glass but drew it
+horizontally mirrored). `ST7796S_WIDTH`/`ST7796S_HEIGHT` stay the panel's own
+320x480. V4 does not define the macro and stays panel-native 320x480 at `0x48`
+(`MX | BGR`) — see `docs/bringup.md` "ES3C40P orientation: landscape display
+frame".
 
 `single_mcu_debug` and `single_mcu_rig_debug` live in the **git-ignored**
 `platformio.local.ini` because they print secrets (API token, AP passphrase)

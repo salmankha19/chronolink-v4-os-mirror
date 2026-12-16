@@ -75,8 +75,10 @@
  * Bench evidence (POST /debug/panel on single_mcu_rig_test, 2026-12-16,
  * docs/bringup.md "ES3C40P orientation: landscape display frame"): MV=1 swaps
  * the controller's address space to 480x320 and the panel accepts it, and BGR
- * (bit 3) keeps the face's colours right. The row's MX/MY bit is confirmed on
- * the second bench pass; that is a change to the driver's orientation table,
+ * (bit 3) keeps the face's colours right. The second pass the same day settled
+ * the row's MX/MY pair: the glass fills and the UI reflows to landscape, and
+ * 0xE8 (MY | MX | MV | BGR) is upright and unmirrored (the seeded 0x68 was
+ * mirrored horizontally). That is a change to the driver's orientation table,
  * not to this line. */
 #define PDL_DISPLAY_ORIENTATION_LANDSCAPE 1
 

@@ -434,7 +434,8 @@ Two facts, resolved in `hal_display_st7796s.c` from one board fact:
 
 The MADCTL byte is not a literal at a write site: the single table
 `kSt7796sOrientMadctl` holds one row per orientation (native `0x48` =
-`MX | BGR`; landscape `0x68` = `MX | MV | BGR`) and `ST7796S_ORIENT_ROW` —
+`MX | BGR`; landscape `0xE8` = `MY | MX | MV | BGR`, measured on the rig
+2026-12-16 — the seeded `0x68` was its horizontal mirror) and `ST7796S_ORIENT_ROW` —
 chosen by the same `#if` that transposes `ST7796S_FRAME_W/H` — picks the row.
 A `_Static_assert` fails the build if the active row does not carry MV, the bit
 that swaps the controller's address space. `HAL_Display_SetMadctl()` remains a
