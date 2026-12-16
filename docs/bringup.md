@@ -377,12 +377,21 @@ item 7 below is the shipped path for both modes, not a bench harness.
    marked by `time valid, producing`. A panel that stays blank for ever while
    those two lines alternate is a display problem; one that draws nothing **and**
    never logs `time valid, producing` is a time problem (RTC + NTP, stage 5).
-5. **Record the orientation.** The default `MADCTL` is `0x48` (`MX | BGR`), which
-   leaves the panel in its **native 320 wide x 480 high portrait** frame with X
-   mirrored. If the case mounts the panel landscape, the boot screen will appear
-   rotated — record it and raise it as a finding. `HAL_Display_ST7796S_SetMadctl()`
-   exists in the HAL but nothing above it calls it today, so a rotation change is
-   a code change, not a bench setting.
+5. **Record the orientation.** The display frame is resolved from the **board
+   header**, not from a bench setting. `pdl_pins_es3c40p.h` defines
+   `PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, so on the rig the driver clears,
+   clips and addresses a **480 wide x 320 high** frame and writes the landscape
+   row of its MADCTL table (`0x68` = `MX | MV | BGR`); V4 leaves the macro
+   undefined and stays panel-native **320 wide x 480 high** at `0x48`
+   (`MX | BGR`). `ST7796S_WIDTH`/`ST7796S_HEIGHT` remain the panel's own 320x480
+   on both boards — only the display frame is transposed. The boot log line
+   `Display manager ready (480x320, ...)` on the rig (`(320x480, ...)` on V4) is
+   that resolution read back through `HAL_Display_ST7796S_GetWidth/Height`. If
+   the face is upside down or mirrored the error is the MX/MY bits of the rig
+   row in `kSt7796sOrientMadctl` (`hal_display_st7796s.c`): change the row, not
+   a call site. `HAL_Display_ST7796S_SetMadctl()` exists in the HAL but nothing
+   above it calls it, and it does not re-resolve the frame — rotation is a
+   board-header edit, not a bench setting.
 6. **Record colour order.** `BGR` is set in the same `MADCTL` byte. If red and
    blue are swapped on the panel, record it (that is the `MADCTL` bit 3 question,
    not a UI issue).
@@ -531,11 +540,11 @@ probe at all (see the handshake paragraph above).
 | Field | Meaning |
 |---|---|
 | `cmds` | command bytes (DC low) in the order they were sent, e.g. `["0x2A","0x2B","0x2C"]` = CASET, RASET, RAMWR |
-| `window` | `[x1,y1,x2,y2]` of the last address window programmed -- must be `[0,0,319,479]` for a full fill |
-| `data_bytes` | payload bytes sent with DC high, every transfer counted: a full 320x480 RGB565 fill is **307208** (4+4 bytes of CASET/RASET parameters + 307200 pixel bytes) |
-| `pixels` | pixels the fill actually streamed (**153600** = complete; less = the transfer died mid-frame) |
+| `window` | `[x1,y1,x2,y2]` of the last address window programmed -- the **display frame**: `[0,0,319,479]` on V4 (panel-native) and `[0,0,479,319]` on the rig (landscape, MV set) for a full fill |
+| `data_bytes` | payload bytes sent with DC high, every transfer counted: a full-frame RGB565 fill is **307208** in either orientation (4+4 bytes of CASET/RASET parameters + 153600 x 2 pixel bytes) |
+| `pixels` | pixels the fill actually streamed (**153600** = complete full frame in either orientation; less = the transfer died mid-frame) |
 | `dc` | DC pad level after the probe (`-1` = never driven) -- compare with a multimeter on the pad |
-| `madctl` | the driver's cached MADCTL (`0x48` = MX + BGR, the default) |
+| `madctl` | the driver's cached MADCTL -- the active row of `kSt7796sOrientMadctl`: `0x48` = MX + BGR (V4, panel-native), `0x68` = MX + MV + BGR (rig, landscape); `0xFF` = no init has written it yet |
 | `initialized` | the driver's init flag |
 | `readback` | RDDID bytes (`id` only) |
 | `paused` | pump state when the response was built -- `true` until `resume` |
@@ -564,7 +573,9 @@ that was suspected first was **not** the fault.
 | `dc?level=0` -> ~0 V and `dc?level=1` -> ~3.3 V on a meter, yet every fill is black | DC is driven and CS is not the problem in the driver: the panel is not taking the data (CS stuck high at the glass, wrong SPI host, or the module's 3V3 missing while the backlight runs) | Scope CS and SCLK at the module; check the 3V3 rail at the panel |
 | `dc` does not move the pad at all | Wrong pin in the board header, or the pad is never driven | Compare `PDL_PIN_DISPLAY_DC` in `pdl_pins_es3c40p.h` with the rig wiring, then check the stage 0 `g_board_info` dump |
 | `madctl?val=` / `colmod?val=` accepted (`status:ok`) but nothing ever changes | Register writes reach nothing | Rows 3 and 7 |
-| A fill lights but colours are inverted or red/blue swapped | MADCTL bits (BGR / MX) -- a UI orientation setting, not a bring-up failure | Record it; `madctl?val=` tries the alternatives without a rebuild |
+| A fill lights but colours are inverted or red/blue swapped | MADCTL bit 3 (BGR) -- a colour-order question, not a bring-up failure | On the rig BGR was confirmed correct on 2026-12-16 (teal/gold preserved). If a panel disagrees, change bit 3 in the orientation-table row, never in the init sequence |
+| `gfx?color=white` covers the whole glass (`pixels` = 153600, `window` = `[0,0,479,319]` on the rig) but the face is upside down or mirrored | The display frame and the MV bit are right; the row's MX/MY pair is not | Change the rig row of `kSt7796sOrientMadctl` to the candidate that fixes it -- `0x68` (MX), `0xA8` (MY), `0xE8` (MX+MY), `0x28` (neither), all with `MV \| BGR` -- rebuild, re-run `gfx` and `resume`; never touch a call site |
+| A landscape fill lands in a wrapped/offset band or only part of the glass lights | The address window is panel-native while MV is set: the image has MV but not the resolved display frame (that was the state of `single_mcu_rig_test` before 2026-12-16) | Confirm the flashed env is `single_mcu_rig*` and `pdl_pins_es3c40p.h` still defines `PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`; see "ES3C40P orientation: landscape display frame" |
 
 #### Record
 
@@ -603,8 +614,9 @@ that sends the reference order -- CSCON unlock, `INVCTR` / `DISFUNC` / `DOCA`,
 `PWCTR2` / `PWCTR3` / `VMCTR1`, 120 ms, gamma +/- , 120 ms, CSCON lock --
 reusing the existing `gamma_pos[]`/`gamma_neg[]` tables, which were already
 byte-identical to the reference. `SWRESET` + its waits, `SLPOUT` + 120 ms,
-`MADCTL` 0x48, `COLMOD` 0x55, `INVON` and everything from the address window on
-(black clear, `NORON`, `DISPON`) stay shared.
+`MADCTL` (the orientation row: 0x48 on V4, 0x68 on the rig), `COLMOD` 0x55,
+`INVON` and everything from the address window on (black clear, `NORON`,
+`DISPON`) stay shared.
 
 **Why gated, and what is deferred.** Only the rig's glass was benched: V4's
 panel renders correctly from its own legacy table, so the V4 branch keeps that
@@ -613,6 +625,62 @@ flag (`BOARD_ES3C40P_RIG`, the same dispatcher rule as the pin headers), not a
 Kconfig entry. Unifying the two glass tables -- one sequence or a per-panel
 table -- needs the V4 panel on the bench and is deferred to that session.
 
+#### ES3C40P orientation: landscape display frame (2026-12-16)
+
+The rig's case mounts the 320x480 glass **landscape** (480 wide x 320 high).
+The conversion is a board fact, not a runtime knob, and it is resolved in one
+place per fact.
+
+**What the bench established** (`single_mcu_rig_test`, `POST /debug/panel`,
+every report `"quiesced":true`, `status: ok`, `cmds` = `["0x36"]` and the cache
+echoing the value written):
+
+1. **MV = 1 swaps the ST7796S address space to 480x320.** Writing `0x36` with
+   bit 5 set is accepted by the glass, so the controller supports the
+   landscape frame -- the panel is not limited to its reset scan direction.
+2. **BGR (bit 3) stays set.** With bit 3 = 1 the face's teal/gold survive with
+   no red/blue swap, so every landscape candidate keeps `BGR`.
+3. **A runtime `madctl` + `resume` cannot give a clean landscape on the old
+   image.** The HAL still programmed its window from the panel-native size
+   (0..319 x 0..479) and streamed a 320x480 framebuffer, so with MV = 1 the
+   data wrapped into a 180-degree stale band (confirmed with `0x28`). That is
+   the **display frame**, not the MADCTL byte: the fix is to resolve the frame,
+   which is what the change below does. `raw`, `gfx` and the `ui_producer` face
+   path all share it.
+
+**What the change does.**
+
+- `pdl_pins_es3c40p.h`: `#define PDL_DISPLAY_ORIENTATION_LANDSCAPE 1` (+ a
+  golden assert). V4 carries no `0` twin -- the test is
+  `#if defined(...) && (...)`, so absence means portrait and the V4 header is
+  untouched. Board fact, board header, no Kconfig entry: same rule as the pins
+  and `PDL_HAS_*` (`docs/boards.md`, `docs/CONFIGURATION_RULES.md` section 2/3).
+- `hal_display_st7796s.c`: `ST7796S_ORIENT_ROW` and `ST7796S_FRAME_W/H` come from
+  the same `#if`; `ST7796S_WIDTH/HEIGHT` stay the panel's own 320x480. The one
+  MADCTL table `kSt7796sOrientMadctl` holds the rows -- native `0x48`
+  (`MX | BGR`), landscape `0x68` (`MX | MV | BGR`) -- and a `_Static_assert`
+  fails the build if the active row does not carry the MV bit that transposes
+  the frame. Every address window, clear-pixel count, clip bound, the raw-fill
+  probe and `HAL_Display_ST7796S_GetWidth/Height` read `ST7796S_FRAME_W/H`.
+- Everything above the HAL follows the getters: `HAL_GFX_Init` and
+  `HAL_GFX_GetDisplayWidth/Height`, `display_manager`, `ui_producer`. Touch
+  calibration is a separate question (its published 480x320 frame and its
+  rotation stay as they are until the rig tap test).
+
+**Second bench pass -- the criteria.** Flash `single_mcu_rig_test` built from
+this change and check, in this order:
+
+| # | Check | Pass |
+|---|---|---|
+| 1 | `reinit` report | `madctl` = `0x68`, `cmds` contains `0x36` |
+| 2 | `gfx?color=white` report | `pixels` = **153600**, `window` = `[0,0,479,319]` |
+| 3 | Glass, `gfx?color=white` | the whole 480x320 glass is lit, no stale band, no unlit margin (criterion 6) |
+| 4 | `resume`, then the clock face | origin top-left, X left-to-right, Y top-to-bottom, no mirror, teal/gold correct (criteria 1-5) |
+| 5 | If 4 is upside down or mirrored | change only the rig row of `kSt7796sOrientMadctl` (`0x68` / `0xA8` / `0xE8` / `0x28`) and repeat from 1; criterion 7 is the row that survives |
+
+`0xFF` in `madctl` means no init has written MADCTL yet -- a probe on an
+uninitialised driver, not a MADCTL value.
+
 ### Expected serial observations
 
 ```
@@ -620,6 +688,7 @@ I (...) st7796s: ST7796S backend init start
 I (...) st7796s: Panel ID (RDDID): 00 80 96 96      <- value varies by module
 I (...) st7796s: ST7796S backend initialized
 I (...) display_manager: Display manager ready (320x480, queue depth=..., max cmds=...)
+I (...) display_manager: Display manager ready (480x320, ...)   <- ES3C40P rig: landscape display frame from the board header
 I (...) svc_backlight: backlight at 100% (persisted level), mode manual
 I (...) svc_backlight: task started (prio 1, core 0, 5000 ms lux cadence)
 ```

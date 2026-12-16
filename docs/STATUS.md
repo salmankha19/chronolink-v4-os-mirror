@@ -1965,8 +1965,8 @@ Symbol by symbol (all paths relative to the repo root, verified 2026-12-08):
 | `CHRONOLINK_HAL_ST7796S_SPI_HOST_NUM` | int | 2 | **KEEP** (live) | `src/hal_display_st7796s.c:63-73` derives `ST7796S_SPI_HOST` from it | none |
 | `CHRONOLINK_HAL_ST7796S_SPI_CLOCK_MHZ` | int | 20 | **KEEP** (live) | `src/hal_display_st7796s.c:75-81` | none |
 | `CHRONOLINK_HAL_ST7796S_DMA_CHUNK_KB` | int | 8 | **KEEP** (live) | `src/hal_display_st7796s.c:84-89` -> `FILL_CHUNK_PIXELS` (`:95`) -> `_Static_assert` (`:115-118`) | none |
-| `CHRONOLINK_HAL_ST7796S_WIDTH` | int | 320 | **KEEP** (live) | `include/hal_display_st7796s.h:42-48` | none |
-| `CHRONOLINK_HAL_ST7796S_HEIGHT` | int | 480 | **KEEP** (live) | `include/hal_display_st7796s.h:50-56` | none |
+| `CHRONOLINK_HAL_ST7796S_WIDTH` | int | 320 | **KEEP** (live) | `include/hal_display_st7796s.h:51-57` -> panel-native `ST7796S_WIDTH` -> `ST7796S_FRAME_W/H` (orientation block, `src/hal_display_st7796s.c:176-184`, transposed when the board header sets `PDL_DISPLAY_ORIENTATION_LANDSCAPE`) -> address windows, clip bounds, `GetWidth/GetHeight` | none |
+| `CHRONOLINK_HAL_ST7796S_HEIGHT` | int | 480 | **KEEP** (live) | `include/hal_display_st7796s.h:59-65` -> same chain as the width row | none |
 | `PDL_PIN_I2C_SCL` | int | 17 | **REMOVED 2026-12-14** (was KEEP — suspicion refuted) | `include/pdl_pins.h` (`PDL_PIN_I2C_SCL`) -> `src/hal_i2c_esp32.c:70` -> `.scl_io_num` (`:111`); `include/board_pins.h:63-71` does *not* hardcode: it prefers `CONFIG_PDL_PIN_I2C_SCL` and keeps 17 only as the last fallback. Now a plain literal in the board header (V4 17, rig 15) | none |
 | `PDL_PIN_I2C_SDA` | int | 18 | **REMOVED 2026-12-14** (was KEEP — suspicion refuted) | `include/pdl_pins.h` (`PDL_PIN_I2C_SDA`) -> `src/hal_i2c_esp32.c:69` -> `.sda_io_num` (`:110`); `include/board_pins.h:51-59`. Now a plain literal in the board header (V4 18, rig 16) | none |
 | `PDL_I2C_FREQ_HZ` | int | 100000 | **WIRE (dead)** | stated in three headers, anchored on the symbol rather than a line: `PDL_I2C_FREQ_HZ` in `include/pdl_pins.h`, `BOARD_I2C_FREQ_HZ` in `include/board_pins.h:74-82`, and the HIL mirror in `components/hil/include/pin_config.h:39-42`; consumed by **none** — `src/hal_i2c_esp32.c:46-47` defines its own `HAL_I2C_FREQ_HZ 400000` and `:114` uses that | see "proven wiring" below; this is known issue 2 |
@@ -2045,7 +2045,8 @@ scope. The census below is the whole repository, not just that component:
 | `ST7796S_SPI_CLOCK_HZ` | `hal_display_st7796s.c:592`, `:607` — no other file |
 | `ST7796S_DMA_CHUNK_BYTES` | `hal_display_st7796s.c:563`, `:578`, `:581`, `:115` (`_Static_assert`); text only in `hal_spi.h:13` |
 | `FILL_CHUNK_PIXELS` (derived from the chunk) | `hal_display_st7796s.c:95`, `:359`, `:817`, `:964`, `:1122`, `:1233` |
-| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:42-56`; consumer `hal_display_st7796s.c` (address window `:810`, bounds `:1112-1119`) plus a last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ — a consumer that never saw the `-D`s) |
+| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:51-65` (now the **panel-native** pair); consumer `hal_display_st7796s.c` -- the orientation block (`:176-184`) turns them into `ST7796S_FRAME_W/H`, and that is what every address window, clip bound, clear count and `GetWidth/GetHeight` reads (2026-12-16), so the raw pair is referenced only there and in the last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ with `-DBOARD_V4` — panel-native, unchanged) |
+| `ST7796S_FRAME_W` / `ST7796S_FRAME_H` | **new 2026-12-16**, driver-local (`hal_display_st7796s.c:178-183`). Derived from the panel-native pair plus the board fact `PDL_DISPLAY_ORIENTATION_LANDSCAPE`; equals 320x480 on V4/host, 480x320 on the ES3C40P rig. Single source of the display frame |
 
 No other header exports them and no test double defines them: the stubs define
 the `CONFIG_*` names (`gfx_font_host_tests/stubs/sdkconfig.h`), which *is* the
@@ -2437,7 +2438,7 @@ Supported boards at this snapshot:
 | Board | Flag | PlatformIO envs | Status |
 |-------|------|-----------------|--------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test`, `single_mcu_debug` (dev-only) | Production; V4 byte-identical |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, **hardware verification pending**; ST7796S init fix (CSCON unlock) landed 2026-12-16, bench confirmation pending -- see "ST7796S rig init: CSCON unlock" below |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, **hardware verification pending**; ST7796S init fix (CSCON unlock) landed 2026-12-16, bench confirmation pending -- see "ST7796S rig init: CSCON unlock" below; display frame resolved to 480x320 landscape from the board header, second bench pass pending -- see "ST7796S landscape display frame" below |
 
 Deferred (stage 2): ES8311 codec driver (and the FM8002E amp gate), SDIO
 support, RTC/sensor breakout wiring, and display backend unification into the
@@ -2616,6 +2617,71 @@ symbols, 0 diagnostics. With `-DCHRONOLINK_TEST_HOOKS=1 -DESP_PLATFORM=1` (targe
 analogue): **8** symbols, 0 diagnostics under `-Wall -Wextra`, on both
 `BOARD_V4` and `BOARD_ES3C40P_RIG`. Gate (human): `pio run -e single_mcu`
 (flash size must stay 1,312,265) and `pio run -e single_mcu_rig_test`.
+
+### ST7796S landscape display frame, board-gated (2026-12-16, branch `feat/es3c40p-panel-bringup`)
+
+The ES3C40P rig's glass is mounted landscape (480 wide x 320 high). The bench
+probe of the same day (`POST /debug/panel` on `single_mcu_rig_test`, every
+report `"quiesced":true`, `cmds` = `["0x36"]`, cache echoing the value written)
+established that **MV = 1 swaps the ST7796S address space to 480x320**, that
+**BGR (bit 3) keeps the face's colours right** (teal/gold, no red/blue swap),
+and that a runtime `madctl` + `resume` on the old image cannot give a clean
+landscape: the HAL still programmed its window from the panel-native size
+(0..319 x 0..479) and streamed a 320x480 buffer, so with MV set the data wrapped
+into a 180-degree stale band (confirmed on `0x28`). What was missing was the
+**display frame**, not the MADCTL byte.
+
+Change (two code files):
+
+- [pdl_pins_es3c40p.h](../components/chronolink_hal/include/pdl_pins_es3c40p.h):
+  the fixed board fact `PDL_DISPLAY_ORIENTATION_LANDSCAPE 1` plus a golden
+  assert. V4 is untouched and carries no `0` twin -- the driver tests
+  `#if defined(...) && (...)`, so absence means portrait. Not a `PDL_HAS_*`
+  flag (no `g_board_info` field, same-set rule does not apply), not a Kconfig
+  entry, not a build flag (docs/CONFIGURATION_RULES.md section 2/3).
+- [hal_display_st7796s.c](../components/chronolink_hal/src/hal_display_st7796s.c):
+  the orientation block (`:123-200`). `ST7796S_ORIENT_ROW` and
+  `ST7796S_FRAME_W/H` come from one `#if` on the board fact;
+  `ST7796S_WIDTH/HEIGHT` stay panel-native. MADCTL comes from the single table
+  `kSt7796sOrientMadctl` -- native `0x48` (`MX | BGR`), landscape `0x68`
+  (`MX | MV | BGR`) -- there is no byte at a write site -- plus a
+  `_Static_assert` that the active row carries MV whenever the frame is
+  transposed. Every address window, clear count, clip bound, the raw-fill probe
+  (`:1453`, `:1463`) and `HAL_Display_ST7796S_GetWidth/Height` (`:1383`,
+  `:1388`) read `ST7796S_FRAME_W/H`. `st7796s_current_madctl` starts at `0xFF`
+  (non-zero, so the byte keeps its `.data` slot: the V4 layout does not move)
+  and the init sequence stores the table row, so the image's MADCTL is read
+  from the table in one place.
+- [hal_display_st7796s.h](../components/chronolink_hal/include/hal_display_st7796s.h):
+  comments only; the API and `ST7796S_WIDTH/HEIGHT` are unchanged.
+
+Effective values: V4 (`single_mcu`) display frame 320x480, MADCTL `0x48` --
+unchanged; rig (`single_mcu_rig*`) display frame 480x320, MADCTL `0x68`.
+Upward chain unchanged in shape: `HAL_Display_GetWidth/Height` ->
+`HAL_GFX_Init` / `HAL_GFX_GetDisplayWidth/Height` -> `display_manager` ->
+`ui_producer`. `HAL_Display_SetMadctl()` is still a raw write and does not
+re-resolve the frame.
+
+Touch unchanged: `HIL_TOUCH_MAX_X/Y` 479/319 and `svc_touch`'s `PANEL_W/H`
+480/320 were already 480x320, so on the rig the published touch frame and the
+panel now agree; whether the module needs a `touch_rotation`/mirror is the
+separate rig tap test (coordinates still unverified).
+
+Docs in the same change: `bringup.md` (Stage 1 item 5, probe-report fields,
+decision-table rows, new "ES3C40P orientation: landscape display frame" section
+with the second-pass criteria and the MX/MY candidates), `boards.md` (board
+row, rig paragraph, capability note, new-board template),
+`hal.md` ("Orientation and the display frame", Kconfig register row, touch
+paragraph), `CONFIGURATION_RULES.md` (board-fact examples).
+
+Gate (human): `pio run -e single_mcu` (**flash size must stay 1,312,265**),
+`pio run -e single_mcu_rig`, `pio run -e single_mcu_rig_test`,
+`make -C gfx_font_host_tests test` (host builds with `-DBOARD_V4`, so the
+expected MADCTL wire byte stays `0x48`), then on the rig: `reinit` -> `madctl`
+`0x68`, `gfx?color=white` -> `pixels` 153600 and `window` `[0,0,479,319]` with
+full-glass coverage, `resume` -> face origin/direction/colour correct. The rig
+row's MX/MY choice (`0x68` / `0xA8` / `0xE8` / `0x28`) is settled on that second
+pass; it is the only line that changes if the face is mirrored or upside down.
 
 ### Test Harness (v1)
 
@@ -3016,7 +3082,7 @@ this, and is it proven?"
 | 1 | PDL: `pdl_pins.h` (dispatcher) + `pdl_pins_<board>.h`, `pdl_board_esp32.c` | yes | verified — boot pin dump, SD_MODE driven at board init (GPIO8 no longer is). V4 pin map verified; the ES3C40P rig map builds with golden asserts but is **pending** on real rig hardware |
 | 2 | `chronolink_hal` — RTC DS3231SN | yes | verified — read/write, OSF, write-verify |
 | 2 | `chronolink_hal` — I2C / SPI / GPIO | yes | verified — mutex-guarded bus, one shared bus |
-| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** (RDDID all-zero, non-fatal); fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them, and the has-drawn bit that gates recovery (`HAL_GFX_EverDrawn()`) |
+| 2 | `chronolink_hal` — display router + ST7796S | yes | backend runs; **panel not wired** on the V4 board (RDDID all-zero, non-fatal); on the ES3C40P rig the init sequence was fixed 2026-12-16 (CSCON unlock) and the display frame is resolved to 480x320 landscape from the board header the same day — full-glass fill and the face criteria are **pending the second bench pass** (bringup.md). Fill payload bytes, the fill cache, clip rects and the rect blit (one address window per rectangle, native RGB565 on the wire) are host-tested (`gfx_font_host_tests`, built with `-DBOARD_V4` so the display frame stays the panel-native 320x480 there); the `hal_gfx` router-failure counters (run length / last error / lifetime) are host-tested too, including the presence gate that keeps a backend without the rect op on the row path without ticking them, and the has-drawn bit that gates recovery (`HAL_GFX_EverDrawn()`) |
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |

@@ -74,7 +74,7 @@ New Board (Step-by-Step)".
 |---|---|---|---|---|
 | **Runtime / user settings** | NVS records through `svc_config`, and JSON on `/storage` through `svc_timetable` | any time, from the web UI; **no rebuild**; survives OTA | time zone and location name (`svc_config`, NVS); the mosque timetable (`/storage/timetable.json`, `.bak` beside it); WiFi credentials (`svc_network`); brightness and volume are runtime values owned by `svc_backlight` / `svc_audio` | If a user can be expected to change it, it is **not** a Kconfig entry. Persist through `svc_config`/`svc_timetable`, never through a build-time knob. Range-check on the way in (`svc_http` validates before any integer cast). |
 | **Build-time product / hardware choices and feature gates** | Kconfig, consumed through `sdkconfig.h` | at build time, per firmware image | display backend choice; panel geometry, SPI host / clock / DMA chunk; `USE_MOCK_DISPLAY`; stub-backend and safe-mode policy (`ALLOW_STUB_BACKENDS`); `AUDIO_TEST_ENABLE` | One entry, one consumer chain. Give it a help text that says what turning it does. Never fake one with `-DCONFIG_X=1` in `build_flags`. |
-| **Fixed board facts and derived mappings** | `board_pins.h`, `pdl_pins.h` (dispatcher) + per-board `pdl_pins_<board>.h`, driver headers | with a board revision, and then only after checking the schematic | the pin map; `ST7796S_WIDTH`/`_HEIGHT`; `HAL_SPI_MAX_TRANSFER_SZ` | These may **resolve** Kconfig intent and provide documented fallbacks, and they are the only place a GPIO fact may be stated. They must never become a second competing user knob. |
+| **Fixed board facts and derived mappings** | `board_pins.h`, `pdl_pins.h` (dispatcher) + per-board `pdl_pins_<board>.h`, driver headers | with a board revision, and then only after checking the schematic | the pin map; `PDL_DISPLAY_ORIENTATION_LANDSCAPE` (the panel's mounting); `ST7796S_WIDTH`/`_HEIGHT` (panel-native); `HAL_SPI_MAX_TRANSFER_SZ` | These may **resolve** Kconfig intent and provide documented fallbacks, and they are the only place a GPIO fact may be stated. They must never become a second competing user knob. |
 | **CMake** | the component's `CMakeLists.txt` | when files, dependencies or include paths change | source selection per backend; `REQUIRES`; consuming the generated config | Build wiring only. It must not invent `CONFIG_*` values and must not duplicate a derived hardware macro that a header or Kconfig already produces. |
 | **Test stubs** | `*_host_tests/stubs/` | when the firmware configuration they mirror changes | `gfx_font_host_tests/stubs/sdkconfig.h` (the five `CHRONOLINK_HAL_ST7796S_*` defaults) | May mirror config names so a host build takes the same path as the firmware. Never product authority: a value that exists only in a stub must be labelled as a double, and must not be read by production code. |
 
@@ -99,6 +99,16 @@ rule that keeps those from becoming two sources:
   selects the board.
 - **Never add a third independent pin source**, and never add an alias whose
   default differs from the one it aliases.
+- **A non-pin board fact lives in the same board header.** The worked example is
+  `PDL_DISPLAY_ORIENTATION_LANDSCAPE` (2026-12-16, the ES3C40P rig's panel is
+  mounted landscape): defined as `1` in that board's `pdl_pins_es3c40p.h` with a
+  golden assert, read by `hal_display_st7796s.c` through
+  `board_pins.h -> pdl_pins.h`, and gated with
+  `#if defined(...) && (...)` so absence means the default (portrait). It is
+  **not** a `PDL_HAS_*` capability (no `g_board_info` field), so the
+  same-macro-set rule does not require a `0` twin in `pdl_pins_v4.h`, and it is
+  never a Kconfig entry or a build flag: a Kconfig default cannot follow the
+  `-D BOARD_*` flag that selects the board.
 - The `PDL_*` / `BOARD_*` overlap that exists today is **legacy debt**, recorded
   in [DEFERRED_WORK.md](DEFERRED_WORK.md) A2. Do not present it as resolved, and
   do not delete a live entry without a migration.
@@ -111,7 +121,7 @@ What the tree actually contains (audited 2026-12-08, updated 2026-12-14):
 
 | File | Symbols | Role | Status |
 |---|---|---|---|
-| `components/chronolink_hal/include/pdl_pins.h` + `pdl_pins_<board>.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ`, `PDL_BOARD_NAME`, `PDL_BOARD_ID`, `PDL_HAS_*` | **the reference pin map and the board's identity/capability facts**: `pdl_pins.h` is the dispatcher (board picked by the `-D BOARD_*` build flag, no literal of its own) and each `pdl_pins_<board>.h` holds one board's literals; every I2C pin is a plain literal since 2026-12-14; `PDL_I2C_FREQ_HZ` still derives from `CONFIG_PDL_I2C_FREQ_HZ` with 100000 as the fallback | authoritative |
+| `components/chronolink_hal/include/pdl_pins.h` + `pdl_pins_<board>.h` | `PDL_PIN_*`, `PDL_I2C_FREQ_HZ`, `PDL_BOARD_NAME`, `PDL_BOARD_ID`, `PDL_HAS_*`, `PDL_DISPLAY_ORIENTATION_LANDSCAPE` (rig only) | **the reference pin map and the board's identity/capability/mounting facts**: `pdl_pins.h` is the dispatcher (board picked by the `-D BOARD_*` build flag, no literal of its own) and each `pdl_pins_<board>.h` holds one board's literals; every I2C pin is a plain literal since 2026-12-14; `PDL_I2C_FREQ_HZ` still derives from `CONFIG_PDL_I2C_FREQ_HZ` with 100000 as the fallback; `PDL_DISPLAY_ORIENTATION_LANDSCAPE` (rig = 1, V4 undefined) selects the 480x320 display frame and the landscape MADCTL row in `hal_display_st7796s.c` | authoritative |
 | `components/chronolink_hal/include/board_pins.h` | `BOARD_LCD_*`, `BOARD_I2C_*` | aliases over the resolved `PDL_*` macros; the `#ifndef CONFIG_BOARD_LCD_*` fallback stays so the two `PDL_STATIC_ASSERT`s at its end can catch a stale persisted `sdkconfig` | the `CONFIG_BOARD_I2C_*` arm was removed 2026-12-12 and the `CONFIG_PDL_PIN_I2C_*` arm 2026-12-14; both were dead or duplicated a board fact |
 | ~~`main/Kconfig.projbuild`~~ | ~~`BOARD_LCD_*`, `BOARD_AUDIO_*`~~ | — | **file deleted 2026-12-14.** `BOARD_AUDIO_*` were dead (known issue 12); `BOARD_LCD_*` were live through `board_pins.h` but are V4 pin facts now owned by `pdl_pins_v4.h` — a Kconfig default cannot follow the `-D BOARD_*` flag (on the rig it would have driven CS 10 / DC 4 / RST 16 / BL 8, and GPIO16 is the rig's I2C SDA). V4 effective values unchanged: 10 / 4 / 16 / 8 |
 | `components/chronolink_hal/Kconfig` | `PDL_I2C_FREQ_HZ` | the I2C frequency as a build-time choice | `PDL_PIN_I2C_SCL/_SDA` **removed 2026-12-14** (values unchanged: 17 / 18); `PDL_I2C_FREQ_HZ` is derived and read by nobody (issue 2) |

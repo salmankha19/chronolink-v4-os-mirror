@@ -51,6 +51,35 @@
 #define PDL_HAS_SENSOR_BME280    0
 #define PDL_HAS_SENSOR_VEML7700  0
 
+/* --- Display mounting: LANDSCAPE (480 wide x 320 high) -------------------
+ * The rig's glass is mounted landscape. The panel itself is a 320x480 part
+ * scanned portrait at MADCTL 0x48, so the rotation is a property of THIS
+ * BOARD's mounting -- exactly the same class of fixed board fact as the pins
+ * and PDL_HAS_* above, and it lives here for the same reason: a Kconfig
+ * default cannot follow the -D BOARD_* flag that picks the board
+ * (docs/CONFIGURATION_RULES.md section 2/3, docs/boards.md).
+ *
+ * Consumer: components/chronolink_hal/src/hal_display_st7796s.c, reached
+ * through board_pins.h -> pdl_pins.h. With this macro at 1 the driver resolves
+ * the display frame to 480x320 (ST7796S_FRAME_W/H, the panel-native pair
+ * transposed because MV is set) and selects the landscape row of its MADCTL
+ * table; ST7796S_WIDTH/HEIGHT stay the panel's own 320x480. HAL
+ * GetWidth/GetHeight, the display manager, the GFX layer and the UI all read
+ * the resolved frame, so nothing above the HAL knows about the rotation.
+ *
+ * V4 does not define it and stays panel-native 320x480 -- the macro is a rig
+ * fact, not a counterpart of any PDL_HAS_* flag, so pdl_pins_v4.h carries no
+ * "0" twin (`#if defined(...) && (...)` is the test, and absence means
+ * portrait).
+ *
+ * Bench evidence (POST /debug/panel on single_mcu_rig_test, 2026-12-16,
+ * docs/bringup.md "ES3C40P orientation: landscape display frame"): MV=1 swaps
+ * the controller's address space to 480x320 and the panel accepts it, and BGR
+ * (bit 3) keeps the face's colours right. The row's MX/MY bit is confirmed on
+ * the second bench pass; that is a change to the driver's orientation table,
+ * not to this line. */
+#define PDL_DISPLAY_ORIENTATION_LANDSCAPE 1
+
 /* --- Status LED: not present on the rig.
        -1 = no LED, so pdl_board_init() skips the output configuration and the
        PINDBG line prints -1. The WS2812B below is the night lamp, not a
@@ -193,5 +222,7 @@ PDL_STATIC_ASSERT(PDL_PIN_LED_STATUS == -1 && PDL_PIN_SD_CS == -1 &&
                   "Rig sentinels: no status LED, no SD driver, no RTC INT");
 PDL_STATIC_ASSERT(PDL_PIN_SAFE_MODE == 0,
                   "Rig BOOT button must stay on GPIO0 (spec 4.2 Button IO0, board_connections boot_active_low)");
+PDL_STATIC_ASSERT(PDL_DISPLAY_ORIENTATION_LANDSCAPE == 1,
+                  "Rig glass is mounted landscape: PDL_DISPLAY_ORIENTATION_LANDSCAPE selects the 480x320 display frame and the landscape MADCTL row");
 
 #endif /* PDL_PINS_ES3C40P_H */
