@@ -279,6 +279,52 @@ hal_status_t HAL_Display_SetScrollArea(uint16_t tfa, uint16_t vsa, uint16_t bfa)
  */
 hal_status_t HAL_Display_SetScrollStart(uint16_t vss);
 
+/* --------------------------------------------------------------------------
+ * Test-hook quiesce (CHRONOLINK_TEST_HOOKS builds only)
+ *
+ * Panel diagnostics (POST /debug/panel) drive the panel from the HTTP task,
+ * which is NOT the drawing task: the display pump in core1_task would repaint
+ * the probe's pixels away within 250 ms, and the driver's scratch-ownership
+ * assert in test builds would fire on the second drawing task. So a diagnostic
+ * first pauses the pump and waits for the pump to acknowledge:
+ *
+ *   - display_manager's pump returns without drawing while paused, and drops
+ *     queued frames instead of letting the queue fill;
+ *   - at each of its stop points -- the top of dm_pump(), and the boundary
+ *     between two commands of a frame -- the pump calls
+ *     HAL_Display_TestHookAckPause();
+ *   - on the transition paused -> running the pump bumps its panel generation,
+ *     so the producer repaints the panel from scratch (the same mechanism as
+ *     the panel-recovery path).
+ *
+ * The ack, not a delay, is what makes the pause a proof. The flag is sampled
+ * only at those stop points, so Paused() == true on its own says nothing about
+ * a command already on the bus (a full-panel fill is ~125 ms of synchronous SPI
+ * at 20 MHz). PauseAcked() == true means the pump observed the request at a
+ * stop point, which is outside dm_execute_cmd: no scratch claim and no bus
+ * transfer can follow until the pause is released. A caller polls for it with a
+ * bound and refuses to probe if the bound expires -- a probe that ran
+ * unquiesced could interleave with a frame in flight and produce evidence that
+ * looks valid.
+ *
+ * Ordering inside TestHookPause(): the ack is cleared BEFORE the new request is
+ * published, so a pump that acks between the two stores cannot have its ack
+ * wiped. TestHookPause(false) clears it too, so no stale ack leaks into the
+ * next session.
+ *
+ * The flag lives in the router, not in a backend: the pump must be able to ask
+ * about it without naming a driver. Undefined macro -> no symbols at all, so
+ * nothing of this exists in the production image.
+ * -------------------------------------------------------------------------- */
+#ifdef CHRONOLINK_TEST_HOOKS
+void HAL_Display_TestHookPause(bool pause);
+bool HAL_Display_TestHookPaused(void);
+/* Called by the pump from a stop point: "I am parked, nothing is in flight". */
+void HAL_Display_TestHookAckPause(void);
+/* Paused() AND the pump acknowledged. The only state a probe may run in. */
+bool HAL_Display_TestHookPauseAcked(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

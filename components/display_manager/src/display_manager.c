@@ -482,8 +482,60 @@ bool display_manager_submit_frame(const dm_frame_t *frame)
  *
  * Returns true when a frame was dequeued and executed.
  */
+#ifdef CHRONOLINK_TEST_HOOKS
+/* See the pause blocks inside dm_pump(). */
+static bool s_pause_exit_pending = false;
+#endif
+
 static bool dm_pump(TickType_t wait_ticks)
 {
+#ifdef CHRONOLINK_TEST_HOOKS
+    /* Test-hook quiesce (POST /debug/panel, CHRONOLINK_TEST_HOOKS builds only).
+     * core1_task is the only caller of dm_pump(), so s_pause_exit_pending has a
+     * single writer and needs no lock. Set when a frame was abandoned because
+     * the panel was paused; the first pump call after the pause ends bumps the
+     * panel generation -- the same signal the panel-recovery path uses, so
+     * ui_producer notices on its next 250 ms poll and repaints everything,
+     * because a probe painted over whatever the panel was showing. Nothing in
+     * this block exists in the production image. */
+
+    /* Cap the park so a pause request is seen promptly. The handler waits a
+     * bounded time for the ack set below, and an idle pump parked in
+     * xQueueReceive() for core1_task's full second would blow that budget --
+     * every stop point is inside this function, so the pump has to run to reach
+     * one. 100 ms leaves the handler's 500 ms budget room for one in-flight
+     * command (~125 ms at 20 MHz for a full-panel fill) with margin to spare,
+     * costs ten idle wake-ups a second, and shortens how long a resume takes to
+     * be noticed by the same factor. Test-hook builds only. */
+    const TickType_t hook_wait_cap = pdMS_TO_TICKS(100);
+    if (wait_ticks > hook_wait_cap) {
+        wait_ticks = hook_wait_cap;
+    }
+
+    if (HAL_Display_TestHookPaused()) {
+        /* Drop frames queued while paused: they describe a screen the panel no
+         * longer shows, and the repaint on resume supersedes them. Honour the
+         * caller's wait so core1_task cannot turn into a spin. */
+        s_pause_exit_pending = true;
+        /* Parked: nothing drawn, nothing queued, no scratch claimed -- one of
+         * the stop points the HTTP handler's ack poll is waiting for. */
+        HAL_Display_TestHookAckPause();
+        if (s_frame_queue) {
+            xQueueReset(s_frame_queue);
+        }
+        if (wait_ticks != 0) {
+            vTaskDelay(wait_ticks);
+        }
+        return false;
+    }
+    if (s_pause_exit_pending) {
+        s_pause_exit_pending = false;
+        s_panel_generation++;
+        ESP_LOGW(TAG, "panel generation -> %u (test-hook pause ended)",
+                 (unsigned)s_panel_generation);
+    }
+#endif
+
     if (!s_initialized || !s_frame_queue) {
         /* Nothing to wait on. Still honour the wait the caller asked for, so a
            caller that passes a timeout cannot turn into a spin: the contract is
@@ -517,6 +569,20 @@ static bool dm_pump(TickType_t wait_ticks)
     for (uint8_t i = 0; i < n; i++) {
         const dm_cmd_t *cmd = &frame.cmds[i];
 
+#ifdef CHRONOLINK_TEST_HOOKS
+        if (HAL_Display_TestHookPaused()) {
+            /* A probe started while this frame was in flight. Stop at a command
+             * boundary so the rest of the frame cannot paint over the probe's
+             * pixels; the generation bump on resume repaints. The ack goes here
+             * because this boundary is quiescent: the previous command's
+             * transfers are complete (every send helper is a synchronous polling
+             * transfer) and the next one has not started. */
+            s_pause_exit_pending = true;
+            HAL_Display_TestHookAckPause();
+            break;
+        }
+#endif
+
         if (cmd->type == DM_CMD_SWAP && disable_swap) {
             continue; /* honour DISABLE_SWAP flag */
         }
@@ -527,6 +593,18 @@ static bool dm_pump(TickType_t wait_ticks)
             swap_executed = true;
         }
     }
+
+#ifdef CHRONOLINK_TEST_HOOKS
+    if (s_pause_exit_pending || HAL_Display_TestHookPaused()) {
+        /* Frame abandoned (see the check in the loop): no forced swap, no
+         * recovery accounting -- the probe owns the panel until resume and the
+         * resume bump repaints the screen. A pause that arrived after the last
+         * command is acked here, so it does not have to wait for the next call. */
+        s_pause_exit_pending = true;
+        HAL_Display_TestHookAckPause();
+        return false;
+    }
+#endif
 
     /* Force swap if requested and not already done (and not disabled) */
     if ((frame.flags & DM_FRAME_FLAG_FORCE_SWAP) && !swap_executed && !disable_swap) {

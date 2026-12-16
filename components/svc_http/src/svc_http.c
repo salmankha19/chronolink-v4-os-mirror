@@ -1828,7 +1828,8 @@ done:
 
 #if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)
 /* ------------------------------------------------------------------ */
-/* Test hooks -- compiled only in [env:single_mcu_test]               */
+/* Test hooks -- compiled only when CHRONOLINK_TEST_HOOKS is defined, */
+/* i.e. [env:single_mcu_test] and [env:single_mcu_rig_test].          */
 /* ------------------------------------------------------------------ */
 
 /* svc_time's own limit is SVC_TIME_NTP_HOST_MAX (64) but that macro is
@@ -2132,6 +2133,373 @@ static esp_err_t get_debug_audio_handler(httpd_req_t *req)
     httpd_resp_sendstr(req, body);
     return ESP_OK;
 }
+
+#include "freertos/FreeRTOS.h"   /* vTaskDelay: the bounded quiesce poll */
+#include "freertos/task.h"
+#include "display_api.h"         /* display_get_width/height for the gfx probe */
+#include "hil_display_diag.h"    /* hil_display_diag_*: the HIL panel probes */
+
+#define DEBUG_PANEL_QUERY_MAX    96
+#define DEBUG_PANEL_ACTION_MAX   16
+#define DEBUG_PANEL_OPERAND_MAX  16
+/* Bound on the wait for the display pump's pause acknowledgement (see the
+   quiesce block in the handler). The pump acks from a stop point, so a loaded
+   one answers within one command -- ~125 ms worst case, a full-panel fill at
+   20 MHz -- and an already parked one on the first poll. 500 ms is that bound
+   with room for a command still in flight, polled every 10 ms so a parked pump
+   costs one step. File-scope constants, not Kconfig: this is a test-hook
+   diagnostic, not a product setting. */
+#define DEBUG_PANEL_ACK_TIMEOUT_MS  500
+#define DEBUG_PANEL_ACK_STEP_MS      10
+
+static const char *debug_panel_hal_status_name(hal_status_t st)
+{
+    switch (st) {
+    case HAL_OK:       return "HAL_OK";
+    case HAL_ERR_INIT: return "HAL_ERR_INIT";
+    case HAL_ERR_BUS:  return "HAL_ERR_BUS";
+    case HAL_ERR_DEV:  return "HAL_ERR_DEV";
+    default:           return "HAL_ERR_UNKNOWN";
+    }
+}
+
+/* Colours are named, not numeric: the bench types a word, and the whole point
+   of the fill probes is that the operator can see which one lit the panel. */
+static bool debug_panel_parse_color(const char *name, uint32_t *out)
+{
+    static const struct { const char *name; uint32_t rgb; } kColors[] = {
+        { "red",   0xFF0000u },
+        { "green", 0x00FF00u },
+        { "blue",  0x0000FFu },
+        { "white", 0xFFFFFFu },
+        { "black", 0x000000u },
+    };
+    for (size_t i = 0; i < sizeof(kColors) / sizeof(kColors[0]); i++) {
+        if (strcmp(name, kColors[i].name) == 0) {
+            *out = kColors[i].rgb;
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_err_t debug_panel_bad_request(httpd_req_t *req, const char *reason)
+{
+    char body[160];
+    snprintf(body, sizeof(body),
+             "{\"status\":\"error\",\"reason\":\"%s\",\"paused\":%s,\"quiesced\":%s}",
+             reason, hil_display_diag_paused() ? "true" : "false",
+             hil_display_diag_pause_acked() ? "true" : "false");
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, body);
+    return ESP_OK;
+}
+
+/* The report IS the evidence: every command byte in wire order, the address
+   window, the payload byte count, the pixels a fill streamed, the DC level and
+   MADCTL left behind, and any readback. See docs/bringup.md. */
+static void debug_panel_add_report(cJSON *root, const st7796s_probe_report_t *rep)
+{
+    char buf[8];
+
+    cJSON_AddBoolToObject(root, "initialized", rep->initialized);
+    snprintf(buf, sizeof(buf), "0x%02X", (unsigned)rep->madctl);
+    cJSON_AddStringToObject(root, "madctl", buf);
+    cJSON_AddNumberToObject(root, "dc", (double)rep->dc_level);
+
+    cJSON *cmds = cJSON_AddArrayToObject(root, "cmds");
+    if (cmds) {
+        for (uint8_t i = 0; i < rep->cmd_count; i++) {
+            snprintf(buf, sizeof(buf), "0x%02X", (unsigned)rep->cmds[i]);
+            cJSON_AddItemToArray(cmds, cJSON_CreateString(buf));
+        }
+    }
+
+    cJSON *win = cJSON_AddArrayToObject(root, "window");
+    if (win) {
+        cJSON_AddItemToArray(win, cJSON_CreateNumber((double)rep->x1));
+        cJSON_AddItemToArray(win, cJSON_CreateNumber((double)rep->y1));
+        cJSON_AddItemToArray(win, cJSON_CreateNumber((double)rep->x2));
+        cJSON_AddItemToArray(win, cJSON_CreateNumber((double)rep->y2));
+    }
+
+    cJSON_AddNumberToObject(root, "data_bytes", (double)rep->data_bytes);
+    cJSON_AddNumberToObject(root, "pixels", (double)rep->pixels);
+
+    if (rep->readback_len > 0) {
+        cJSON *rb = cJSON_AddArrayToObject(root, "readback");
+        if (rb) {
+            for (uint8_t i = 0; i < rep->readback_len && i < 4; i++) {
+                snprintf(buf, sizeof(buf), "%02X", (unsigned)rep->readback[i]);
+                cJSON_AddItemToArray(rb, cJSON_CreateString(buf));
+            }
+        }
+    }
+}
+
+/* POST /debug/panel?action=<name>[&color=<name>|&val=<hex>|&level=<0|1|toggle>]
+ *
+ * Test-harness hook for a panel that is powered but dark. It answers the one
+ * question a log cannot -- did anything actually reach the glass, and which of
+ * the two paths to it works? See "Panel bring-up diagnostics" in
+ * docs/bringup.md for the decision table.
+ *
+ * Actions (the first probe pauses the display pump; it stays paused until
+ * `resume`, so a second probe is a like-for-like re-run):
+ *
+ *   raw?color=red    full-panel fill written straight to the driver
+ *   gfx?color=red    full-panel fill through display_fill() (HIL -> router)
+ *   wake             SLPOUT, 120 ms, DISPON
+ *   reinit           the whole HAL_Display_ST7796S_Init() sequence
+ *   madctl?val=48    MADCTL (0x36) write, hex
+ *   colmod?val=55    COLMOD (0x3A) write, hex
+ *   dc?level=0       hold DC low (1 = high, omitted = toggle) for a multimeter
+ *   id               RDDID readback
+ *   resume           release the pump; it bumps its generation, so ui_producer
+ *                    repaints the clock within 250 ms
+ *
+ * Every response carries the pause state, the quiesce state (`quiesced`), and,
+ * for the probes, the report of what went on the wire (command bytes in order,
+ * address window, payload bytes, pixels, DC level, MADCTL) -- see
+ * debug_panel_add_report().
+ *
+ * Gated exactly like /debug/ntp and /debug/audio: the production env does not
+ * define CHRONOLINK_TEST_HOOKS, so neither this handler nor the "debug/panel"
+ * string exists in that image. Unauthenticated on purpose: the harness runs on
+ * a closed LAN. Never ship.
+ *
+ * The probe runs on the httpd task, NOT the drawing task. That is why the pump
+ * is paused first and its acknowledgement awaited: the pump acks from a stop
+ * point (the top of dm_pump(), or the boundary between two commands), so the
+ * ack means no frame is being executed -- no scratch claim and no bus transfer
+ * can follow until resume. The wait is bounded
+ * (DEBUG_PANEL_ACK_TIMEOUT_MS), and a handler that does not get the ack
+ * REFUSES to probe: a probe overlapping a frame in flight on the SPI bus would
+ * produce a torn report that looks exactly like evidence. The driver's
+ * test-build scratch-ownership assert is the other reason the pump has to be
+ * parked -- a second drawing task would trip it.
+ */
+static esp_err_t post_debug_panel_handler(httpd_req_t *req)
+{
+    char query[DEBUG_PANEL_QUERY_MAX];
+    char action[DEBUG_PANEL_ACTION_MAX];
+    char param[DEBUG_PANEL_OPERAND_MAX];
+    st7796s_probe_report_t report = {0}; /* read only when have_report */
+    uint32_t op_rgb = 0;
+    uint8_t op_byte = 0;
+    int op_level = -1;                  /* -1 = toggle DC */
+
+    /* Drain any body: the action lives in the query string, and a body left
+       unread would desynchronise the next request on a keep-alive socket. */
+    int remaining = req->content_len;
+    while (remaining > 0) {
+        char sink[64];
+        int want = remaining > (int)sizeof(sink) ? (int)sizeof(sink) : remaining;
+        int got = httpd_req_recv(req, sink, (size_t)want);
+        if (got <= 0) break;
+        remaining -= got;
+    }
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
+        return debug_panel_bad_request(req, "missing_query");
+    }
+    if (httpd_query_key_value(query, "action", action, sizeof(action)) != ESP_OK) {
+        return debug_panel_bad_request(req, "missing_action");
+    }
+
+    /* Which action, and its operand -- validated BEFORE the pump is paused, so
+       a malformed request cannot leave the panel parked. */
+    enum { ACT_RAW, ACT_GFX, ACT_WAKE, ACT_REINIT,
+           ACT_MADCTL, ACT_COLMOD, ACT_DC, ACT_ID, ACT_RESUME };
+    int act;
+    if      (strcmp(action, "raw")    == 0) act = ACT_RAW;
+    else if (strcmp(action, "gfx")    == 0) act = ACT_GFX;
+    else if (strcmp(action, "wake")   == 0) act = ACT_WAKE;
+    else if (strcmp(action, "reinit") == 0) act = ACT_REINIT;
+    else if (strcmp(action, "madctl") == 0) act = ACT_MADCTL;
+    else if (strcmp(action, "colmod") == 0) act = ACT_COLMOD;
+    else if (strcmp(action, "dc")     == 0) act = ACT_DC;
+    else if (strcmp(action, "id")     == 0) act = ACT_ID;
+    else if (strcmp(action, "resume") == 0) act = ACT_RESUME;
+    else return debug_panel_bad_request(req, "bad_action");
+
+    switch (act) {
+    case ACT_RAW:
+    case ACT_GFX:
+        if (httpd_query_key_value(query, "color", param, sizeof(param)) != ESP_OK) {
+            return debug_panel_bad_request(req, "missing_color");
+        }
+        if (!debug_panel_parse_color(param, &op_rgb)) {
+            return debug_panel_bad_request(req, "bad_color");
+        }
+        break;
+    case ACT_MADCTL:
+    case ACT_COLMOD: {
+        if (httpd_query_key_value(query, "val", param, sizeof(param)) != ESP_OK) {
+            return debug_panel_bad_request(req, "missing_val");
+        }
+        char *end = NULL;
+        long v = strtol(param, &end, 16);      /* hex: "48" and "0x48" both */
+        if (end == param || *end != '\0' || v < 0 || v > 0xFF) {
+            return debug_panel_bad_request(req, "bad_val");
+        }
+        op_byte = (uint8_t)v;
+        break;
+    }
+    case ACT_DC:
+        if (httpd_query_key_value(query, "level", param, sizeof(param)) == ESP_OK) {
+            if (strcmp(param, "0") == 0)           op_level = 0;
+            else if (strcmp(param, "1") == 0)      op_level = 1;
+            else if (strcmp(param, "toggle") == 0) op_level = -1;
+            else return debug_panel_bad_request(req, "bad_level");
+        }
+        break;                                  /* no level -> toggle */
+    default:
+        break;
+    }
+
+    /* Quiesce: every action except resume needs the display pump parked, and
+       parked is a handshake, not a delay. The pump acks from a stop point (the
+       top of dm_pump(), or the boundary between two commands of a frame), so
+       the ack means no frame is being executed: no scratch claim and no bus
+       transfer can follow until resume. The wait is bounded and paid once per
+       pause -- a parked pump answers on the first poll, a loaded one within one
+       command (~125 ms worst case for a full-panel fill at 20 MHz). */
+    bool paused;
+    bool quiesced = false;
+    if (act == ACT_RESUME) {
+        paused = hil_display_diag_pause(false);
+        ESP_LOGW(TAG, "debug/panel: TEST HOOK resume -> pump released (paused=%d)",
+                 (int)paused);
+    } else {
+        paused = hil_display_diag_paused();
+        if (!paused) {
+            paused = hil_display_diag_pause(true);
+        }
+        uint32_t waited_ms = 0;
+        while (!hil_display_diag_pause_acked()) {
+            if (waited_ms >= DEBUG_PANEL_ACK_TIMEOUT_MS) break;
+            vTaskDelay(pdMS_TO_TICKS(DEBUG_PANEL_ACK_STEP_MS));
+            waited_ms += DEBUG_PANEL_ACK_STEP_MS;
+        }
+        quiesced = hil_display_diag_pause_acked();
+        if (!quiesced) {
+            /* REFUSE to probe. A probe that runs unquiesced can interleave with
+               a frame still in flight on the SPI bus, and the torn report it
+               would produce is indistinguishable from real evidence -- on a
+               bring-up decision that is worse than no data. Nothing is drawn and
+               nothing is read; the pump stays paused, so a retry acks at once. */
+            char body[160];
+            snprintf(body, sizeof(body),
+                     "{\"status\":\"error\",\"action\":\"%s\",\"paused\":%s,"
+                     "\"quiesced\":false,\"error\":\"pump did not park\"}",
+                     action, paused ? "true" : "false");
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            httpd_resp_set_type(req, "application/json");
+            ESP_LOGE(TAG, "debug/panel: %s REFUSED -- no pause ack in %d ms",
+                     action, DEBUG_PANEL_ACK_TIMEOUT_MS);
+            httpd_resp_sendstr(req, body);
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "debug/panel: TEST HOOK action=%s paused=%d quiesced=1 (probe on the HTTP task)",
+                 action, (int)paused);
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    bool have_report = false;
+    bool ok = true;
+    hal_status_t st = HAL_OK;
+
+    switch (act) {
+    case ACT_RAW:
+        st = hil_display_diag_raw_fill(op_rgb, &report);
+        have_report = true;
+        break;
+    case ACT_GFX:
+        ok = hil_display_diag_gfx_fill(op_rgb);
+        break;
+    case ACT_WAKE:
+        st = hil_display_diag_wake(&report);
+        have_report = true;
+        break;
+    case ACT_REINIT:
+        st = hil_display_diag_reinit(&report);
+        have_report = true;
+        break;
+    case ACT_MADCTL:
+        st = hil_display_diag_madctl(op_byte, &report);
+        have_report = true;
+        break;
+    case ACT_COLMOD:
+        st = hil_display_diag_colmod(op_byte, &report);
+        have_report = true;
+        break;
+    case ACT_DC:
+        st = hil_display_diag_dc(op_level, &report);
+        have_report = true;
+        break;
+    case ACT_ID:
+        st = hil_display_diag_read_id(&report);
+        have_report = true;
+        break;
+    case ACT_RESUME:
+    default:
+        break;
+    }
+
+    cJSON_AddStringToObject(root, "action", action);
+    cJSON_AddBoolToObject(root, "paused", hil_display_diag_paused());
+    /* Achieved quiesce state in every response: true means the pump acked the
+       pause and no frame was executing when the probe ran (always false for
+       resume, where the pump is released on purpose). */
+    cJSON_AddBoolToObject(root, "quiesced", quiesced);
+    if (act == ACT_RAW || act == ACT_GFX) {
+        char hex[12];
+        snprintf(hex, sizeof(hex), "0x%06X", (unsigned)op_rgb);
+        cJSON_AddStringToObject(root, "color", hex);
+        cJSON_AddNumberToObject(root, "width", (double)display_get_width());
+        cJSON_AddNumberToObject(root, "height", (double)display_get_height());
+    }
+    if (have_report) {
+        debug_panel_add_report(root, &report);
+    }
+
+    /* A probe that reported an error still ships its report: a half-filled
+       window with the wrong MADCTL is evidence, not noise. */
+    esp_err_t err;
+    if (!ok) {
+        cJSON_AddStringToObject(root, "status", "error");
+        cJSON_AddStringToObject(root, "reason", "display_fill_failed");
+        ESP_LOGE(TAG, "debug/panel: %s FAILED (display_fill returned false)", action);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        err = send_json(req, root);
+    } else if (st != HAL_OK) {
+        cJSON_AddStringToObject(root, "status", "error");
+        cJSON_AddStringToObject(root, "reason", "probe_failed");
+        cJSON_AddStringToObject(root, "hal_status", debug_panel_hal_status_name(st));
+        ESP_LOGE(TAG, "debug/panel: %s FAILED (%s)", action,
+                 debug_panel_hal_status_name(st));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        err = send_json(req, root);
+    } else {
+        cJSON_AddStringToObject(root, "status", "ok");
+        ESP_LOGI(TAG, "debug/panel: %s ok (paused=%d dc=%d pixels=%lu cmds=%u)",
+                 action, (int)hil_display_diag_paused(),
+                 have_report ? (int)report.dc_level : -1,
+                 have_report ? (unsigned long)report.pixels : 0UL,
+                 have_report ? (unsigned)report.cmd_count : 0u);
+        err = send_json(req, root);
+    }
+
+    cJSON_Delete(root);
+    return err;
+}
 #endif /* CONFIG_CHRONOLINK_TEST_HOOKS || CHRONOLINK_TEST_HOOKS */
 
 esp_err_t svc_http_start(void)
@@ -2147,10 +2515,15 @@ esp_err_t svc_http_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
-    /* 13 production routes + the /debug/ntp and /debug/audio test hooks
-     * (test env only) + headroom: 15 used of 16 when the hooks are compiled
-     * in, 13 in the production image. */
+    /* 13 production routes. The test-hook env adds /debug/ntp, /debug/audio and
+     * /debug/panel (16 used), so it gets two slots of headroom on top; the
+     * production image keeps 16 untouched (docs/STATUS.md, "V4 is not
+     * affected by test-hook work"). */
+#if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)
+    config.max_uri_handlers = 18;
+#else
     config.max_uri_handlers = 16;
+#endif
     /* OTA handler calls esp_ota_* which needs more stack than a JSON
      * handler. 8192 is conservative; default 4096 has no margin for a
      * streaming upload with abort paths. */
@@ -2184,6 +2557,7 @@ esp_err_t svc_http_start(void)
 #if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)
         { .uri = "/debug/ntp",   .method = HTTP_GET,  .handler = get_debug_ntp_handler },
         { .uri = "/debug/audio", .method = HTTP_GET,  .handler = get_debug_audio_handler },
+        { .uri = "/debug/panel", .method = HTTP_POST, .handler = post_debug_panel_handler },
 #endif
     };
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {

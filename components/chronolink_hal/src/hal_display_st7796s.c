@@ -197,7 +197,7 @@ static size_t st7796s_fill_dma_bytes = 0;
    preprocessed away. That gate, and not NDEBUG, is deliberate: ESP-IDF 6 defines
    NDEBUG in no build, so an NDEBUG gate silently ships the assert in every image,
    whereas CHRONOLINK_TEST_HOOKS is the project's one "testing or debugging"
-   switch (platformio.ini:31, never in [env:single_mcu]). */
+   switch (platformio.ini:34, never in [env:single_mcu]). */
 static TaskHandle_t s_scratch_owner = NULL;
 
 /* Called by every function that reads, writes, allocates or frees the scratch,
@@ -216,10 +216,45 @@ static void st7796s_scratch_release(void)
 {
     s_scratch_owner = NULL;
 }
+
+/* Probe log for the POST /debug/panel probes, test-hook builds only.
+   While a probe runs, s_probe_log points at its report and the three send
+   helpers below append to it: every command byte in wire order, the payload
+   byte count, and the last address window programmed. That is the whole point
+   of the endpoint -- the report is what the bus saw, not what the probe meant
+   to send. NULL in normal operation (and in the production image the three
+   helpers do not exist at all), so the send path stays what it was. */
+static st7796s_probe_report_t *s_probe_log = NULL;
+
+static void st7796s_probe_log_cmd(uint8_t cmd)
+{
+    if (!s_probe_log) return;
+    if (s_probe_log->cmd_count < ST7796S_PROBE_MAX_CMDS) {
+        s_probe_log->cmds[s_probe_log->cmd_count++] = cmd;
+    }
+}
+
+static void st7796s_probe_log_data(size_t len)
+{
+    if (!s_probe_log) return;
+    s_probe_log->data_bytes += (uint32_t)len;
+}
+
+static void st7796s_probe_log_window(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2)
+{
+    if (!s_probe_log) return;
+    s_probe_log->x1 = x1;
+    s_probe_log->y1 = y1;
+    s_probe_log->x2 = x2;
+    s_probe_log->y2 = y2;
+}
 #else
 /* Production: the call sites stay in the source and cost nothing. */
 #define st7796s_scratch_claim()   ((void)0)
 #define st7796s_scratch_release() ((void)0)
+#define st7796s_probe_log_cmd(c)             ((void)0)
+#define st7796s_probe_log_data(n)            ((void)0)
+#define st7796s_probe_log_window(a, b, c, d) ((void)0)
 #endif
 
 /* --------------------------------------------------------------------------
@@ -262,11 +297,22 @@ static inline uint16_t rgb24_to_rgb565(uint32_t color)
 #endif
 
 /* Runtime-safe setter for DC pin */
+#ifdef CHRONOLINK_TEST_HOOKS
+/* DC shadow, test-hook builds only. The DC pad is configured output-only, so
+   gpio_get_level() cannot be used to read it back (input buffer off); the
+   level is remembered where it is set instead. Read by the POST /debug/panel
+   probes (report->dc_level) and by `dc?level=toggle`. -1 = not set yet. */
+static int8_t s_dc_shadow = -1;
+#endif
+
 static inline void st7796s_dc_set(int level)
 {
     if ((int)BOARD_LCD_DC >= 0 && (int)BOARD_LCD_DC <= 63) {
         gpio_set_level((gpio_num_t)BOARD_LCD_DC, level);
     }
+#ifdef CHRONOLINK_TEST_HOOKS
+    s_dc_shadow = level ? 1 : 0;
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -373,6 +419,7 @@ static esp_err_t st7796s_send_command_raw(uint8_t cmd)
 {
     if (!st7796s_spi) return ESP_ERR_INVALID_STATE;
     st7796s_dc_set(0);
+    st7796s_probe_log_cmd(cmd);   /* test-hook builds only, see above */
 
     spi_transaction_t t;
     memset(&t, 0, sizeof(t));
@@ -388,6 +435,7 @@ static esp_err_t st7796s_send_data_raw(const uint8_t *data, size_t len)
     if (!data || len == 0) return ESP_OK;
 
     st7796s_dc_set(1);
+    st7796s_probe_log_data(len);  /* test-hook builds only, see above */
 
     if (len <= 4) {
         spi_transaction_t t;
@@ -580,6 +628,7 @@ static esp_err_t st7796s_set_address_window(uint16_t x1, uint16_t y1, uint16_t x
     st7796s_win_y1 = y1;
     st7796s_win_x2 = x2;
     st7796s_win_y2 = y2;
+    st7796s_probe_log_window(x1, y1, x2, y2);   /* test-hook builds only */
 
     return ESP_OK;
 }
@@ -1190,6 +1239,186 @@ int HAL_Display_ST7796S_GetHeight(void)
 {
     return ST7796S_HEIGHT;
 }
+
+/* --------------------------------------------------------------------------
+ * Test-hook probes (CHRONOLINK_TEST_HOOKS builds only) -- POST /debug/panel
+ *
+ * Every one of these runs on the HTTP task, i.e. NOT the drawing task. The
+ * handler has already paused the display pump (HAL_Display_TestHookPause) and
+ * had that pause acknowledged (HAL_Display_TestHookPauseAcked) from a stop
+ * point -- between commands, so nothing is on the bus; the scratch
+ * release/claim pair here
+ * is what makes that hand-off acceptable to the ownership assert above:
+ * releasing before the probe means the probe task becomes the new owner when it
+ * claims, and releasing after means the pump re-claims cleanly on resume.
+ * Nothing in this block exists in the production image.
+ * -------------------------------------------------------------------------- */
+#ifdef CHRONOLINK_TEST_HOOKS
+
+/* Start a report: zero it, take the scratch off the pump, arm the log. */
+static void st7796s_probe_begin(st7796s_probe_report_t *report)
+{
+    memset(report, 0, sizeof(*report));
+    st7796s_scratch_release();
+    s_probe_log = report;
+}
+
+/* Finish a report: disarm the log, record the post-state, hand the scratch
+   back to the pump. Always paired with st7796s_probe_begin(). */
+static void st7796s_probe_end(st7796s_probe_report_t *report)
+{
+    s_probe_log = NULL;
+    report->madctl = st7796s_current_madctl;
+    report->initialized = st7796s_initialized;
+    report->dc_level = s_dc_shadow;   /* -1 until the first st7796s_dc_set() */
+    st7796s_scratch_release();
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_RawFill(uint32_t rgb24, st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+    if (!st7796s_spi) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+
+    hal_status_t status = HAL_OK;
+    const uint16_t rgb565 = rgb24_to_rgb565(rgb24);
+    const size_t chunk_pixels = FILL_CHUNK_PIXELS;
+    const int total_pixels = ST7796S_WIDTH * ST7796S_HEIGHT;
+
+    if (!ensure_fill_dma_buf(chunk_pixels * 2)) {
+        status = HAL_ERR_INIT;
+    } else {
+        st7796s_fill_scratch(rgb565,
+                             ((size_t)total_pixels < chunk_pixels)
+                                 ? (size_t)total_pixels : chunk_pixels);
+
+        esp_err_t e = st7796s_set_address_window(0, 0,
+                                                 ST7796S_WIDTH - 1, ST7796S_HEIGHT - 1);
+        if (e == ESP_OK) e = st7796s_write_memory_prepare();
+
+        int remaining = total_pixels;
+        int chunks_sent = 0;
+        while (e == ESP_OK && remaining > 0) {
+            int to_send = (remaining > (int)chunk_pixels) ? (int)chunk_pixels : remaining;
+            e = st7796s_send_data_raw(st7796s_fill_dma_buf, (size_t)to_send * 2);
+            if (e != ESP_OK) {
+                ESP_LOGE(TAG, "Probe fill chunk transmit failed: %s", esp_err_to_name(e));
+                break;
+            }
+            remaining -= to_send;
+            report->pixels += (uint32_t)to_send;
+            if ((++chunks_sent & 7) == 0) taskYIELD();
+        }
+        if (e != ESP_OK) status = map_esp_err(e);
+    }
+
+    st7796s_probe_end(report);
+    return status;
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_Wake(st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+    if (!st7796s_spi) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+
+    /* The datasheet's own timing: 120 ms after SLPOUT before DISPON. The init
+       sequence in this file waits 10 ms after SWRESET before SLPOUT instead --
+       this probe lets the panel and the bring-up table decide which matters. */
+    esp_err_t e = st7796s_send_command_raw(ST7796S_SLPOUT);
+    if (e == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(120));
+        e = st7796s_send_command_raw(ST7796S_DISPON);
+    }
+    if (e == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    st7796s_probe_end(report);
+    return map_esp_err(e);
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_Reinit(st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+    hal_status_t status = HAL_Display_ST7796S_Init();
+    st7796s_probe_end(report);
+
+    return status;
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_SetMadctlRaw(uint8_t val, st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+    if (!st7796s_spi) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+    esp_err_t e = st7796s_send_cmd_with_byte(ST7796S_MADCTL, val);
+    if (e == ESP_OK) {
+        st7796s_current_madctl = val;   /* keep the driver's cache honest */
+    }
+    st7796s_probe_end(report);
+    return map_esp_err(e);
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_SetColmod(uint8_t val, st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+    if (!st7796s_spi) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+    esp_err_t e = st7796s_send_cmd_with_byte(ST7796S_COLMOD, val);
+    st7796s_probe_end(report);
+    return map_esp_err(e);
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_SetDc(int level, st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+    if (!st7796s_spi) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+
+    if (level != 0 && level != 1) {
+        /* toggle: flip the shadow, not the pad -- DC is output-only. */
+        level = (s_dc_shadow == 1) ? 0 : 1;
+    }
+    st7796s_dc_set(level);
+
+    st7796s_probe_end(report);
+    return HAL_OK;
+}
+
+hal_status_t HAL_Display_ST7796S_TestHook_ReadId(st7796s_probe_report_t *report)
+{
+    if (!report) return HAL_ERR_INIT;
+    if (!st7796s_spi) return HAL_ERR_INIT;
+
+    st7796s_probe_begin(report);
+    uint8_t id[4] = { 0, 0, 0, 0 };
+    esp_err_t e = st7796s_read_id(id, sizeof(id));
+    if (e == ESP_OK) {
+        memcpy(report->readback, id, sizeof(id));
+        report->readback_len = (uint8_t)sizeof(id);
+    }
+    st7796s_probe_end(report);
+    return map_esp_err(e);
+}
+
+/* Hand the scratch to whoever draws next. Only the `gfx` probe needs it: it
+   calls the production Fill() path, which claims the scratch and keeps it for
+   the life of the task, so the HTTP task has to take it off the pump first and
+   give it back afterwards -- see st7796s_scratch_claim() above. */
+void HAL_Display_ST7796S_TestHook_ReleaseScratch(void)
+{
+    st7796s_scratch_release();
+}
+
+#endif /* CHRONOLINK_TEST_HOOKS */
 
 /* --------------------------------------------------------------------------
  * Ops table exported to the router

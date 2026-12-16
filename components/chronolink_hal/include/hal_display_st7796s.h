@@ -91,6 +91,86 @@ hal_status_t HAL_Display_ST7796S_HasCapability(hal_display_cap_t cap);
 int HAL_Display_ST7796S_GetWidth(void);
 int HAL_Display_ST7796S_GetHeight(void);
 
+/* --------------------------------------------------------------------------
+ * Test-hook probes (CHRONOLINK_TEST_HOOKS builds only)
+ *
+ * Backing for POST /debug/panel. Each probe is a single, self-contained bus
+ * operation issued from the HTTP task, so the display pump MUST already be
+ * paused (HAL_Display_TestHookPause(true)) and acknowledged its stop point
+ * (HAL_Display_TestHookPauseAcked()) before any of these is called: they drive
+ * the panel directly, the pump would paint over them, and the scratch-ownership
+ * assert would see a second drawing task. A flag without the ack does not prove
+ * the bus is idle -- a command already in flight is up to ~125 ms of SPI.
+ *
+ * The report is the evidence, not a summary of intent: every command byte that
+ * went out while the probe ran is recorded in order, together with the address
+ * window that was programmed, the number of data bytes that followed on the
+ * wire, and the DC level the probe left behind. That is what the bring-up
+ * decision table in docs/bringup.md is read against -- a probe that reports
+ * "RAMWR sent, 153600 pixels, no pixel readable" is a different fault from one
+ * that reports "nothing was sent at all".
+ *
+ * Tests that need no bus access to be useful still return a report: `wake`
+ * (SLPOUT + DISPON), `reinit` (the whole Init() sequence), `madctl`/`colmod`
+ * (one register write), `dc` (hold DC at a level for a multimeter) and `id`
+ * (RDDID readback).
+ * -------------------------------------------------------------------------- */
+#ifdef CHRONOLINK_TEST_HOOKS
+
+/* Upper bound on the commands one probe may log. A fill logs three
+ * (CASET, RASET, RAMWR); Init() logs the whole init sequence (~25 as of
+ * PR 5.x). Longer sequences are truncated, never wrapped. */
+#define ST7796S_PROBE_MAX_CMDS 64
+
+typedef struct {
+    uint8_t  cmds[ST7796S_PROBE_MAX_CMDS]; /* command bytes, in wire order     */
+    uint8_t  cmd_count;                    /* 0..ST7796S_PROBE_MAX_CMDS        */
+    uint16_t x1, y1, x2, y2;               /* last address window programmed   */
+    uint32_t data_bytes;                   /* payload bytes sent (DC high)     */
+    uint32_t pixels;                       /* pixels streamed by a fill probe  */
+    uint8_t  readback[4];                  /* RDDID bytes (id probe only)      */
+    uint8_t  readback_len;                 /* 0 when nothing was read back     */
+    uint8_t  madctl;                       /* driver's cached MADCTL afterwards */
+    int8_t   dc_level;                     /* DC pin level after the probe     */
+    bool     initialized;                  /* driver's init flag after it      */
+} st7796s_probe_report_t;
+
+/* Full-panel solid fill written straight to the driver (CASET, RASET, RAMWR,
+ * then W*H RGB565 pixels through the DMA scratch). `rgb24` is 0xRRGGBB. */
+hal_status_t HAL_Display_ST7796S_TestHook_RawFill(uint32_t rgb24, st7796s_probe_report_t *report);
+
+/* Leave sleep and turn the display on: SLPOUT, 120 ms, DISPON. Does not touch
+ * MADCTL, COLMOD or the pixel memory -- it is the minimal wake the init
+ * sequence's 10 ms SWRESET->SLPOUT gap is suspected of breaking. */
+hal_status_t HAL_Display_ST7796S_TestHook_Wake(st7796s_probe_report_t *report);
+
+/* Re-run the whole backend init sequence (hard reset, init, black clear, BL). */
+hal_status_t HAL_Display_ST7796S_TestHook_Reinit(st7796s_probe_report_t *report);
+
+/* Raw MADCTL (0x36) write, recorded in the driver's cache like the real one. */
+hal_status_t HAL_Display_ST7796S_TestHook_SetMadctlRaw(uint8_t val, st7796s_probe_report_t *report);
+
+/* Raw COLMOD (0x3A) write -- 0x55 is 16-bit/pixel, 0x77 24-bit, 0x66 18-bit. */
+hal_status_t HAL_Display_ST7796S_TestHook_SetColmod(uint8_t val, st7796s_probe_report_t *report);
+
+/* Drive DC to a level and leave it there (0 = command, 1 = data). level not in
+ * {0,1} toggles the current level -- for a multimeter on the DC pad. */
+hal_status_t HAL_Display_ST7796S_TestHook_SetDc(int level, st7796s_probe_report_t *report);
+
+/* RDDID readback. Four 0xFF bytes is the floating-MISO answer, recorded as
+ * data; only a bus-level failure sets readback_len to 0. */
+hal_status_t HAL_Display_ST7796S_TestHook_ReadId(st7796s_probe_report_t *report);
+
+/* Drop the scratch ownership record (st7796s_scratch_release). Exists for ONE
+ * probe: `gfx?color=` calls display_fill() -- the production path -- from the
+ * HTTP task, and that path claims the scratch for its caller and KEEPS it.
+ * Without this hand-off the ownership assert fires on the HTTP task (the pump
+ * claimed it first) and would fire again on the pump when the pause ends. The
+ * gfx probe calls it before and after display_fill(); nothing else does. */
+void HAL_Display_ST7796S_TestHook_ReleaseScratch(void);
+
+#endif /* CHRONOLINK_TEST_HOOKS */
+
 /* Ops table exported to the router (defined in hal_display_st7796s.c) */
 extern const display_backend_ops_t HAL_DISPLAY_ST7796S_OPS;
 

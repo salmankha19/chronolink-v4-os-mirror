@@ -545,3 +545,49 @@ hal_status_t HAL_Display_SetScrollStart(uint16_t vss)
     display_unlock();
     return status;
 }
+
+/* --------------------------------------------------------------------------
+ * Test-hook quiesce (see hal_display.h)
+ *
+ * Two bools, no lock: the request is written by the HTTP task and read by the
+ * display pump, the ack the other way round, and an aligned byte store and load
+ * are atomic on the ESP32-S3, so the worst a reader can see is the previous
+ * value for one more checkpoint -- which is exactly what the handler's bounded
+ * poll of HAL_Display_TestHookPauseAcked() is for. Nothing here touches the
+ * panel or the bus.
+ * -------------------------------------------------------------------------- */
+#ifdef CHRONOLINK_TEST_HOOKS
+static volatile bool s_test_hook_paused = false;
+static volatile bool s_test_hook_pause_ack = false;
+
+void HAL_Display_TestHookPause(bool pause)
+{
+    /* Order matters in both directions: clear the ack BEFORE publishing the new
+       request. Reversed, the pump could ack the new request between the two
+       stores and the second store would wipe a valid ack -- the handler would
+       then poll to its timeout and refuse a pump that was parked all along.
+       Clearing unconditionally on release also stops a stale ack from surviving
+       into the next pause session. The two stores are sequential and the store
+       buffer is FIFO, so no observer can see the new request without also
+       seeing the cleared ack. */
+    s_test_hook_pause_ack = false;
+    s_test_hook_paused = pause;
+}
+
+bool HAL_Display_TestHookPaused(void)
+{
+    return s_test_hook_paused;
+}
+
+void HAL_Display_TestHookAckPause(void)
+{
+    s_test_hook_pause_ack = true;
+}
+
+bool HAL_Display_TestHookPauseAcked(void)
+{
+    /* Gated on the request as well as the ack: once the pause is released the
+       pump is free to draw again, and a leftover ack must not read as quiesced. */
+    return s_test_hook_paused && s_test_hook_pause_ack;
+}
+#endif /* CHRONOLINK_TEST_HOOKS */
