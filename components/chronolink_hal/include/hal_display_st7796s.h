@@ -140,8 +140,14 @@ typedef struct {
 hal_status_t HAL_Display_ST7796S_TestHook_RawFill(uint32_t rgb24, st7796s_probe_report_t *report);
 
 /* Leave sleep and turn the display on: SLPOUT, 120 ms, DISPON. Does not touch
- * MADCTL, COLMOD or the pixel memory -- it is the minimal wake the init
- * sequence's 10 ms SWRESET->SLPOUT gap is suspected of breaking. */
+ * MADCTL, COLMOD or the pixel memory. The bring-up once suspected the init
+ * sequence's 10 ms SWRESET->SLPOUT gap was breaking this; the rig bench
+ * (2026-12-16) retired that suspect: the probe changed nothing, and the fault
+ * was extension registers (INVCTR, B6/E8, C1/C2, C5, E0/E1) written outside
+ * the CSCON unlock, which this glass ignores. The rig path in
+ * st7796s_run_init_sequence() now unlocks before those writes; V4's glass
+ * renders correctly with the legacy table, and unifying the two is a separate
+ * bench decision. */
 hal_status_t HAL_Display_ST7796S_TestHook_Wake(st7796s_probe_report_t *report);
 
 /* Re-run the whole backend init sequence (hard reset, init, black clear, BL). */

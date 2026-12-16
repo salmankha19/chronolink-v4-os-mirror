@@ -1422,9 +1422,9 @@ for a refusing stub, which reports a real backend.
   must stay recoverable.
 - **The re-arm path is the repaint, not the re-init.** `HAL_Display_Init()`
   (`hal_display.c:290-344`) calls only `s_ops->init()`; the ST7796S init sequence
-  clears the panel by writing RAMWR data itself
-  (`hal_display_st7796s.c:747+`, inside `st7796s_run_init_sequence()`, reached at
-  line 832). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
+  clears the panel by writing RAMWR data itself (the `st7796s_write_memory_prepare()`
+  + clear loop inside `st7796s_run_init_sequence()`, reached from
+  `HAL_Display_ST7796S_Init()`). Nothing on that path enters `hal_gfx`, so **the ~123 ms full-screen
   clear does not set the bit** -- by design, or a re-init could certify its own
   success. The bit is cleared by `ClearFailureState()`
   (`display_manager.c:373`), then `s_panel_generation++` (line 374) makes
@@ -1991,7 +1991,7 @@ cannot be turned). All are harmless today; two are now gone:
 | `CONFIG_CHRONOLINK_V4_DISPLAY` | `hal_init.c` — `#ifdef` at 18 and a `#ifdef/#else/#endif` wrapping the display init (before the edit: lines 124 / 160 / 167) | no Kconfig defines it, so it was always false: only the `#else` branch ever compiled, and both branches called `HAL_Display_Init()` identically. **Removed 2026-12-08** |
 | `CONFIG_CHRONOLINK_GFX_WIDTH` / `_GFX_HEIGHT` | `hal_init.c` (before the edit: lines 141-142) | inside a commented-out block; never preprocessor-visible. Removed with that block |
 | `CONFIG_CHRONOLINK_HAL_SENSOR_BME280` / `_VEML7700` | `components/hil/include/sensor_api.h:25`, `:30` | comment text only; the real gate is `PDL_HAS_SENSOR_BME280` (`hal_init.c:143`). No action |
-| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829` (guard around the test hooks, closed at `:2503`), `:2522` (`max_uri_handlers`), `:2557` (the `/debug/*` routes) | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:34`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:179` scratch-ownership assert and the `display_manager.h:319` `dm_copy_text()` truncation guard read the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
+| `CONFIG_CHRONOLINK_TEST_HOOKS` | `components/svc_http/src/svc_http.c:1829` (guard around the test hooks, closed at `:2503`), `:2522` (`max_uri_handlers`), `:2557` (the `/debug/*` routes) | always false, but every site is `#if defined(CONFIG_...) \|\| defined(CHRONOLINK_TEST_HOOKS)` and the plain macro **is** defined by `[env:single_mcu_test]` (`platformio.ini:34`) — the mechanism works and obeys .clinerules (plain macro, never a faked `CONFIG_`). The `hal_display_st7796s.c:182` scratch-ownership assert and the `display_manager.h:319` `dm_copy_text()` truncation guard read the plain macro alone, with no `CONFIG_` alias arm. The dead alias arm is harmless; left in place |
 
 **The two neighbouring Kconfigs:**
 
@@ -2041,11 +2041,11 @@ scope. The census below is the whole repository, not just that component:
 
 | Macro | Every consumer |
 |---|---|
-| `ST7796S_SPI_HOST` | `hal_display_st7796s.c:565`, `:598`, `:604` — no other file |
-| `ST7796S_SPI_CLOCK_HZ` | `hal_display_st7796s.c:589`, `:604` — no other file |
-| `ST7796S_DMA_CHUNK_BYTES` | `hal_display_st7796s.c:560`, `:575`, `:578`, `:115` (`_Static_assert`); text only in `hal_spi.h:13` |
-| `FILL_CHUNK_PIXELS` (derived from the chunk) | `hal_display_st7796s.c:95`, `:356`, `:754`, `:901`, `:1059`, `:1170` |
-| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:42-56`; consumer `hal_display_st7796s.c` (address window `:747`, bounds `:1049-1056`) plus a last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ — a consumer that never saw the `-D`s) |
+| `ST7796S_SPI_HOST` | `hal_display_st7796s.c:568`, `:601`, `:607` — no other file |
+| `ST7796S_SPI_CLOCK_HZ` | `hal_display_st7796s.c:592`, `:607` — no other file |
+| `ST7796S_DMA_CHUNK_BYTES` | `hal_display_st7796s.c:563`, `:578`, `:581`, `:115` (`_Static_assert`); text only in `hal_spi.h:13` |
+| `FILL_CHUNK_PIXELS` (derived from the chunk) | `hal_display_st7796s.c:95`, `:359`, `:817`, `:964`, `:1122`, `:1233` |
+| `ST7796S_WIDTH` / `ST7796S_HEIGHT` | resolver `hal_display_st7796s.h:42-56`; consumer `hal_display_st7796s.c` (address window `:810`, bounds `:1112-1119`) plus a last-resort fallback at `:100-106`; host consumer `gfx_font_host_tests/test_gfx.cpp:570` (`PANEL_PIXELS_TEST`, compiled as C++ — a consumer that never saw the `-D`s) |
 
 No other header exports them and no test double defines them: the stubs define
 the `CONFIG_*` names (`gfx_font_host_tests/stubs/sdkconfig.h`), which *is* the
@@ -2261,7 +2261,7 @@ Three details that are not accidental:
   `char[17]` / `char[24]` objects the producers really pass -- exactly the defect
   fixed on 2026-12-07.
 - `CHRONOLINK_TEST_HOOKS`, never `NDEBUG`, for the reason recorded at
-  `hal_display_st7796s.c:179`: ESP-IDF 6 defines `NDEBUG` in no build, so an
+  `hal_display_st7796s.c:182`: ESP-IDF 6 defines `NDEBUG` in no build, so an
   `NDEBUG` gate would ship in every image.
 - The copy itself is untouched: 31 characters fit, the 32nd onwards is dropped,
   the tail is still zero-filled. Nothing about what reaches the panel changed --
@@ -2437,7 +2437,7 @@ Supported boards at this snapshot:
 | Board | Flag | PlatformIO envs | Status |
 |-------|------|-----------------|--------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test`, `single_mcu_debug` (dev-only) | Production; V4 byte-identical |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, **hardware verification pending** |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, **hardware verification pending**; ST7796S init fix (CSCON unlock) landed 2026-12-16, bench confirmation pending -- see "ST7796S rig init: CSCON unlock" below |
 
 Deferred (stage 2): ES8311 codec driver (and the FM8002E amp gate), SDIO
 support, RTC/sensor breakout wiring, and display backend unification into the
@@ -2471,9 +2471,12 @@ The rig panel is powered (backlight on via `svc_backlight`) but draws **nothing*
 and no log line can say whether the fault is the init sequence, the address
 window, MADCTL/COLMOD, or the wiring. This change adds a
 `CHRONOLINK_TEST_HOOKS`-gated diagnostic endpoint that measures instead of
-guessing. **No driver behaviour changed** -- the harness ships first, the
-`SWRESET -> 10 ms -> SLPOUT` gap ([hal_display_st7796s.c](../components/chronolink_hal/src/hal_display_st7796s.c)
-`st7796s_run_init_sequence()`) stays as it is until probe output says it is wrong.
+guessing. **No driver behaviour changed in this change** -- the harness ships
+first. The probes then retired the `SWRESET -> 10 ms -> SLPOUT` gap in
+`st7796s_run_init_sequence()`
+([hal_display_st7796s.c](../components/chronolink_hal/src/hal_display_st7796s.c))
+as a suspect and located the real fault -- extension registers written outside
+the CSCON unlock; the rig-gated fix is the next section.
 
 Layers, top to bottom: `POST /debug/panel` in `svc_http` -> `hil_display_diag.h`
 (new, `components/hil/src/hil_display_diag.c`, thin forwarders, one call per
@@ -2540,6 +2543,52 @@ string in the ELF -- CI greps for it), `pio run -e single_mcu_rig` and
 `pio run -e single_mcu_rig_test`; the `hil` CMakeLists change needs the root
 `CMakeLists.txt` mtime bump first ([bringup.md](bringup.md) §0.2).
 Hardware verification of the harness is the bring-up session itself.
+
+### ST7796S rig init: CSCON unlock, `BOARD_ES3C40P_RIG`-gated (2026-12-16, branch `feat/es3c40p-panel-bringup`)
+
+Follow-up to the `POST /debug/panel` harness, same day. The probes localised the
+rig's blank panel: `raw?color=red` reported `quiesced: true`, `cmds` =
+`2A/2B/2C`, `window` `[0,0,319,479]`, `data_bytes` 307208, `pixels` 153600 and
+the glass stayed black; `wake` changed nothing; the module's factory demo
+rendered on the same panel, FPC and wiring. The fault was in the init sequence:
+the ST7796S extension register set (`INVCTR` 0xB4, `DISFUNC` 0xB6, `DOCA` 0xE8,
+`PWCTR2/3` 0xC1/0xC2, `VMCTR1` 0xC5, `GMCTRP1/N1` 0xE0/0xE1) is only honoured
+after the `CSCON` unlock (`0xF0 0xC3`, `0xF0 0x96`), which the legacy block in
+`st7796s_run_init_sequence()` never sent -- so the rig's glass silently ignored
+every power/VCOM/gamma write. That also retires the `SWRESET -> 10 ms -> SLPOUT`
+gap as a suspect (the panel was awake all along).
+
+Change, all in `st7796s_run_init_sequence()`
+([hal_display_st7796s.c](../components/chronolink_hal/src/hal_display_st7796s.c)):
+three new command defines (`ST7796S_CSCON`, `ST7796S_DISFUNC`, `ST7796S_DOCA`) and
+the legacy block (`FRMCTR1` 0xB1 through `GMCTRN1` 0xE1, between the shared
+`INVON` and the shared address window) split on `#if defined(BOARD_ES3C40P_RIG)`.
+The rig branch sends the reference sequence (TFT_eSPI `ST7796_Init.h`,
+Waveshare-validated): CSCON unlock, `INVCTR` 0x01, `DISFUNC` `80 02 3B`, `DOCA`
+`40 8A 00 00 29 19 A5 33`, `PWCTR2` 0x06, `PWCTR3` 0xA7, `VMCTR1` 0x18, 120 ms,
+gamma +/- (reusing the existing `gamma_pos[]`/`gamma_neg[]`, already
+byte-identical to the reference arrays), 120 ms, CSCON lock -- every `esp_err_t`
+checked and mapped like the rest of the function. The `#else` branch is the V4
+legacy text verbatim.
+
+Gating: board flag only (`BOARD_ES3C40P_RIG`), no Kconfig entry, no new pin
+macro. V4 renders correctly from the legacy table, and `single_mcu` must stay
+byte-identical (1,312,265 bytes before the change; any delta is a defect). No
+change to the quiesce handshake, `/debug/panel` or the scratch hand-off. The
+host suite (`gfx_font_host_tests`) compiles the file with neither board macro,
+i.e. the legacy branch. The stale "`SWRESET -> 10 ms -> SLPOUT` gap is the
+suspect" comments in `hal_display_st7796s.h` and in the `TestHook_Wake` probe are
+rewritten to the bench finding. Docs: [bringup.md](bringup.md) "Rig panel
+bring-up: root cause and resolution" (new) plus its decision-table rows 4-6; the
+row "raw blank -> driver init or wiring" is resolved.
+
+Deferred: unifying the V4 and rig glass tables (one sequence, or a per-panel
+table) needs the V4 panel on the bench.
+
+Gate (human): `pio run -e single_mcu` (flash size must stay 1,312,265),
+`pio run -e single_mcu_rig`, `pio run -e single_mcu_rig_test`; flash
+`single_mcu_rig_test` and confirm the panel renders at boot with no `wake`
+probe; host suite green.
 
 ### Test Harness (v1)
 

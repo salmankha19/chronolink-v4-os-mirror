@@ -81,8 +81,8 @@ unused.
   `components/` or `main/`; the only occurrence in the tree is the host double
   `gfx_font_host_tests/stubs/esp_heap_caps.h:27`. The display path's only heap
   allocations are `heap_caps_malloc(..., MALLOC_CAP_DMA)` at
-  `components/chronolink_hal/src/hal_display_st7796s.c:405` (the persistent
-  fill scratch) and `:457` (the per-transfer temp in `st7796s_send_data_raw`), and
+  `components/chronolink_hal/src/hal_display_st7796s.c:408` (the persistent
+  fill scratch) and `:460` (the per-transfer temp in `st7796s_send_data_raw`), and
   `MALLOC_CAP_DMA` resolves to **internal SRAM** -- it would **not** be served
   from PSRAM even with `CONFIG_SPIRAM=y`. `hal_gfx.c`, `display_manager`,
   `ui_producer` and `display_faces` make no heap allocations; `font_engine.c`

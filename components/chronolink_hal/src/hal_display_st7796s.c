@@ -143,6 +143,9 @@ _Static_assert(ST7796S_DMA_CHUNK_BYTES <= HAL_SPI_MAX_TRANSFER_SZ,
 #define ST7796S_VMCTR2    0xC6
 #define ST7796S_GMCTRP1   0xE0
 #define ST7796S_GMCTRN1   0xE1
+#define ST7796S_CSCON     0xF0  /* Command Set Control (extension enable) */
+#define ST7796S_DISFUNC   0xB6  /* Display Function Control */
+#define ST7796S_DOCA      0xE8  /* Display Output Ctrl Adjust */
 #define ST7796S_RDDID     0x04
 #define ST7796S_VSCRDEF   0x33  /* Vertical Scrolling Definition */
 #define ST7796S_VSCSAD    0x37  /* Vertical Scroll Start Address */
@@ -692,6 +695,65 @@ static hal_status_t st7796s_run_init_sequence(void)
     e = st7796s_send_command_raw(ST7796S_INVON);
     if (e != ESP_OK) { ESP_LOGW(TAG, "INVON failed: %s", esp_err_to_name(e)); /* non-fatal */ }
 
+#if defined(BOARD_ES3C40P_RIG)
+    /* Rig glass. Its extension register set -- INVCTR (B4), DISFUNC (B6),
+     * DOCA (E8), PWCTR2/3 (C1/C2), VMCTR1 (C5), GMCTRP1/N1 (E0/E1) -- is only
+     * honoured after the CSCON unlock (F0 C3, F0 96). The legacy table in the
+     * #else branch below never sent the unlock, so this glass silently ignored
+     * those writes: the bus was healthy and every byte arrived, the panel just
+     * stayed dark (bench, 2026-12-16, docs/bringup.md).
+     * Order is the reference's (TFT_eSPI TFT_Drivers/ST7796_Init.h,
+     * Waveshare-validated): unlock -> panel function -> power -> gamma -> lock.
+     * gamma_pos[]/gamma_neg[] above are byte-identical to the reference
+     * tables, so they are reused here rather than duplicated. */
+
+    /* CSCON enable: extension command set, part I then part II. */
+    e = st7796s_send_cmd_with_byte(ST7796S_CSCON, 0xC3);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "CSCON enable I failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    e = st7796s_send_cmd_with_byte(ST7796S_CSCON, 0x96);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "CSCON enable II failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+
+    /* Column inversion (1-dot), display function control, output ctrl adjust. */
+    e = st7796s_send_cmd_with_byte(ST7796S_INVCTR, 0x01);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "INVCTR failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    {
+        static const uint8_t disfunc[] = {0x80, 0x02, 0x3B};
+        e = st7796s_send_cmd_with_data(ST7796S_DISFUNC, disfunc, sizeof(disfunc));
+        if (e != ESP_OK) { ESP_LOGE(TAG, "DISFUNC failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    }
+    {
+        static const uint8_t doca[] = {0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33};
+        e = st7796s_send_cmd_with_data(ST7796S_DOCA, doca, sizeof(doca));
+        if (e != ESP_OK) { ESP_LOGE(TAG, "DOCA failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    }
+
+    /* Power control 2/3 and VCOM. */
+    e = st7796s_send_cmd_with_byte(ST7796S_PWCTR2, 0x06);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "PWCTR2 failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    e = st7796s_send_cmd_with_byte(ST7796S_PWCTR3, 0xA7);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "PWCTR3 failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    e = st7796s_send_cmd_with_byte(ST7796S_VMCTR1, 0x18);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "VMCTR1 failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    /* Gamma + and gamma - (the shared tables, reused). */
+    e = st7796s_send_cmd_with_data(ST7796S_GMCTRP1, gamma_pos, sizeof(gamma_pos));
+    if (e != ESP_OK) { ESP_LOGE(TAG, "GMCTRP1 failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    e = st7796s_send_cmd_with_data(ST7796S_GMCTRN1, gamma_neg, sizeof(gamma_neg));
+    if (e != ESP_OK) { ESP_LOGE(TAG, "GMCTRN1 failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    /* CSCON disable: part I then part II. */
+    e = st7796s_send_cmd_with_byte(ST7796S_CSCON, 0x3C);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "CSCON disable I failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+    e = st7796s_send_cmd_with_byte(ST7796S_CSCON, 0x69);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "CSCON disable II failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+#else
+    /* V4 legacy block -- text unchanged. These values are another glass's
+     * table; V4 renders correctly with them, so leave them alone until the V4
+     * panel is on the bench (unification is a separate bench decision). */
     e = st7796s_send_command_raw(ST7796S_FRMCTR1);
     if (e != ESP_OK) { ESP_LOGE(TAG, "FRMCTR1 cmd failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
     uint8_t frmctr1[] = {0x00, 0x1B};
@@ -743,6 +805,7 @@ static hal_status_t st7796s_run_init_sequence(void)
     if (e != ESP_OK) { ESP_LOGE(TAG, "GMCTRN1 cmd failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
     e = st7796s_send_data_raw(gamma_neg, sizeof(gamma_neg));
     if (e != ESP_OK) { ESP_LOGE(TAG, "GMCTRN1 data failed: %s", esp_err_to_name(e)); return map_esp_err(e); }
+#endif /* BOARD_ES3C40P_RIG */
 
     e = st7796s_set_address_window(0, 0, ST7796S_WIDTH - 1, ST7796S_HEIGHT - 1);
     if (e != ESP_OK) return map_esp_err(e);
@@ -1325,8 +1388,12 @@ hal_status_t HAL_Display_ST7796S_TestHook_Wake(st7796s_probe_report_t *report)
     st7796s_probe_begin(report);
 
     /* The datasheet's own timing: 120 ms after SLPOUT before DISPON. The init
-       sequence in this file waits 10 ms after SWRESET before SLPOUT instead --
-       this probe lets the panel and the bring-up table decide which matters. */
+       sequence in this file waits 10 ms after SWRESET before SLPOUT instead,
+       which is what once made this probe the first thing to try on a black
+       panel. On the rig (2026-12-16) it changed nothing: the panel was awake
+       all along and the fault was the extension registers written outside the
+       CSCON unlock (see st7796s_run_init_sequence()). The probe stays as a
+       plain SLPOUT+DISPON nudge, not as evidence for a timing theory. */
     esp_err_t e = st7796s_send_command_raw(ST7796S_SLPOUT);
     if (e == ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(120));

@@ -464,8 +464,10 @@ item 7 below is the shipped path for both modes, not a bench harness.
 ### Panel bring-up diagnostics (`POST /debug/panel`)
 
 Use this when the backlight is on and the panel is **black** (the ES3C40P rig's
-current symptom, 2026-12-16). It exists to replace guesswork with a measurement:
-it reports what actually went on the SPI bus, not what the driver meant to send.
+symptom on 2026-12-16; root cause found the same day -- see "Rig panel bring-up:
+root cause and resolution" below). It exists to replace guesswork with a
+measurement: it reports what actually went on the SPI bus, not what the driver
+meant to send.
 
 **Build.** `pio run -e single_mcu_rig_test -t upload` -- the endpoint, the HIL
 adapter (`hil_display_diag.h`) and the driver probes exist **only** when
@@ -546,18 +548,19 @@ the panel itself.
 #### Decision table
 
 Read the row that matches what you see on the glass and in the report. Apply
-**one** fix per row and re-run the same probe. Nothing in the driver has been
-changed on the strength of a guess: the suspected `SWRESET -> 10 ms -> SLPOUT`
-gap in `st7796s_run_init_sequence()` is only touched when a row below names it.
+**one** fix per row and re-run the same probe. Nothing in the driver is changed
+on the strength of a guess: the one driver change this harness has led to is the
+rig-gated init sequence (rows 4 and 5), and the `SWRESET -> 10 ms -> SLPOUT` gap
+that was suspected first was **not** the fault.
 
 | Observation | Verdict | Next step |
 |---|---|---|
 | `raw?color=red` fills, `gfx?color=green` does not | Driver and wiring are fine; the fault is **above** the driver (display router, `display_manager` pump, or the frame the producer submits) | Inspect the submit path: `DM_CMD_*` list built by `ui_producer`, `display_manager` pump, the "time not valid" skip |
 | Neither fill lights, `id` = 4 x `FF` | MISO is floating or unwired. The write path does not use MISO, so this alone is not the fault | Check MISO, then row 4 |
 | `cmds` lacks `0x2C`, or `pixels` far below 153600, or `status:error` with a `hal_status` | The transfer failed mid-way: a **bus** fault, not a panel fault | Check SCLK / MOSI / CS / DC continuity and the SPI host + pin map (`pdl_pins_es3c40p.h`); `dc?level=0` then `1` with a meter |
-| `cmds` = `2A,2B,2C`, `window` = `[0,0,319,479]`, `data_bytes` = 307208, `pixels` = 153600, `dc` = 1, glass **still** black | Every byte the driver can send reached the bus and the panel ignored them: init state (still asleep), COLMOD, or a missing hardware reset | `wake`, then `raw?color=red` -- that is row 5 |
-| Cold boot black, but `wake` + `raw?color=red` lights | The panel is asleep or wedged after init: it responds to SLPOUT/DISPON but the init sequence never left it in a drawing state. On the rig (`PDL_PIN_DISPLAY_RST == -1`) `HAL_Display_ST7796S_Init()` already does SWRESET + **120 ms**, and then `st7796s_run_init_sequence()` issues a **second** SWRESET followed by only **10 ms** before SLPOUT -- that second wait is the one candidate the report points at | **Only now** is a driver timing change justified: raise the wait after the SWRESET in `st7796s_run_init_sequence()` to the datasheet's 120 ms (or drop the redundant second reset) and re-run stage 1 |
-| `reinit` + `raw?color=red` lights, cold boot does not | As row 5, and it shows a software reset is enough. Note `PDL_PIN_DISPLAY_RST` is `-1` on the rig, so SWRESET is the **only** reset the panel gets | Same fix as row 5; if it still fails after `reinit`, the boot-time ordering is the suspect |
+| `cmds` = `2A,2B,2C`, `window` = `[0,0,319,479]`, `data_bytes` = 307208, `pixels` = 153600, `dc` = 1, glass **still** black | Every byte the driver can send reached the bus and the panel ignored them: the bus, DC, CS and the address window are **not** the fault; the panel's init state is | `wake`, then `raw?color=red` -- that is row 5. **Seen on the rig 2026-12-16, resolved**: the init sequence wrote the extension registers outside the CSCON unlock -- see "Rig panel bring-up: root cause and resolution" below |
+| Cold boot black, but `wake` + `raw?color=red` lights | The panel was asleep or wedged after init: it responds to SLPOUT/DISPON but the init sequence never left it in a drawing state | Raise the wait after the SWRESET in `st7796s_run_init_sequence()` to the datasheet's 120 ms (or drop the redundant second reset) and re-run stage 1. **On the rig (2026-12-16) the `wake` probe changed nothing**, which retired exactly that suspect: the panel was awake, and the fault was the init itself -- extension registers written outside the CSCON unlock. See "Rig panel bring-up: root cause and resolution" |
+| `reinit` + `raw?color=red` lights, cold boot does not | The same init sequence run from the HTTP task works, so a software reset is enough and the fault is **ordering** at cold boot. Note `PDL_PIN_DISPLAY_RST` is `-1` on the rig, so SWRESET is the **only** reset the panel gets | Compare the `reinit` report's `cmds` with the boot log: something between `HAL_Display_ST7796S_Init()` and the first frame is undoing the init |
 | `dc?level=0` -> ~0 V and `dc?level=1` -> ~3.3 V on a meter, yet every fill is black | DC is driven and CS is not the problem in the driver: the panel is not taking the data (CS stuck high at the glass, wrong SPI host, or the module's 3V3 missing while the backlight runs) | Scope CS and SCLK at the module; check the 3V3 rail at the panel |
 | `dc` does not move the pad at all | Wrong pin in the board header, or the pad is never driven | Compare `PDL_PIN_DISPLAY_DC` in `pdl_pins_es3c40p.h` with the rig wiring, then check the stage 0 `g_board_info` dump |
 | `madctl?val=` / `colmod?val=` accepted (`status:ok`) but nothing ever changes | Register writes reach nothing | Rows 3 and 7 |
@@ -570,6 +573,45 @@ of the table matched, and the photograph of any fill that lit the panel. Every
 report must read `"quiesced":true` -- one that does not is not evidence. That
 record is what justifies the following driver change (if any) and is attached to
 the PR.
+
+#### Rig panel bring-up: root cause and resolution (2026-12-16)
+
+The ES3C40P rig's glass stayed black with the backlight on. The evidence chain,
+in the order it was gathered:
+
+1. `raw?color=red` reported `"quiesced":true`, `status: ok`, `cmds` = `0x2A,
+   0x2B, 0x2C`, `window` = `[0,0,319,479]`, `data_bytes` = 307208, `pixels` =
+   153600 -- and the glass stayed blank. Every byte reached the bus and the
+   panel ignored them (row 4).
+2. `wake` (`0x11`, 120 ms, `0x29`) changed nothing, so the panel was not asleep
+   or wedged (row 5). That retired the `SWRESET -> 10 ms -> SLPOUT` timing
+   suspect the decision table opened with: the panel was awake all along.
+3. The manufacturer's factory demo rendered correctly on the same panel, FPC,
+   backlight and SPI wiring -- the hardware is healthy and the fault is in the
+   firmware's init sequence.
+4. Reading `st7796s_run_init_sequence()` against the ST7796S reference
+   (`TFT_eSPI/TFT_Drivers/ST7796_Init.h`, Waveshare-validated) found the fault:
+   the extension register set (`INVCTR` 0xB4, `DISFUNC` 0xB6, `DOCA` 0xE8,
+   `PWCTR2/3` 0xC1/0xC2, `VMCTR1` 0xC5, `GMCTRP1/N1` 0xE0/0xE1) is only honoured
+   after the `CSCON` unlock (`0xF0 0xC3`, `0xF0 0x96`), and the legacy sequence
+   never sent it. The legacy block wrote those registers with another glass's
+   values and this glass silently dropped every write -- so its LCD driver
+   circuitry was never powered up.
+
+**Fix.** `st7796s_run_init_sequence()` now has a `BOARD_ES3C40P_RIG` branch
+that sends the reference order -- CSCON unlock, `INVCTR` / `DISFUNC` / `DOCA`,
+`PWCTR2` / `PWCTR3` / `VMCTR1`, 120 ms, gamma +/- , 120 ms, CSCON lock --
+reusing the existing `gamma_pos[]`/`gamma_neg[]` tables, which were already
+byte-identical to the reference. `SWRESET` + its waits, `SLPOUT` + 120 ms,
+`MADCTL` 0x48, `COLMOD` 0x55, `INVON` and everything from the address window on
+(black clear, `NORON`, `DISPON`) stay shared.
+
+**Why gated, and what is deferred.** Only the rig's glass was benched: V4's
+panel renders correctly from its own legacy table, so the V4 branch keeps that
+text unchanged and `single_mcu` stays byte-identical. The gate is the board
+flag (`BOARD_ES3C40P_RIG`, the same dispatcher rule as the pin headers), not a
+Kconfig entry. Unifying the two glass tables -- one sequence or a per-panel
+table -- needs the V4 panel on the bench and is deferred to that session.
 
 ### Expected serial observations
 
