@@ -94,3 +94,5 @@ platformio.local.ini
 
 # bench audio asset (licensed; deployed via uploadfs, not git)
 data/
+logs/
+sdkconfig.*.old
