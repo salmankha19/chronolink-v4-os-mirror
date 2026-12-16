@@ -2590,6 +2590,33 @@ Gate (human): `pio run -e single_mcu` (flash size must stay 1,312,265),
 `single_mcu_rig_test` and confirm the panel renders at boot with no `wake`
 probe; host suite green.
 
+### CI fix: ST7796S probe block gated on `ESP_PLATFORM` too (2026-12-16, branch `feat/es3c40p-panel-bringup`)
+
+The `gfx-font-host-tests` job failed at link with a multiple definition of all
+eight `HAL_Display_ST7796S_TestHook_*` probes. Cause: the Makefile compiles
+`hal_display_st7796s.c` with `-DCHRONOLINK_TEST_HOOKS=1` **and** links
+`chunk4k_driver.c`, which `#include`s the same source for its 4 KB-chunk copy
+and renames only the `HAL_Display_ST7796S_*` family -- so both objects defined
+the probes. Fix, one guard in
+[hal_display_st7796s.c](../components/chronolink_hal/src/hal_display_st7796s.c):
+`#if defined(CHRONOLINK_TEST_HOOKS) && defined(ESP_PLATFORM)` around the probe
+definitions (header declarations, `chunk4k_driver.c`, the Makefile and CI
+unchanged). `ESP_PLATFORM` is ESP-IDF's own compile definition
+(`tools/cmakev2/project.cmake` appends it; `tools/cmake/build.cmake` sets the
+same property), so target translation units keep all eight probes and a host
+build -- which has no panel and no `/debug/panel` -- defines none. The plain
+`CHRONOLINK_TEST_HOOKS` gate on the scratch-ownership assert and the DC shadow
+is unchanged, so the host suite still compiles and checks those blocks.
+
+Verified on the host toolchain: `make -C gfx_font_host_tests test` **exit 0**,
+97 checks / 0 failed default and 101 / 0 with the injection build, symbol check
+OK; `nm` on `build/hal_display_st7796s.o` and `build/chunk4k_driver.o` shows **0**
+`TestHook` symbols. Compiling the driver with `-DBOARD_V4` alone: 0 `TestHook`
+symbols, 0 diagnostics. With `-DCHRONOLINK_TEST_HOOKS=1 -DESP_PLATFORM=1` (target
+analogue): **8** symbols, 0 diagnostics under `-Wall -Wextra`, on both
+`BOARD_V4` and `BOARD_ES3C40P_RIG`. Gate (human): `pio run -e single_mcu`
+(flash size must stay 1,312,265) and `pio run -e single_mcu_rig_test`.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.

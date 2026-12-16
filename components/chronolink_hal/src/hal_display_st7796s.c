@@ -1304,7 +1304,7 @@ int HAL_Display_ST7796S_GetHeight(void)
 }
 
 /* --------------------------------------------------------------------------
- * Test-hook probes (CHRONOLINK_TEST_HOOKS builds only) -- POST /debug/panel
+ * Test-hook probes (CHRONOLINK_TEST_HOOKS + ESP_PLATFORM) -- POST /debug/panel
  *
  * Every one of these runs on the HTTP task, i.e. NOT the drawing task. The
  * handler has already paused the display pump (HAL_Display_TestHookPause) and
@@ -1315,8 +1315,24 @@ int HAL_Display_ST7796S_GetHeight(void)
  * releasing before the probe means the probe task becomes the new owner when it
  * claims, and releasing after means the pump re-claims cleanly on resume.
  * Nothing in this block exists in the production image.
+ *
+ * The guard is `CHRONOLINK_TEST_HOOKS && ESP_PLATFORM`, tighter than the plain
+ * macro the scratch-ownership assert above uses, and the second half is not
+ * optional. ESP_PLATFORM is the ESP-IDF build system's own compile definition
+ * (tools/cmakev2/project.cmake appends it; tools/cmake/build.cmake sets the
+ * same property), so every target translation unit has it and no host build
+ * does. gfx_font_host_tests compiles this source TWICE: hal_display_st7796s.o
+ * and chunk4k_driver.c, which #includes the same file for its 4 KB-chunk copy
+ * and renames only the HAL_Display_ST7796S_* family. The eight probe symbols
+ * were left unrenamed, so both host objects defined them and the link died with
+ * a multiple definition of HAL_Display_ST7796S_TestHook_*. A host build has no
+ * panel and no /debug/panel, so dropping the definitions there costs the suite
+ * nothing (it never calls them) and the probe doubles live on the host side,
+ * not here. On target ESP_PLATFORM is always defined: [env:single_mcu_test] and
+ * [env:single_mcu_rig_test] keep all eight probes, and [env:single_mcu] never
+ * had them.
  * -------------------------------------------------------------------------- */
-#ifdef CHRONOLINK_TEST_HOOKS
+#if defined(CHRONOLINK_TEST_HOOKS) && defined(ESP_PLATFORM)
 
 /* Start a report: zero it, take the scratch off the pump, arm the log. */
 static void st7796s_probe_begin(st7796s_probe_report_t *report)
@@ -1485,7 +1501,7 @@ void HAL_Display_ST7796S_TestHook_ReleaseScratch(void)
     st7796s_scratch_release();
 }
 
-#endif /* CHRONOLINK_TEST_HOOKS */
+#endif /* CHRONOLINK_TEST_HOOKS && ESP_PLATFORM */
 
 /* --------------------------------------------------------------------------
  * Ops table exported to the router
