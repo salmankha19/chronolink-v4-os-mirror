@@ -96,3 +96,5 @@ platformio.local.ini
 data/
 logs/
 sdkconfig.*.old
+
+sdkconfig.*.bench-backup
