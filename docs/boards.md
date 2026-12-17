@@ -110,6 +110,25 @@ horizontally mirrored). `ST7796S_WIDTH`/`ST7796S_HEIGHT` stay the panel's own
 (`MX | BGR`) — see `docs/bringup.md` "ES3C40P orientation: landscape display
 frame".
 
+**Module (both boards): ESP32-S3-WROOM-1-N16R8** (LCSC C2913202) — 16 MB quad
+flash + **8 MB octal PSRAM**. Recorded for the V4 and the rig on 2026-12-17
+(LVGL migration Phase 0, [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)). The
+rig is a generic ESP32-S3 dev board, so its module marking is confirmed on the
+bench rather than assumed from the V4 (`bringup.md` §1); the V4 module is the
+single production part (`hardware.md` §1). PSRAM is enabled from Phase 0 on,
+via `sdkconfig.defaults` only (`CONFIG_SPIRAM_MODE_OCT=y`, 80 MHz) — a
+build-time product choice in Kconfig, never a `CONFIG_*` in `build_flags`.
+
+**Reserved pads — never in a board header: GPIO 33-37.** On an N16R8 module
+that span is the octal PSRAM bus (SPIIO4-SPIIO7 + SPIDQS); on the V4 module
+GPIO 33/34 are not even broken out, and GPIO 39-42 go to the DNI JTAG header
+J3 through R16-R19 (`hardware.md` §1.2 owns the evidence). The reservation is a
+**module-bus fact, not a firmware switch**: `CONFIG_SPIRAM` off does not free
+the pads. Both current maps already respect it — V4 uses 0-6, 8-13, 16-18, 21,
+47, 48 and the rig 0, 5-7, 10-13, 15-18, 42, 45, 46 (the rig's GPIO42 lamp line
+is a rig-module fact, not a V4 module pad). A new board header must keep all of
+those out of its `PDL_PIN_*` map.
+
 `single_mcu_debug` and `single_mcu_rig_debug` live in the **git-ignored**
 `platformio.local.ini` because they print secrets (API token, AP passphrase)
 and are developer-only. A committed environment must never `extends` a

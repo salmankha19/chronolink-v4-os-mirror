@@ -223,26 +223,34 @@ current code does neither — it calls the rollback directly and libapp_update
 itself decides whether a candidate exists, returning the reason via
 `esp_err_to_name()` in the halt line.
 
-### A5. PSRAM disabled — deliberate deferral (2026-12-12)
+### A5. PSRAM disabled — deliberate deferral (2026-12-12) — REOPENED 2026-12-17 (Phase 0)
 
 **Not a defect, and not correctness work.** The V4 PCB's single module is the
 ESP32-S3-WROOM-1-N16R8 (LCSC C2913202), so 8 MB of **octal** PSRAM is fitted and
-deliberately not enabled. The evidence, the resolver/consumer chain and the
+was deliberately not enabled. The evidence, the resolver/consumer chain and the
 conditions for revisiting it are recorded in [hardware.md](hardware.md) §1.1 so
 this register does not state them twice. Short form: `platformio.ini` resolves
 the board manifest as "ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)",
-`sdkconfig.single_mcu:1845` has `# CONFIG_SPIRAM is not set`, no production
-source requests `MALLOC_CAP_SPIRAM`, and the display path's only heap
-allocations are `MALLOC_CAP_DMA` -- internal SRAM, which PSRAM could not serve
-even with `CONFIG_SPIRAM=y`. Enabling PSRAM would buy a full framebuffer /
-double buffering / larger assets (D3) -- a feature, not a fix. IO33-IO37 stay
-reserved to the fitted PSRAM either way ([hardware.md](hardware.md) §1.2).
+`sdkconfig.single_mcu` had `# CONFIG_SPIRAM is not set`, no production source
+requested `MALLOC_CAP_SPIRAM`, and the display path's only heap allocations are
+`MALLOC_CAP_DMA` -- internal SRAM, which PSRAM could not serve even with
+`CONFIG_SPIRAM=y`. Enabling PSRAM buys a full framebuffer / double buffering /
+larger assets (D3) -- a feature, not a fix. IO33-IO37 stay reserved to the
+fitted PSRAM either way ([hardware.md](hardware.md) §1.2).
 
-**What unblocks it:** a product decision to spend the RAM, then a bench run
+**What unblocked it:** a product decision to spend the RAM, then a bench run
 (octal mode, `CONFIG_SPIRAM_MODE_OCT`; flash and PSRAM share the MSPI core
 clock, `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`,
 `sdkconfig.single_mcu:582`). There is no second module to re-check against.
 **Do not enable it as part of an unrelated change.**
+
+**2026-12-17 — the decision was taken by the LVGL migration.** Phase 0
+(`feat/lvgl-phase-0-psram`) sets the six `CONFIG_SPIRAM*` lines in
+`sdkconfig.defaults` and every persisted `sdkconfig.<env>` (octal, 80 MHz,
+`BOOT_INIT`, `USE_MALLOC`, `IGNORE_NOTFOUND`) and logs the heap at boot in
+`hal_init.c`; the plan is [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md).
+Nothing allocates from the PSRAM heap yet, so the item stays in this register
+until the Phase 0 bench gate passes and a later phase actually spends the RAM.
 
 ### A6. Night-lamp LED count: 8 in firmware vs one LED in the TRM — CLOSED 2026-12-12
 
@@ -559,16 +567,18 @@ and the run to the LCD connector had to stay short and over solid ground.
 Firmware cost was exactly what was predicted: seven numbers in `pdl_pins.h`, two
 Kconfig defaults, and one comment-only stub for the host test — no logic moved.
 
-### D3. Module choice matters more than SPI pins for a larger screen — module DONE, PSRAM enablement open
+### D3. Module choice matters more than SPI pins for a larger screen — module DONE, PSRAM enabled 2026-12-17 (Phase 0, bench gate pending)
 
 A larger panel needs a framebuffer. 480x480 RGB565 = 460 KB > the S3's entire
 320 KB internal SRAM, so the RAM has to come from PSRAM. **The hardware half is
 closed (2026-12-12):** the V4 PCB carries exactly one module, ESP32-S3-WROOM-1
 **N16R8** (LCSC C2913202), so the 8 MB octal PSRAM is already on the board -- no
-module change, no re-order, nothing to decide at BOM level. What remains
-deferred is the firmware half: `CONFIG_SPIRAM` is off (A5) and enabling it is a
-feature decision behind a bench gate (octal mode; flash and PSRAM share the MSPI
-core clock). IO33-IO37 stay reserved to the fitted PSRAM in the meantime
+module change, no re-order, nothing to decide at BOM level. **The firmware half
+was decided on 2026-12-17:** LVGL migration Phase 0 enabled PSRAM in
+`sdkconfig.defaults` (octal, 80 MHz; A5, [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)),
+still behind that phase's bench gate. No framebuffer exists yet -- the plan's
+memory rules keep the LVGL draw buffers in internal SRAM (`MALLOC_CAP_DMA`) and
+put assets in PSRAM or flash. IO33-IO37 stay reserved to the fitted PSRAM
 (`hardware.md` §1.2).
 
 ### D4. SD_MODE has no pull resistor — add one

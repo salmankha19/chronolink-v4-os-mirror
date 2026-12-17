@@ -14,7 +14,8 @@ same change. Do not leave the disagreement in place.
 
 ## Project shape
 
-- Target: ESP32-S3 (16 MB flash, no PSRAM in current sdkconfig)
+- Target: ESP32-S3 (16 MB flash, 8 MB octal PSRAM enabled in sdkconfig since
+  LVGL migration Phase 0, 2026-12-17 -- docs/LVGL_MIGRATION_PLAN.md)
 - Framework: ESP-IDF 6.0.1 under PlatformIO (`framework = espidf`)
 - Filesystem: FATFS on /storage ONLY. Never SPIFFS, never LittleFS.
 - Build: PlatformIO. `src_dir = main`. `components/` holds all components.

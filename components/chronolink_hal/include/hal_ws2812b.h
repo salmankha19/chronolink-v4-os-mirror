@@ -60,8 +60,8 @@ hal_status_t HAL_WS2812B_Deinit(void);
  * Blocking: returns only after the frame and its latch pulse (>= 300 us
  * low) have been clocked out, so the caller may reuse or free the buffer
  * on return. The buffer must be in internal RAM because rmt_transmit()
- * rejects payloads outside it; this board has no PSRAM, so any normal
- * buffer qualifies.
+ * rejects payloads outside it; the PSRAM heap enabled in LVGL Phase 0 does not
+ * change that, so a frame must never be allocated with MALLOC_CAP_SPIRAM.
  *
  * Returns HAL_ERR_INIT when not initialised, HAL_ERR_DEV for a NULL, empty
  * or non-multiple-of-3 buffer, and HAL_ERR_BUS when the frame in flight
