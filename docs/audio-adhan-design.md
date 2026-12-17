@@ -589,9 +589,12 @@ reinforce each other instead of one substituting for the other.
 
 **(d) Module.** The V4 PCB carries exactly one module, **ESP32-S3-WROOM-1-N16R8**
 (LCSC C2913202, 16 MB flash + 8 MB octal PSRAM); there is no second variant.
-PSRAM is not enabled (`sdkconfig.defaults` sets no SPIRAM symbol; deliberate
-deferral, `docs/hardware.md` §1.1), so the audio path stays in internal RAM --
-where it already is, because `MALLOC_CAP_DMA` is never served from PSRAM.
+PSRAM was off when this design was written (deliberate deferral,
+`docs/hardware.md` §1.1); since 2026-12-17 LVGL migration Phase 0 enables the
+heap in `sdkconfig.defaults` (`docs/LVGL_MIGRATION_PLAN.md`). The audio path
+still stays in internal RAM -- where it already is -- because `MALLOC_CAP_DMA`
+is never served from PSRAM and moving it would be a phase of its own with a
+bench run (`docs/hardware.md` §1.1).
 
 **(e) SD_MODE strap — RESOLVED in rev 5: the amplifier is under firmware
 control.** AMEND-4 was right: **R15 (10 kR) is fitted, R21 is DNP, and an

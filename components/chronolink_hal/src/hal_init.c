@@ -13,6 +13,9 @@
 #include "pdl_compat.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"   /* heap_caps_get_{total,free}_size -- the PSRAM
+                              report below. Version-stable API; never
+                              esp_psram.h (docs/LVGL_MIGRATION_PLAN.md). */
 
 /* CONFIG_CHRONOLINK_V4_DISPLAY used to guard a set of commented-out
    router/manager/gfx headers here. No Kconfig defines that symbol, so the guard
@@ -67,10 +70,36 @@ static void __attribute__((constructor)) keep_display_caps_ref_init(void)
 }
 #endif
 
+/* PSRAM presence report (LVGL migration Phase 0, docs/LVGL_MIGRATION_PLAN.md).
+   CONFIG_SPIRAM_BOOT_INIT=y makes the IDF start-up code map and register the
+   external RAM before app_main(), so this is the first HAL-level point after
+   heap init and the size is already final. The query goes through
+   esp_heap_caps.h only (MALLOC_CAP_SPIRAM), never esp_psram.h, so the line
+   survives an IDF version bump and still compiles with CONFIG_SPIRAM off --
+   it reports 0 there. CONFIG_SPIRAM_IGNORE_NOTFOUND=y keeps "PSRAM absent" a
+   warning, not a boot abort: the board continues on internal SRAM. Log only:
+   no panic, no assert, no behaviour change. */
+static void log_psram_status(void)
+{
+    const size_t total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    const size_t free_bytes = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
+    if (total == 0) {
+        ESP_LOGW(TAG, "PSRAM not found; continuing on internal SRAM");
+        return;
+    }
+
+    ESP_LOGI(TAG, "PSRAM: total=%u KB free=%u KB",
+             (unsigned)(total / 1024u), (unsigned)(free_bytes / 1024u));
+}
+
 
 hal_status_t HAL_Init(void)
 {
     hal_status_t hs;
+
+    /* After heap init (IDF start-up, before app_main): report the PSRAM heap. */
+    log_psram_status();
 
     /* Board level platform init (PDL). Keep existing behavior that returns esp_err_t */
     esp_err_t board_err = pdl_board_init();

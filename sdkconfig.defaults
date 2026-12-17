@@ -59,3 +59,27 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # UART0 (IO43/44) is only on J2, which is DNI. Primary must be USB-Serial-JTAG
 # so ROM, bootloader and app output all reach USB-C. (TRM 4.1 / 4.5)
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# External PSRAM -- LVGL migration Phase 0 (2026-12-17).
+# Canonical plan: docs/LVGL_MIGRATION_PLAN.md. Both targets carry an
+# ESP32-S3-WROOM-1-N16R8 (16 MB quad flash + 8 MB octal PSRAM), so the mode is
+# OCT and unambiguous: no quad mode, no auto-detect (docs/hardware.md 1.1).
+# 80 MHz is the top speed the esp32s3 esp_psram Kconfig offers for OCT without
+# IDF_EXPERIMENTAL_FEATURES (SPIRAM_SPEED_120M depends on SPIRAM_MODE_QUAD).
+# IGNORE_NOTFOUND is what makes "PSRAM absent" a warning instead of a boot
+# abort, and it also pins the Wi-Fi/LWIP buffer defaults to their no-PSRAM
+# values (Kconfig help, components/esp_psram/Kconfig.spiram.common), which is
+# part of why Wi-Fi is expected to be unchanged in this phase.
+# SPIRAM_MALLOC_ALWAYSINTERNAL and SPIRAM_MALLOC_RESERVE_INTERNAL are
+# deliberately NOT set: they keep the IDF defaults (16384 / 32768), so a
+# generic malloc() cannot starve the internal SRAM the display DMA scratch and
+# Wi-Fi need. Only these six lines; derived symbols (SPIRAM_SPEED,
+# SPIRAM_MEMTEST, SPIRAM_USE, ...) come from the Kconfig defaults.
+# Mirrored into every persisted sdkconfig.<env> -- the persisted file wins over
+# this one (.clinerules "Build gotchas"), so the two must not disagree.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y

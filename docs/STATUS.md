@@ -2697,6 +2697,69 @@ rig the second pass already met: `reinit` -> `madctl` equals the rig row,
 only line that changes if the face is upside down or mirrored (`0x68` / `0xA8` /
 `0xE8` / `0x28`).
 
+### LVGL Migration Program (started 2026-12-17)
+
+Canonical plan: **[LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)** — phases
+(P0..P5), bench gates, rollback, abort criteria, memory rules, the
+single-drawing-task contract and the deletion rule. That document is the
+authority; this section is the **record**.
+
+- **Current phase: P0** — branch `feat/lvgl-phase-0-psram`: enable the fitted
+  8 MB octal PSRAM through Kconfig only and log the PSRAM heap at boot. No LVGL
+  code is in the tree yet.
+- **Rollback point: tag `pre-lvgl-baseline`** (exists in the repo; created
+  before P0) plus the human's saved `firmware.bin` / `bootloader.bin` /
+  `partitions.bin` zip built from that tag. **One tag, no waypoint-tag chain**
+  — a failed phase is reverted by its PR. Plan B if the programme is abandoned
+  is Option 1 (pre-baked static bitmaps on the existing font engine), launched
+  from that tag (`LVGL_MIGRATION_PLAN.md` §2). The binaries zip is still a
+  human deliverable at the tag.
+- **Phase 0 change** (two code files + the config files):
+  - `sdkconfig.defaults` and every persisted `sdkconfig.<env>` (`single_mcu`,
+    `single_mcu_test`, `single_mcu_rig`, `single_mcu_rig_test`, plus the two
+    dev-only `single_mcu_debug` / `single_mcu_rig_debug`) carry the same six
+    lines: `CONFIG_SPIRAM=y`, `CONFIG_SPIRAM_MODE_OCT=y`,
+    `CONFIG_SPIRAM_SPEED_80M=y`, `CONFIG_SPIRAM_BOOT_INIT=y`,
+    `CONFIG_SPIRAM_USE_MALLOC=y`, `CONFIG_SPIRAM_IGNORE_NOTFOUND=y`. The
+    persisted files said `# default:` / `# CONFIG_SPIRAM is not set` at
+    `:1819-1820` (inside the "ESP PSRAM" group, `:1816-1821`); mirroring them
+    is what makes the change effective without deleting the files. No Kconfig
+    entry was added, and **no `CONFIG_*` was put in `platformio.ini`** — PSRAM
+    is a build-time product choice, which is Kconfig's job
+    (`CONFIGURATION_RULES.md` §2).
+    `SPIRAM_MALLOC_ALWAYSINTERNAL` and `SPIRAM_MALLOC_RESERVE_INTERNAL` are
+    **deliberately left at the IDF defaults** (16384 / 32768): an unexpected
+    `malloc()` must not starve the internal SRAM the display DMA scratch and
+    Wi-Fi need. `CONFIG_SPIRAM_IGNORE_NOTFOUND=y` makes "PSRAM absent" a
+    warning instead of a boot abort, and keeps the Wi-Fi/LWIP buffer defaults
+    at their no-PSRAM values (Kconfig help,
+    `components/esp_psram/Kconfig.spiram.common`). Oct is unambiguous (the
+    N16R8's PSRAM is octal); 80 MHz is the top OCT speed without
+    `IDF_EXPERIMENTAL_FEATURES` (`SPIRAM_SPEED_120M` needs `SPIRAM_MODE_QUAD`).
+  - `components/chronolink_hal/src/hal_init.c`: `log_psram_status()`, called at
+    the top of `HAL_Init()` (after IDF heap init, before `pdl_board_init()`),
+    prints `PSRAM: total=%u KB free=%u KB`, or
+    `PSRAM not found; continuing on internal SRAM` when the total is 0. The
+    query is `heap_caps_get_total_size()` / `heap_caps_get_free_size()` with
+    `MALLOC_CAP_SPIRAM` from `esp_heap_caps.h` — **not** `esp_psram.h` — so it
+    is version-stable and still compiles with `CONFIG_SPIRAM` off (it reports
+    0). Log only: no panic, no assert, no allocation, no behaviour change.
+    `heap` is already in the component's `REQUIRES`
+    (`components/chronolink_hal/CMakeLists.txt:57`), so no CMake change and no
+    root-`CMakeLists.txt` mtime bump (checklist step h) is needed.
+- **Gate re-baseline (placeholder — recorded by the human gate below):**
+  `single_mcu` flash moves from **1,312,265** bytes to `<measured>` because the
+  `esp_psram` init / heap integration links in; delta `<measured> - 1,312,265`.
+- **Human gate (pending):** `pio run -e single_mcu -e single_mcu_test -e
+  single_mcu_rig -e single_mcu_rig_test`; serial `PSRAM: total=~8192 KB` on the
+  **V4 and** the rig — `total=0` or the `not found` warning on the rig is a
+  STOP before P1; Wi-Fi connect, AP fallback, touch and panel render unchanged
+  on both boards; record the flash number above.
+- **Pin gate (passed 2026-12-17, before any edit):** no `PDL_PIN_*` in
+  `pdl_pins_v4.h` or `pdl_pins_es3c40p.h` falls in **GPIO 33-37**, the octal
+  PSRAM reservation (`boards.md` "Available Boards", `hardware.md` §1.2). V4
+  uses 0-6, 8-13, 16-18, 21, 47, 48; the rig 0, 5-7, 10-13, 15-18, 42, 45, 46.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -3536,9 +3599,12 @@ stay stable.
    carries exactly one module, ESP32-S3-WROOM-1-N16R8 (LCSC C2913202): 16 MB
    flash + 8 MB octal PSRAM (`docs/hardware.md` §1). There is no other part and
    no second variant to test against -- the N16R8 **is** the production part.
-   PSRAM stays **off** as a deliberate deferral, not a defect
-   (`docs/hardware.md` §1.1, `DEFERRED_WORK.md` A5). The fitted octal PSRAM
-   reserves IO33-IO37 permanently (`docs/hardware.md` §1.2), so the old
+   PSRAM stayed **off** as a deliberate deferral until 2026-12-17, when LVGL
+   migration Phase 0 enabled it through `sdkconfig.defaults`
+   (`docs/hardware.md` §1.1, `docs/LVGL_MIGRATION_PLAN.md`, the "LVGL Migration
+   Program" section above); that supersedes the off state, not the module
+   choice. The fitted octal PSRAM reserves IO33-IO37 permanently
+   (`docs/hardware.md` §1.2), so the old
    "usable only on a no-PSRAM part" note is gone. The "one image on both"
    constraint that used to sit here was a **platform** question -- V4 vs the
    ES3C40P rig -- not a BOM one. Nothing here needs an owner.

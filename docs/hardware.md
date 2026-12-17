@@ -18,14 +18,19 @@ The ChronoLink V4 PCB carries **exactly one** module (lead architect, TRM Rev
 
 | Board | Module | Flash | PSRAM | LCSC |
 |---|---|---|---|---|
-| ChronoLink V4 PCB | ESP32-S3-WROOM-1-**N16R8** | 16 MB | **8 MB octal present, not enabled** | **C2913202** |
+| ChronoLink V4 PCB | ESP32-S3-WROOM-1-**N16R8** | 16 MB | **8 MB octal fitted, enabled 2026-12-17 (Phase 0)** | **C2913202** |
 
 There is **no second module variant** and no 2 MB-PSRAM part in this project, so
 the N16R8 **is** the production part -- it is not "bench only". PSRAM is fitted
-and deliberately unused: `sdkconfig.defaults` sets no SPIRAM symbol, so no code
-may assume a PSRAM heap exists. §1.1 records why that is a decision rather than
-an omission and what would have to be true to revisit it; §1.2 records the pins
-the fitted PSRAM takes away permanently.
+and **enabled since 2026-12-17** by LVGL migration Phase 0: `sdkconfig.defaults`
+sets the six `CONFIG_SPIRAM*` lines (octal, 80 MHz, `IGNORE_NOTFOUND`), every
+persisted `sdkconfig.<env>` mirrors them, and `HAL_Init()` logs the heap
+(`PSRAM: total=... KB`; bench confirmation of the Phase 0 gate is pending) --
+see [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md). Nothing allocates from the
+PSRAM heap yet: `MALLOC_CAP_DMA` (the display scratch) still resolves to
+internal SRAM, so no code may assume a PSRAM allocation has a consumer until a
+phase owns a bench run. §1.1 keeps the 2026-12-12 deferral record and what
+reopened it; §1.2 records the pins the fitted PSRAM takes away permanently.
 
 The one "runs on more than one board" constraint is a **platform** question,
 not a BOM one: the ES3C40P test rig is a generic ESP32-S3 dev board used for
@@ -55,10 +60,13 @@ Consequence for the adhan path: `svc_audio`'s buffers and the libhelix decoder
 state are internal RAM only. Moving them into PSRAM is a feature change with a
 bench run attached (§1.1), not a tidy-up.
 
-### 1.1 PSRAM: deliberate deferral (2026-12-12)
+### 1.1 PSRAM: deliberate deferral (2026-12-12) — reopened 2026-12-17
 
-**Not a defect.** The N16R8's 8 MB **octal** PSRAM is fitted and deliberately
-unused.
+**Not a defect.** The N16R8's 8 MB **octal** PSRAM is fitted. It was
+deliberately unused from 2026-12-12 until LVGL migration Phase 0 enabled it
+(2026-12-17) — the deferral record and the conditions for revisiting it are
+kept below; the **current** state is the paragraph above and
+[LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md).
 
 - **What the module carries.** ESP32-S3-WROOM-1-**N16R8** (LCSC C2913202):
   16 MB flash + **8 MB octal PSRAM**. There is no other module variant.
@@ -70,19 +78,24 @@ unused.
   `pio_scheduler_build.log:5` is the most recent). `board_upload.flash_size =
   16MB` corrects only the flash size -- it does not enable PSRAM. That board
   name is the one stale fact in the build, not a variant decision.
-- **What the image actually configures.** `sdkconfig.defaults` sets no SPIRAM
-  symbol, so the option takes its default (off). The persisted build artifact
-  `sdkconfig.single_mcu` (git-ignored; regenerated from the defaults) has
-  `# CONFIG_SPIRAM is not set` at `:1845`, inside the group that starts at
-  `:1842`, so no PSRAM heap is linked and `esp_heap_caps` can never return a
-  PSRAM block. `CONFIG_SOC_SPIRAM_SUPPORTED=y` (`:364`) is a SoC-capability
-  fact, not a setting.
-- **No production code asks for it.** `MALLOC_CAP_SPIRAM` appears nowhere under
-  `components/` or `main/`; the only occurrence in the tree is the host double
-  `gfx_font_host_tests/stubs/esp_heap_caps.h:27`. The display path's only heap
-  allocations are `heap_caps_malloc(..., MALLOC_CAP_DMA)` at
-  `components/chronolink_hal/src/hal_display_st7796s.c:408` (the persistent
-  fill scratch) and `:460` (the per-transfer temp in `st7796s_send_data_raw`), and
+- **What the image configured until 2026-12-17.** `sdkconfig.defaults` set no
+  SPIRAM symbol, so the option took its default (off), and the persisted build
+  artifact `sdkconfig.single_mcu` (git-ignored; regenerated from the defaults)
+  carried `# CONFIG_SPIRAM is not set` at `:1820`, inside the "ESP PSRAM" group
+  that starts at `:1816`, so no PSRAM heap was linked and `esp_heap_caps` could
+  never return a PSRAM block. `CONFIG_SOC_SPIRAM_SUPPORTED=y` (`:364`) is a
+  SoC-capability fact, not a setting. **Since Phase 0 (2026-12-17)**
+  `sdkconfig.defaults` and every persisted `sdkconfig.<env>` carry the six
+  `CONFIG_SPIRAM*` lines in that group (`:1820-1825`) instead.
+- **No production code allocated from it until Phase 0.** `MALLOC_CAP_SPIRAM`
+  appeared nowhere under `components/` or `main/`; the only occurrence in the
+  tree was the host double `gfx_font_host_tests/stubs/esp_heap_caps.h:27`. The
+  one production reader today is `hal_init.c`'s boot log
+  (`heap_caps_get_total_size` / `heap_caps_get_free_size` with
+  `MALLOC_CAP_SPIRAM`) -- a query, not an allocation. The display path's only
+  heap allocations are `heap_caps_malloc(..., MALLOC_CAP_DMA)` at
+  `components/chronolink_hal/src/hal_display_st7796s.c:496` (the persistent
+  fill scratch) and `:548` (the per-transfer temp in `st7796s_send_data_raw`), and
   `MALLOC_CAP_DMA` resolves to **internal SRAM** -- it would **not** be served
   from PSRAM even with `CONFIG_SPIRAM=y`. `hal_gfx.c`, `display_manager`,
   `ui_producer` and `display_faces` make no heap allocations; `font_engine.c`
@@ -90,15 +103,22 @@ unused.
 - **Therefore enabling PSRAM is a feature decision, not a correctness fix.**
   What it buys is a full framebuffer, double buffering or larger assets
   (`DEFERRED_WORK.md` D3: 480x480 RGB565 is 460 KB, more than the S3's 320 KB
-  of internal SRAM). **Deferred** -- do not enable it inside a bug fix, and do
-  not move an existing internal-RAM buffer into it without a bench run.
-- **If revisited:** the fitted PSRAM is octal, so `CONFIG_SPIRAM_MODE_OCT` is
-  the correct and unambiguous mode -- no quad mode and no auto-detect, the part
-  is 8 MB octal. `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`
+  of internal SRAM). **Deferred** from 2026-12-12; **taken on 2026-12-17** for
+  the LVGL migration (Phase 0, `docs/LVGL_MIGRATION_PLAN.md`). The rule that
+  still stands: do not move an existing internal-RAM buffer into PSRAM without
+  a bench run of its own.
+- **As revisited (Phase 0):** the fitted PSRAM is octal, so
+  `CONFIG_SPIRAM_MODE_OCT` is the correct and unambiguous mode -- no quad mode
+  and no auto-detect, the part is 8 MB octal. Phase 0 sets it with
+  `CONFIG_SPIRAM_SPEED_80M` (the top OCT speed without `IDF_EXPERIMENTAL_FEATURES`),
+  `CONFIG_SPIRAM_BOOT_INIT`, `CONFIG_SPIRAM_USE_MALLOC` and
+  `CONFIG_SPIRAM_IGNORE_NOTFOUND` (absent chip = warning, not a boot abort),
+  and leaves `SPIRAM_MALLOC_ALWAYSINTERNAL` / `SPIRAM_MALLOC_RESERVE_INTERNAL`
+  at the IDF defaults. `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`
   (`sdkconfig.single_mcu:582`) couples the flash and PSRAM clocks, so the flash
-  mode/speed, the 16 MB size override and the panel's 20 MHz SPI clock must be
-  re-validated together on the bench. No allocation policy may assume 8 MB
-  without that run.
+  mode/speed (DIO, 80 MHz today), the 16 MB size override and the panel's
+  20 MHz SPI clock are re-validated together on the bench as the Phase 0 gate.
+  No allocation policy may assume 8 MB until that run passes.
 - **Pins.** The fitted PSRAM occupies IO35/36/37 whether or not firmware enables
   it; §1.2 widens the blanket prohibition to IO33-IO37 (IO33/IO34 have no module
   pad at all) and reserves IO39-IO42 for the DNI J3 header.

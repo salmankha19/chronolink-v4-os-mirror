@@ -11,11 +11,12 @@ Target: ESP32-S3 module on the ChronoLink V4 PCB, 16 MB flash.
 
 > The module is fixed and documented in `docs/hardware.md`: the V4 PCB carries
 > an ESP32-S3-WROOM-1-N16R8 (LCSC C2913202, 16 MB flash + 8 MB octal PSRAM).
-> PSRAM is not enabled (`sdkconfig.defaults` sets no SPIRAM symbol) -- a
-> deliberate deferral, `docs/hardware.md` §1.1 -- and the fitted PSRAM reserves
-> IO33-IO37 permanently (`docs/hardware.md` §1.2). The only second board in the
-> project is the ES3C40P bring-up rig: a platform question, not a module variant
-> (`docs/bringup.md` §1).
+> PSRAM was a deliberate deferral (`docs/hardware.md` §1.1) until LVGL migration
+> Phase 0 enabled it in `sdkconfig.defaults` (2026-12-17,
+> `docs/LVGL_MIGRATION_PLAN.md`); `HAL_Init()` logs the heap (`PSRAM: total=... KB`).
+> The fitted PSRAM reserves IO33-IO37 permanently (`docs/hardware.md` §1.2). The
+> only second board in the project is the ES3C40P bring-up rig: a platform
+> question, not a module variant (`docs/bringup.md` §1).
 
 ---
 
