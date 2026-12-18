@@ -223,7 +223,7 @@ current code does neither — it calls the rollback directly and libapp_update
 itself decides whether a candidate exists, returning the reason via
 `esp_err_to_name()` in the halt line.
 
-### A5. PSRAM disabled — deliberate deferral (2026-12-12) — REOPENED 2026-12-17 (Phase 0)
+### A5. PSRAM disabled — deliberate deferral (2026-12-12) — ENABLED 2026-12-17 by Phase 0 (merged; rig gate passed, V4-unit line open)
 
 **Not a defect, and not correctness work.** The V4 PCB's single module is the
 ESP32-S3-WROOM-1-N16R8 (LCSC C2913202), so 8 MB of **octal** PSRAM is fitted and
@@ -251,6 +251,14 @@ clock, `CONFIG_SOC_MEMSPI_CORE_CLK_SHARED_WITH_PSRAM=y`,
 `hal_init.c`; the plan is [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md).
 Nothing allocates from the PSRAM heap yet, so the item stays in this register
 until the Phase 0 bench gate passes and a later phase actually spends the RAM.
+
+**2026-12-18 — the Phase 0 bench gate passed on the ES3C40P rig** (2026-12-17
+log, `serial-logs/boot-COM11-20261217-171009.log`: `esp_psram: Found 8MB PSRAM
+device`, `Speed: 80MHz`, `SPI SRAM memory test OK`, `HAL_INIT: PSRAM: total=8192
+KB free=8180 KB`) and P0 is merged. **One sub-item stays open on its own:** the
+same PSRAM line on the V4 unit's serial
+([STATUS.md](STATUS.md) "Open item — V4-unit PSRAM confirmation"). The item
+itself stays here until a later phase actually spends the RAM.
 
 ### A6. Night-lamp LED count: 8 in firmware vs one LED in the TRM — CLOSED 2026-12-12
 
@@ -511,6 +519,24 @@ framebuffer-less panel.
    -Wformat-truncation=2 -Wformat-overflow=2 -Wstringop-overflow=4` be added as
    a build to CI. Not done here: five idiom edits with zero functional value on
    the branch that fixed the one real bug.
+4. **`POST /debug/panel` is a second drawer once LVGL owns the rig's panel**
+   (LVGL migration Phase 1, `LVGL_MIGRATION_PLAN.md` §5). The probe fills from
+   the HTTP server task, and its quiesce (`HAL_Display_TestHookPause()` plus
+   `dm_pump()`'s `HAL_Display_TestHookAckPause()`) parks the **legacy pump** --
+   which on the rig no longer draws anything, because `app_main()` starts
+   `lvgl_port_start()` instead of `ui_producer_start()` and nothing submits a
+   frame. So the ack still arrives and the probe still runs, but `lvgl_task`
+   keeps its own cadence and the first LVGL flush has already claimed the
+   ST7796S scratch (`st7796s_scratch_claim()`, `CHRONOLINK_TEST_HOOKS` only),
+   so a probe on `single_mcu_rig_test` would race the LVGL flush and the
+   ownership assert would fire. That fire is correct -- there are two drawers --
+   and the assert must not be weakened to get a bench pass. Phase 1 therefore
+   left the probe and its handshake alone and queued the work: route the probe
+   through `lvgl_task` (an `lv_async_call` or a command queue drained by
+   `lv_timer_handler()`), or scope the probe to a documented boot-only quiesce
+   window before LVGL starts. Deleting the probe remains a decision, not an
+   accident. Production images are unaffected: no `CHRONOLINK_TEST_HOOKS`, no
+   owner store, no `/debug/panel` route.
 
 ---
 
@@ -567,7 +593,7 @@ and the run to the LCD connector had to stay short and over solid ground.
 Firmware cost was exactly what was predicted: seven numbers in `pdl_pins.h`, two
 Kconfig defaults, and one comment-only stub for the host test — no logic moved.
 
-### D3. Module choice matters more than SPI pins for a larger screen — module DONE, PSRAM enabled 2026-12-17 (Phase 0, bench gate pending)
+### D3. Module choice matters more than SPI pins for a larger screen — module DONE, PSRAM enabled 2026-12-17 (Phase 0; rig gate passed, V4-unit line open)
 
 A larger panel needs a framebuffer. 480x480 RGB565 = 460 KB > the S3's entire
 320 KB internal SRAM, so the RAM has to come from PSRAM. **The hardware half is
@@ -576,7 +602,8 @@ closed (2026-12-12):** the V4 PCB carries exactly one module, ESP32-S3-WROOM-1
 module change, no re-order, nothing to decide at BOM level. **The firmware half
 was decided on 2026-12-17:** LVGL migration Phase 0 enabled PSRAM in
 `sdkconfig.defaults` (octal, 80 MHz; A5, [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)),
-still behind that phase's bench gate. No framebuffer exists yet -- the plan's
+and that phase's bench gate passed on the rig on 2026-12-17 (V4-unit line open,
+A5). No framebuffer exists yet -- the plan's
 memory rules keep the LVGL draw buffers in internal SRAM (`MALLOC_CAP_DMA`) and
 put assets in PSRAM or flash. IO33-IO37 stay reserved to the fitted PSRAM
 (`hardware.md` §1.2).

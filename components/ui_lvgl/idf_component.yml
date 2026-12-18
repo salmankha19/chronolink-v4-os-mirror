@@ -1,0 +1,31 @@
+## ESP Component Manager manifest for ui_lvgl.
+##
+## LVGL v8.3.x. lvgl_port.c is written against the v8 API (`lv_disp_drv_t`,
+## `lv_disp_draw_buf_t`, `lv_disp_drv_register`, `lv_tick_inc`) and against the
+## v8 Kconfig symbols (`CONFIG_LV_COLOR_DEPTH_16`, `CONFIG_LV_COLOR_16_SWAP`,
+## `CONFIG_LV_TICK_CUSTOM`); v9 replaced the draw-buffer API and renamed those
+## symbols, so the version is a real API choice, not a preference.
+## `~8.3.0` pins the minor line -- 8.3.x only, so a new 8.4 cannot arrive by a
+## later component-manager resolve of the committed dependencies.lock.
+##
+## UNCONDITIONAL, on purpose. The board switch is the header macro
+## `PDL_UI_BACKEND_LVGL` in components/chronolink_hal/include/pdl_pins_es3c40p.h,
+## not this file: no -D BOARD_* build flag reaches CMake on either PlatformIO
+## env, so a manifest `rules:` block would have nothing to key on. On V4
+## lvgl_port.c is an empty translation unit and lvgl_port_start() is never
+## referenced, so the fetched component is built but no archive member is
+## linked and the V4 image is byte-identical. See CMakeLists.txt beside this
+## file.
+##
+## Licence: MIT (LVGL). The component manager fetches it into
+## managed_components/ (git-ignored); dependencies.lock, which IS committed,
+## pins the exact resolved version.
+##
+## Configuration stays in Kconfig: the component manager generates
+## lv_conf_kconfig.h from the CONFIG_LV_* symbols (Kconfig at the root of the
+## registry component) and nothing here adds an lv_conf.h. CONFIG_LV_CONF_SKIP=y
+## in sdkconfig.defaults is LVGL's own switch for "do not look for one"; a local
+## lv_conf.h would be a second source for the same facts
+## (docs/CONFIGURATION_RULES.md section 1).
+dependencies:
+  lvgl/lvgl: "~8.3.0"

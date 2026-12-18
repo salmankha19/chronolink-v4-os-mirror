@@ -512,6 +512,18 @@ own `DrawPixel` / `FillRect` / `BlitRow` convention.
   `HAL_GFX_BlitRect()`, so existing callers get the fast path unchanged;
   `HAL_GFX_BlitScaled()` is deliberately untouched (it resamples per
   pixel).
+- **Second caller (LVGL migration P1):** `components/ui_lvgl`'s flush callback
+  calls `HAL_Display_BlitRect()` **directly** for each invalidated area, on the
+  `PDL_UI_BACKEND_LVGL` board only (`ui_producer` is not started there, so
+  `display_manager` / `hal_gfx` are not in the frame path). It is the level-2
+  call the op is defined at — LVGL's colour depth and byte order are compiled
+  against this contract (native RGB565, no swap) — and because it does not go
+  through `hal_gfx`, a failed flush does **not** tick the router-failure
+  counters that drive panel recovery. `lvgl_port_start()` checks
+  `HAL_Display_HasBlitRect()` first and refuses to start (rather than falling
+  back to a row path) on a backend without the op. Recorded as a HIL-bypass
+  deviation in [Architecture.md](Architecture.md); an adapter belongs in
+  `hil` before a second LVGL board exists.
 
 Adding a backend: see [Architecture.md](Architecture.md) section 6.
 

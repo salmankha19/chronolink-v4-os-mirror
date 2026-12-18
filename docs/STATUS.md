@@ -2438,7 +2438,7 @@ Supported boards at this snapshot:
 | Board | Flag | PlatformIO envs | Status |
 |-------|------|-----------------|--------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test`, `single_mcu_debug` (dev-only) | Production; V4 byte-identical |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, **hardware verification pending**; ST7796S init fix (CSCON unlock) landed 2026-12-16, bench confirmation pending -- see "ST7796S rig init: CSCON unlock" below; display frame resolved to 480x320 landscape from the board header, second bench pass passed 2026-12-16 (full-glass fill, UI reflowed, upright at the rig row `0xE8`) -- see "ST7796S landscape display frame" below |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test`, `single_mcu_rig_debug` (dev-only) | Bring-up; builds clean, panel confirmed on the glass since 2026-12-16 and again 2026-12-18 (LVGL bench label, P1 rig gate); ST7796S init fix (CSCON unlock) landed 2026-12-16 -- see "ST7796S rig init: CSCON unlock" below; display frame resolved to 480x320 landscape from the board header, second bench pass passed 2026-12-16 (full-glass fill, UI reflowed, upright at the rig row `0xE8`) -- see "ST7796S landscape display frame" below |
 
 Deferred (stage 2): ES8311 codec driver (and the FM8002E amp gate), SDIO
 support, RTC/sensor breakout wiring, and display backend unification into the
@@ -2704,9 +2704,14 @@ Canonical plan: **[LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)** — phases
 single-drawing-task contract and the deletion rule. That document is the
 authority; this section is the **record**.
 
-- **Current phase: P0** — branch `feat/lvgl-phase-0-psram`: enable the fitted
-  8 MB octal PSRAM through Kconfig only and log the PSRAM heap at boot. No LVGL
-  code is in the tree yet.
+- **Current phase: P1** — branch `feat/lvgl-core-integration`: `components/ui_lvgl`
+  is the rig's only drawing backend (bench label; no product face yet). **P0 is
+  merged** (`feat/lvgl-phase-0-psram`: the fitted 8 MB octal PSRAM through Kconfig
+  only plus the boot log) **and its bench gate PASSED on the rig 2026-12-17**
+  (`serial-logs/boot-COM11-20261217-171009.log`); the one P0 sub-item still
+  outstanding is the **V4 unit's** own PSRAM line, tracked as its own open item
+  below. **P1's rig gate PASSED 2026-12-18** (5-minute watch, no reset) — the
+  rig-gate bullet below.
 - **Rollback point: tag `pre-lvgl-baseline`** (exists in the repo; created
   before P0) plus the human's saved `firmware.bin` / `bootloader.bin` /
   `partitions.bin` zip built from that tag. **One tag, no waypoint-tag chain**
@@ -2747,18 +2752,261 @@ authority; this section is the **record**.
     `heap` is already in the component's `REQUIRES`
     (`components/chronolink_hal/CMakeLists.txt:57`), so no CMake change and no
     root-`CMakeLists.txt` mtime bump (checklist step h) is needed.
-- **Gate re-baseline (placeholder — recorded by the human gate below):**
-  `single_mcu` flash moves from **1,312,265** bytes to `<measured>` because the
-  `esp_psram` init / heap integration links in; delta `<measured> - 1,312,265`.
-- **Human gate (pending):** `pio run -e single_mcu -e single_mcu_test -e
-  single_mcu_rig -e single_mcu_rig_test`; serial `PSRAM: total=~8192 KB` on the
-  **V4 and** the rig — `total=0` or the `not found` warning on the rig is a
-  STOP before P1; Wi-Fi connect, AP fallback, touch and panel render unchanged
-  on both boards; record the flash number above.
+- **Gate re-baseline — the 2026-12-18 clean build supersedes both P0/P1
+  figures (recorded).** P0 measured `single_mcu` at **1,324,249** bytes
+  (+11,984 vs the 1,312,265 `pre-lvgl-baseline` figure) once the `esp_psram`
+  init / heap integration linked in, and predicted the V4 image would stay
+  byte-identical through Phase 1. **Both that prediction and both of its
+  numbers are withdrawn** — see the "V4 byte gate" bullet below: the live gate
+  is **1,322,425 B flash / 61,020 B RAM** from a clean build whose clean
+  printed no error. 1,324,249 / 61,004 (P0) and 1,323,433 / 61,020 (pre-fix
+  P1) both came from a `pio run -t clean` that reported SUCCESS without
+  removing `.pio\build\single_mcu` (`[WinError 32]`), so those links carried
+  stale objects. The delta recorded against the withdrawn 1,324,249 inherits
+  the same error and is not re-derived here.
+- **P0 bench gate — PASSED on the rig (2026-12-17)**,
+  `serial-logs/boot-COM11-20261217-171009.log`: `esp_psram: Found 8MB PSRAM
+  device` / `Speed: 80MHz` (lines 49-50), `esp_psram: SPI SRAM memory test OK`
+  (line 52), `HAL_INIT: PSRAM: total=8192 KB free=8180 KB` (line 84), with
+  Wi-Fi associated (`SK360`, `Got IP: 192.168.68.109`, lines 220 / 235), NTP
+  synced (line 239), display `480x320` (line 111) and the touch probe up
+  (`HAL_TOUCH: FT6336U present at 0x38`, line 227), and no panic or abort in
+  the log. P0 is merged. The earlier "Human gate (pending)" wording here
+  covered **both** boards and is replaced by this PASS plus the open item
+  below.
+- **Open item — V4-unit PSRAM confirmation (the only P0 sub-item still
+  outstanding).** P0's gate required the PSRAM line on the **V4 and** the rig;
+  the rig passed 2026-12-17, the V4 unit has not yet reported
+  `PSRAM: total=~8192 KB` on its own serial. Close it by flashing
+  `pio run -e single_mcu` on the V4 PCB and reading the `HAL_INIT: PSRAM: ...`
+  line. It is **not** a P1 blocker (the rig is P1's bench) and it does not
+  make the P0 gate "pending" again.
 - **Pin gate (passed 2026-12-17, before any edit):** no `PDL_PIN_*` in
   `pdl_pins_v4.h` or `pdl_pins_es3c40p.h` falls in **GPIO 33-37**, the octal
   PSRAM reservation (`boards.md` "Available Boards", `hardware.md` §1.2). V4
   uses 0-6, 8-13, 16-18, 21, 47, 48; the rig 0, 5-7, 10-13, 15-18, 42, 45, 46.
+- **Phase 1 change** (branch `feat/lvgl-core-integration`; **additions only** —
+  nothing is deleted, plan §7): LVGL 8.3.x becomes the rig's only drawing
+  backend. One new component plus four code/config edits (`pdl_pins_es3c40p.h`,
+  `main/main.c`, `main/CMakeLists.txt`, `sdkconfig.defaults`) and the doc
+  updates:
+  - **Start site: `main/main.c:218-237`.** `app_main()` calls
+    `lvgl_port_start()` in the slot that held `ui_producer_start()`, chosen by
+    `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)` (the board header
+    macro, `boards.md`); the `#else` arm still reads `ui_producer_start();`, so
+    the V4 translation unit is unchanged. A failed start is logged
+    (`ESP_LOGE`, non-fatal) and the rest of the app band keeps running — the
+    same treatment `ui_producer_start()`'s own failure gets. **`core_os.c` is
+    not touched** and stays backend-agnostic: `ui_producer` is the only caller
+    of `display_manager_submit_frame()`, so with no producer `core1_task` blocks
+    on an empty frame queue and never draws. That is the rig-gating — a
+    start-site switch, not a flag inside the pump (`LVGL_MIGRATION_PLAN.md` §5).
+  - **`components/ui_lvgl`** (app band, layer 6): `include/lvgl_port.h` +
+    `src/lvgl_port.c`. `CMakeLists.txt` compiles the single source and
+    `REQUIRES chronolink_hal esp_common esp_hw_support esp_system esp_timer
+    freertos heap log`; `main/CMakeLists.txt` appends `ui_lvgl` to `REQUIRES`,
+    which is a component-CMake edit and therefore needs the one-off root
+    `CMakeLists.txt` mtime bump before the build (see the build gotchas).
+    LVGL itself comes from `components/ui_lvgl/idf_component.yml`
+    (`lvgl/lvgl: "~8.3.0"`), **unconditional for both boards**: no `-D BOARD_*`
+    reaches CMake's configure step, so a manifest `rules:` block would have
+    nothing to key on and a second knob would duplicate the header's fact. The
+    V4 exclusion is the empty translation unit — LVGL's objects are compiled for
+    both envs, but nothing on V4 references them, so no archive member links.
+  - **Flush path:** one `HAL_Display_BlitRect(x, y, w, h, pixels16_native)` per
+    invalidated area (`hal_display.h`: native RGB565 in, the ST7796S backend
+    does the high-byte-first wire split). Hence `LV_COLOR_16_SWAP` must be 0,
+    `_Static_assert`ed at `lvgl_port.c:83`; colour depth at `:76` and
+    `LV_TICK_CUSTOM == 0` at `:87` (`#error`) are gated the same way. The flush
+    is the only `HAL_Display_BlitRect()` caller on a `PDL_UI_BACKEND_LVGL` board,
+    so the driver's `st7796s_scratch_claim()` assert (`CHRONOLINK_TEST_HOOKS`
+    only, `hal_display_st7796s.c:296`) now pins the scratch to `lvgl_task`; the
+    `Init()` `st7796s_scratch_release()` is what hands it over from the boot
+    clear, which is why that release point matters more, not less, with LVGL.
+  - **Task geometry (`lvgl_task`):** **core 1**, priority **2**, **8192 B** stack,
+    **10 ms** poll period — one 10 ms tick at `CONFIG_FREERTOS_HZ=100`, and the
+    figure the boot line prints
+    (`LVGL_TASK_CORE`/`_PRIO`/`_STACK_BYTES`/`_PERIOD_MS`/`_PERIOD_TICKS`,
+    `lvgl_port.c:59-73`); it was 5 ms, which is the Phase 1 defect below —
+    created **last** in `lvgl_port_start()` — after the draw strips, the display
+    driver and the tick timer, so it cannot see a half-built port
+    (`lvgl_port.c:441-447`). Core 1 is plan §4's drawing core (core 0 stays
+    Wi-Fi/sensors/services). Core 1 also holds the kernel's `core1_task`
+    (`core_os.c:514-520`, priority 5): on the rig it only wakes on its bounded
+    receive, finds the frame queue empty, feeds the watchdog and never draws,
+    because nothing calls `display_manager_submit_frame()`. LVGL's priority 2
+    therefore sits below it (and below the kernel's core-0 tasks) on purpose —
+    the source comment's "nothing else of ours runs on core 1" means no other
+    *drawing* work: a flush is a long SPI burst with no contention to lose.
+    8192 B is a first value, not a measurement: the one-shot high-water
+    log at 64 `lv_timer_handler()` calls (`lvgl_port.c:280-297`) prints the real
+    figure for a later cut. A second `lvgl_port_start()` returns
+    `ESP_ERR_INVALID_STATE` — one display, one flush owner.
+    **Bench lines to read — the order is fixed by *where* each is logged, not by
+    which task prints it.** `draw strips: 38400 B x 2 (480x40 px each): buf1 ...
+    internal=1 dma=1, buf2 ... internal=1 dma=1` (`:388-392`) is logged by
+    `lvgl_port_start()` on its **calling** core while the port is still being
+    built — i.e. **before the task exists** — so it always prints **first**.
+    `lvgl_task started: core 1, prio 2, stack 8192 B, 10 ms period (1 tick(s) of
+    10 ms; requested 10 ms)` (`:242-247`, logged by the task itself on **core
+    1**) and `LVGL 8.3.x started: 480x320, colour 16-bit, swap=0,
+    full_refresh=0, strip 40 lines, tick 1 ms (LV_TICK_CUSTOM=0)` (`:459-463`,
+    logged by `lvgl_port_start()` on **core 0** immediately after the create at
+    `:441-447`) run on **different cores and may interleave either way**. The
+    stack high-water line (`:280-297`, after 64 `lv_timer_handler()` calls) is
+    **last**, and prints `no timer ready` instead of `waited 4294967295 ms` when
+    LVGL has no timer armed.
+  - **Config: Kconfig only, no `lv_conf.h`.** Ten `CONFIG_LV_*` lines in
+    `sdkconfig.defaults` (six set, four explicitly `is not set`; the tenth is
+    `LV_COLOR_DEPTH_32`, switched off by the choice) — all of them
+    LVGL's own Kconfig entries (registry component,
+    `managed_components/lvgl__lvgl/Kconfig`), none a project symbol and none
+    faked as a `-D` build flag: `LV_CONF_SKIP=y` (LVGL's default; the IDF glue
+    adds `LV_CONF_INCLUDE_SIMPLE`, so Kconfig is the single source),
+    `LV_COLOR_DEPTH_16` (also the default), `LV_COLOR_16_SWAP` off,
+    `LV_TICK_CUSTOM` off, `LV_MEM_SIZE_KILOBYTES=32` (LVGL's default, pinned not
+    tuned), `LV_USE_LABEL=y`, `LV_FONT_MONTSERRAT_14` +
+    `LV_FONT_DEFAULT_MONTSERRAT_14` (both already the defaults, pinned).
+    `LV_BUILD_EXAMPLES` is the one default that would have changed behaviour
+    (default **y**) and is switched off. Every `select` in that Kconfig is
+    LVGL-internal, so adding the block cannot move an existing `CONFIG_*`. The
+    draw strips are `heap_caps_malloc(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)`:
+    two of 480x40x2 = 38,400 B each (76,800 B total) — a runtime allocation,
+    not a build knob.
+    Effective values (persisted `sdkconfig.<env>` is a build artifact and must
+    be mirrored or deleted to take effect): `CONFIG_LV_CONF_SKIP=y`,
+    `CONFIG_LV_COLOR_DEPTH_16=y`, `CONFIG_LV_COLOR_16_SWAP=n`,
+    `CONFIG_LV_TICK_CUSTOM=n`, `CONFIG_LV_MEM_SIZE_KILOBYTES=32`,
+    `CONFIG_LV_BUILD_EXAMPLES=n` — on the rig image only; on V4 the symbols exist
+    but no LVGL code is referenced. Pre-build check against the fetched
+    component's own files (`managed_components/lvgl__lvgl/Kconfig`,
+    `lv_conf_kconfig.h`, `lv_conf_internal.h`): all ten symbols exist with the
+    defaults recorded above (`LV_CONF_SKIP=y`, choice default
+    `LV_COLOR_DEPTH_16`, `LV_MEM_SIZE_KILOBYTES` range 2-128 default 32,
+    `LV_COLOR_16_SWAP` `depends on LV_COLOR_DEPTH_16` and defaults n,
+    `LV_TICK_CUSTOM` defaults n, `LV_BUILD_EXAMPLES` is the one default that is
+    `y` (`default y if !LV_CONF_MINIMAL`), `LV_CONF_MINIMAL` itself defaults n),
+    and
+    `lv_conf_internal.h` resolves an absent `CONFIG_LV_X` to `0` — so the
+    `is not set` lines hold even before the first rig build.
+  - **Routes investigated and dead** (so nobody re-derives them):
+    `EXCLUDE_COMPONENTS` applies to local components only, not managed ones, so
+    it cannot keep LVGL out of the V4 build; PlatformIO's `espidf.py` forwards
+    neither `build_flags` nor `board_build.cmake_extra_vars` into CMake's
+    configure step, so neither can carry a board switch into a manifest
+    `rules:`; the CMake include set PIO uses is written by PIO internals
+    (`toolchain/cflags`), not by our CMakeLists.
+  - **Deferred, recorded:** `POST /debug/panel` is a second drawer on
+    `single_mcu_rig_test` once LVGL owns the panel (its quiesce parks the legacy
+    pump, which no longer draws) →
+    [DEFERRED_WORK.md](DEFERRED_WORK.md) C4.
+  - **V4 byte gate — re-baselined 2026-12-18: 1,322,425 B flash / 61,020 B RAM**
+    (`pio run -e single_mcu`, clean build whose clean printed **no** error).
+    **This supersedes both earlier figures:** 1,324,249 / 61,004 (recorded at
+    P0) and 1,323,433 / 61,020 (recorded for P1 before the Phase 1 fix). Both
+    of those cleans printed `[WinError 32] The process cannot access the file
+    ... .pio\build\single_mcu` and then "Please manually remove the file ...":
+    the clean reported **SUCCESS** but did **not** remove the directory, so the
+    builds that followed linked **stale objects**. The 2026-12-18 clean printed
+    no error and is the first trustworthy measurement; **the −1,008 B flash
+    against 1,323,433 is stale-vs-clean, not a regression** (RAM is unchanged:
+    61,020 B both times).
+    **V4 carries zero LVGL — four checks, all re-runnable:**
+    (1) `nm firmware.elf | grep '\blv_'` → empty;
+    (2) `chronolink_v4_os.map`: no `.text.lv_*` / `.rodata.lv_*` input sections;
+    (3) `Select-String -Path .pio\build\single_mcu\chronolink_v4_os.map -Pattern
+    'liblvgl__lvgl\.a\('` → empty (no archive member extracted);
+    (4) the map shows only `LOAD …liblvgl__lvgl.a` / `LOAD …libui_lvgl.a`.
+    **Compiled is not linked:** LVGL **is compiled** for V4 — the build log
+    carries `Compiling .pio/build/single_mcu/managed_components/lvgl__lvgl/...`
+    and `Archiving .../liblvgl__lvgl.a` — it is simply **not linked into the
+    image**, which is why (1)-(3) hold. The delay fix and its zero-tick
+    `_Static_assert` sit inside `#if defined(PDL_UI_BACKEND_LVGL)`
+    (`lvgl_port.c:37-467`; `#else` at `:468`), so V4 compiles only the
+    unchanged `#else` stub, and the `#else` arm in `main/main.c` is still
+    `ui_producer_start();`. **The gate stays live at 1,322,425 B flash / 61,020
+    B RAM:** any later move that is not explained the same way (a symbol, a map
+    section, an archive member) is a defect.
+  - **Measurement rule — clean builds only, and a clean that errors is invalid.**
+    A gate number is recorded from this, and only this:
+
+    ```powershell
+    pio run -e single_mcu -t clean
+    if (Test-Path .pio\build\single_mcu) { throw "clean FAILED: dir still present" }
+    pio run -e single_mcu
+    ```
+
+    **Never record a gate number from a run whose clean printed an error.** A
+    `[WinError 32]` clean is usually VS Code / CMake tools / an antivirus
+    holding the handle: close them, remove `.pio\build\single_mcu` manually,
+    confirm it is gone, then build. Incremental numbers are not comparable to a
+    gate and are never recorded as one. (Plan: §0 "Gate numbers".)
+  - **Phase 1 defect — `lvgl_task` delayed zero ticks and starved IDLE1 (bench
+    2026-12-18, fixed on the branch).** The first `single_mcu_rig` flash reset
+    every **~7.4 s**: `task_wdt` abort, the prio-2 task never giving the CPU up.
+    **Root cause:** `CONFIG_FREERTOS_HZ=100` (`sdkconfig.defaults` does not raise
+    it; both persisted `sdkconfig.single_mcu` and `sdkconfig.single_mcu_rig` say
+    `CONFIG_FREERTOS_HZ=100`), so one tick is 10 ms and
+    `pdMS_TO_TICKS(LVGL_TASK_PERIOD_MS=5)` evaluates `(5 * 100) / 1000 == 0` in
+    integer arithmetic (`freertos/projdefs.h:46`). **`vTaskDelay(0)` does not
+    block — it yields**, so `lvgl_task` (prio 2, core 1) spun while **IDLE1**
+    (prio 0) never ran; the task watchdog watches the idle tasks through
+    `WDT_IDLE_CORE_MASK` (`core_os.c:129`, printed as `idle mask 0x03` at boot)
+    and aborts at `WDT_TIMEOUT_MS` 5000 (`core_os.c:107`) — the 7.4 s is the 5 s
+    timeout plus the reset and boot. Two log facts corroborate the same cause
+    rather than being separate faults: 64 `lv_timer_handler()` calls in ~240 ms
+    (well under 5 ms each — a task that never slept a tick), and the high-water
+    line printing `waited 4294967295 ms`, which is `lv_timer_handler()`'s
+    `LV_NO_TIMER_READY` sentinel (`0xFFFFFFFF`,
+    `managed_components/lvgl__lvgl/src/misc/lv_timer.h:28`) — a code, not a
+    duration. **Fix — `components/ui_lvgl/src/lvgl_port.c` only, nothing else
+    touched:** (1) the period is **10 ms**, a whole tick, guarded by
+    `_Static_assert(pdMS_TO_TICKS(LVGL_TASK_PERIOD_MS) > 0, ...)` (`:108-111`),
+    so the rounding is a **build error** instead of a boot loop; (2) the delay is
+    `pdMS_TO_TICKS(wait_ms)` clamped to **>= 1 tick** (`:312-316`) — the belt for
+    a value that is not a whole tick; (3) the handler's return is capped at the
+    period and `LV_NO_TIMER_READY` is treated as "no timer", never as a duration
+    (`:263-278`), so a long LVGL idle can neither oversleep the watchdog budget
+    this task is subscribed to nor stall the poll; (4) the boot line prints the
+    **effective** period — ticks x `portTICK_PERIOD_MS` (`:242-247`) — so at
+    100 Hz it reads `10 ms period (1 tick(s) of 10 ms; requested 10 ms)`; (5) the
+    high-water line prints `no timer ready` instead of `4294967295 ms`
+    (`:280-297`). The old code comment's premise that `lv_timer_handler()`
+    "already waited" was wrong for v8.3 and is gone: `lv_timer_handler()` runs
+    the timers that are due and returns, the caller owns the delay
+    (`lv_timer.c:67-145`), so that `vTaskDelay()` is the task's **only** pacing —
+    which is exactly why a zero-tick delay was a spin. **`CONFIG_FREERTOS_HZ` was
+    NOT raised** (100 -> 1000 changes what a raw tick means for every task and
+    every `portTICK_PERIOD_MS` consumer, and moves the V4 image; that is a
+    separate decision, not a Phase 1 fix). The fix is inside the board guard
+    (`:37-467`), so it cannot move the V4 image: the 2026-12-18 clean gate
+    measurement (1,322,425 B) was taken **with the fix on the branch**, and its
+    difference from the withdrawn 1,323,433 B is the clean-vs-stale correction,
+    not this fix (see the two bullets above). `lvgl_task` is the component's
+    **only** delay site: `src/lvgl_port.c` + `include/lvgl_port.h`
+    hold one `vTaskDelay()` and one `pdMS_TO_TICKS()` pair, both in this loop —
+    no other task, no sub-tick delay anywhere else in `ui_lvgl`. Plan rule
+    added: `LVGL_MIGRATION_PLAN.md` §0 "any `pdMS_TO_TICKS(<10)` is a zero-tick
+    trap at `CONFIG_FREERTOS_HZ=100`".
+  - **Rig gate — PASSED 2026-12-18** (`pio run -e single_mcu_rig`, hooks off;
+    **5-minute watch, no reset**; rig clean image **1,467,489 B flash / 94,572 B
+    RAM**). Log evidence, in the order the order note above predicts:
+    `draw strips: 38400 B x 2 (480x40 px each) ... internal=1 dma=1` (**both**
+    buffers), `lvgl_task started: core 1, prio 2, stack 8192 B, 10 ms period
+    (1 tick(s) of 10 ms; requested 10 ms)`, `LVGL 8.3.11 started: 480x320,
+    colour 16-bit, swap=0, full_refresh=0, strip 40 lines, tick 1 ms
+    (LV_TICK_CUSTOM=0)`, then the stack high-water line **5528 B free of 8192**
+    (~2.6 KB used) carrying the `(no timer ready ...)` wording — no
+    `4294967295`. Wi-Fi + NTP + touch + audio + scheduler healthy on core 0, and
+    the **label on glass**. The earlier attempt the same day reset every ~7.4 s
+    (the zero-tick defect above) and its log ended before the label was
+    confirmed; the re-run after the fix is what passes.
+    **P1 as planned is not fully closed by this run** — what the plan's §1 P1 row
+    still asks for and this bench watch did not cover:
+    `single_mcu_rig_test` showing no scratch-assert fire (it is expected to trip
+    the assert only if the probe is used, C4); the V4 unit booting and rendering
+    through the old path unchanged — it rides on the same V4 bench run as the
+    open V4-unit PSRAM item above; and the host suites.
 
 ### Test Harness (v1)
 
@@ -3185,11 +3433,13 @@ this, and is it proven?"
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter), now gated on `HAL_GFX_EverDrawn()` so a backend that has never drawn is refused with one `W` line instead of an endless re-init cycle; a re-init that succeeds is one shot per successful-draw epoch (the re-init's own clear is backend-internal, so only a subsequent routed draw re-arms recovery). Counters and the has-drawn bit host-tested, the guard itself host-untested (see the 2026-12-07 section), path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
+| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — V4 byte gate). No product face yet (P2) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (185 checks, both orientations, gates one at a time, current-interval highlight — Fajr ends at sunrise, Isha at Islamic midnight — `+1d` marker, adaptive readout, four proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off. Checks `core_os_init()` and `core_os_start()`; on either failing it logs stage + subsystem + `esp_err_to_name()`, publishes `BOOT_STATUS_FAIL` only when the bus is up (i.e. only for a start failure), returns -1, and publishes no `OK` / `HANDOFF` / `READY` for the failed stage. `app_main()` then starts no service, never marks the image valid, and calls `esp_ota_mark_app_invalid_rollback_and_reboot()` (checked; halts only when it returns, i.e. no candidate) |
 | — | `audio_test` | **no** (`CONFIG_AUDIO_TEST_ENABLE` off) | dev/test only, not shipped |
 | — | `chmorgan/esp-libhelix-mp3` (managed) | yes, via `svc_audio` | verified inside playback |
+| — | `lvgl/lvgl` (managed) | fetched and compiled for both envs, linked only into the rig | **verified** — compiled **and archived** for `single_mcu` too, but not linked: nothing is referenced from the V4 image (`nm firmware.elf` has no `lv_*`, the map has no `.text.lv_*` / `.rodata.lv_*` and no `liblvgl__lvgl.a(` member extraction). Linked and running on the rig since 2026-12-18 (P1 rig gate) |
 
 "Pending" rows are the hardware bring-up list: each one is a property of the
 panel/module that no amount of code reading can settle.

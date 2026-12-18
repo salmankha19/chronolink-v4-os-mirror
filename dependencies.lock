@@ -23,10 +23,18 @@ dependencies:
     source:
       type: idf
     version: 6.0.1
+  lvgl/lvgl:
+    component_hash: 948bff879a345149b83065535bbc4a026ce9f47498a22881e432a264b9098015
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 8.3.11
 direct_dependencies:
 - chmorgan/esp-libhelix-mp3
 - espressif/cjson
 - idf
-manifest_hash: 1c8c073f07b8c10060c8929431c9e83c6e73b1448ad97072d49a15c0204d4e13
+- lvgl/lvgl
+manifest_hash: f9719fae4a4a89f18c123b0878e87aa85ccd6c72618a73d37dabe871539245c0
 target: esp32s3
 version: 2.0.0

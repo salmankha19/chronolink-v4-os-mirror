@@ -86,7 +86,7 @@ flag with `build_unflags = -D BOARD_V4` (see "Per-board configuration").
 | Board | Flag | PlatformIO envs | Status | Key differences |
 |-------|------|-----------------|--------|-----------------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test` (`platformio.ini`); `single_mcu_debug` (dev-only, `platformio.local.ini`) | Production | MAX98357A I2S amplifier, SD_MODE firmware-owned (GPIO2); DS3231SN RTC + SHT4x + VEML7700 fitted (`PDL_HAS_RTC_DS3231M` / `_SENSOR_SHT4X` / `_SENSOR_VEML7700` = 1); TFT RST GPIO16, BL GPIO8; SD CS GPIO9 (no driver); I2C 17/18; WS2812B GPIO1; touch RST/INT 3/5; RTC INT GPIO6 |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, **hardware verification pending**; panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`), bench confirmation pending; display frame resolved to 480x320 landscape from the board header (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`, 2026-12-16), second bench pass passed 2026-12-16 (full glass, UI reflowed, upright at the rig row `0xE8`) | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1`; **display mounted landscape** (`PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, display frame 480x320, landscape MADCTL row `0xE8`) |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, panel confirmed on the glass since 2026-12-16 and again 2026-12-18 (LVGL bench label, LVGL migration P1 rig gate); panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`); display frame resolved to 480x320 landscape from the board header (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`, 2026-12-16), second bench pass passed 2026-12-16 (full glass, UI reflowed, upright at the rig row `0xE8`) | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1`; **display mounted landscape** (`PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, display frame 480x320, landscape MADCTL row `0xE8`) |
 
 Rig pin map (see `pdl_pins_es3c40p.h` for the WHY comments): SPI2 IOMUX
 SCLK/MOSI/MISO/CS `12/11/13/10`, TFT DC `46`, backlight `45`, TFT RST `-1`
@@ -109,6 +109,20 @@ horizontally mirrored). `ST7796S_WIDTH`/`ST7796S_HEIGHT` stay the panel's own
 320x480. V4 does not define the macro and stays panel-native 320x480 at `0x48`
 (`MX | BGR`) — see `docs/bringup.md` "ES3C40P orientation: landscape display
 frame".
+
+**UI backend on the rig is LVGL.** The board header sets `PDL_UI_BACKEND_LVGL 1`
+— the same class of fixed board fact as the landscape macro above (not a
+`PDL_HAS_*` capability, no `0` twin in `pdl_pins_v4.h`), and the header
+`PDL_STATIC_ASSERT`s it. `main/main.c` reads it: in the slot where V4 calls
+`ui_producer_start()`, the rig calls `lvgl_port_start()`, so the LVGL task is the
+one drawing task and the legacy `display_manager` pump has no producer to draw
+for (`docs/LVGL_MIGRATION_PLAN.md` §5). The same macro guards the whole body of
+`components/ui_lvgl/src/lvgl_port.c`; on V4 that file is an empty translation
+unit, nothing references `lvgl_port_start()`, and no LVGL archive member links,
+so the V4 image is unchanged. It is never a Kconfig entry and never a build
+flag: a Kconfig default cannot follow the `-D BOARD_*` flag that selects the
+board (`docs/CONFIGURATION_RULES.md` §1/§3), and neither can a build flag, since
+that would be a second source for a fact the board header already owns.
 
 **Module (both boards): ESP32-S3-WROOM-1-N16R8** (LCSC C2913202) — 16 MB quad
 flash + **8 MB octal PSRAM**. Recorded for the V4 and the rig on 2026-12-17
@@ -417,8 +431,11 @@ in every board header:
   `g_board_info` field, so it is deliberately **not** in the table above and V4
   carries no `0` twin: the driver tests
   `#if defined(PDL_DISPLAY_ORIENTATION_LANDSCAPE) && (PDL_DISPLAY_ORIENTATION_LANDSCAPE)`
-  and absence means portrait. The same-macro-set rule binds the `PDL_HAS_*`
-  flags, and this is not one of them.
+  and absence means portrait. `PDL_UI_BACKEND_LVGL` (rig = 1, V4 undefined) is
+  the second instance: it says which UI backend the board runs, and its consumer
+  is `main/main.c` (the `lvgl_port_start()` / `ui_producer_start()` slot) plus
+  the guard around `components/ui_lvgl/src/lvgl_port.c`. The same-macro-set rule
+  binds the `PDL_HAS_*` flags, and neither of these is one of them.
 
 ## Stage-2 Deferrals
 

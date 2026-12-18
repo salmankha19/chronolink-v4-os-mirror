@@ -19,8 +19,8 @@ it, through their public headers.
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
 | 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
-| 6 | Application | `ui_producer`, `display_faces`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). `display_faces` is the display-face component: geometry, bake pages and tick frame for a clock face, plus its generated assets. It fills `dm_frame_t` descriptors and links no HAL and no `display_manager`, which is what keeps it host-testable. |
-| — | Managed library | `chmorgan/esp-libhelix-mp3` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`. Not a layer and not a `components/` directory: it touches no hardware. Licence: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
+| 6 | Application | `ui_producer`, `ui_lvgl`, `display_faces`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). `display_faces` is the display-face component: geometry, bake pages and tick frame for a clock face, plus its generated assets. It fills `dm_frame_t` descriptors and links no HAL and no `display_manager`, which is what keeps it host-testable. `ui_lvgl` is the LVGL v8 port: the LVGL task, the draw strips, the display-driver registration and the 1 ms tick, drawing through `HAL_Display_BlitRect()`. It compiles only when the board header sets `PDL_UI_BACKEND_LVGL` (the ES3C40P rig today); on V4 it is an empty translation unit. |
+| — | Managed library | `chmorgan/esp-libhelix-mp3`, `lvgl/lvgl` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`; LVGL 8.3.x (declared in `components/ui_lvgl/idf_component.yml`, MIT), used only by `ui_lvgl`. Neither is a layer and neither is a `components/` directory: they touch no hardware. Licence for the decoder: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
 
 `boot_manager` is **not a layer**. It is the startup orchestrator that
 runs once, before the kernel's tasks exist. See [boot.md](boot.md).
@@ -133,6 +133,7 @@ flowchart TB
     subgraph APP["Application (6)"]
         DM[display_manager]
         UIP[ui_producer]
+        UL[ui_lvgl]
         DF[display_faces]
         FE[font_engine / font]
     end
@@ -193,6 +194,7 @@ flowchart TB
     UIP --> LED
     UIP --> DF
     UIP --> DM
+    UL --> HALC
     TIME --> EB
     HILC --> HALC
     HILC --> FE
@@ -208,7 +210,10 @@ flowchart TB
   the built-in 8x8 font registration, `svc_config_start()` (data-only; the
   boot continues on factory defaults if it fails), `svc_backlight_start()`
   (applies the persisted panel level before the first frame is produced),
-  `ui_producer_start()`, `svc_time_start()` (RTC + NTP; it must be up before
+  `ui_producer_start()` — on a board that sets `PDL_UI_BACKEND_LVGL` (the
+  ES3C40P rig) that slot runs `lvgl_port_start()` instead, so LVGL is that
+  board's one drawing task and `ui_producer` never starts — `svc_time_start()`
+  (RTC + NTP; it must be up before
   anything can publish `EVENT_NETWORK_CONNECTED`), `svc_timetable_init()`,
   `svc_prayer_engine_service_start()`, `svc_led_start()`,
   `svc_network_start()` (non-fatal if Wi-Fi fails; the clock keeps running
@@ -818,7 +823,7 @@ stay.
 | Type | Deviation | Where | Intended fix / rationale |
 |---|---|---|---|
 | Dev | Kernel calls a service (`display_manager`) | `core_os.c` | Have `display_manager` register itself with the kernel, or start it from `app_main` |
-| Dev | The app band calls the HAL directly, bypassing HIL | `display_manager` calls `HAL_GFX_*` / `HAL_Display_*` | Route through a HIL graphics adapter, or formally allow the app band to use the display HAL |
+| Dev | The app band calls the HAL directly, bypassing HIL | `display_manager` calls `HAL_GFX_*` / `HAL_Display_*`; `ui_lvgl` calls `HAL_Display_BlitRect()` and `HAL_Display_GetWidth/Height/HasBlitRect()` | Route through a HIL graphics adapter, or formally allow the app band to use the display HAL. `components/hil/include/display_api.h` has no rect-blit adapter, so the LVGL port inherits the same deviation the legacy pump has; it is one row, not a second problem |
 | Dev | `hal_gfx` (drawing primitives) lives in the HAL | `chronolink_hal/src/hal_gfx.c` | Move to its own graphics component above the HAL |
 | Exc | `boot_manager` calls `HAL_Init()` | `boot_manager.c` | Accepted exception; provisioning step only. The BOOT-pin read that used to be here was removed in `refactor/remove-boot-button` |
 | Dev | HAL read pin settings from `main/Kconfig.projbuild` | `board_pins.h` used `CONFIG_BOARD_*` | **Closed 2026-12-14**: the Kconfig pin menu and `PDL_PIN_I2C_SCL/_SDA` were deleted and the pins resolved from the board headers selected by `-D BOARD_*`. Ownership rule: [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) section 3 |

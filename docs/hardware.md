@@ -25,7 +25,10 @@ the N16R8 **is** the production part -- it is not "bench only". PSRAM is fitted
 and **enabled since 2026-12-17** by LVGL migration Phase 0: `sdkconfig.defaults`
 sets the six `CONFIG_SPIRAM*` lines (octal, 80 MHz, `IGNORE_NOTFOUND`), every
 persisted `sdkconfig.<env>` mirrors them, and `HAL_Init()` logs the heap
-(`PSRAM: total=... KB`; bench confirmation of the Phase 0 gate is pending) --
+(`PSRAM: total=... KB`; the Phase 0 bench gate **passed on the ES3C40P rig**
+2026-12-17, `serial-logs/boot-COM11-20261217-171009.log`; the **V4 unit's** own
+`PSRAM: total=8192 KB` line is the one sub-item still open — [STATUS.md](STATUS.md)
+"Open item — V4-unit PSRAM confirmation") --
 see [LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md). Nothing allocates from the
 PSRAM heap yet: `MALLOC_CAP_DMA` (the display scratch) still resolves to
 internal SRAM, so no code may assume a PSRAM allocation has a consumer until a

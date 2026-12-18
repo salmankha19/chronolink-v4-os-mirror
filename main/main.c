@@ -16,7 +16,9 @@
  *   3. svc_config_start()   — Configuration service (NVS namespace "config")
  *   4. svc_backlight_start() — LCD backlight: LEDC owns GPIO8, persisted level
  *      applied immediately (the HAL starts at duty 0, i.e. dark)
- *   5. ui_producer_start()  — Start declarative UI frame producer
+ *   5. ui_producer_start()  — Start declarative UI frame producer (legacy path;
+ *      on the ES3C40P rig, whose board header sets PDL_UI_BACKEND_LVGL, the
+ *      LVGL port `lvgl_port_start()` takes this slot: ui_lvgl, LVGL v8)
  *   6. svc_time_start()     — RTC + NTP time service (first event-bus subscriber)
  *   7. svc_timetable_init() — Load year timetable from /storage (if present)
  *   8. svc_prayer_engine_service_start() — Prayer times + EVENT_PRAYER_TIMES_UPDATED
@@ -54,6 +56,14 @@
 #include "svc_audio.h"
 #include "led_api.h"           /* A4: HIL fault indication, fatal path only */
 #include "pdl_pins.h"          /* PDL_BOARD_NAME — board identity for the boot banner */
+
+/* LVGL port (components/ui_lvgl). The board header above decides: the rig sets
+   PDL_UI_BACKEND_LVGL (pdl_pins_es3c40p.h) and gets lvgl_port_start() at the
+   ui_producer_start() slot below; V4 does not define it and the preprocessed
+   text of this file is unchanged there. docs/LVGL_MIGRATION_PLAN.md P1. */
+#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
+#include "lvgl_port.h"
+#endif
 
 #ifdef CONFIG_AUDIO_TEST_ENABLE
 #include "audio_test.h"
@@ -195,7 +205,8 @@ void app_main(void)
            panel is DARK until svc_backlight_start() applies a level. It reads
            `backlight_percent` from svc_config (hence after svc_config_start)
            and writes it before returning, which is what closes that window.
-       Before ui_producer_start() so the first frame is never produced for a
+       Before the UI start below (ui_producer_start(), or lvgl_port_start() on
+       the rig) so the first frame is never produced for a
        dark panel. Non-fatal: a board without the pin keeps time, and svc_http
        keeps working (the portal still stores the level). */
     esp_err_t bl_err = svc_backlight_start();
@@ -204,7 +215,27 @@ void app_main(void)
                  esp_err_to_name(bl_err));
     }
 
+#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
+    /* ES3C40P rig: LVGL owns the panel. lvgl_port_start() creates lvgl_task and
+       registers the display driver, so its flush callback is the only caller of
+       HAL_Display_BlitRect() and the LVGL task is the ONE drawing task
+       (docs/LVGL_MIGRATION_PLAN.md section 5). ui_producer_start() is NOT called
+       on this board: it is the only caller of display_manager_submit_frame(), so
+       with no producer the kernel's core1_task pump (core_os.c:413) blocks on an
+       empty queue and never draws. The legacy path is retired here by having
+       nothing to render, not by a second switch -- core_os.c is untouched and
+       stays backend-agnostic (kernel, layer 4, never reads a board's UI choice).
+       Non-fatal, like every other UI start in this function: a failed port
+       means a blank panel while the clock, Wi-Fi and the portal keep running.
+       The CR #3 rollback gate below stays on svc_http alone. */
+    esp_err_t lvgl_err = lvgl_port_start();
+    if (lvgl_err != ESP_OK) {
+        ESP_LOGE(TAG, "lvgl_port_start failed: %s -- no UI frames, services continue",
+                 esp_err_to_name(lvgl_err));
+    }
+#else
     ui_producer_start();
+#endif
 
     /* svc_time subscribes to EVENT_NETWORK_CONNECTED, so it has to be up
        before svc_network can publish one. Non-fatal: without a network (or
@@ -301,7 +332,10 @@ void app_main(void)
        event bus coming up and the services that need it. Its only consumer is
        ui_producer's tap handler, which registers its EVENT_TOUCH_INPUT
        subscription in ui_producer_start() at step 5 -- long before this point,
-       so no event of the first presses can be missed. Non-fatal in both
+       so no event of the first presses can be missed. (On the rig, where LVGL
+       holds the step-5 slot instead, no one subscribes yet: svc_touch still
+       polls and publishes, the events are simply consumed by nobody until a
+       later phase gives the LVGL UI a touch consumer.) Non-fatal in both
        directions -- a controller that does not ACK means no touch input, and
        the clock is unaffected; that is why it is not part of the CR #3 gate
        below (which stays on svc_http alone). */
