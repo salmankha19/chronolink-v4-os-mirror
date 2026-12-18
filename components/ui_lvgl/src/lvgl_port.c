@@ -1,10 +1,11 @@
 /* --------------------------------------------------------------------------
  * lvgl_port.c -- LVGL v8 drawing backend. Rig only (`PDL_UI_BACKEND_LVGL`).
  *
- * LVGL_MIGRATION_PLAN.md P1. App band (layer 6): owns the LVGL task, the draw
- * strips, the display driver registration and the 1 ms tick. The LVGL flush
- * callback is the ONLY caller of HAL_Display_BlitRect() on a board that sets
- * PDL_UI_BACKEND_LVGL (pdl_pins_es3c40p.h).
+ * LVGL_MIGRATION_PLAN.md P1 (the port) and P2a (the face it builds). App band
+ * (layer 6): owns the LVGL task, the draw strips, the display driver
+ * registration and the 1 ms tick. The LVGL flush callback is the ONLY caller of
+ * HAL_Display_BlitRect() on a board that sets PDL_UI_BACKEND_LVGL
+ * (pdl_pins_es3c40p.h).
  *
  * One drawing task, on purpose (plan section 5). The ST7796S backend owns one
  * shared DMA scratch and its CHRONOLINK_TEST_HOOKS assert pins that scratch to
@@ -46,6 +47,8 @@
 #include "esp_timer.h"
 #include "hal_display.h"
 #include "lvgl.h"
+#include "svc_time.h"
+#include "ui_prayer_face.h"
 
 static const char *TAG = "ui_lvgl";
 
@@ -209,24 +212,92 @@ static void lvgl_wdt_feed(bool *warned_once)
 }
 #endif
 
-/* --- P1 bench screen ------------------------------------------------------ */
+/* --- The face ------------------------------------------------------------- */
 
-/* One centred label. Deliberately the whole of P1's UI: the gate is "does the
- * LVGL pipeline reach the glass", not "is the product screen done" -- the
- * faces are P2/P3 work. Created from the LVGL task, never from the caller of
- * lvgl_port_start(): LVGL is not thread-safe and this task is the single
- * owner of the object tree. */
-static void lvgl_build_bench_screen(void)
+/* P2a replaces the P1 bench label ("Hello LVGL / 480x320 Landscape") with the
+ * product face (ui_prayer_face.c: navy panel, clock, status line, five card
+ * stubs). Built from the LVGL task, never from the caller of
+ * lvgl_port_start(): LVGL is not thread-safe and this task is the single owner
+ * of the object tree -- which is exactly why ui_prayer_face_init() records
+ * this task's handle and every update refuses any other caller.
+ *
+ * Returns true when the face is on the glass. A failure is not fatal: the
+ * panel keeps the blank default screen, the clock task keeps running, and the
+ * services are untouched -- the same treatment every other UI-start failure
+ * gets on this board (main.c). */
+static bool lvgl_build_face(void)
 {
-    lv_obj_t *label = lv_label_create(lv_scr_act());
-    if (label == NULL) {
-        ESP_LOGE(TAG, "bench screen: label not created (LVGL heap exhausted)");
+    if (s_disp == NULL) {
+        /* Unreachable: lvgl_task is created after lv_disp_drv_register()
+           succeeded. Checked anyway, because the argument is this task's
+           display and a NULL there would be a build with no screen at all. */
+        ESP_LOGE(TAG, "no display registered: the face is not built");
+        return false;
+    }
+
+    const esp_err_t err = ui_prayer_face_init(s_disp);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "prayer face not built: %s -- panel stays blank",
+                 esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+/* --- Wall clock feed ------------------------------------------------------ */
+
+/* How often the wall clock is re-read. 200 ms against a label that can only
+ * change once a second: five chances to catch the second turning, a worst-case
+ * 200 ms lag on the glass, and five lock acquisitions a second instead of the
+ * hundred a per-iteration read at the 10 ms loop period would cost -- the
+ * drawing core should not contend for the time service's lock at 100 Hz for a
+ * value that changes at 1 Hz. */
+#define LVGL_CLOCK_POLL_MS      200
+_Static_assert(pdMS_TO_TICKS(LVGL_CLOCK_POLL_MS) > 0,
+               "LVGL_CLOCK_POLL_MS must be a whole tick at this "
+               "configTICK_RATE_HZ or the throttle below is a no-op");
+
+/* The panel IS the clock, so this task is where svc_time's epoch becomes label
+ * text: one read of the service's cached snapshot, one call into the face.
+ *
+ * svc_time is started AFTER this port on the rig (main.c step 6 against step
+ * 5: svc_time_start() follows lvgl_port_start()), so the first polls answer
+ * ESP_ERR_INVALID_STATE. That is the placeholder staying on the glass, not an
+ * error -- which is also why this is a poll in the loop and not a one-shot
+ * call at build time.
+ *
+ * Phase 2b replaces the poll with the event-bus wiring the rest of the face
+ * needs (EVENT_TIME_UPDATE, the prayer snapshots). The cost until then is one
+ * throttled snapshot read five times a second and -- because
+ * ui_prayer_face_update_time() compares the formatted string before it draws --
+ * one label invalidation per second. */
+static void lvgl_feed_clock(bool face_ok, bool *warned_once)
+{
+    static bool       polled = false;
+    static TickType_t last_poll = 0;
+
+    if (!face_ok) {
         return;
     }
 
-    lv_label_set_text(label, "Hello LVGL\n480x320 Landscape");
-    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_center(label);
+    const TickType_t now_tick = xTaskGetTickCount();
+    if (polled && (now_tick - last_poll) < pdMS_TO_TICKS(LVGL_CLOCK_POLL_MS)) {
+        return;
+    }
+    polled = true;
+    last_poll = now_tick;
+
+    time_t now = 0;
+    if (svc_time_get_epoch(&now) != ESP_OK) {
+        return;   /* no valid time yet: the face keeps its placeholder */
+    }
+
+    const esp_err_t err = ui_prayer_face_update_time((uint32_t)now);
+    if (err != ESP_OK && !*warned_once) {
+        *warned_once = true;
+        ESP_LOGW(TAG, "ui_prayer_face_update_time() failed: %s (logged once)",
+                 esp_err_to_name(err));
+    }
 }
 
 /* --- Task ----------------------------------------------------------------- */
@@ -247,12 +318,17 @@ static void lvgl_task(void *arg)
              LVGL_TASK_PERIOD_MS);
 
     lvgl_wdt_subscribe();
-    lvgl_build_bench_screen();
+    const bool face_ok = lvgl_build_face();
 
     uint32_t frames = 0;
     bool wdt_warned = false;
+    bool clock_warned = false;
 
     for (;;) {
+        /* Before the handler, so a second that has just turned is drawn in
+           this iteration rather than the next one. */
+        lvgl_feed_clock(face_ok, &clock_warned);
+
         /* The only LVGL entry point called from this task. Returns once the
            timers that are due have run, which includes any pending flush --
            LVGL renders and calls flush_cb from inside this call, i.e. on THIS

@@ -1,6 +1,7 @@
 #include "display_manager.h"
 #include "font_engine.h"
 #include "hal_display.h"
+#include "pdl_pins.h"   /* PDL_UI_BACKEND_LVGL: the board's UI-backend fact */
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -429,8 +430,59 @@ void display_manager_init(void)
              DM_MAX_CMDS_PER_FRAME);
 }
 
+/* --------------------------------------------------------------------------
+ * Single-drawer contract (docs/LVGL_MIGRATION_PLAN.md section 5)
+ * -------------------------------------------------------------------------- */
+
+#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
+
+/* A board whose header sets PDL_UI_BACKEND_LVGL (today: pdl_pins_es3c40p.h) has
+ * one drawing task -- lvgl_task -- and one flush owner: the LVGL port's flush
+ * callback. display_manager is the legacy pump's executor and stays
+ * backend-agnostic: it includes no LVGL header, knows nothing about the widget
+ * tree, and never learns which UI a board runs. It does know, from the board
+ * header it already reads its pins and capabilities from, that the panel is not
+ * its to draw on.
+ *
+ * So on such a board a submit is REFUSED instead of queued: the frame never
+ * reaches core1_task, which therefore keeps parking on an empty queue. Before
+ * this, the only thing keeping the pump off the glass was that ui_producer is
+ * never started there (main/main.c) -- a fact about one call site, which a new
+ * caller would have broken silently: a torn panel first, the ST7796S
+ * scratch-ownership assert after it. Now the rejection sits where every frame
+ * has to pass: the one public way into the queue.
+ *
+ * Refused, not accepted-and-dropped: `false` is this function's existing
+ * failure answer (so is the queue-full path's), and a caller that ignores it
+ * draws nothing, which is the intent. One warning per boot, not per frame: the
+ * condition is a property of the build, and at the 250 ms poll rate a per-frame
+ * line would flood the serial log and bury the lines that matter. */
+static bool s_submit_refused_logged = false;
+
+static bool dm_refuse_lvgl_board(void)
+{
+    if (!s_submit_refused_logged) {
+        s_submit_refused_logged = true;
+        ESP_LOGW(TAG, "frame refused: PDL_UI_BACKEND_LVGL is set, LVGL owns the "
+                      "panel and this executor must not draw it (logged once)");
+    }
+    return false;
+}
+
+#endif /* PDL_UI_BACKEND_LVGL */
+
 bool display_manager_submit_frame(const dm_frame_t *frame)
 {
+#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
+    /* Before the initialised/empty checks, so an uninitialised manager on such a
+       board still gets the one-line reason instead of a silent false. The body
+       below stays compiled and unchanged on this board -- it is unreachable, and
+       on V4 this whole block preprocesses away, so the V4 translation unit is
+       the one it was before this guard existed. */
+    (void)frame;
+    return dm_refuse_lvgl_board();
+#endif
+
     /* No lock around xQueueSend(): a FreeRTOS queue is already safe to write
        from any number of tasks, and the frame is copied into the queue by value,
        so nothing else has to be serialised. The submit mutex that used to live

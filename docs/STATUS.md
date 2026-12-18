@@ -2704,14 +2704,23 @@ Canonical plan: **[LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)** — phases
 single-drawing-task contract and the deletion rule. That document is the
 authority; this section is the **record**.
 
-- **Current phase: P1** — branch `feat/lvgl-core-integration`: `components/ui_lvgl`
-  is the rig's only drawing backend (bench label; no product face yet). **P0 is
-  merged** (`feat/lvgl-phase-0-psram`: the fitted 8 MB octal PSRAM through Kconfig
-  only plus the boot log) **and its bench gate PASSED on the rig 2026-12-17**
-  (`serial-logs/boot-COM11-20261217-171009.log`); the one P0 sub-item still
-  outstanding is the **V4 unit's** own PSRAM line, tracked as its own open item
-  below. **P1's rig gate PASSED 2026-12-18** (5-minute watch, no reset) — the
-  rig-gate bullet below.
+- **Current phase: P2a** — branch `feat/lvgl-prayer-ui`: the product prayer face
+  as a **skeleton** (`components/ui_lvgl/src/ui_prayer_face.c`: navy panel, a
+  12-hour clock fed from `svc_time`, a status line and five prayer-card stubs)
+  replacing P1's bench label on the rig. The event-bus wiring that fills the
+  cards and the status line is **P2b**; the face's `update_prayers()` hook is
+  already there and answers `ESP_ERR_NOT_SUPPORTED` until then. **P1 is merged**
+  (`feat/lvgl-core-integration`: `components/ui_lvgl` is the rig's only drawing
+  backend) and **its rig gate PASSED 2026-12-18** (5-minute watch, no reset).
+  The Phase 2a branch builds: clean `single_mcu` = **1,324,249 B flash /
+  61,004 B RAM** — the V4 byte gate re-baselined for a link-order move, with no
+  LVGL symbol linked (the "Phase 2a change" block below); the face itself has
+  not been on glass yet.
+  **P0 is merged** (`feat/lvgl-phase-0-psram`: the fitted 8 MB octal PSRAM
+  through Kconfig only plus the boot log) **and its bench gate PASSED on the rig
+  2026-12-17** (`serial-logs/boot-COM11-20261217-171009.log`); the one P0
+  sub-item still outstanding is the **V4 unit's** own PSRAM line, tracked as its
+  own open item below.
 - **Rollback point: tag `pre-lvgl-baseline`** (exists in the repo; created
   before P0) plus the human's saved `firmware.bin` / `bootloader.bin` /
   `partitions.bin` zip built from that tag. **One tag, no waypoint-tag chain**
@@ -2752,18 +2761,19 @@ authority; this section is the **record**.
     `heap` is already in the component's `REQUIRES`
     (`components/chronolink_hal/CMakeLists.txt:57`), so no CMake change and no
     root-`CMakeLists.txt` mtime bump (checklist step h) is needed.
-- **Gate re-baseline — the 2026-12-18 clean build supersedes both P0/P1
-  figures (recorded).** P0 measured `single_mcu` at **1,324,249** bytes
-  (+11,984 vs the 1,312,265 `pre-lvgl-baseline` figure) once the `esp_psram`
-  init / heap integration linked in, and predicted the V4 image would stay
-  byte-identical through Phase 1. **Both that prediction and both of its
-  numbers are withdrawn** — see the "V4 byte gate" bullet below: the live gate
-  is **1,322,425 B flash / 61,020 B RAM** from a clean build whose clean
-  printed no error. 1,324,249 / 61,004 (P0) and 1,323,433 / 61,020 (pre-fix
-  P1) both came from a `pio run -t clean` that reported SUCCESS without
-  removing `.pio\build\single_mcu` (`[WinError 32]`), so those links carried
-  stale objects. The delta recorded against the withdrawn 1,324,249 inherits
-  the same error and is not re-derived here.
+- **Gate re-baseline — twice: 2026-12-18 (P1) and then Phase 2a.** P0 measured
+  `single_mcu` at **1,324,249 B flash / 61,004 B RAM** (+11,984 vs the
+  1,312,265 `pre-lvgl-baseline` figure) and predicted the V4 image would stay
+  byte-identical through Phase 1. The 2026-12-18 clean build then put the gate
+  at **1,322,425 / 61,020** and the P0 pair was recorded as withdrawn
+  (its clean had printed `[WinError 32]`, so it was taken to have linked stale
+  objects). **The Phase 2a clean build reproduces the P0 pair exactly —
+  1,324,249 / 61,004 — so the P0 measurement is no longer anomalous.** The
+  2026-12-18 figure is superseded rather than withdrawn: the link line moved
+  (`ui_lvgl`'s `REQUIRES`; the elimination is in the "Phase 2a change" block).
+  The P1-era intermediate 1,323,433 / 61,020 (pre-fix P1) still has its
+  `[WinError 32]` clean and stays withdrawn. **Live gate: 1,324,249 B flash /
+  61,004 B RAM.**
 - **P0 bench gate — PASSED on the rig (2026-12-17)**,
   `serial-logs/boot-COM11-20261217-171009.log`: `esp_psram: Found 8MB PSRAM
   device` / `Speed: 80MHz` (lines 49-50), `esp_psram: SPI SRAM memory test OK`
@@ -2902,6 +2912,9 @@ authority; this section is the **record**.
     [DEFERRED_WORK.md](DEFERRED_WORK.md) C4.
   - **V4 byte gate — re-baselined 2026-12-18: 1,322,425 B flash / 61,020 B RAM**
     (`pio run -e single_mcu`, clean build whose clean printed **no** error).
+    **Superseded for Phase 2a by 1,324,249 / 61,004** — the link line moved when
+    `ui_lvgl`'s `REQUIRES` grew. The **Phase 2a change** block below carries the
+    mechanism, the correction and the live figure.
     **This supersedes both earlier figures:** 1,324,249 / 61,004 (recorded at
     P0) and 1,323,433 / 61,020 (recorded for P1 before the Phase 1 fix). Both
     of those cleans printed `[WinError 32] The process cannot access the file
@@ -2924,9 +2937,11 @@ authority; this section is the **record**.
     `_Static_assert` sit inside `#if defined(PDL_UI_BACKEND_LVGL)`
     (`lvgl_port.c:37-467`; `#else` at `:468`), so V4 compiles only the
     unchanged `#else` stub, and the `#else` arm in `main/main.c` is still
-    `ui_producer_start();`. **The gate stays live at 1,322,425 B flash / 61,020
-    B RAM:** any later move that is not explained the same way (a symbol, a map
-    section, an archive member) is a defect.
+    `ui_producer_start();`. **This was the live gate at 1,322,425 B flash /
+    61,020 B RAM until Phase 2a re-baselined it to 1,324,249 / 61,004** (see the
+    Phase 2a block). The rule it states does not move: any later change that is
+    not explained the same way (a symbol, a map section, an archive member) is a
+    defect.
   - **Measurement rule — clean builds only, and a clean that errors is invalid.**
     A gate number is recorded from this, and only this:
 
@@ -2980,9 +2995,10 @@ authority; this section is the **record**.
     every `portTICK_PERIOD_MS` consumer, and moves the V4 image; that is a
     separate decision, not a Phase 1 fix). The fix is inside the board guard
     (`:37-467`), so it cannot move the V4 image: the 2026-12-18 clean gate
-    measurement (1,322,425 B) was taken **with the fix on the branch**, and its
-    difference from the withdrawn 1,323,433 B is the clean-vs-stale correction,
-    not this fix (see the two bullets above). `lvgl_task` is the component's
+    measurement (1,322,425 B; **later superseded by the Phase 2a re-baseline,
+    1,324,249 B**) was taken **with the fix on the branch**, and its difference
+    from the withdrawn 1,323,433 B is the clean-vs-stale correction, not this
+    fix (see the two bullets above). `lvgl_task` is the component's
     **only** delay site: `src/lvgl_port.c` + `include/lvgl_port.h`
     hold one `vTaskDelay()` and one `pdMS_TO_TICKS()` pair, both in this loop —
     no other task, no sub-tick delay anywhere else in `ui_lvgl`. Plan rule
@@ -3007,6 +3023,128 @@ authority; this section is the **record**.
     the assert only if the probe is used, C4); the V4 unit booting and rendering
     through the old path unchanged — it rides on the same V4 bench run as the
     open V4-unit PSRAM item above; and the host suites.
+
+- **Phase 2a change** (branch `feat/lvgl-prayer-ui`; **additions plus the P1
+  bench label's removal**, plan §7). One new source/header pair plus edits to
+  `lvgl_port.c`, `ui_lvgl/CMakeLists.txt`, `sdkconfig.defaults`,
+  `display_manager.{c,h}` + its `README.md`, and this document:
+  - **`components/ui_lvgl/src/ui_prayer_face.c` + `include/ui_prayer_face.h`
+    (new, layer 6).** The product face as a skeleton: screen background
+    `#0B101B` at `LV_OPA_COVER` with pad/border/radius/scroll cleared, a
+    **Montserrat 40** near-white `#F8FAFC` clock label top left
+    (`ui_prayer_face_update_time()`), a **Montserrat 20** gold `#F5B041` status
+    line (`"Waiting for prayer times"`), and a transparent flex row along the
+    bottom (84 px high, 14 px off the edge, 8 px column gap) holding **five**
+    `lv_flex_grow 1` cards — `#1F2C46` fill at `LV_OPA_COVER`, 1 px `#33456F`
+    border, radius 10 — each with a white Montserrat 14 name label
+    (Fajr/Dhuhr/Asr/Maghrib/Isha, indexed by `svc_config_prayer_t`, asserted at
+    compile time against `SVC_CONFIG_PRAYER_COUNT`). Every surface is opaque on
+    purpose: the theme in use is the light one (`CONFIG_LV_THEME_DEFAULT_DARK`
+    is not set) and its `styles->scr` paints the screen a light grey at
+    `LV_OPA_COVER` (`lv_theme_default.c:251-256`), so a translucent background
+    or card would show that grey through, not the navy. **Verified at run time,
+    not by eye:** `ui_prayer_face_init()` reads the screen's resolved background
+    back out of LVGL and logs it — `screen bg readback: bg_opa=… (want 255),
+    bg_color.full=0x… (want 0x0883), lv_color_to32=0x… (0x0B101B as RGB565) ->
+    OK|MISMATCH` — followed at the end of init by `screen identity:` and a
+    `parent chain[…]` walk from the clock label up to the screen, which says
+    whether `scr` is the object the display actually paints. Colours and
+    geometry are file-local macros, not configuration. The whole body sits under
+    the same `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)` board
+    guard as `lvgl_port.c`, so on V4 it is an **empty translation unit** and the
+    V4 image does not move.
+  - **Single-owner contract, enforced at run time.** `ui_prayer_face_init()`
+    records `xTaskGetCurrentTaskHandle()`, and both update functions refuse any
+    caller that is not the LVGL task (`ESP_ERR_INVALID_STATE`, one warning per
+    boot) instead of writing into the tree — LVGL is not thread-safe and that
+    task is its only owner (plan §5). The header states the contract too.
+  - **Clock feed — `lvgl_port.c`.** `lvgl_feed_clock()` re-reads
+    `svc_time_get_epoch()` on a **200 ms** throttle (`LVGL_CLOCK_POLL_MS`,
+    tick-converted and asserted non-zero: five reads a second instead of the
+    hundred a per-iteration read at the 10 ms loop period would cost) and calls
+    `ui_prayer_face_update_time()`; the face formats with `localtime_r()` (the
+    POSIX TZ `svc_time` installs) as 12-hour `H:MM:SS AM/PM` via `strftime`
+    (`%I:%M:%S %p`, leading zero stripped) and only calls `lv_label_set_text()`
+    when the string changed — one label invalidation per second, not per poll
+    (plan §3's dirty-zone floor). It is a **poll, not a one-shot**, because on
+    the rig `svc_time_start()` runs *after* `lvgl_port_start()` (`main/main.c`)
+    and the first polls legitimately answer `ESP_ERR_INVALID_STATE`. The
+    placeholder stays on the glass until then. `strftime` rather than
+    `snprintf("%02d")`: `tm_min`/`tm_sec` are ints with no range the compiler
+    can see, and `"%02d"` of either is a `-Wformat-truncation` warning into a
+    16-byte line.
+  - **`ui_prayer_face_update_prayers()` — validated stub, `ESP_ERR_NOT_SUPPORTED`.**
+    Phase 2b fills the cards from that payload; until then the return mirrors
+    the truth (nothing was drawn) and one log line records that the payload
+    already carries what the cards need — `fajr…isha_sec`, `jamat_sec[]` /
+    `jamat_tomorrow_sec[]`, and `sunrise_sec` / `sunset_sec` for the Fajr-window
+    rule (`svc_prayer_engine_service.h:80-81`, TASK 0 audit; both raw engine
+    output, no adhan offset applied).
+  - **Kconfig — two fonts, no new symbol.** `sdkconfig.defaults` gains
+    `CONFIG_LV_FONT_MONTSERRAT_20=y` and `CONFIG_LV_FONT_MONTSERRAT_40=y`
+    (LVGL's own registry entries; 14 was already pinned). `LV_USE_FLEX` is
+    LVGL's default-on and is **not** pinned; the face asserts it at compile time
+    (`#error` naming the `CONFIG_` line), the same way the three font sizes are
+    asserted. A persisted `sdkconfig.<env>` beats `sdkconfig.defaults`, so the
+    two lines had to reach the files that exist: **`sdkconfig.single_mcu` and
+    `sdkconfig.single_mcu_rig` both carry `CONFIG_LV_FONT_MONTSERRAT_20=y` /
+    `_40=y`** (lines 3858 / 3877 in each) — **V4's config matches the defaults,
+    no drift**. V4 holding still is *not* a font fact: the fonts are **on** in
+    V4 and the image is still LVGL-free, because nothing references the archive
+    (the re-baseline below). **Do not diverge V4's config from
+    `sdkconfig.defaults` to "protect" the gate** — that would be drift for no
+    benefit.
+  - **`components/ui_lvgl/CMakeLists.txt`** adds the new source and
+    `svc_config`, `svc_prayer_engine_service`, `svc_time` and `hil` to
+    `REQUIRES` — include paths only on V4, where both objects are empty. A
+    changed `REQUIRES` does **not** reconfigure CMake: bump the root
+    `CMakeLists.txt` mtime if a header is not found (`CONFIGURATION_RULES.md`
+    step h). **It does move the V4 link line:** those entries reorder the
+    archives, and that is the one V4-reachable structural change on this branch
+    — the re-baseline below.
+  - **Single drawer, guarded (same branch).** On a board whose header sets
+    `PDL_UI_BACKEND_LVGL`, `display_manager_submit_frame()` now **refuses every
+    submit** — `false` plus one warning per boot, checked before the
+    initialised/empty tests: LVGL owns the panel there and the legacy pump must
+    not draw it. `false` is the function's existing failure answer, the
+    rejection sits at the one public way into the frame queue (so no future
+    caller can slip past the fact that `ui_producer` is never started), and on
+    V4 the block preprocesses away, leaving the V4 translation unit unchanged.
+    `display_manager.h` states the contract; `README.md` carries the rule.
+  - **V4 byte gate — re-baselined for Phase 2a: 1,324,249 B flash / 61,004 B
+    RAM** (clean `pio run -e single_mcu`; Δ **+1,824 B flash / −16 B RAM**
+    against the 1,322,425 / 61,020 of 2026-12-18). **Size-identical to the P0
+    measurement** — V4 is back to its pre-LVGL footprint, and the P0 pair
+    withdrawn in the "Gate re-baseline" bullet above is withdrawn no longer.
+    - **No Phase-2a code is in the V4 image.** `nm firmware.elf | grep '\blv_'`
+      → empty; `nm firmware.elf | grep 'dm_refuse'` → empty; both new guard
+      blocks (the `ui_prayer_face.c` body and `display_manager.c:437-472`)
+      preprocess away under
+      `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)`.
+    - **Mechanism — link order, by elimination.** (a) the new
+      `#include "pdl_pins.h"` in `display_manager.c` is inert: the file's only
+      board-macro conditionals are the two new guard blocks, and
+      `CHRONOLINK_TEST_HOOKS` / `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` come from
+      build flags, not the board header; (b) `sdkconfig.defaults` changed only
+      two font symbols plus comments; (c) fonts 20/40 are **on** in V4's
+      persisted config and the image is still LVGL-free — the gate is
+      font-insensitive because LVGL is unlinked, not because the fonts are off.
+      The one V4-reachable structural change left is `ui_lvgl`'s `REQUIRES`
+      gaining `svc_config`, `svc_prayer_engine_service`, `svc_time` and `hil`,
+      which reorders the archives in the link line. **Leading hypothesis, not a
+      proof**: the re-runnable check is the `LOAD …` order in
+      `chronolink_v4_os.map` against the 1,322,425 build.
+    - **Correction (recorded).** An earlier wording in this file — that fonts
+      20/40 being off in `sdkconfig.single_mcu` was what held the V4 image
+      still — is **false**: the fonts are on in V4 and the image carries no
+      LVGL. V4's config matches `sdkconfig.defaults` (**no drift**), and none
+      should be introduced to "protect" the gate.
+    - **The gate is live at 1,324,249 B flash / 61,004 B RAM.** 1,322,425 /
+      61,020 (2026-12-18) was not wrong — it is superseded because the link
+      line moved, and it stays in the record with its date.
+  - **Rig (Phase 2a): not recorded yet.** No `single_mcu_rig` image size and no
+    on-glass check of the face appears here; `sdkconfig.single_mcu_rig` carries
+    `CONFIG_LV_FONT_MONTSERRAT_20/40=y`, so it is buildable.
 
 ### Test Harness (v1)
 
@@ -3433,7 +3571,7 @@ this, and is it proven?"
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter), now gated on `HAL_GFX_EverDrawn()` so a backend that has never drawn is refused with one `W` line instead of an endless re-init cycle; a re-init that succeeds is one shot per successful-draw epoch (the re-init's own clear is backend-internal, so only a subsequent routed draw re-arms recovery). Counters and the has-drawn bit host-tested, the guard itself host-untested (see the 2026-12-07 section), path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
-| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — V4 byte gate). No product face yet (P2) |
+| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — V4 byte gate). **P2a prayer-face skeleton added on branch `feat/lvgl-prayer-ui`** (`ui_prayer_face.c`: navy panel, clock from `svc_time`, status line, five card stubs; `update_prayers()` still stubbed, `ESP_ERR_NOT_SUPPORTED`) — **V4 build verified, gate re-baselined to 1,324,249 B flash / 61,004 B RAM (clean `single_mcu`), no LVGL symbol and no `dm_refuse` symbol linked**; the face itself is **not yet seen on glass** and no `single_mcu_rig` image size is recorded for it. `CONFIG_LV_FONT_MONTSERRAT_20/40=y` sits in `sdkconfig.defaults` and in both persisted configs (V4 matches defaults — no drift) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (185 checks, both orientations, gates one at a time, current-interval highlight — Fajr ends at sunrise, Isha at Islamic midnight — `+1d` marker, adaptive readout, four proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off. Checks `core_os_init()` and `core_os_start()`; on either failing it logs stage + subsystem + `esp_err_to_name()`, publishes `BOOT_STATUS_FAIL` only when the bus is up (i.e. only for a start failure), returns -1, and publishes no `OK` / `HANDOFF` / `READY` for the failed stage. `app_main()` then starts no service, never marks the image valid, and calls `esp_ota_mark_app_invalid_rollback_and_reboot()` (checked; halts only when it returns, i.e. no candidate) |
