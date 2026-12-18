@@ -83,3 +83,55 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_BOOT_INIT=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# LVGL v8 -- migration Phase 1. Canonical plan:
+# docs/LVGL_MIGRATION_PLAN.md; the port is components/ui_lvgl (started only on
+# the ES3C40P rig, board header PDL_UI_BACKEND_LVGL) and the component comes
+# from components/ui_lvgl/idf_component.yml (lvgl/lvgl ~8.3.0, fetched into
+# managed_components/, pinned by dependencies.lock).
+#
+# Every symbol below is LVGL's own entry in the registry component's Kconfig
+# (managed_components/lvgl__lvgl/Kconfig, generated from lv_conf_template.h) --
+# none is a project Kconfig entry, and nothing here is faked with a
+# -DCONFIG_* build flag (docs/CONFIGURATION_RULES.md section 2/5). The ESP-IDF
+# glue reads these through lv_conf_kconfig.h; LVGL's CMake adds
+# -DLV_CONF_INCLUDE_SIMPLE and there is NO lv_conf.h in this tree, so Kconfig is
+# the single source for every LVGL fact.
+#
+# LV_COLOR_DEPTH / LV_COLOR_16_SWAP / LV_TICK_CUSTOM are not style choices:
+# components/ui_lvgl/src/lvgl_port.c enforces all three at compile time
+# (_Static_assert, _Static_assert, #error). 16-bit RGB565 with swap OFF matches
+# HAL_Display_BlitRect(), which takes native RGB565 and does the high-byte-first
+# split for the ST7796S itself; the 1 ms tick is driven by lvgl_port.c's own
+# esp_timer (lv_tick_inc(1)), which is why LV_TICK_CUSTOM must stay off.
+#
+# LV_MEM_SIZE_KILOBYTES=32 is LVGL's default and is pinned, not tuned: it is the
+# size of LVGL's own pool (a static array in .bss, internal SRAM), and P1 draws
+# one label. Revisit only with a measured lv_mem_monitor() reading.
+# LV_BUILD_EXAMPLES is the one default that WOULD change behaviour (default y):
+# it compiles every LVGL example, so it is switched off here.
+# The two font lines restate LVGL's defaults and pin them: the default choice
+# LV_FONT_DEFAULT_MONTSERRAT_14 already selects LV_FONT_MONTSERRAT_14, and
+# pinning keeps a future default change from silently swapping the bench font.
+#
+# The two 480x40x2 B draw strips are heap_caps_malloc(MALLOC_CAP_INTERNAL |
+# MALLOC_CAP_DMA) in lvgl_port.c, not CONFIG_* -- no LVGL buffer size is a
+# build knob, and nothing in the SPIRAM block above moves for LVGL.
+#
+# As with every line in this file, the persisted per-env `sdkconfig.<env>` wins:
+# the six files (`sdkconfig.single_mcu`, `_test`, `_debug`, `_rig`,
+# `_rig_test`, `_rig_debug`) are git-ignored build artifacts (`.gitignore:8-15`),
+# so make the change effective either by mirroring these lines into each one or
+# by deleting them before rebuilding. A missing `sdkconfig.single_mcu_rig` is
+# regenerated from this file on the next `pio run -e single_mcu_rig`.
+CONFIG_LV_CONF_SKIP=y
+CONFIG_LV_COLOR_DEPTH_16=y
+# CONFIG_LV_COLOR_DEPTH_32 is not set
+# CONFIG_LV_COLOR_16_SWAP is not set
+# CONFIG_LV_TICK_CUSTOM is not set
+CONFIG_LV_MEM_SIZE_KILOBYTES=32
+CONFIG_LV_USE_LABEL=y
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_DEFAULT_MONTSERRAT_14=y
+# CONFIG_LV_BUILD_EXAMPLES is not set
+

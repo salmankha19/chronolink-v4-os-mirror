@@ -82,6 +82,29 @@
  * not to this line. */
 #define PDL_DISPLAY_ORIENTATION_LANDSCAPE 1
 
+/* --- UI backend: LVGL (components/ui_lvgl) --------------------------------
+ * The rig is the first board whose UI is drawn by LVGL: `app_main()` starts
+ * `lvgl_port_start()` in the slot where the other boards start `ui_producer`,
+ * so the LVGL task is the ONE drawing task here and the legacy
+ * display_manager pump has no producer to draw
+ * (docs/LVGL_MIGRATION_PLAN.md section 5).
+ *
+ * Exactly the same class of fixed board fact as the pins, PDL_HAS_* and
+ * PDL_DISPLAY_ORIENTATION_LANDSCAPE above, and it lives here for the same
+ * reason: a Kconfig default cannot follow the -D BOARD_* flag that picks the
+ * board, and a second board knob would be a second source
+ * (docs/CONFIGURATION_RULES.md section 1/3, docs/boards.md). It is NOT a
+ * PDL_HAS_* capability -- no g_board_info field -- so pdl_pins_v4.h carries no
+ * "0" twin: every consumer tests
+ * `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)` and absence means
+ * the legacy display-pump path (V4, unchanged).
+ *
+ * Consumers: main/main.c (include + start site, `lvgl_port_start()` instead of
+ * `ui_producer_start()`) and components/ui_lvgl/src/lvgl_port.c (its whole
+ * body is compiled only under this guard, which is what keeps the LVGL archive
+ * out of the V4 link). It is never a build flag and never a CMake define. */
+#define PDL_UI_BACKEND_LVGL 1
+
 /* --- Status LED: not present on the rig.
        -1 = no LED, so pdl_board_init() skips the output configuration and the
        PINDBG line prints -1. The WS2812B below is the night lamp, not a
@@ -226,5 +249,7 @@ PDL_STATIC_ASSERT(PDL_PIN_SAFE_MODE == 0,
                   "Rig BOOT button must stay on GPIO0 (spec 4.2 Button IO0, board_connections boot_active_low)");
 PDL_STATIC_ASSERT(PDL_DISPLAY_ORIENTATION_LANDSCAPE == 1,
                   "Rig glass is mounted landscape: PDL_DISPLAY_ORIENTATION_LANDSCAPE selects the 480x320 display frame and the landscape MADCTL row");
+PDL_STATIC_ASSERT(PDL_UI_BACKEND_LVGL == 1,
+                  "Rig UI is drawn by LVGL (components/ui_lvgl): PDL_UI_BACKEND_LVGL selects lvgl_port_start() as the one drawing task in app_main()");
 
 #endif /* PDL_PINS_ES3C40P_H */

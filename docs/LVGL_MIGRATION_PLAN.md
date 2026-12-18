@@ -30,6 +30,32 @@ renegotiate any rule in `.clinerules`:
   stays in Kconfig ([CONFIGURATION_RULES.md](CONFIGURATION_RULES.md)).
 - `framework = espidf`, so `board_build.arduino.*` keys are inert and are not
   added for any LVGL build option.
+- **Any `pdMS_TO_TICKS(<10)` is a zero-tick trap at `CONFIG_FREERTOS_HZ=100`**
+  (one tick = 10 ms; `freertos/projdefs.h:46` rounds down to **0** and
+  `vTaskDelay(0)` does not block, so a higher-priority task starves IDLE and the
+  task watchdog aborts) — clamp the conversion to >= 1 tick or assert it at
+  compile time. Phase 1 boot loop, bench 2026-12-18; record in
+  [STATUS.md](STATUS.md) "Phase 1 defect".
+- **Gate numbers — clean builds only, and a clean that errors is invalid.** A
+  byte gate is recorded from this, and only this:
+  `pio run -e single_mcu -t clean`; then
+  `if (Test-Path .pio\build\single_mcu) { throw "clean FAILED: dir still present" }`;
+  then `pio run -e single_mcu`. A clean that prints
+  `[WinError 32] The process cannot access the file ...` and "Please manually
+  remove the file" reports SUCCESS while leaving the directory in place, and the
+  link that follows carries **stale objects** — it is not a measurement.
+  Close VS Code / CMake tools / whatever holds the handle, remove the directory
+  by hand, confirm it is gone, then build. **Never record a gate number from a
+  run whose clean printed an error**, and never compare an incremental number
+  with a gate. (2026-12-18: two earlier `single_mcu` figures were withdrawn this
+  way — [STATUS.md](STATUS.md) "V4 byte gate".)
+- **Compiled is not linked.** The V4 exemption for LVGL is the **empty
+  translation unit**, not a build exclusion: `lvgl__lvgl` is compiled and
+  archived for `single_mcu` as well, and nothing is extracted from the archive.
+  Settle a V4 size question with those checks — `nm firmware.elf | grep
+  '\blv_'` empty, no `.text.lv_*` / `.rodata.lv_*` in the map, no
+  `liblvgl__lvgl.a(` member, only `LOAD …liblvgl__lvgl.a` /
+  `LOAD …libui_lvgl.a` — never with the byte count alone.
 
 What LVGL buys, and why the phases exist: anti-aliased fonts at final sizes
 (retiring the 8x8 integer glyphs and the `<=16` commands-per-frame budget of
@@ -154,12 +180,26 @@ contract** and that contract is asserted in test-hook builds.
   costing a bench session. Do **not** weaken, blanket-disable or delete the
   assert to get a bench pass — a fire means a second drawer was added, and the
   second drawer is the bug.
-- Consequence to settle in P1: `POST /debug/panel` executes its fill in the
-  HTTP server task, so while LVGL is drawing on the rig test env the probe is
-  a second drawer and the assert firing is *correct*. P1 decides how the
-  probe and the LVGL task coexist (route the probe through the LVGL task, or
-  scope it to the boot-only quiesce path) — deleting the probe is a P1
-  decision, not an accident.
+- **P1 decision: the rig-gating is a start-site switch, and the probe's quiesce
+  is deferred.** `display_manager` and `core_os` are not edited at all.
+  `app_main()` (`main/main.c`) calls `lvgl_port_start()` instead of
+  `ui_producer_start()` when the board header sets `PDL_UI_BACKEND_LVGL`, so on
+  the rig `ui_producer` -- the only caller of `display_manager_submit_frame()`
+  -- never runs: the frame queue stays empty, `core1_task` blocks on it, and
+  `lvgl_task` is the single drawer. V4 keeps calling `ui_producer_start()`,
+  untouched. The invariant this rests on is the one the assert checks: if a
+  second producer is ever added on the rig it submits a frame, the pump claims
+  the scratch, and `single_mcu_rig_test` panics with the line number.
+- **Known second drawer on the rig test env: `POST /debug/panel`.** The probe
+  fills from the HTTP server task, and its existing quiesce
+  (`HAL_Display_TestHookPause()` + `dm_pump()`'s ack) parks the *pump*, which
+  no longer draws anything while LVGL holds the scratch -- so the probe would
+  race the LVGL flush and the assert would fire. P1 leaves the probe and its
+  handshake untouched and records the work instead of solving it:
+  [DEFERRED_WORK.md](DEFERRED_WORK.md) C4 (route the probe through the LVGL
+  task, or scope it to a boot-only quiesce window). Deleting the probe is still
+  a decision, not an accident, and production images carry neither the probe
+  nor the owner store.
 
 ## 6. Constraints retired and kept
 
@@ -188,10 +228,54 @@ contract** and that contract is asserted in test-hook builds.
 
 ## 8. Phase status
 
-Current phase: **P0** (`feat/lvgl-phase-0-psram`, 2026-12-17) — PSRAM enabled
-in `sdkconfig.defaults` plus the boot log; waits on the human gate (build the
-four envs, read `PSRAM: total=~8192 KB` on both boards, record the new
-`single_mcu` flash size in [STATUS.md](STATUS.md)).
+Current phase: **P1** (`feat/lvgl-core-integration`, the branch named in the §1
+phase table) — `components/ui_lvgl` owns the rig's single drawing task
+(`lvgl_port_start()` replaces `ui_producer_start()` at the `main/main.c`
+producer slot), LVGL is configured from Kconfig only, and the whole port is
+`PDL_UI_BACKEND_LVGL`-guarded (empty translation unit on V4: LVGL is **compiled**
+for V4 and **not linked** — see §0 "Compiled is not linked"). Bench label only
+-- no product face yet.
+
+**P1 rig gate: PASSED 2026-12-18** (`single_mcu_rig`, hooks off, 5-minute watch,
+no reset): `draw strips` with both 38,400 B buffers internal+DMA, `lvgl_task` on
+core 1 at prio 2 with a 10 ms period (1 tick of 10 ms), `LVGL 8.3.11 started:
+480x320, colour 16-bit, swap=0, full_refresh=0, strip 40 lines, tick 1 ms`,
+stack high-water **5528 B free of 8192** (~2.6 KB used) with the `no timer
+ready` wording, Wi-Fi / NTP / touch / audio / scheduler healthy on core 0, label
+on glass. Rig clean image: **1,467,489 B flash / 94,572 B RAM**. The first
+attempt the same day reset every ~7.4 s — the §0 zero-tick trap
+(`pdMS_TO_TICKS(5) == 0`), fixed on the branch before the passing run
+([STATUS.md](STATUS.md) "Phase 1 defect").
+
+**Still to check before the P1 PR merges** — the rest of the §1 P1 row, none of it
+covered by that bench run: `single_mcu_rig_test` shows no scratch-assert fire
+(§5); V4 (`single_mcu`) boots and renders through the old path unchanged, which
+rides on the same V4 bench run as the open P0 V4-unit PSRAM line; host suites
+pass. The rig gate above is the rig bench evidence and the V4 byte gate is the
+size evidence; neither is a V4 boot.
+
+**V4 byte gate re-baselined 2026-12-18: 1,322,425 B flash / 61,020 B RAM**
+(`single_mcu`, clean build whose clean printed no error). It **supersedes both
+earlier figures** — 1,324,249 / 61,004 (recorded at P0) and 1,323,433 / 61,020
+(recorded for P1 before the fix): both cleans printed `[WinError 32] The process
+cannot access the file ... .pio\build\single_mcu` and reported SUCCESS without
+removing the directory, so both builds carried stale objects. **The −1,008 B is
+stale-vs-clean, not a regression** (RAM unchanged at 61,020 B). Zero-LVGL
+evidence, all four re-runnable: `nm firmware.elf | grep '\blv_'` empty; no
+`.text.lv_*` / `.rodata.lv_*` in `chronolink_v4_os.map`; no
+`liblvgl__lvgl.a(` member extraction; only `LOAD …liblvgl__lvgl.a` /
+`LOAD …libui_lvgl.a` present. Any later move not explained the same way is a
+defect. **Measure clean builds only, and a clean that errors is invalid**
+(§0 "Gate numbers").
+
+**P0: merged, bench gate PASSED on the rig 2026-12-17**
+(`serial-logs/boot-COM11-20261217-171009.log`: `esp_psram: Found 8MB PSRAM
+device`, `Speed: 80MHz`, `SPI SRAM memory test OK`, `HAL_INIT: PSRAM: total=8192
+KB free=8180 KB`, Wi-Fi associated, NTP synced, display 480x320 and touch probe
+up, no panic). One P0 sub-item is still open **as its own item**: the same PSRAM
+line on the **V4 unit's** own serial
+([STATUS.md](STATUS.md) "Open item — V4-unit PSRAM confirmation"). It is not a
+P1 blocker (the rig is P1's bench) and it does not make the P0 gate "pending".
 
 Phase-by-phase status, the recorded flash numbers and the gate results live in
 [STATUS.md](STATUS.md) under "LVGL Migration Program (started 2026-12-17)".
