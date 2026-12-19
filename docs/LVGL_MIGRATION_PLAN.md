@@ -254,19 +254,24 @@ rides on the same V4 bench run as the open P0 V4-unit PSRAM line; host suites
 pass. The rig gate above is the rig bench evidence and the V4 byte gate is the
 size evidence; neither is a V4 boot.
 
-**V4 byte gate re-baselined 2026-12-18: 1,322,425 B flash / 61,020 B RAM**
-(`single_mcu`, clean build whose clean printed no error). It **supersedes both
-earlier figures** — 1,324,249 / 61,004 (recorded at P0) and 1,323,433 / 61,020
-(recorded for P1 before the fix): both cleans printed `[WinError 32] The process
-cannot access the file ... .pio\build\single_mcu` and reported SUCCESS without
-removing the directory, so both builds carried stale objects. **The −1,008 B is
-stale-vs-clean, not a regression** (RAM unchanged at 61,020 B). Zero-LVGL
-evidence, all four re-runnable: `nm firmware.elf | grep '\blv_'` empty; no
-`.text.lv_*` / `.rodata.lv_*` in `chronolink_v4_os.map`; no
-`liblvgl__lvgl.a(` member extraction; only `LOAD …liblvgl__lvgl.a` /
-`LOAD …libui_lvgl.a` present. Any later move not explained the same way is a
-defect. **Measure clean builds only, and a clean that errors is invalid**
-(§0 "Gate numbers").
+**V4 byte gate re-baselined for Phase 2a: 1,324,249 B flash / 61,004 B RAM**
+(`single_mcu`, clean build). **Size-identical to the P0 measurement** — V4 is
+back to its pre-LVGL footprint — and it is +1,824 B flash / −16 B RAM against
+the 2026-12-18 figure of 1,322,425 / 61,020, which is **superseded, not
+withdrawn**: the only V4-reachable structural change in Phase 2a is `ui_lvgl`'s
+`REQUIRES` gaining `svc_config`, `svc_prayer_engine_service`, `svc_time` and
+`hil`, which reorders archives in the link line (the elimination is recorded in
+[STATUS.md](STATUS.md) "Phase 2a change"). **Fonts are not why the image holds
+still:** `CONFIG_LV_FONT_MONTSERRAT_20/40=y` is on in V4's persisted config and
+the image carries no LVGL — nothing references the archive. Do not diverge V4's
+config from `sdkconfig.defaults` to "protect" the gate. Zero-LVGL evidence, all
+re-runnable: `nm firmware.elf | grep '\blv_'` empty; no `.text.lv_*` /
+`.rodata.lv_*` in `chronolink_v4_os.map`; no `liblvgl__lvgl.a(` member
+extraction; only `LOAD …liblvgl__lvgl.a` / `LOAD …libui_lvgl.a` present; and
+`nm firmware.elf | grep 'dm_refuse'` empty (Phase 2a's display-manager guard
+compiles out on V4). Any later move not explained the same way is a defect.
+**Measure clean builds only, and a clean that errors is invalid** (§0 "Gate
+numbers").
 
 **P0: merged, bench gate PASSED on the rig 2026-12-17**
 (`serial-logs/boot-COM11-20261217-171009.log`: `esp_psram: Found 8MB PSRAM

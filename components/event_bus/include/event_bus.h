@@ -134,7 +134,7 @@ bool event_bus_receive(event_t *evt, TickType_t timeout);
  * eviction, no event_bus_unsubscribe(). Capacity is therefore a compile-time
  * contract, so it lives here next to the list of rules it has to hold.
  *
- * The ten rules registered during boot, by owner:
+ * The eleven rules registered during boot, by owner:
  *
  *   svc_time                   EVENT_NETWORK_CONNECTED      (2)
  *                              EVENT_NETWORK_DISCONNECTED
@@ -146,20 +146,29 @@ bool event_bus_receive(event_t *evt, TickType_t timeout);
  *                              EVENT_PRAYER_TIMES_UPDATED
  *   svc_audio                  EVENT_PRAYER_TIME_REACHED     (1)
  *   ui_producer                EVENT_TOUCH_INPUT             (1)
+ *   ui_lvgl                    EVENT_PRAYER_TIMES_UPDATED    (1)
+ *
+ * The last one is rig-only (`PDL_UI_BACKEND_LVGL`, Phase 2b): lvgl_port_start()
+ * registers a queue owned by components/ui_lvgl and event_dispatch_task
+ * (core 0) only ever ENQUEUES the signal on it; the LVGL task on core 1 drains
+ * it and makes every lv_* call. It is therefore registered on the rig and not
+ * on V4 -- the budget below counts it either way, because the budget is the
+ * compile-time capacity of the table, not a per-board tally.
  *
  * Each one is registered once -- from a start() guarded by its own started
- * flag (ui_producer_start() by its task handle) -- and nothing in the tree
- * registers at run time. Six slots stay spare. Adding a rule means raising
- * EVENT_BUS_BOOT_SUBSCRIPTIONS in the same change, and the equality assert
- * below then forces the capacity up with it.
+ * flag (ui_producer_start() by its task handle, lvgl_port_start() by its
+ * display handle) -- and nothing in the tree registers at run time. Five slots
+ * stay spare. Adding a rule means raising EVENT_BUS_BOOT_SUBSCRIPTIONS in the
+ * same change, and the equality assert below then forces the capacity up with
+ * it (or the headroom down: 10 + 6 became 11 + 5 here, capacity unchanged).
  *
  * This budget has been wrong before: with 8 slots against 9 rules,
  * svc_scheduler's second rule was rejected at boot with a "table full" E
  * line in a log nobody read, until the table was raised to 16 on 2026-11-29.
  */
 #define EVENT_BUS_MAX_SUBSCRIBERS    16
-#define EVENT_BUS_BOOT_SUBSCRIPTIONS 10
-#define EVENT_BUS_BOOT_HEADROOM      6
+#define EVENT_BUS_BOOT_SUBSCRIPTIONS 11
+#define EVENT_BUS_BOOT_HEADROOM      5
 
 _Static_assert(EVENT_BUS_MAX_SUBSCRIBERS ==
                    EVENT_BUS_BOOT_SUBSCRIPTIONS + EVENT_BUS_BOOT_HEADROOM,

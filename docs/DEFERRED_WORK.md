@@ -339,7 +339,8 @@ and still pending (`bringup.md` Stage 3).
    created and checked a few lines earlier, all ten registrations from
    `s_started`-guarded `start()` functions, 16 slots). So no runtime path was
    invented. What changed: `EVENT_BUS_MAX_SUBSCRIBERS` moved to `event_bus.h`
-   beside a new `EVENT_BUS_BOOT_SUBSCRIPTIONS` (10) and a `_Static_assert`
+   beside a new `EVENT_BUS_BOOT_SUBSCRIPTIONS` (10 then; 11 since Phase 2b added
+   `ui_lvgl`'s rule, capacity still 16) and a `_Static_assert`
    making capacity == budget + headroom, plus the documented failure semantics
    and the essential / non-essential service split. Detail in `docs/STATUS.md`,
    "Event-bus subscribe failure policy".

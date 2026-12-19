@@ -201,6 +201,14 @@ uint32_t display_manager_get_panel_generation(void);
  * Producer API (callable from any task; the queue is the only shared state)
  * -------------------------------------------------------------------------- */
 
+/* Single-drawer contract (docs/LVGL_MIGRATION_PLAN.md section 5): on a board
+ * whose pin header sets PDL_UI_BACKEND_LVGL (pdl_pins_es3c40p.h), LVGL's task
+ * owns the panel and this function REFUSES every frame -- it returns false at
+ * once, logs one warning per boot and never touches the queue, so core1_task's
+ * pump has nothing to execute and keeps parking. The check is a compile-time
+ * fact inside display_manager.c (which includes pdl_pins.h); this header stays
+ * free of ESP-IDF headers, as display_faces_host_tests requires. On V4 the
+ * branch does not exist and the behaviour is the documented one below. */
 bool display_manager_submit_frame(const dm_frame_t *frame);
 
 /* --------------------------------------------------------------------------

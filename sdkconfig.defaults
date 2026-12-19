@@ -110,9 +110,23 @@ CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 # one label. Revisit only with a measured lv_mem_monitor() reading.
 # LV_BUILD_EXAMPLES is the one default that WOULD change behaviour (default y):
 # it compiles every LVGL example, so it is switched off here.
-# The two font lines restate LVGL's defaults and pin them: the default choice
-# LV_FONT_DEFAULT_MONTSERRAT_14 already selects LV_FONT_MONTSERRAT_14, and
-# pinning keeps a future default change from silently swapping the bench font.
+# The fonts: Montserrat 14 is LVGL's default (the default choice
+# LV_FONT_DEFAULT_MONTSERRAT_14 already selects it) and the line pins it so a
+# future default change cannot silently swap the face's card-name font. 20 and
+# 40 are NOT defaults -- they are the face's status line and clock
+# (components/ui_lvgl/src/ui_prayer_face.c names lv_font_montserrat_20 / _40 and
+# fails the build with a #error if either symbol is off, so a missing line here
+# is a one-line fix, not an undeclared-symbol puzzle in the LVGL headers).
+# LV_USE_FLEX is LVGL's default-on layout engine and the face's card row is a
+# flex row (lv_obj_set_flex_flow / lv_obj_set_flex_grow); it is left unpinned
+# here and asserted at compile time in ui_prayer_face.c instead.
+#
+# The two fonts are on in every persisted config, `sdkconfig.single_mcu` (V4)
+# included -- and the V4 image is still LVGL-free, because nothing references
+# the LVGL archive. Do NOT turn a font off in a persisted V4 config to "protect"
+# the V4 byte gate: the gate is about what links, not about what is configured,
+# and V4 diverging from this file would be drift for no benefit
+# (docs/STATUS.md "Phase 2a change").
 #
 # The two 480x40x2 B draw strips are heap_caps_malloc(MALLOC_CAP_INTERNAL |
 # MALLOC_CAP_DMA) in lvgl_port.c, not CONFIG_* -- no LVGL buffer size is a
@@ -132,6 +146,8 @@ CONFIG_LV_COLOR_DEPTH_16=y
 CONFIG_LV_MEM_SIZE_KILOBYTES=32
 CONFIG_LV_USE_LABEL=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_40=y
 CONFIG_LV_FONT_DEFAULT_MONTSERRAT_14=y
 # CONFIG_LV_BUILD_EXAMPLES is not set
 
