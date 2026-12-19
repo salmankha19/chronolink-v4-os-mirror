@@ -1,17 +1,23 @@
 # components/ui_lvgl/CMakeLists.txt
 #
-# App-band LVGL v8 owner (layer 6, LVGL_MIGRATION_PLAN.md P1/P2). Two sources:
-# lvgl_port.c (the port: task, draw strips, display driver, tick) and
-# ui_prayer_face.c (the product face, P2a). Each has its whole body under the
+# App-band LVGL v8 owner (layer 6, LVGL_MIGRATION_PLAN.md P1/P2). Three sources:
+# lvgl_port.c (the port: task, draw strips, display driver, tick),
+# ui_prayer_face.c (the product face, P2a/P2b/P2c-1) and ui_face_mode.c (Phase
+# 2c-1: the boot-time NVS read of the face layout and the pure ui_face_cmd()
+# dispatcher -- no LVGL call, no transport). Each has its whole body under the
 # board guard `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)` (set
-# only in pdl_pins_es3c40p.h), so on V4 both are empty translation units,
-# lvgl_port_start() is never called, nothing references either object and the
-# link pulls no member of the LVGL archive -- no LVGL code enters the V4 image.
+# only in pdl_pins_es3c40p.h), so on V4 all three are empty translation units,
+# lvgl_port_start() is never called, nothing references any of the objects and
+# the link pulls no member of the LVGL archive -- no LVGL code enters the V4 image.
 # (Measured in Phase 2a: the V4 image still moved by +1,824 B flash / -16 B RAM
 # against the previous measurement, because the extra REQUIRES entries below
 # reorder archives in the link line. That is link order, not code from this
 # component: `nm firmware.elf` has no lv_* and no dm_refuse symbol. See
-# docs/STATUS.md "Phase 2a change".) That empty-TU trick is the board switch;
+# docs/STATUS.md "Phase 2a change" -- a historical measurement: the V4 gate was
+# reformed 2026-12-19, so the hard invariant is `nm` EMPTY for
+# '\blv_|dm_refuse|ui_prayer_face|ui_face_' and the byte figure is a band
+# (centre 1,324,249 / 61,020, +/-2 KB / +/-64 B); docs/STATUS.md "V4 gate --
+# reformed 2026-12-19".) That empty-TU trick is the board switch;
 # nothing here is conditional.
 #
 # svc_prayer_engine_service is a REQUIRES entry (P2a) for the payload type the
@@ -19,7 +25,7 @@
 # SVC_CONFIG_PRAYER_* order the five cards are laid out in, and svc_time for the
 # clock the task reads (svc_time_get_epoch): app band calls services downward,
 # the direction the layer order allows. All three are include paths only on V4,
-# where both objects are empty and nothing links against them.
+# where all three objects are empty and nothing links against them.
 #
 # `hil` is here for the same reason ui_producer lists it: svc_time.h includes
 # rtc_api.h, so the include path has to be in this component's set. P2b also
@@ -33,8 +39,20 @@
 # one (10 -> 11, headroom 6 -> 5, capacity unchanged at 16), which is a
 # compile-time constant only -- the V4 binary is not meant to move. Adding a
 # REQUIRES entry DOES reorder the archives on the V4 link line, so any V4 byte
-# delta from this change has to be explained the same way Phase 2a's was
-# (docs/STATUS.md "Phase 2a change").
+# delta from this change is attributed the way Phase 2a's was (docs/STATUS.md
+# "Phase 2a change"); under the reformed V4 gate (2026-12-19) that delta is a
+# band, not an exact pair -- the hard invariant is `nm` empty for the four
+# prefixes, docs/STATUS.md "V4 gate -- reformed 2026-12-19".
+#
+# `nvs_flash` is Phase 2c-1 and the only REQUIRES entry that change adds:
+# ui_face_mode.c reads and writes the face layout as NVS "ui_lvgl"/"face"
+# (ui_face_mode.h) and is the only file in this component that names NVS. NVS
+# is initialised by boot_manager_init() long before lvgl_port_start(), so
+# nothing here initialises it and the dependency is the API header only. No
+# console, line-reading or transport component is listed: ui_face_cmd() is a
+# pure dispatcher with no caller in this release (docs/DEFERRED_WORK.md,
+# "face-selection transport deferred"). Like the entries above it, it reorders
+# the archives on the V4 link line at most -- all three objects are empty there.
 #
 # The managed dependency is declared in idf_component.yml beside this file
 # (lvgl/lvgl ~8.3, unconditional). It is NOT switched per board: no -D BOARD_*
@@ -49,7 +67,7 @@
 # compile-time gates, not by a CMake define (section 5).
 
 idf_component_register(
-    SRCS "src/lvgl_port.c" "src/ui_prayer_face.c"
+    SRCS "src/lvgl_port.c" "src/ui_prayer_face.c" "src/ui_face_mode.c"
     INCLUDE_DIRS "include"
     REQUIRES
         chronolink_hal
@@ -62,6 +80,7 @@ idf_component_register(
         heap
         hil
         log
+        nvs_flash
         svc_config
         svc_prayer_engine_service
         svc_time

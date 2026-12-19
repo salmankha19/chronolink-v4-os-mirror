@@ -48,14 +48,20 @@ renegotiate any rule in `.clinerules`:
   by hand, confirm it is gone, then build. **Never record a gate number from a
   run whose clean printed an error**, and never compare an incremental number
   with a gate. (2026-12-18: two earlier `single_mcu` figures were withdrawn this
-  way — [STATUS.md](STATUS.md) "V4 byte gate".)
+  way — [STATUS.md](STATUS.md) "V4 byte gate".) A recorded number is a
+  measurement, not a pass/fail: the V4 gate reformed 2026-12-19 is a hard `nm`
+  invariant plus a byte band — [STATUS.md](STATUS.md) "V4 gate — reformed
+  2026-12-19".
 - **Compiled is not linked.** The V4 exemption for LVGL is the **empty
   translation unit**, not a build exclusion: `lvgl__lvgl` is compiled and
   archived for `single_mcu` as well, and nothing is extracted from the archive.
   Settle a V4 size question with those checks — `nm firmware.elf | grep
   '\blv_'` empty, no `.text.lv_*` / `.rodata.lv_*` in the map, no
   `liblvgl__lvgl.a(` member, only `LOAD …liblvgl__lvgl.a` /
-  `LOAD …libui_lvgl.a` — never with the byte count alone.
+  `LOAD …libui_lvgl.a` — never with the byte count alone. The `nm` check is the
+  V4 gate's hard invariant (zero tolerance); the byte figure is a band of
+  +/-2 KB flash / +/-64 B RAM around 1,324,249 / 61,020, every move attributed
+  — [STATUS.md](STATUS.md) "V4 gate — reformed 2026-12-19".
 
 What LVGL buys, and why the phases exist: anti-aliased fonts at final sizes
 (retiring the 8x8 integer glyphs and the `<=16` commands-per-frame budget of
@@ -251,25 +257,47 @@ attempt the same day reset every ~7.4 s — the §0 zero-tick trap
 covered by that bench run: `single_mcu_rig_test` shows no scratch-assert fire
 (§5); V4 (`single_mcu`) boots and renders through the old path unchanged, which
 rides on the same V4 bench run as the open P0 V4-unit PSRAM line; host suites
-pass. The rig gate above is the rig bench evidence and the V4 byte gate is the
-size evidence; neither is a V4 boot.
+pass. The rig gate above is the rig bench evidence and the V4 gate (reformed
+2026-12-19: `nm` invariant + byte band) is the size evidence; neither is a V4
+boot.
 
 **V4 byte gate re-baselined for Phase 2a: 1,324,249 B flash / 61,004 B RAM**
-(`single_mcu`, clean build). **Size-identical to the P0 measurement** — V4 is
-back to its pre-LVGL footprint — and it is +1,824 B flash / −16 B RAM against
+(`single_mcu`, clean build) — a historical measurement; under the 2026-12-19
+reform this pair sits inside the band (centre 1,324,249 / 61,020).
+**Size-identical to the P0 measurement** — V4 is back to its pre-LVGL footprint
+— and it is +1,824 B flash / −16 B RAM against
 the 2026-12-18 figure of 1,322,425 / 61,020, which is **superseded, not
 withdrawn**: the only V4-reachable structural change in Phase 2a is `ui_lvgl`'s
 `REQUIRES` gaining `svc_config`, `svc_prayer_engine_service`, `svc_time` and
 `hil`, which reorders archives in the link line (the elimination is recorded in
 [STATUS.md](STATUS.md) "Phase 2a change"). **Fonts are not why the image holds
-still:** `CONFIG_LV_FONT_MONTSERRAT_20/40=y` is on in V4's persisted config and
-the image carries no LVGL — nothing references the archive. Do not diverge V4's
+still:** the font lines (`CONFIG_LV_FONT_MONTSERRAT_16/20/40=y` in
+`sdkconfig.defaults`; 16 added 2026-12-19 for the 12-hour jamat row) are on in
+the configuration and the image carries no LVGL — nothing references the
+archive. Do not diverge V4's
 config from `sdkconfig.defaults` to "protect" the gate. Zero-LVGL evidence, all
 re-runnable: `nm firmware.elf | grep '\blv_'` empty; no `.text.lv_*` /
 `.rodata.lv_*` in `chronolink_v4_os.map`; no `liblvgl__lvgl.a(` member
 extraction; only `LOAD …liblvgl__lvgl.a` / `LOAD …libui_lvgl.a` present; and
 `nm firmware.elf | grep 'dm_refuse'` empty (Phase 2a's display-manager guard
-compiles out on V4). Any later move not explained the same way is a defect.
+compiles out on V4).
+
+**V4 gate reformed 2026-12-19 (Phase 2c-1)** — replaces the exact-byte rule
+(and the "any later move is a defect" wording). a. HARD INVARIANT (zero
+tolerance): `nm` on the `single_mcu` `firmware.elf` must be EMPTY for
+`\blv_|dm_refuse|ui_prayer_face|ui_face_`; any hit = STOP. b. BYTE BAND (smoke
+alarm, not a fail): centre 1,324,249 B flash / 61,020 B RAM, +/-2 KB flash /
++/-64 B RAM; outside -> investigate with a map diff, not an automatic
+rejection. c. ATTRIBUTION: every move is explained (link order / config / new
+code) and recorded; RAM moving is the stronger signal (new V4 statics). Five
+clean measurements (1,324,249/61,004 P0 + 2a; 1,322,425/61,020 P1 clean;
+1,322,593/61,036 2b; 1,323,153/61,020 2c-1 initial; 1,324,249/61,020 2c-1 fix
+round) — spread 1,824 B flash / 32 B RAM — [STATUS.md](STATUS.md) "V4 gate —
+reformed 2026-12-19". Rig band re-centred 2026-12-19 (Phase 2c-1 fit
+addendum): 1,585,641 B flash / 95,260 B RAM (+/-8 KB flash / +/-64 B RAM; +408
+B flash / +16 B RAM over the font-16 build 1,585,233 / 95,244 — superseded,
+number kept: fit/heap log helpers, format strings, log-once flags; before that
+1,570,361 / 95,228, +14,872 B flash / +16 B RAM).
 **Measure clean builds only, and a clean that errors is invalid** (§0 "Gate
 numbers").
 

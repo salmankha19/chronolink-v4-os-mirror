@@ -4,7 +4,11 @@
  * LVGL_MIGRATION_PLAN.md P2: the panel is the product screen -- deep navy
  * background, a large 12-hour clock with the Gregorian and Hijri dates beside
  * it, a solar-status line, temperature / humidity chips, and a row of five
- * prayer cards carrying their adhan times.
+ * prayer cards. Phase 2c-1 gives the cards two layouts, chosen at boot by
+ * ui_face_mode_load() (ui_face_mode.h) and passed to ui_prayer_face_init():
+ * UI_FACE_ADHAN (one adhan time per card) and UI_FACE_IQAMAH (the jamat time
+ * large with the adhan beneath it); the status machine runs on the matching
+ * anchors.
  *
  * Where the data comes from: nothing in this file calls a service. lvgl_port.c
  * reads svc_time (the clock, 200 ms poll), drains the prayer-times signal queue
@@ -30,6 +34,7 @@
 #if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
 
 #include "ui_prayer_face.h"
+#include "ui_face_mode.h"  /* ui_face_mode_t: the layout this boot asked for */
 #include "svc_config.h"   /* SVC_CONFIG_PRAYER_*: the card order */
 
 #include "esp_log.h"
@@ -76,8 +81,36 @@ static const char *TAG = "ui_prayer";
 #define FACE_CHIP_HUM_Y       126
 #define FACE_CARD_ROW_H        84
 #define FACE_CARD_ROW_BOTTOM   14
+#define FACE_CARD_GAP           4          /* column gap between the cards */
+#define FACE_CARD_PAD_H         2          /* horizontal pad inside a card */
+#define FACE_CARD_PAD_V         6          /* vertical pad inside a card */
 #define FACE_CARD_NAME_Y        2          /* the name label inside a card */
-#define FACE_CARD_TIME_Y       22          /* the adhan time label under it */
+#define FACE_CARD_TIME_Y       22          /* ADHAN layout: the adhan time label */
+/* IQAMAH layout rows: the jamat at Montserrat 16 (line box 18 px) and the
+ * adhan beneath it at Montserrat 14 (line box 16 px). The card's inner height
+ * is 84 - 2*6 (pad) - 2*1 (border) = 70 px, so 45 + 16 = 61 fits with room; the
+ * name label's box ends at about y=18 and the jamat's digit tops start inside
+ * its own line box, so the two rows read as separate lines.
+ *
+ * Why the horizontal numbers are what they are (measured, not guessed). Both
+ * layouts print 12-hour times; over all 1,440 "H:MM AM/PM" strings, measured
+ * in the shipped font data with the per-glyph arithmetic
+ * lv_font_get_glyph_dsc_fmt_txt() + lv_txt_get_width() do ((adv_w + kern + 8)
+ * >> 4, summed), the widest is 74 px at Montserrat 16 ("10:00 AM", "10:04 AM",
+ * "10:40 AM", "10:44 AM" tie), 82 px at 18, 91 px at 20 and 63 px at 14
+ * ("10:48 AM"; "10:00 AM" is 62 px there). The
+ * flex row's real card widths (lv_flex.c: grow_unit = grow_max / grow_sum,
+ * remainder to the last card) with the original pad 6 / gap 8 were
+ * 81,81,82,82,82 px, so the content width (lv_obj_get_content_width: width -
+ * pad_left - pad_right - 2*border, and the highlighted card's border is 2 px)
+ * was 67/68 px, 65/66 highlighted: only Montserrat 14 fitted, nothing >= 16.
+ * Padding 2 and gap 4 give cards of 84,85,85,85,85 px -> content 78/79 px at
+ * rest and 76/77 px highlighted: Montserrat 16 (74 px worst case) fits with
+ * the required 2 px margin even on the narrowest (Fajr) card, and Montserrat
+ * 18 (82 px) still does not. That is why sdkconfig.defaults sets
+ * CONFIG_LV_FONT_MONTSERRAT_16=y: it is the largest size the card can hold. */
+#define FACE_CARD_JAMAT_Y      20          /* IQAMAH layout: jamat time row */
+#define FACE_CARD_ADHAN_Y      45          /* IQAMAH layout: adhan time row */
 
 /* Longest dynamic strings, each asserted against its format below. The source
  * stays pure ASCII: the two non-ASCII glyphs the face needs (U+2022 the bullet
@@ -89,19 +122,38 @@ static const char *TAG = "ui_prayer";
  * that range and would render as a missing glyph, which is why the bullet is
  * used instead. */
 #define FACE_STATUS_TEXT_MAX   48          /* "Maghrib <dot> 1h 59m elapsed" */
-#define FACE_DATE_TEXT_MAX     20          /* "Sat 16 Dec 2026" + slack */
+#define FACE_DATE_TEXT_MAX     24          /* "17 Dhul Hijjah 1448 AH" + slack */
 #define FACE_TIME_TEXT_MAX     16          /* "12:59 PM" and "-0.4 C" both fit */
 #define FACE_CLOCK_TEXT_MAX    16          /* "12:59:59 PM" + NUL */
 
+/* The widest string each card row can print -- the figures the fit log at the
+ * end of init measures at run time -- and the margin the rows must keep. Both
+ * come from enumerating all 1,440 "H:MM AM/PM" strings against the shipped
+ * font data with the per-glyph arithmetic lv_font_get_glyph_dsc_fmt_txt() and
+ * lv_txt_get_width() do ((adv_w + kern + 8) >> 4 per glyph, summed):
+ *   Montserrat 16  "10:00 AM" (= "10:04 AM", "10:40 AM", "10:44 AM") = 74 px
+ *   Montserrat 14  "10:48 AM" (= "10:48 PM")                          = 63 px
+ * FACE_FIT_MARGIN_MIN is the 2 px the 16 px jamat row was chosen to have on
+ * the narrowest (Fajr, highlighted) card, see FACE_CARD_PAD_H above;
+ * face_log_fit() warns below it. */
+#define FACE_JAMAT_WORST_STR   "10:00 AM"  /* 74 px at Montserrat 16 */
+#define FACE_ADHAN_WORST_STR   "10:48 AM"  /* 63 px at Montserrat 14 */
+#define FACE_FIT_MARGIN_MIN    2
+
 /* --- Compile-time gates on the fonts this face names ---------------------- */
 
-/* Three sizes, all from Kconfig (sdkconfig.defaults, LVGL's own entries):
- * 40 for the clock, 20 for the status line, 14 for the card names. LVGL's
- * Kconfig defaults only Montserrat 14, so naming a size that is off would be
- * an undeclared symbol; the error here says which CONFIG_ line is missing
- * instead of leaving a bare "lv_font_montserrat_40 undeclared". */
+/* Four sizes, all from Kconfig (sdkconfig.defaults, LVGL's own entries):
+ * 40 for the clock, 20 for the status line, 16 for the jamat row (the largest
+ * size that fits the measured card, see FACE_CARD_PAD_H above), 14 for the
+ * card names and the adhan times. LVGL's Kconfig defaults only Montserrat 14,
+ * so naming a size that is off would be an undeclared symbol; the error here
+ * says which CONFIG_ line is missing instead of leaving a bare
+ * "lv_font_montserrat_40 undeclared". */
 #if !LV_FONT_MONTSERRAT_14
-#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_14=y (card names)"
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_14=y (card names, adhan)"
+#endif
+#if !LV_FONT_MONTSERRAT_16
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_16=y (jamat row)"
 #endif
 #if !LV_FONT_MONTSERRAT_20
 #error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_20=y (status line)"
@@ -135,7 +187,8 @@ static lv_obj_t     *s_chip_temp = NULL;
 static lv_obj_t     *s_chip_hum = NULL;
 static lv_obj_t     *s_card[SVC_CONFIG_PRAYER_COUNT];
 static lv_obj_t     *s_card_name[SVC_CONFIG_PRAYER_COUNT];
-static lv_obj_t     *s_card_time[SVC_CONFIG_PRAYER_COUNT];
+static lv_obj_t     *s_card_time[SVC_CONFIG_PRAYER_COUNT];   /* adhan, or jamat */
+static lv_obj_t     *s_card_sub[SVC_CONFIG_PRAYER_COUNT];    /* adhan in IQAMAH */
 
 /* The text already on the glass. lv_label_set_text() reallocates and
  * invalidates the object even when the new string is identical (lv_label.c
@@ -150,7 +203,23 @@ static char s_hijri_text[FACE_DATE_TEXT_MAX];
 static char s_temp_text[FACE_TIME_TEXT_MAX];
 static char s_hum_text[FACE_TIME_TEXT_MAX];
 static char s_card_time_text[SVC_CONFIG_PRAYER_COUNT][FACE_TIME_TEXT_MAX];
+static char s_card_sub_text[SVC_CONFIG_PRAYER_COUNT][FACE_TIME_TEXT_MAX];
 static bool s_off_task_logged = false;
+
+/* The layout. s_requested_mode is what ui_prayer_face_init() was given and
+ * never changes; s_layout_mode is what is on the glass right now, which is the
+ * requested mode except while an IQAMAH boot is degraded to ADHAN because the
+ * snapshot set no jamat at all (face_layout_choose). Both update paths read
+ * s_layout_mode only -- it is the answer, the request is the input. */
+static ui_face_mode_t s_requested_mode = UI_FACE_ADHAN;
+static ui_face_mode_t s_layout_mode = UI_FACE_ADHAN;
+static bool     s_iqamah_degraded_logged = false;
+
+/* One warning per boot per prayer for a jamat that fails the validity check
+ * (face_jamat_valid), and one for a payload whose Hijri month name is empty
+ * and falls back to the numeric date. */
+static bool     s_jamat_rejected_logged[SVC_CONFIG_PRAYER_COUNT];
+static bool     s_hijri_numeric_logged = false;
 
 /* The snapshot the cards and the status line are currently drawn from, and
  * whether it can be used at all (see face_times_usable()). Kept so the status
@@ -179,17 +248,33 @@ static const char *const s_prayer_name[SVC_CONFIG_PRAYER_COUNT] = {
     "Fajr", "Dhuhr", "Asr", "Maghrib", "Isha",
 };
 
+/* Lower-case prayer and window-end names for the jamat-rejection warnings, in
+ * the same svc_config_prayer_t order, so the line reads as the sentence it is:
+ * "fajr jamat 07:58 >= sunrise 07:52 - rejected (Qaza); showing adhan". The
+ * end names are the ones face_adhan_and_end() assigns to each prayer. */
+static const char *const s_prayer_key[SVC_CONFIG_PRAYER_COUNT] = {
+    "fajr", "dhuhr", "asr", "maghrib", "isha",
+};
+static const char *const s_window_end_key[SVC_CONFIG_PRAYER_COUNT] = {
+    "sunrise", "asr", "maghrib", "isha", "midnight",
+};
+
 /* "12:59:59 PM" is 11 characters plus the NUL; the buffer is one macro so the
  * assert and the declaration cannot drift. */
 _Static_assert(FACE_CLOCK_TEXT_MAX >= 12,
                "the clock line needs 11 characters and the terminator");
 _Static_assert(FACE_TIME_TEXT_MAX >= 9,
                "\"12:59 PM\" is 8 characters and the terminator");
+_Static_assert(sizeof FACE_JAMAT_WORST_STR <= FACE_TIME_TEXT_MAX &&
+               sizeof FACE_ADHAN_WORST_STR <= FACE_TIME_TEXT_MAX,
+               "the worst-case time strings must fit the card buffer");
+_Static_assert(FACE_DATE_TEXT_MAX >= 23,
+               "\"17 Dhul Hijjah 1448 AH\" is 22 characters and the terminator");
 
 /* Placeholders: what the glass shows before the first valid value arrives.
  * Never a sentinel, never a zero that could be read as a measurement. */
 #define FACE_DATE_PLACEHOLDER   "--- -- --- ----"
-#define FACE_HIJRI_PLACEHOLDER  "--/--/----"
+#define FACE_HIJRI_PLACEHOLDER  "--- --- ---- AH"
 #define FACE_CARD_PLACEHOLDER   "--:--"
 #define FACE_STATUS_PLACEHOLDER "Waiting for prayer times"
 
@@ -242,6 +327,7 @@ static esp_err_t face_abort(lv_obj_t *scr, const char *what)
         s_card[i] = NULL;
         s_card_name[i] = NULL;
         s_card_time[i] = NULL;
+        s_card_sub[i] = NULL;
     }
     return ESP_ERR_NO_MEM;
 }
@@ -306,6 +392,84 @@ static void face_log_screen_identity(lv_obj_t *scr, lv_disp_t *disp,
     }
 }
 
+/* --- Measured fit and heap: logged once at the end of init ----------------- */
+
+/* The jamat row is the tightest text on the face: the widest 12-hour string
+ * (FACE_JAMAT_WORST_STR) at Montserrat 16 against the content width of the
+ * NARROWEST card WHEN IT IS HIGHLIGHTED. face_apply_highlight() gives the
+ * active / next card a 2 px border where the tree was built with 1 px, so the
+ * highlighted content width is what lv_obj_get_content_width() reports here
+ * (width - pad_left - pad_right - 2*1) minus the 2 px the wider border takes:
+ * 78/79 -> 76/77 px on the 84/85 px flex cards (FACE_CARD_PAD_H). The line is
+ * ESP_LOGI with the numbers the bench record quotes, and an ESP_LOGW below
+ * FACE_FIT_MARGIN_MIN -- a margin under 2 px means a wider glyph in a future
+ * font subset (or a pad change) would clip on the glass, so it must read as a
+ * warning, not an info. Both strings are measured with lv_txt_get_size(), the
+ * same call lv_label_refr_text() makes, at the fonts the rows use. Read after
+ * lv_obj_update_layout(): the flex grow widths do not exist until the layout
+ * has run, and a card read before it would not have its final width. */
+static void face_log_fit(lv_obj_t *row)
+{
+    lv_obj_update_layout(row);
+
+    lv_coord_t narrowest = LV_COORD_MAX;
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        if (s_card[i] == NULL) {
+            continue;
+        }
+        const lv_coord_t hi = lv_obj_get_content_width(s_card[i]) - 2;
+        if (hi < narrowest) {
+            narrowest = hi;
+        }
+    }
+    if (narrowest == LV_COORD_MAX) {
+        return;
+    }
+
+    lv_point_t jamat;
+    lv_txt_get_size(&jamat, FACE_JAMAT_WORST_STR, &lv_font_montserrat_16, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_point_t adhan;
+    lv_txt_get_size(&adhan, FACE_ADHAN_WORST_STR, &lv_font_montserrat_14, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+
+    const int jamat_margin = (int)narrowest - (int)jamat.x;
+    const int adhan_margin = (int)narrowest - (int)adhan.x;
+
+    ESP_LOGI(TAG, "jamat fit: worst %d px vs content %d px (margin %d)",
+             (int)jamat.x, (int)narrowest, jamat_margin);
+    if (jamat_margin < FACE_FIT_MARGIN_MIN) {
+        ESP_LOGW(TAG, "jamat fit: margin %d px < %d px: \"%s\" at Montserrat 16 "
+                      "will clip on the narrowest highlighted card (logged "
+                      "once at init)", jamat_margin, FACE_FIT_MARGIN_MIN,
+                 FACE_JAMAT_WORST_STR);
+    }
+    ESP_LOGI(TAG, "adhan fit: worst %d px vs content %d px (margin %d)",
+             (int)adhan.x, (int)narrowest, adhan_margin);
+    if (adhan_margin < FACE_FIT_MARGIN_MIN) {
+        ESP_LOGW(TAG, "adhan fit: margin %d px < %d px: \"%s\" at Montserrat 14 "
+                      "will clip on the narrowest highlighted card (logged "
+                      "once at init)", adhan_margin, FACE_FIT_MARGIN_MIN,
+                 FACE_ADHAN_WORST_STR);
+    }
+}
+
+/* Free bytes left in the LVGL heap (CONFIG_LV_MEM_SIZE_KILOBYTES) after the
+ * tree is built. Logged once, free first: Phase 2c-2's hot swap briefly holds
+ * two faces' widgets before the old screen's children are deleted, and this is
+ * the headroom that swap has to fit in. Read here, at the end of init, so the
+ * figure is the settled tree's, not one taken mid-build. */
+static void face_log_heap(void)
+{
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    ESP_LOGI(TAG, "lvgl heap: free %lu B of %lu B (biggest block %lu B, "
+                  "used %u%%, frag %u%%, %lu allocs)",
+             (unsigned long)mon.free_size, (unsigned long)mon.total_size,
+             (unsigned long)mon.free_biggest_size, (unsigned)mon.used_pct,
+             (unsigned)mon.frag_pct, (unsigned long)mon.used_cnt);
+}
+
 /* --- Text helpers --------------------------------------------------------- */
 
 /* Draw only when the text changed: lv_label_set_text() reallocates the label's
@@ -365,6 +529,108 @@ static void face_format_hhmm12(uint32_t sec_of_day, char *out, size_t out_sz)
              (h24 < 12u) ? "AM" : "PM");
 }
 
+/* 24-hour HH:MM from seconds since local midnight -- the form the jamat
+ * rejection warnings print (face_jamat_valid): zero-padded and unambiguous
+ * without a meridiem. Nothing on the glass uses it; both card layouts are
+ * 12-hour like the clock. Night times past midnight show their wall-clock
+ * hour, as face_format_hhmm12() does. */
+static void face_format_hhmm24(uint32_t sec_of_day, char *out, size_t out_sz)
+{
+    const unsigned tod = (unsigned)(sec_of_day % FACE_DAY_SEC);
+    snprintf(out, out_sz, "%02u:%02u", tod / 3600u, (tod % 3600u) / 60u);
+}
+
+/* The latest a Fajr jamat may start, measured back from sunrise: the fard
+ * must finish before the sun rises, because a Fajr jamat at or after sunrise
+ * would lead a Qaza prayer as ada. 10 minutes (600 s) by default; override at
+ * build time with -DFAJR_JAMAT_MARGIN_SEC=<seconds>. Not a Kconfig entry:
+ * this is the rig-only face's fiqh margin, not a board or product knob. */
+#ifndef FAJR_JAMAT_MARGIN_SEC
+#define FAJR_JAMAT_MARGIN_SEC 600u
+#endif
+
+/* The adhan times and the window ends of the held snapshot, in
+ * svc_config_prayer_t order, in ONE place so the status machine, the layout
+ * choice and the jamat validation cannot disagree about where a window ends:
+ *
+ *   Fajr: sunrise, Dhuhr: asr, Asr: maghrib, Maghrib: isha, Isha: midnight_sec
+ *
+ * (midnight_sec is the Islamic midnight the engine computes; Isha's window is
+ * [isha, midnight_sec), NOT the next day's Fajr.) These are the ends the
+ * ADHAN layout's status machine has used since Phase 2b. */
+static void face_adhan_and_end(uint32_t *adhan, uint32_t *end)
+{
+    adhan[SVC_CONFIG_PRAYER_FAJR]    = s_times.fajr_sec;
+    adhan[SVC_CONFIG_PRAYER_DHUHR]   = s_times.dhuhr_sec;
+    adhan[SVC_CONFIG_PRAYER_ASR]     = s_times.asr_sec;
+    adhan[SVC_CONFIG_PRAYER_MAGHRIB] = s_times.maghrib_sec;
+    adhan[SVC_CONFIG_PRAYER_ISHA]    = s_times.isha_sec;
+
+    end[SVC_CONFIG_PRAYER_FAJR]    = s_times.sunrise_sec;
+    end[SVC_CONFIG_PRAYER_DHUHR]   = s_times.asr_sec;
+    end[SVC_CONFIG_PRAYER_ASR]     = s_times.maghrib_sec;
+    end[SVC_CONFIG_PRAYER_MAGHRIB] = s_times.isha_sec;
+    end[SVC_CONFIG_PRAYER_ISHA]    = s_times.midnight_sec;
+}
+
+/* Whether prayer `p`'s jamat in the held snapshot may be used as an anchor or
+ * drawn as a time:
+ *
+ *   valid := jamat set && jamat >= adhan(p) && jamat < window_end(p)
+ *   Fajr   := also jamat <= sunrise - FAJR_JAMAT_MARGIN_SEC
+ *
+ * window_end() is the end the ADHAN layout's status machine uses
+ * (face_adhan_and_end). An unset sentinel and an invalid value are treated
+ * IDENTICALLY: never an anchor, never a countdown target, never rendered --
+ * the card shows the adhan in its primary row instead. A jamat is never
+ * clamped or adjusted here: a value outside its window is a configuration
+ * error and is reported once per boot per prayer with both times in 24-hour
+ * HH:MM. The caller has checked s_times_ok, so adhan and end are real times
+ * and end > adhan. */
+static bool face_jamat_valid(unsigned p, const uint32_t *adhan,
+                             const uint32_t *end)
+{
+    if (p >= (unsigned)SVC_CONFIG_PRAYER_COUNT) {
+        return false;
+    }
+    const uint32_t jamat = s_times.jamat_sec[p];
+    if (!face_time_set(jamat)) {
+        return false;                        /* unset: silent */
+    }
+    const uint32_t a = adhan[p];
+    const uint32_t e = end[p];
+    bool ok = (jamat >= a) && (jamat < e);
+    if (ok && p == (unsigned)SVC_CONFIG_PRAYER_FAJR) {
+        ok = (e >= FAJR_JAMAT_MARGIN_SEC) &&
+             (jamat <= e - FAJR_JAMAT_MARGIN_SEC);
+    }
+    if (!ok && !s_jamat_rejected_logged[p]) {
+        s_jamat_rejected_logged[p] = true;
+        char jb[8], ab[8], eb[8];
+        face_format_hhmm24(jamat, jb, sizeof jb);
+        face_format_hhmm24(a, ab, sizeof ab);
+        face_format_hhmm24(e, eb, sizeof eb);
+        if (jamat < a) {
+            ESP_LOGW(TAG, "%s jamat %s < adhan %s - rejected; showing adhan",
+                     s_prayer_key[p], jb, ab);
+        } else if (jamat >= e) {
+            if (p == (unsigned)SVC_CONFIG_PRAYER_FAJR) {
+                ESP_LOGW(TAG, "fajr jamat %s >= sunrise %s - rejected "
+                              "(Qaza); showing adhan", jb, eb);
+            } else {
+                ESP_LOGW(TAG, "%s jamat %s >= %s %s - rejected; showing "
+                              "adhan", s_prayer_key[p], jb,
+                         s_window_end_key[p], eb);
+            }
+        } else {
+            ESP_LOGW(TAG, "fajr jamat %s within %u min of sunrise %s - "
+                          "rejected (Qaza); showing adhan", jb,
+                     (unsigned)(FAJR_JAMAT_MARGIN_SEC / 60u), eb);
+        }
+    }
+    return ok;
+}
+
 /* One decimal, in integer arithmetic: no float formatter is assumed (the build
  * is picolibc with no CONFIG_LIBC_NEWLIB, and the legacy face never printed a
  * float either), and a tenth of a degree is the reading's own resolution. The
@@ -382,21 +648,36 @@ static void face_format_temp(float c, char *out, size_t out_sz)
 /* --- The solar state machine ---------------------------------------------- */
 
 /* The status line and the card highlight, from the snapshot and the local
- * time-of-day. Five windows, in svc_config_prayer_t order:
+ * time-of-day. Five windows, in svc_config_prayer_t order, opening at the
+ * layout's anchor -- the adhan in UI_FACE_ADHAN, the jamat in UI_FACE_IQAMAH --
+ * and ending at the next prayer's adhan:
  *
- *   Fajr    [fajr_sec,    sunrise_sec)   -- Fajr ends at sunrise
- *   Dhuhr   [dhuhr_sec,   asr_sec)
- *   Asr     [asr_sec,     maghrib_sec)
- *   Maghrib [maghrib_sec, isha_sec)
- *   Isha    [isha_sec,    midnight_sec)  -- Isha ends at Islamic midnight
+ *   Fajr    [anchor_fajr,    sunrise_sec)   -- Fajr ends at sunrise
+ *   Dhuhr   [anchor_dhuhr,   asr_sec)
+ *   Asr     [anchor_asr,     maghrib_sec)
+ *   Maghrib [anchor_maghrib, isha_sec)
+ *   Isha    [anchor_isha,    midnight_sec)  -- Isha ends at Islamic midnight
  *
- * The zawal band [zawal_start_sec, dhuhr_sec) suspends all of it. Inside a
- * window the line shows the elapsed time ("Dhuhr <dot> 15m elapsed"), except in
- * its last 30 minutes where it switches to the countdown to the next adhan
- * ("Next Asr in 25m"); outside every window it is that countdown. Before Fajr
- * and after Islamic midnight the next adhan is Fajr -- today's, or today's +
- * 24 h once it has passed, the same wrap the legacy face uses
- * (ui_producer.c:732-737), because the payload carries no tomorrow_fajr field.
+ * In UI_FACE_IQAMAH a prayer whose jamat is unset (jamat_sec == UINT32_MAX, or
+ * a value face_time_set() rejects) or fails face_jamat_valid() -- outside
+ * [adhan, window_end), or a Fajr jamat inside FAJR_JAMAT_MARGIN_SEC of sunrise
+ * -- has no anchor: it is skipped -- never active, never a countdown target --
+ * and the line moves to the next prayer that has a valid one. A face with no
+ * valid jamat at all is degraded to the ADHAN layout by face_layout_choose(),
+ * so nothing usable is drawn and described as the adhan face instead of empty
+ * jamat cards.
+ *
+ * The zawal band [zawal_start_sec, dhuhr_sec) suspends all of it in both
+ * layouts: the band is the sun's, and its upper bound stays the Dhuhr ADHAN so
+ * an unset jamat cannot switch the guard off. Inside a window the line shows the
+ * elapsed time ("Dhuhr <dot> 15m elapsed"), except in its last 30 minutes where
+ * it switches to the countdown to the next window's opening anchor ("Next Asr
+ * in 25m"); outside every window it is that countdown. Before Fajr and after
+ * Islamic midnight the next anchor is the first set one -- Fajr in the adhan
+ * layout, the first prayer with a valid jamat in the iqamah layout -- today's,
+ * or
+ * today's + 24 h once it has passed, the same wrap the legacy face uses
+ * (ui_producer.c:732-737), because the payload carries no tomorrow field.
  *
  * Two payload fields are used as the engine defines them, never recomputed:
  *   - midnight_sec IS the Islamic midnight: sunset + (fajr + 24 h - sunset) / 2,
@@ -432,6 +713,33 @@ static void face_countdown_text(char *out, size_t out_sz, const char *name,
     }
 }
 
+/* The next anchor strictly after `now`, and the seconds to it. Anchors are in
+ * svc_config_prayer_t order; one whose anchor_ok[] is false (an unset or
+ * invalid jamat, in UI_FACE_IQAMAH) is skipped. Once every set anchor of today
+ * has passed the search wraps to the first set anchor + 24 h -- today's Fajr
+ * in the adhan layout, and in the iqamah layout the first prayer with a valid
+ * jamat, which is the earliest valid anchor tomorrow. Returns -1 only when NO
+ * anchor is set at all, which the degrade in face_layout_choose() keeps the
+ * IQAMAH layout from reaching; the check stays so no caller ever indexes -1. */
+static int face_next_target(const uint32_t *anchor, const bool *anchor_ok,
+                            uint32_t now, uint32_t *diff_out)
+{
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        if (anchor_ok[i] && anchor[i] > now) {
+            *diff_out = anchor[i] - now;
+            return (int)i;
+        }
+    }
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        if (anchor_ok[i]) {
+            *diff_out = (anchor[i] + FACE_DAY_SEC) - now;
+            return (int)i;
+        }
+    }
+    *diff_out = 0;
+    return -1;
+}
+
 static void face_status_compute(int *active_out, int *next_out,
                                 char *out, size_t out_sz)
 {
@@ -444,50 +752,62 @@ static void face_status_compute(int *active_out, int *next_out,
     }
 
     const svc_prayer_engine_times_t *t = &s_times;
-    const uint32_t start[SVC_CONFIG_PRAYER_COUNT] = {
-        t->fajr_sec, t->dhuhr_sec, t->asr_sec, t->maghrib_sec, t->isha_sec,
-    };
-    const uint32_t end[SVC_CONFIG_PRAYER_COUNT] = {
-        t->sunrise_sec, t->asr_sec, t->maghrib_sec, t->isha_sec, t->midnight_sec,
-    };
+    uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
+    uint32_t end[SVC_CONFIG_PRAYER_COUNT];
+    face_adhan_and_end(adhan, end);
+    const bool iqamah = (s_layout_mode == UI_FACE_IQAMAH);
     const uint32_t now = s_now_tod;
 
+    /* The anchor each window and countdown is measured from: the adhan in the
+       adhan layout, the jamat in the iqamah layout. A prayer whose jamat is
+       unset or fails face_jamat_valid() has no anchor there -- never active,
+       never a target. The window ENDS are the same in both layouts and in both
+       are the ones face_adhan_and_end() names (next prayer's adhan, sunrise
+       after Fajr, midnight_sec after Isha), so the ADHAN layout's windows are
+       exactly Phase 2b's: Isha runs [isha, midnight_sec), never to Fajr+24h. */
+    uint32_t anchor[SVC_CONFIG_PRAYER_COUNT];
+    bool     anchor_ok[SVC_CONFIG_PRAYER_COUNT];
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        anchor[i]    = iqamah ? t->jamat_sec[i] : adhan[i];
+        anchor_ok[i] = iqamah ? face_jamat_valid(i, adhan, end) : true;
+    }
+
     /* Zawal first: it sits inside the Dhuhr window's approach and must not be
-       reported as "Next Dhuhr in ...". An unset zawal_start_sec leaves the guard
-       off rather than inventing a band. */
+       reported as "Next Dhuhr in ...". The band is the sun's: it is bounded by
+       the Dhuhr ADHAN in both layouts, so an unset jamat cannot switch the
+       guard off. An unset zawal_start_sec leaves the guard off rather than
+       inventing a band. */
     if (face_time_set(t->zawal_start_sec) &&
-        t->zawal_start_sec < start[SVC_CONFIG_PRAYER_DHUHR] &&
-        now >= t->zawal_start_sec && now < start[SVC_CONFIG_PRAYER_DHUHR]) {
+        t->zawal_start_sec < adhan[SVC_CONFIG_PRAYER_DHUHR] &&
+        now >= t->zawal_start_sec && now < adhan[SVC_CONFIG_PRAYER_DHUHR]) {
+        uint32_t diff = 0;
         snprintf(out, out_sz, "Zawal \u2022 no prayer");
-        *next_out = SVC_CONFIG_PRAYER_DHUHR;
+        *next_out = face_next_target(anchor, anchor_ok, now, &diff);
         return;
     }
 
     int active = -1;
     for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (now >= start[i] && now < end[i]) {
+        if (anchor_ok[i] && now >= anchor[i] && now < end[i]) {
             active = (int)i;
             break;
         }
     }
 
+    uint32_t  diff = 0;
+    const int next = face_next_target(anchor, anchor_ok, now, &diff);
+
     if (active >= 0) {
         const unsigned ai = (unsigned)active;
-        const unsigned ni = (ai + 1u) % (unsigned)SVC_CONFIG_PRAYER_COUNT;
         *active_out = active;
-        *next_out = (int)ni;
+        *next_out = next;
 
-        if ((end[ai] - now) <= FACE_LAST30_SEC) {
-            /* Last 30 minutes of the window: count down to the next adhan. After
-               Isha that is tomorrow's Fajr, taken as today's + 24 h. */
-            uint32_t target = start[ni];
-            if (ai == (unsigned)SVC_CONFIG_PRAYER_ISHA) {
-                target = t->fajr_sec + FACE_DAY_SEC;
-            }
-            face_countdown_text(out, out_sz, s_prayer_name[ni],
-                                (target > now) ? (target - now) : 1u);
+        if ((end[ai] - now) <= FACE_LAST30_SEC && next >= 0) {
+            /* Last 30 minutes of the window: count down to the next opening
+               anchor. After Isha that is the first set anchor + 24 h. */
+            face_countdown_text(out, out_sz, s_prayer_name[next], diff);
         } else {
-            const unsigned mins = (unsigned)((now - start[ai]) / 60u);
+            const unsigned mins = (unsigned)((now - anchor[ai]) / 60u);
             if (mins < 60u) {
                 snprintf(out, out_sz, "%s \u2022 %um elapsed",
                          s_prayer_name[ai], mins);
@@ -499,21 +819,11 @@ static void face_status_compute(int *active_out, int *next_out,
         return;
     }
 
-    /* Gap: the next prayer is the first whose adhan has not started yet, or
-       tomorrow's Fajr once every adhan of today has passed. */
-    int      next = -1;
-    uint32_t diff;
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (start[i] > now) {
-            next = (int)i;
-            break;
-        }
-    }
-    if (next >= 0) {
-        diff = start[next] - now;
-    } else {
-        next = SVC_CONFIG_PRAYER_FAJR;
-        diff = (t->fajr_sec + FACE_DAY_SEC) - now;
+    /* Gap: the next anchor is the first set one that has not started yet, or
+       (through the wrap in face_next_target) the first set one tomorrow. */
+    if (next < 0) {
+        snprintf(out, out_sz, FACE_STATUS_PLACEHOLDER);
+        return;
     }
     *next_out = next;
     face_countdown_text(out, out_sz, s_prayer_name[next], diff);
@@ -565,40 +875,159 @@ static void face_refresh_status(void)
     face_apply_highlight(active, next);
 }
 
-/* The five adhan times and the Hijri date, from the held snapshot. A sentinel
- * anywhere leaves that card on "--:--": the payload's UINT32_MAX is never
- * rendered as a time. */
+/* Which layout is actually drawn. The requested mode wins, except that an
+ * IQAMAH request with a USABLE snapshot that has no VALID jamat for any prayer
+ * (face_jamat_valid: unset and invalid count the same) degrades to the ADHAN
+ * layout -- five jamat cards that can show nothing but the adhan would say
+ * nothing the adhan face does not, and the status machine would have no anchor
+ * at all -- with one warning per boot. Before the first snapshot, and for an
+ * unusable one, the requested layout stands on its placeholders (no warning
+ * here: a missing payload is already reported once by update_prayers). */
+static ui_face_mode_t face_layout_choose(void)
+{
+    if (s_requested_mode != UI_FACE_IQAMAH) {
+        return UI_FACE_ADHAN;
+    }
+    if (!s_times_ok) {
+        return UI_FACE_IQAMAH;
+    }
+    uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
+    uint32_t end[SVC_CONFIG_PRAYER_COUNT];
+    face_adhan_and_end(adhan, end);
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        if (face_jamat_valid(i, adhan, end)) {
+            return UI_FACE_IQAMAH;
+        }
+    }
+    if (!s_iqamah_degraded_logged) {
+        s_iqamah_degraded_logged = true;
+        ESP_LOGW(TAG, "iqamah view degraded: no jamat configured");
+    }
+    return UI_FACE_ADHAN;
+}
+
+/* Restyle the five cards for `mode`. The widgets are the same in both layouts
+ * -- name, primary time, secondary (adhan) line -- only the primary's font and
+ * row and the secondary's visibility change. Called from init (to start in the
+ * requested layout) and from update_prayers when a snapshot makes the
+ * effective layout differ (the degrade above and its reverse). Label text is
+ * refreshed afterwards by face_apply_times(), which compares against what is
+ * already cached. */
+static void face_apply_layout_mode(ui_face_mode_t mode)
+{
+    if (mode == s_layout_mode) {
+        return;
+    }
+    s_layout_mode = mode;
+    const bool iqamah = (mode == UI_FACE_IQAMAH);
+
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        if (s_card_time[i] == NULL || s_card_sub[i] == NULL) {
+            continue;
+        }
+        lv_obj_set_style_text_font(s_card_time[i],
+                                   iqamah ? &lv_font_montserrat_16
+                                          : &lv_font_montserrat_14,
+                                   LV_PART_MAIN);
+        lv_obj_align(s_card_time[i], LV_ALIGN_TOP_MID, 0,
+                     iqamah ? FACE_CARD_JAMAT_Y : FACE_CARD_TIME_Y);
+        if (iqamah) {
+            lv_obj_clear_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+/* The cards and the Hijri date, from the held snapshot. A sentinel anywhere
+ * leaves that label on "--:--": the payload's UINT32_MAX is never rendered as a
+ * time. Both layouts print 12-hour H:MM AM/PM, the clock's own convention:
+ * UI_FACE_ADHAN the adhan (Montserrat 14), UI_FACE_IQAMAH the jamat
+ * (Montserrat 16) over the adhan (Montserrat 14, dim). A jamat that is unset or
+ * fails face_jamat_valid() is treated the same way -- never drawn, never an
+ * anchor -- and the card falls back to the adhan in its primary row with the
+ * secondary row hidden, so a rejected jamat can never read as a prayer time. */
 static void face_apply_times(void)
 {
-    const uint32_t starts[SVC_CONFIG_PRAYER_COUNT] = {
-        s_times.fajr_sec, s_times.dhuhr_sec, s_times.asr_sec,
-        s_times.maghrib_sec, s_times.isha_sec,
-    };
+    uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
+    uint32_t end[SVC_CONFIG_PRAYER_COUNT];
+    face_adhan_and_end(adhan, end);
+    const bool iqamah = (s_layout_mode == UI_FACE_IQAMAH);
 
     for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
         char buf[FACE_TIME_TEXT_MAX];
 
-        if (s_times_ok && face_time_set(starts[i])) {
-            face_format_hhmm12(starts[i], buf, sizeof buf);
+        const bool jamat_ok = iqamah && s_times_ok &&
+                              face_jamat_valid(i, adhan, end);
+        const uint32_t primary = jamat_ok ? s_times.jamat_sec[i] : adhan[i];
+        if (s_times_ok && face_time_set(primary)) {
+            face_format_hhmm12(primary, buf, sizeof buf);
         } else {
             snprintf(buf, sizeof buf, FACE_CARD_PLACEHOLDER);
         }
         face_set_text(s_card_time[i], s_card_time_text[i],
                       sizeof s_card_time_text[i], buf);
+
+        /* The small adhan line: in UI_FACE_IQAMAH it is shown only under a
+           valid jamat (a fallback card already shows the adhan in its primary
+           row, so the duplicate row is hidden). The text is kept in step with
+           the snapshot even while hidden: a degrade and its reverse then show
+           the current time at once, and the compare makes a hidden write cost
+           nothing. */
+        if (s_times_ok && face_time_set(adhan[i])) {
+            face_format_hhmm12(adhan[i], buf, sizeof buf);
+        } else {
+            snprintf(buf, sizeof buf, FACE_CARD_PLACEHOLDER);
+        }
+        face_set_text(s_card_sub[i], s_card_sub_text[i],
+                      sizeof s_card_sub_text[i], buf);
+        if (iqamah) {
+            if (jamat_ok) {
+                lv_obj_clear_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     }
 
-    /* Hijri date: DD/MM/YYYY from the payload's own fields -- the service fills
-       them with svc_config_get_hijri_date() (offset and calculation method
-       applied, svc_prayer_engine_service.c:440-461), so the face re-derives
-       nothing. The numeric form is the legacy face's choice
-       (ui_producer.c:690-696): ten columns, no month table, language-neutral.
-       hbuf is sized for the worst case of three unsigned ints (27 bytes), not
-       for the 10 a real date needs, so -Wformat-truncation stays quiet without
-       clamping the values into a range they already have. */
-    char hbuf[32];
-    if (s_times_ok && s_times.hijri_year != 0) {
-        snprintf(hbuf, sizeof hbuf, "%02u/%02u/%u", (unsigned)s_times.hijri_day,
-                 (unsigned)s_times.hijri_month, (unsigned)s_times.hijri_year);
+    /* Hijri date: "<day> <short month> <year> AH" from the payload's own
+       fields -- the service fills them with svc_config_get_hijri_date() (offset
+       and calculation method applied, svc_prayer_engine_service.c:440-461) and
+       hijri_month_name_short() (svc_config/src/hijri_calendar.h) supplies
+       "Jumada I", "Dhul Hijjah", so the face carries no calendar table and
+       re-derives nothing. The name is copied into a NUL-terminated local first
+       so a payload that ever arrived without its terminator cannot run past the
+       16-byte field. An EMPTY name falls back to the numeric form
+       "<day>/<month>/<year> AH" and is logged once -- never a name-less
+       "17  1448 AH". A day/month outside its range, or year 0, leaves the
+       placeholder rather than a partial date. hbuf is sized for the worst case
+       of three unsigned ints and an unbounded name (10+1+15+1+10+3 = 40 bytes),
+       so -Wformat-truncation stays quiet; the real string is at most 22
+       characters ("17 Dhul Hijjah 1448 AH") and the numeric fallback at most 12
+       ("30/12/1448 AH"), both inside FACE_DATE_TEXT_MAX (asserted at its
+       declaration). */
+    char hbuf[64];
+    if (s_times_ok && s_times.hijri_year != 0 && s_times.hijri_day >= 1 &&
+        s_times.hijri_day <= 30 && s_times.hijri_month >= 1 &&
+        s_times.hijri_month <= 12) {
+        char month[sizeof s_times.hijri_month_name_short];
+        memcpy(month, s_times.hijri_month_name_short, sizeof month);
+        month[sizeof month - 1] = '\0';
+        if (month[0] != '\0') {
+            snprintf(hbuf, sizeof hbuf, "%u %s %u AH",
+                     (unsigned)s_times.hijri_day, month,
+                     (unsigned)s_times.hijri_year);
+        } else {
+            snprintf(hbuf, sizeof hbuf, "%u/%u/%u AH",
+                     (unsigned)s_times.hijri_day,
+                     (unsigned)s_times.hijri_month,
+                     (unsigned)s_times.hijri_year);
+            if (!s_hijri_numeric_logged) {
+                s_hijri_numeric_logged = true;
+                ESP_LOGW(TAG, "hijri month name empty: showing numeric date "
+                              "%s (logged once)", hbuf);
+            }
+        }
     } else {
         snprintf(hbuf, sizeof hbuf, FACE_HIJRI_PLACEHOLDER);
     }
@@ -634,7 +1063,7 @@ static void face_update_chip(lv_obj_t *chip, char *cache, size_t cache_sz,
 
 /* --- Init ----------------------------------------------------------------- */
 
-esp_err_t ui_prayer_face_init(lv_disp_t *disp)
+esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
 {
     if (s_built) {
         ESP_LOGE(TAG, "ui_prayer_face_init() called twice");
@@ -644,6 +1073,11 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp)
         ESP_LOGE(TAG, "ui_prayer_face_init(): no display registered");
         return ESP_ERR_INVALID_ARG;
     }
+    if (mode != UI_FACE_ADHAN && mode != UI_FACE_IQAMAH) {
+        ESP_LOGE(TAG, "ui_prayer_face_init(): unknown face mode %d", (int)mode);
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_requested_mode = mode;
 
     lv_obj_t *scr = lv_disp_get_scr_act(disp);
     if (scr == NULL) {
@@ -744,7 +1178,7 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp)
     lv_obj_set_style_shadow_width(row, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_hor(row, FACE_PAD_X, LV_PART_MAIN);
     lv_obj_set_style_pad_ver(row, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_column(row, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_column(row, FACE_CARD_GAP, LV_PART_MAIN);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     /* Flex, not percentages: LV_FLEX_GROW splits what the row has left after
        the padding and the gaps, so the five cards stay equal at any width. */
@@ -770,7 +1204,8 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp)
         lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
         lv_obj_set_style_radius(card, 10, LV_PART_MAIN);
         lv_obj_set_style_shadow_width(card, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(card, 6, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(card, FACE_CARD_PAD_H, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(card, FACE_CARD_PAD_V, LV_PART_MAIN);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         s_card[i] = card;
 
@@ -785,19 +1220,74 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp)
         lv_label_set_text(s_card_name[i], s_prayer_name[i]);
         lv_obj_align(s_card_name[i], LV_ALIGN_TOP_MID, 0, FACE_CARD_NAME_Y);
 
-        /* Montserrat 14, not 20: a card is ~81 px wide on the 480 px frame and
-           "12:59 PM" at 14 px is already ~56 px of it. */
+        /* Adhan layout: Montserrat 14 -- the measured content width of a card
+           is 76-79 px (FACE_CARD_PAD_H above) and the worst 12-hour string
+           at 14 px is "10:48 AM", 63 px, in the shipped font data. The iqamah
+           layout promotes this label to Montserrat 16 for the jamat (74 px
+           worst case, "10:00 AM", the largest size that fits) and reveals the
+           secondary row (face_apply_layout_mode). */
         s_card_time[i] = lv_label_create(card);
         if (s_card_time[i] == NULL) {
             return face_abort(scr, "card time label");
         }
         lv_obj_set_style_text_font(s_card_time[i], &lv_font_montserrat_14, LV_PART_MAIN);
         lv_obj_set_style_text_color(s_card_time[i], lv_color_hex(FACE_COLOR_TEXT), LV_PART_MAIN);
+        /* pad_all 0 and CLIP, set here and on the adhan sub below, both
+           explicit rather than left to the theme and to the label default.
+           The label constructor sets LV_LABEL_LONG_WRAP (lv_label.c:717): if
+           the label's width is ever constrained, a 1 px overshoot folds the
+           time onto a second line inside the 70 px card, straight into the
+           adhan row. LV_LABEL_LONG_DOT is not the answer either: it acts only
+           once the text is taller than its box (it lets that wrap happen) and
+           then writes '.' over the tail -- a truncated time shown as a time.
+           CLIP keeps exactly one line and cuts at the object edge, a
+           bench-visible defect rather than a misread time; face_log_fit() at
+           the end of init measures the 74 px worst case against the narrowest
+           highlighted card's content width and warns below 2 px. pad_all 0
+           keeps the measured text width equal to the box the card gives it: a
+           theme padding would move the text off the measured geometry without
+           moving the measurement. */
+        lv_obj_set_style_pad_all(s_card_time[i], 0, LV_PART_MAIN);
+        lv_label_set_long_mode(s_card_time[i], LV_LABEL_LONG_CLIP);
         lv_label_set_text(s_card_time[i], FACE_CARD_PLACEHOLDER);
         lv_obj_align(s_card_time[i], LV_ALIGN_TOP_MID, 0, FACE_CARD_TIME_Y);
         snprintf(s_card_time_text[i], sizeof s_card_time_text[i],
                  FACE_CARD_PLACEHOLDER);
+
+        /* The secondary row: the adhan under the jamat in the iqamah layout.
+           Created HIDDEN because the tree is built in the adhan geometry and
+           restyled at the end of init when the requested mode is iqamah; the
+           text is kept in step either way (face_apply_times). Dimmer than the
+           jamat so the hierarchy reads at a glance. */
+        s_card_sub[i] = lv_label_create(card);
+        if (s_card_sub[i] == NULL) {
+            return face_abort(scr, "card adhan label");
+        }
+        lv_obj_set_style_text_font(s_card_sub[i], &lv_font_montserrat_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_card_sub[i], lv_color_hex(FACE_COLOR_DIM), LV_PART_MAIN);
+        /* Same pad_all 0 / CLIP as the primary row above: the adhan's worst
+           string at 14 px ("10:48 AM") is 63 px against the same 76 px
+           highlighted content width, and the WRAP default is the same second
+           line into the card edge. Logged as "adhan fit" by face_log_fit(). */
+        lv_obj_set_style_pad_all(s_card_sub[i], 0, LV_PART_MAIN);
+        lv_label_set_long_mode(s_card_sub[i], LV_LABEL_LONG_CLIP);
+        lv_label_set_text(s_card_sub[i], FACE_CARD_PLACEHOLDER);
+        lv_obj_align(s_card_sub[i], LV_ALIGN_TOP_MID, 0, FACE_CARD_ADHAN_Y);
+        lv_obj_add_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+        snprintf(s_card_sub_text[i], sizeof s_card_sub_text[i],
+                 FACE_CARD_PLACEHOLDER);
     }
+
+    /* Start in the layout this boot asked for. The tree above was built in the
+       adhan geometry, which an adhan boot keeps untouched, so the call is a
+       no-op for it; an iqamah boot restyles the five cards here. The
+       face_apply_times() call that follows syncs the per-card rows with the
+       empty snapshot: before the first snapshot no jamat is valid, so in
+       IQAMAH the secondary rows stay hidden (a placeholder pair of "--:--"
+       rows would say nothing) until a snapshot brings a valid jamat. It writes
+       nothing (every cache already holds its placeholder). */
+    face_apply_layout_mode(mode);
+    face_apply_times();
 
     s_screen = scr;
     s_owner = xTaskGetCurrentTaskHandle();
@@ -810,11 +1300,24 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp)
        stay hidden: the ES3C40P rig has no sensor fitted (PDL_HAS_SENSOR_* are
        all 0 in pdl_pins_es3c40p.h) and sensor_get_*() therefore answers false
        for ever -- hiding is the correct render, not a fault. */
-    ESP_LOGI(TAG, "prayer face built: clock 40 px, status 20 px, %d cards with "
-                  "adhan times, Gregorian + Hijri dates; sensor chips hidden "
-                  "until a valid reading (board: SHT4x=%d, BME280=%d)",
+    ESP_LOGI(TAG, "prayer face built: clock 40 px, status 20 px, %d cards, "
+                  "Gregorian + Hijri dates; sensor chips hidden until a valid "
+                  "reading (board: SHT4x=%d, BME280=%d)",
              (int)SVC_CONFIG_PRAYER_COUNT, (int)PDL_HAS_SENSOR_SHT4X,
              (int)PDL_HAS_SENSOR_BME280);
+    /* The layout actually drawn. On an iqamah boot the first usable snapshot
+       with no jamat at all degrades it to adhan and logs why
+       (face_layout_choose); this line is the pair to ui_face's "face mode:"
+       line in ui_face_mode_load(). */
+    ESP_LOGI(TAG, "face layout: requested %s, drawn %s",
+             ui_face_mode_name(s_requested_mode),
+             ui_face_mode_name(s_layout_mode));
+    /* The two measured lines: the card fit against the real (laid-out) card
+       widths, and the LVGL heap the tree leaves free for 2c-2's hot swap.
+       Both after the tree exists -- the fit read needs the flex widths and the
+       heap read the settled allocations -- and both logged once. */
+    face_log_fit(row);
+    face_log_heap();
     return ESP_OK;
 }
 
@@ -930,6 +1433,13 @@ esp_err_t ui_prayer_face_update_prayers(const svc_prayer_engine_times_t *times)
                       "window empty): cards stay on %s (logged once)",
                  (int)s_times.valid, FACE_CARD_PLACEHOLDER);
     }
+
+    /* The layout follows the snapshot: an iqamah boot degrades to adhan when
+       no jamat is valid -- unset or rejected by face_jamat_valid() alike
+       (face_layout_choose, one warning) -- and comes back when a later
+       snapshot carries a valid jamat. Before face_apply_times() and
+       face_refresh_status(), which both read s_layout_mode. */
+    face_apply_layout_mode(face_layout_choose());
 
     face_apply_times();
     face_refresh_status();

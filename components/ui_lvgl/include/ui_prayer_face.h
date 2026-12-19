@@ -3,14 +3,18 @@
 #include "esp_err.h"
 #include "lvgl.h"
 #include "svc_prayer_engine_service.h"
+#include "ui_face_mode.h"
 
 /* Prayer face -- ChronoLink V4 OS, rig only (`PDL_UI_BACKEND_LVGL`).
  *
  * App band (layer 6, LVGL_MIGRATION_PLAN.md section 0). The product face of
  * Phase 2: deep-navy panel, 12-hour clock with the Gregorian and Hijri dates
  * beside it, a solar-status line, temperature / humidity chips, and a row of
- * five prayer cards (Fajr, Dhuhr, Asr, Maghrib, Isha) carrying their adhan
- * times. `lvgl_port.c` feeds all of it; nothing here calls a service.
+ * five prayer cards (Fajr, Dhuhr, Asr, Maghrib, Isha). Phase 2c-1 gives the
+ * cards two layouts, chosen at boot by `ui_face_mode_load()` and passed to
+ * `ui_prayer_face_init()`: UI_FACE_ADHAN (one adhan time per card) and
+ * UI_FACE_IQAMAH (jamat time large, adhan small beneath it). `lvgl_port.c`
+ * feeds all of it; nothing here calls a service.
  *
  * The implementation is compiled only when the selected board header
  * (pdl_pins.h -> pdl_pins_<board>.h) defines PDL_UI_BACKEND_LVGL, exactly as
@@ -40,26 +44,65 @@ extern "C" {
  * and Hijri dates right-aligned in the header (Montserrat 20, near-white over
  * #9FB3D1), the two sensor chips (right-aligned, created HIDDEN) and a flex row
  * along the bottom holding five equal-width cards (#1F2C46 fill, 1 px #33456F
- * border, white name over white adhan time), one per prayer in
- * `svc_config_prayer_t` order. The labels start on their placeholders; the
- * update functions below write the real values. Every surface is set
- * LV_OPA_COVER: the theme in use is the light one and paints the screen grey,
- * so a translucent surface would show that grey, not the navy. The init reads
- * the screen's resolved background back out of LVGL and logs it
- * (`lv_obj_get_style_bg_opa` / `_bg_color`) plus the object's identity, so the
- * style is verified at run time, not by eye.
+ * border, white name), one per prayer in `svc_config_prayer_t` order.
+ *
+ * `mode` picks the card layout and the clock the status line runs on:
+ *
+ *   UI_FACE_ADHAN   one time per card: the adhan (12-hour H:MM AM/PM,
+ *                   Montserrat 14)
+ *   UI_FACE_IQAMAH  two rows: the jamat (12-hour H:MM AM/PM, Montserrat 16)
+ *                   with the adhan beneath it (12-hour, Montserrat 14, dim)
+ *
+ * Both layouts print the clock's own 12-hour form. The 16 px jamat font is the
+ * largest that fits the card's measured content width: over all 1,440
+ * `H:MM AM/PM` strings the widest at Montserrat 16 is 74 px (`"10:00 AM"`;
+ * `"10:04 AM"`, `"10:40 AM"`, `"10:44 AM"` tie) against 76 px of content on
+ * the narrowest highlighted card (see `FACE_CARD_PAD_H` in the source;
+ * `CONFIG_LV_FONT_MONTSERRAT_16=y` in sdkconfig.defaults).
+ * A jamat is drawn, and used as a status anchor, only when it is VALID: inside
+ * `[adhan, window_end)` (window ends: sunrise after Fajr, the next prayer's
+ * adhan, `midnight_sec` after Isha) and, for Fajr, at least
+ * `FAJR_JAMAT_MARGIN_SEC` (10 minutes by default) before sunrise -- a Fajr
+ * jamat at or after sunrise would lead a Qaza prayer as ada. An unset and an
+ * invalid jamat are treated identically: never an anchor, never a countdown
+ * target, never rendered -- the card shows the adhan in its primary row instead
+ * and one warning per boot per prayer names the rejected times.
+ *
+ * The mode is chosen at boot and never changed in place: `ui_face_cmd()` only
+ * writes the NVS key `lvgl_port_start()` reads, and the next boot builds the
+ * other layout. An IQAMAH face whose first usable snapshot has no VALID jamat
+ * for any prayer degrades to the ADHAN layout (one warning, and the status
+ * machine then runs on the adhan windows it can show): it returns to IQAMAH if
+ * a later snapshot carries a valid jamat.
+ *
+ * The labels start on their placeholders; the update functions below write the
+ * real values. Every surface is set LV_OPA_COVER: the theme in use is the light
+ * one and paints the screen grey, so a translucent surface would show that
+ * grey, not the navy. The init reads the screen's resolved background back out
+ * of LVGL and logs it (`lv_obj_get_style_bg_opa` / `_bg_color`) plus the
+ * object's identity, so the style is verified at run time, not by eye. It also
+ * measures, once and at the end of init, the widest card time against the
+ * narrowest highlighted card (`jamat fit:` / `adhan fit:`; `ESP_LOGW` below
+ * 2 px) and the free LVGL heap (`lvgl heap:`), the headroom a later face swap
+ * has to fit in. Both card time labels are pinned to `pad_all` 0 and
+ * `LV_LABEL_LONG_CLIP` -- the label default is `LV_LABEL_LONG_WRAP` (a width
+ * constraint would fold a time into a second line inside the card) and
+ * `LV_LABEL_LONG_DOT` only dots text that has already overflowed.
  *
  * Must be called from the LVGL task. Called once, by `lvgl_task`, right after
  * the port is up -- never from `lvgl_port_start()` itself, which runs on the
  * caller's task (core 0) and would create widgets off the owner task.
  *
  * @param disp The display registered by the port (`lv_disp_drv_register()`).
- * @return ESP_OK on success; ESP_ERR_INVALID_ARG when `disp` is NULL;
- *         ESP_ERR_INVALID_STATE when the face was already built or that display
- *         has no screen; ESP_ERR_NO_MEM when the LVGL heap cannot hold a widget
- *         (nothing half-built is left behind).
+ * @param mode The layout for this boot (UI_FACE_ADHAN or UI_FACE_IQAMAH, from
+ *             `ui_face_mode_load()`).
+ * @return ESP_OK on success; ESP_ERR_INVALID_ARG when `disp` is NULL or `mode`
+ *         is not a `ui_face_mode_t` value; ESP_ERR_INVALID_STATE when the face
+ *         was already built or that display has no screen; ESP_ERR_NO_MEM when
+ *         the LVGL heap cannot hold a widget (nothing half-built is left
+ *         behind).
  */
-esp_err_t ui_prayer_face_init(lv_disp_t *disp);
+esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode);
 
 /**
  * @brief Write the wall clock, the Gregorian date and the status line.
@@ -82,6 +125,14 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp);
  * minute, the highlight only when the state moves. Must be called from the
  * LVGL task.
  *
+ * Which clock the windows and the countdown are measured from follows the
+ * layout: the adhan times in UI_FACE_ADHAN, the jamat times in UI_FACE_IQAMAH
+ * (a prayer whose jamat is unset -- `UINT32_MAX` -- or fails the validity rule
+ * in `ui_prayer_face_init()` is not a candidate anchor, so it is never active
+ * and never a target). The window ends stay the adhan times of the next prayer
+ * (sunrise after Fajr, `midnight_sec` after Isha) and the zawal band stays
+ * bounded by the Dhuhr adhan in both layouts. The texts are the same in both.
+ *
  * @param epoch_sec Seconds since the Unix epoch.
  * @return ESP_OK when the call was applied; ESP_ERR_INVALID_STATE when the face
  *         is not built or the caller is not the LVGL task; ESP_FAIL when
@@ -93,16 +144,25 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec);
 /**
  * @brief Write a prayer-times snapshot onto the face.
  *
- * Draws the five adhan times (`fajr_sec` ... `isha_sec`) into the cards, the
- * Hijri date (`hijri_day/month/year`, filled by the service from
- * `svc_config_get_hijri_date()`) and re-derives the status line and highlight.
- * The snapshot is copied and kept, not retained by pointer. Fields with the
- * payload's `UINT32_MAX` sentinel, an empty window (`end <= start`) or
- * `valid == false` leave the cards on `--:--` and the status line on its
- * placeholder -- a sentinel is never rendered and never does arithmetic. The
- * Fajr window ends at `sunrise_sec` and the Isha window at `midnight_sec`, the
- * Islamic midnight the engine already computes; the zawal band is
- * `[zawal_start_sec, dhuhr_sec)`. Must be called from the LVGL task.
+ * Draws the five times into the cards -- the adhan alone in UI_FACE_ADHAN; in
+ * UI_FACE_IQAMAH the jamat (`jamat_sec[]`, 12-hour, Montserrat 16) over the
+ * adhan (dim, Montserrat 14), where a prayer whose jamat is unset or invalid
+ * (see `ui_prayer_face_init()`) falls back to the adhan in its primary row with
+ * the secondary row hidden and is skipped by the status machine, and a snapshot
+ * with no valid jamat at all degrades the layout to ADHAN (see
+ * `ui_prayer_face_init()`) -- the Hijri date (`hijri_day`,
+ * `hijri_month_name_short` and `hijri_year`, filled by the service from
+ * `svc_config_get_hijri_date()`, drawn as `17 Jumada I 1448 AH`; an EMPTY name
+ * falls back to the numeric `17/06/1448 AH` and is logged once, and a
+ * day/month/year out of range leaves the placeholder rather than a partial
+ * date) and re-derives the status line and highlight. The snapshot is copied
+ * and kept, not retained by pointer. Fields with the payload's `UINT32_MAX`
+ * sentinel, an empty window (`end <= start`) or `valid == false` leave the
+ * cards on `--:--` and the status line on its placeholder -- a sentinel is
+ * never rendered and never does arithmetic. The Fajr window ends at
+ * `sunrise_sec` and the Isha window at `midnight_sec`, the Islamic midnight the
+ * engine already computes; the zawal band is `[zawal_start_sec, dhuhr_sec)`.
+ * Must be called from the LVGL task.
  *
  * @param times Snapshot to draw (from `svc_prayer_engine_service_get_times()`).
  * @return ESP_OK when the snapshot was applied; ESP_ERR_INVALID_ARG for NULL;

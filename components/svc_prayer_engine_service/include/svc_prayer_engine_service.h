@@ -96,11 +96,11 @@ typedef struct {
     /* Hijri date (Islamic calendar) for date_yyyymmdd. Populated from
        cfg's hijri_offset_days + hijri_calc_method. hijri_month_name is
        the full English form (e.g. "Jumada al-Ula") for the web UI;
-       hijri_month_name_short is "Jumada I". As of the numeric-format
-       change the clock face draws DD/MM/YYYY from hijri_day/month/year
-       and no longer reads hijri_month_name_short; it is still populated
-       so a future ui_language PR can repopulate it per language. All
-       fields are zero when the date cannot be computed. During Ramadan
+       hijri_month_name_short is "Jumada I". The legacy clock face draws
+       DD/MM/YYYY from hijri_day/month/year; the LVGL prayer face
+       (ui_lvgl, rig only, Phase 2c-1) draws "<day> <hijri_month_name_short>
+       <year> AH" and is the only reader of the short name. All fields are
+       zero when the date cannot be computed. During Ramadan
        (hijri_month == 9), these fields are the natural Ramadan day
        counter — no separate field is needed. */
     uint16_t hijri_year;

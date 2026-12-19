@@ -78,6 +78,20 @@ New Board (Step-by-Step)".
 | **CMake** | the component's `CMakeLists.txt` | when files, dependencies or include paths change | source selection per backend; `REQUIRES`; consuming the generated config | Build wiring only. It must not invent `CONFIG_*` values and must not duplicate a derived hardware macro that a header or Kconfig already produces. |
 | **Test stubs** | `*_host_tests/stubs/` | when the firmware configuration they mirror changes | `gfx_font_host_tests/stubs/sdkconfig.h` (the five `CHRONOLINK_HAL_ST7796S_*` defaults) | May mirror config names so a host build takes the same path as the firmware. Never product authority: a value that exists only in a stub must be labelled as a double, and must not be read by production code. |
 
+### Persisted `sdkconfig.<env>` beats `sdkconfig.defaults`
+
+A build-time value has a user-intent source (`sdkconfig.defaults`) and an
+effective value (the persisted `sdkconfig.<env>` -- `sdkconfig.single_mcu`,
+`sdkconfig.single_mcu_rig`, ... -- that PlatformIO regenerates from it only
+when no persisted file exists). Once the persisted file exists, a later edit
+to `sdkconfig.defaults` is ignored until that file is deleted or the line is
+mirrored into it. Both are git-ignored build artifacts, so a fresh clone
+regenerates from the defaults while a working checkout carries the old answer.
+Forgetting this is a silent wrong effective value, not a build error: delete
+`sdkconfig.<env>` (and ideally `.pio/build/<env>`) or mirror the line, and
+report the value from `sdkconfig.<env>`, never the default (section 7, step
+e). `docs/bringup.md` carries the bench procedure.
+
 ---
 
 ## 3. Pins

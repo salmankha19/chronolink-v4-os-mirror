@@ -112,19 +112,26 @@ CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 # it compiles every LVGL example, so it is switched off here.
 # The fonts: Montserrat 14 is LVGL's default (the default choice
 # LV_FONT_DEFAULT_MONTSERRAT_14 already selects it) and the line pins it so a
-# future default change cannot silently swap the face's card-name font. 20 and
-# 40 are NOT defaults -- they are the face's status line and clock
-# (components/ui_lvgl/src/ui_prayer_face.c names lv_font_montserrat_20 / _40 and
-# fails the build with a #error if either symbol is off, so a missing line here
-# is a one-line fix, not an undeclared-symbol puzzle in the LVGL headers).
+# future default change cannot silently swap the face's card-name font. 16, 20
+# and 40 are NOT defaults -- they are the face's jamat row, status line and
+# clock. 16 was added 2026-12-19 for the 12-hour jamat: it is the largest size
+# that fits the measured card content width (76-79 px; worst 12-hour string
+# "10:00 AM" is 74 px at 16, 82 px at 18, 90 px at 20 -- see
+# components/ui_lvgl/src/ui_prayer_face.c FACE_CARD_PAD_H). The face names
+# lv_font_montserrat_16 / _20 / _40 and fails the build with a #error if any
+# symbol is off, so a missing line here is a one-line fix, not an
+# undeclared-symbol puzzle in the LVGL headers.
 # LV_USE_FLEX is LVGL's default-on layout engine and the face's card row is a
 # flex row (lv_obj_set_flex_flow / lv_obj_set_flex_grow); it is left unpinned
 # here and asserted at compile time in ui_prayer_face.c instead.
 #
-# The two fonts are on in every persisted config, `sdkconfig.single_mcu` (V4)
+# The fonts are on in every persisted config, `sdkconfig.single_mcu` (V4)
 # included -- and the V4 image is still LVGL-free, because nothing references
 # the LVGL archive. Do NOT turn a font off in a persisted V4 config to "protect"
-# the V4 byte gate: the gate is about what links, not about what is configured,
+# the V4 gate: the gate is about what links, not about what is configured
+# (reformed 2026-12-19: hard `nm` invariant -- no \blv_, dm_refuse,
+# ui_prayer_face or ui_face_ symbol in the V4 image -- plus a +/-2 KB flash /
+# +/-64 B RAM attribution band; docs/STATUS.md "V4 gate -- reformed 2026-12-19")
 # and V4 diverging from this file would be drift for no benefit
 # (docs/STATUS.md "Phase 2a change").
 #
@@ -146,6 +153,7 @@ CONFIG_LV_COLOR_DEPTH_16=y
 CONFIG_LV_MEM_SIZE_KILOBYTES=32
 CONFIG_LV_USE_LABEL=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_40=y
 CONFIG_LV_FONT_DEFAULT_MONTSERRAT_14=y

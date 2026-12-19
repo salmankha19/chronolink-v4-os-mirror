@@ -52,6 +52,7 @@
 #include "svc_prayer_engine_service.h"
 #include "svc_time.h"
 #include "ui_prayer_face.h"
+#include "ui_face_mode.h"             /* ui_face_mode_load(): the boot layout */
 
 static const char *TAG = "ui_lvgl";
 
@@ -135,6 +136,13 @@ static esp_timer_handle_t s_tick_timer = NULL;
  * svc_prayer_engine_service_get_times() (a mutex-protected copy). That queue is
  * the whole cross-core hand-off: no lv_* call is ever made from core 0. */
 static QueueHandle_t s_prayer_q = NULL;
+
+/* The face layout for this boot (Phase 2c-1). Read ONCE, in lvgl_port_start(),
+ * from NVS "ui_lvgl"/"face" through ui_face_mode_load(), and handed to the face
+ * when lvgl_task builds it. Boot-time only: changing the stored mode takes a
+ * reboot (ui_face_mode.h). Written on the caller's task before lvgl_task exists,
+ * read only by lvgl_task -- no lock, no second read. */
+static ui_face_mode_t s_face_mode = UI_FACE_ADHAN;
 
 /* --- Tick ----------------------------------------------------------------- */
 
@@ -247,7 +255,9 @@ static bool lvgl_build_face(void)
         return false;
     }
 
-    const esp_err_t err = ui_prayer_face_init(s_disp);
+    /* s_face_mode was read once by lvgl_port_start() before this task existed:
+       the mode is an input to the build, not to the loop. */
+    const esp_err_t err = ui_prayer_face_init(s_disp, s_face_mode);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "prayer face not built: %s -- panel stays blank",
                  esp_err_to_name(err));
@@ -687,6 +697,13 @@ esp_err_t lvgl_port_start(void)
         ESP_LOGI(TAG, "subscribed to EVENT_PRAYER_TIMES_UPDATED (queue depth 4, "
                       "signal only; snapshot read on core 1)");
     }
+
+    /* The face layout for this boot (Phase 2c-1): one NVS read of
+       "ui_lvgl"/"face", with the bench-only UI_FACE_DEFAULT when the key is
+       absent (ui_face_mode.h). Read here, before the task exists, so the log
+       line lands in the start-up burst even if the face fails to build -- and
+       this is the only NVS access in this file. */
+    s_face_mode = ui_face_mode_load();
 
     /* The drawing task, created last: everything it touches is already
        registered, so it cannot observe a half-built port. Pinned to core 1
