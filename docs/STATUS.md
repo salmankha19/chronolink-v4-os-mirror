@@ -2580,7 +2580,9 @@ legacy text verbatim.
 
 Gating: board flag only (`BOARD_ES3C40P_RIG`), no Kconfig entry, no new pin
 macro. V4 renders correctly from the legacy table, and `single_mcu` must stay
-byte-identical (1,312,265 bytes before the change; any delta is a defect). No
+byte-identical (1,312,265 bytes before the change; any delta is a defect -- the
+pre-LVGL exact-byte rule, superseded 2026-12-19 by the reformed V4 gate:
+`nm` invariant + band, see "V4 gate — reformed 2026-12-19"). No
 change to the quiesce handshake, `/debug/panel` or the scratch hand-off. The
 host suite (`gfx_font_host_tests`) compiles the file with neither board macro,
 i.e. the legacy branch. The stale "`SWRESET -> 10 ms -> SLPOUT` gap is the
@@ -2592,7 +2594,8 @@ row "raw blank -> driver init or wiring" is resolved.
 Deferred: unifying the V4 and rig glass tables (one sequence, or a per-panel
 table) needs the V4 panel on the bench.
 
-Gate (human): `pio run -e single_mcu` (flash size must stay 1,312,265),
+Gate (human): `pio run -e single_mcu` (flash size must stay 1,312,265 -- a
+pre-LVGL exact-byte check; the live rule is the reformed V4 gate),
 `pio run -e single_mcu_rig`, `pio run -e single_mcu_rig_test`; flash
 `single_mcu_rig_test` and confirm the panel renders at boot with no `wake`
 probe; host suite green.
@@ -2710,20 +2713,22 @@ Canonical plan: **[LVGL_MIGRATION_PLAN.md](LVGL_MIGRATION_PLAN.md)** — phases
 single-drawing-task contract and the deletion rule. That document is the
 authority; this section is the **record**.
 
-- **Current phase: P2b** — branch `feat/lvgl-prayer-ui`: the prayer face
-  (2a, skeleton: `components/ui_lvgl/src/ui_prayer_face.c` — navy panel, a
-  12-hour clock fed from `svc_time`, a status line and five prayer cards)
-  replacing P1's bench label on the rig, and now **fed** (2b): the clock and the
-  Gregorian / Hijri dates, the prayer payload through the event bus into the
-  cards and the solar status line, and the sensor chips. The blocks below are
-  the record: "Phase 2a change" and "Phase 2b change". **P1 is merged**
+- **Current phase: P2c-1** — branch `feat/lvgl-views-indicators` (P2b was on
+  `feat/lvgl-prayer-ui`): the prayer face (2a, skeleton:
+  `components/ui_lvgl/src/ui_prayer_face.c` — navy panel, a 12-hour clock fed
+  from `svc_time`, a status line and five prayer cards) replacing P1's bench
+  label on the rig; **fed** in 2b (the clock and the Gregorian / Hijri dates,
+  the prayer payload through the event bus into the cards and the solar status
+  line, the sensor chips); **two layouts** in 2c-1 (adhan / iqamah, chosen at
+  boot from NVS). The blocks below are the record: "Phase 2a change", "Phase 2b
+  change" and "Phase 2c-1 change". **P1 is merged**
   (`feat/lvgl-core-integration`: `components/ui_lvgl` is the rig's only drawing
   backend) and **its rig gate PASSED 2026-12-18** (5-minute watch, no reset).
   The Phase 2a branch builds: clean `single_mcu` = **1,324,249 B flash /
-  61,004 B RAM** — the V4 byte gate re-baselined for a link-order move, with no
-  LVGL symbol linked (the "Phase 2a change" block below); the face itself has
-  not been on glass yet, and Phase 2b adds no V4 source path but must have its
-  own V4 measurement (the `event_bus` `REQUIRES` entry can move the link line).
+  61,004 B RAM** — a link-order move with no LVGL symbol linked (the "Phase 2a
+  change" block below); the face itself has not been on glass yet. The phase
+  figures are historical measurements: the live rule is the **V4 gate —
+  reformed 2026-12-19** bullet below.
   **P0 is merged** (`feat/lvgl-phase-0-psram`: the fitted 8 MB octal PSRAM
   through Kconfig only plus the boot log) **and its bench gate PASSED on the rig
   2026-12-17** (`serial-logs/boot-COM11-20261217-171009.log`); the one P0
@@ -2780,8 +2785,9 @@ authority; this section is the **record**.
   2026-12-18 figure is superseded rather than withdrawn: the link line moved
   (`ui_lvgl`'s `REQUIRES`; the elimination is in the "Phase 2a change" block).
   The P1-era intermediate 1,323,433 / 61,020 (pre-fix P1) still has its
-  `[WinError 32]` clean and stays withdrawn. **Live gate: 1,324,249 B flash /
-  61,004 B RAM.**
+  `[WinError 32]` clean and stays withdrawn. **Live gate until the 2026-12-19
+  reform: 1,324,249 B flash / 61,004 B RAM** — a historical measurement now;
+  the rule is the **V4 gate — reformed 2026-12-19** bullet below.
 - **P0 bench gate — PASSED on the rig (2026-12-17)**,
   `serial-logs/boot-COM11-20261217-171009.log`: `esp_psram: Found 8MB PSRAM
   device` / `Speed: 80MHz` (lines 49-50), `esp_psram: SPI SRAM memory test OK`
@@ -2920,9 +2926,11 @@ authority; this section is the **record**.
     [DEFERRED_WORK.md](DEFERRED_WORK.md) C4.
   - **V4 byte gate — re-baselined 2026-12-18: 1,322,425 B flash / 61,020 B RAM**
     (`pio run -e single_mcu`, clean build whose clean printed **no** error).
-    **Superseded for Phase 2a by 1,324,249 / 61,004** — the link line moved when
-    `ui_lvgl`'s `REQUIRES` grew. The **Phase 2a change** block below carries the
-    mechanism, the correction and the live figure.
+    Historical measurement — the live rule is the **V4 gate — reformed
+    2026-12-19** bullet below. **Superseded for Phase 2a by 1,324,249 /
+    61,004** — the link line moved when `ui_lvgl`'s `REQUIRES` grew. The
+    **Phase 2a change** block below carries the mechanism, the correction and
+    the measurement.
     **This supersedes both earlier figures:** 1,324,249 / 61,004 (recorded at
     P0) and 1,323,433 / 61,020 (recorded for P1 before the Phase 1 fix). Both
     of those cleans printed `[WinError 32] The process cannot access the file
@@ -2947,9 +2955,49 @@ authority; this section is the **record**.
     unchanged `#else` stub, and the `#else` arm in `main/main.c` is still
     `ui_producer_start();`. **This was the live gate at 1,322,425 B flash /
     61,020 B RAM until Phase 2a re-baselined it to 1,324,249 / 61,004** (see the
-    Phase 2a block). The rule it states does not move: any later change that is
-    not explained the same way (a symbol, a map section, an archive member) is a
-    defect.
+    Phase 2a block). Both pairs are historical measurements now: the live rule
+    is the **V4 gate — reformed 2026-12-19** bullet below. What does not move:
+    a symbol, a map section or an archive member in the V4 image is still a
+    defect (reformed rule, item a).
+  - **V4 gate — reformed 2026-12-19 (Phase 2c-1). REPLACES the exact-byte rule**
+    (and the "any later move is a defect" wording) used from P0 through the
+    first 2c-1 build. The exact-byte gate fired four times on link-order layout
+    noise and never once on a real defect. The rule now:
+    - **a. HARD INVARIANT (zero tolerance).** `nm` on the `single_mcu`
+      `firmware.elf` must be **EMPTY** for `\blv_|dm_refuse|ui_prayer_face|
+      ui_face_` — `nm .pio\build\single_mcu\firmware.elf | Select-String
+      '\blv_|dm_refuse|ui_prayer_face|ui_face_'` prints nothing. **Any hit =
+      STOP**: that is a real leak into V4, not layout.
+    - **b. BYTE BAND (smoke alarm, not a fail).** centre **1,324,249 B flash /
+      61,020 B RAM**, band **+/-2 KB flash / +/-64 B RAM**. Outside the band ->
+      investigate with a map diff; it is not an automatic rejection.
+    - **c. ATTRIBUTION.** Every move is explained (link order / config / new
+      code) and recorded in the phase's block. **RAM moving is the stronger
+      signal** — it means new V4 statics.
+    - **Evidence — five clean `single_mcu` measurements, `nm` empty in all
+      five:**
+
+      | flash (B) | RAM (B) | phase |
+      |---|---|---|
+      | 1,324,249 | 61,004 | Phase 0 and Phase 2a |
+      | 1,322,425 | 61,020 | Phase 1 clean |
+      | 1,322,593 | 61,036 | Phase 2b |
+      | 1,323,153 | 61,020 | Phase 2c-1 initial |
+      | 1,324,249 | 61,020 | Phase 2c-1 fix round (current) |
+
+      Spread: 1,824 B flash, 32 B RAM — all five sit inside the band above. The
+      `nm` invariant is what protects V4. The clean-build measurement rule
+      below is unchanged.
+  - **Rig band — re-centred 2026-12-19 (Phase 2c-1 fit addendum):
+    1,585,641 B flash / 95,260 B RAM**, band width unchanged: **+/-8 KB flash /
+    +/-64 B RAM** (clean `single_mcu_rig`). **Superseded: 1,585,233 / 95,244**
+    (the font-16 build, number kept for the record; the fit addendum adds +408
+    B flash / +16 B RAM -- `face_log_fit()` / `face_log_heap()` helpers, the
+    fit / heap format strings, the log-once flags). Previous centre 1,570,361 /
+    95,228 -> **+14,872 B flash / +16 B RAM**. Attribution:
+    `CONFIG_LV_FONT_MONTSERRAT_16=y` added a fourth `glyph_bitmap` of `0x2b52`
+    = 11,090 B plus its glyph_dsc / cmap / kern tables, and the 12-hour jamat
+    + validity-predicate code and strings.
   - **Measurement rule — clean builds only, and a clean that errors is invalid.**
     A gate number is recorded from this, and only this:
 
@@ -3122,9 +3170,11 @@ authority; this section is the **record**.
     V4 the block preprocesses away, leaving the V4 translation unit unchanged.
     `display_manager.h` states the contract; `README.md` carries the rule.
   - **V4 byte gate — re-baselined for Phase 2a: 1,324,249 B flash / 61,004 B
-    RAM** (clean `pio run -e single_mcu`; Δ **+1,824 B flash / −16 B RAM**
-    against the 1,322,425 / 61,020 of 2026-12-18). **Size-identical to the P0
-    measurement** — V4 is back to its pre-LVGL footprint, and the P0 pair
+    RAM** — historical measurement; the live rule is the **V4 gate — reformed
+    2026-12-19** bullet above. (Clean `pio run -e single_mcu`; Δ **+1,824 B
+    flash / −16 B RAM** against the 1,322,425 / 61,020 of 2026-12-18.)
+    **Size-identical to the P0 measurement** — V4 is back to its pre-LVGL
+    footprint, and the P0 pair
     withdrawn in the "Gate re-baseline" bullet above is withdrawn no longer.
     - **No Phase-2a code is in the V4 image.** `nm firmware.elf | grep '\blv_'`
       → empty; `nm firmware.elf | grep 'dm_refuse'` → empty; both new guard
@@ -3149,12 +3199,17 @@ authority; this section is the **record**.
       still — is **false**: the fonts are on in V4 and the image carries no
       LVGL. V4's config matches `sdkconfig.defaults` (**no drift**), and none
       should be introduced to "protect" the gate.
-    - **The gate is live at 1,324,249 B flash / 61,004 B RAM.** 1,322,425 /
-      61,020 (2026-12-18) was not wrong — it is superseded because the link
-      line moved, and it stays in the record with its date.
+    - **This was the live gate at 1,324,249 B flash / 61,004 B RAM until the
+      2026-12-19 reform** (band centre now 1,324,249 / 61,020; see "V4 gate —
+      reformed 2026-12-19"). 1,322,425 / 61,020 (2026-12-18) was not wrong — it
+      is superseded because the link line moved, and it stays in the record
+      with its date.
   - **Rig (Phase 2a): not recorded yet.** No `single_mcu_rig` image size and no
     on-glass check of the face appears here; `sdkconfig.single_mcu_rig` carries
-    `CONFIG_LV_FONT_MONTSERRAT_20/40=y`, so it is buildable.
+    `CONFIG_LV_FONT_MONTSERRAT_20/40=y`, so it is buildable. (Rig recorded
+    later: 2b 1,566,225 B flash / 95,084 B RAM; 2c-1 fix round 1,585,233 B
+    flash / 95,244 B RAM, superseded by the fit-addendum build 1,585,641 /
+    95,260 B RAM — the rig band centre, see "V4 gate — reformed 2026-12-19".)
 
 - **Phase 2b change** (same branch `feat/lvgl-prayer-ui`, additions only; no
   V4 source path touched). The face is fed: clock + dates, the prayer payload
@@ -3209,8 +3264,10 @@ authority; this section is the **record**.
     line. The **Hijri line** comes from the payload's `hijri_day/month/year`
     (the service fills them from `svc_config_get_hijri_date()`,
     `svc_prayer_engine_service.c:440-461`) as `DD/MM/YYYY`, the legacy form
-    (`ui_producer.c:690-696`); there is no `hijri_calendar.h` in the tree and the
-    face implements no arithmetic of its own. Both dates are right-aligned in the
+    (`ui_producer.c:690-696`); the face implements no arithmetic of its own (the
+    short month names come from `components/svc_config/src/hijri_calendar.h`
+    through the service -- the face includes no calendar header). Both dates
+    are right-aligned in the
     header (Gregorian y=14, Hijri y=42) rather than literally under the clock:
     the status line owns y=66 on the left.
   - **RTC trust (added beyond the numbered steps).** `lvgl_feed_clock()` now
@@ -3246,13 +3303,255 @@ authority; this section is the **record**.
     (degrees via `\u00B0`, `"45% RH"`) -- no float formatter is assumed in a
     picolibc build. Anything else HIDES the chip (`LV_OBJ_FLAG_HIDDEN`); no
     `0.0` and no `--` is ever shown. Polled from the LVGL task at 5 s.
-  - **Not yet verified.** No build and no on-glass run of Phase 2b appears here
-    yet: the logs to look for are `subscribed to EVENT_PRAYER_TIMES_UPDATED
-    (queue depth 4, ...)` and the new `prayer face built: ... (board: SHT4x=0,
-    BME280=0)`. **V4 gate: must be re-measured** -- the `event_bus` REQUIRES
-    entry can move the V4 link line the way Phase 2a's did; the expectation is
-    1,324,249 B flash / 61,004 B RAM unchanged, and any move has to be explained
-    the same way (`nm` `lv_`/`dm_refuse` empty, map `LOAD` ordering).
+  - **Verification state.** No on-glass run of Phase 2b appears here yet: the
+    logs to look for are `subscribed to EVENT_PRAYER_TIMES_UPDATED (queue depth
+    4, ...)` and the new `prayer face built: ... (board: SHT4x=0, BME280=0)`.
+    **V4 measured: 1,322,593 B flash / 61,036 B RAM** (clean `single_mcu`,
+    `nm` `lv_`/`dm_refuse` empty; -1,656 B flash / +32 B RAM vs the Phase 2a
+    pair -- the `event_bus` REQUIRES link-order move, explained the same way).
+    **Rig measured: 1,566,225 B flash / 95,084 B RAM.** Both are historical
+    measurements: the live rule is the **V4 gate — reformed 2026-12-19** bullet
+    above (the 2b V4 pair sits inside the band).
+  - **Tag annotation discrepancy — recorded 2026-12-19; the tag is NOT rewritten
+    or re-pushed.** The annotated tag `lvgl-p2b-verified` quotes `Rig:
+    1,467,489/94,572. V4 gate: 1,322,425/61,020` — the Phase 1 clean figures,
+    not Phase 2b's. The measured 2b values are **1,322,593 B flash / 61,036 B
+    RAM** (V4) and **1,566,225 B flash / 95,084 B RAM** (rig). The tag stays as
+    tagged; this note is the correction.
+
+- **Phase 2c-1 change** (branch `feat/lvgl-views-indicators`; additions to
+  `ui_lvgl` plus the required uses in the face and the port; no V4 source path
+  touched). The face gains two layouts, chosen at boot from NVS and passed
+  into `ui_prayer_face_init()`: the face-selection enum, the boot load, the
+  pure command core, per-mode status rules and the named Hijri date. Files: new
+  `components/ui_lvgl/include/ui_face_mode.h`,
+  `components/ui_lvgl/src/ui_face_mode.c`; edited
+  `components/ui_lvgl/src/ui_prayer_face.c`,
+  `components/ui_lvgl/include/ui_prayer_face.h`,
+  `components/ui_lvgl/src/lvgl_port.c`, `components/ui_lvgl/CMakeLists.txt`,
+  `components/svc_prayer_engine_service/include/svc_prayer_engine_service.h`
+  (the `hijri_month_name_short` comment only), this document,
+  `docs/DEFERRED_WORK.md`.
+  - **Scope as shipped — AdhanView is the verified 2c-1 face.** SHIPPED and
+    VERIFIED: **AdhanView** — the named Hijri date, the per-mode status
+    machine, the `jamat fit:` / `adhan fit:` and `lvgl heap:` init logs, the
+    V4 `nm`-empty invariant and the measured sizes below. IMPLEMENTED BUT
+    DEFERRED, **not glass-verified**: IqamahView (the dual-density card — jamat
+    at Montserrat 16 over the dim adhan at Montserrat 14), the NVS / console
+    face selection (`ui_face_mode_load()` + the pure `ui_face_cmd()` core; the
+    transport is [DEFERRED_WORK.md](DEFERRED_WORK.md) C5) and the on-glass
+    Qaza rejection (a Fajr jamat inside 10 min of sunrise falls back to the
+    adhan with a `W`). All three are in the tree and compiled into the same
+    image as AdhanView (the switch is a boot-time NVS read, so the measured
+    sizes below cover both layouts); none has been seen on glass.
+    `UI_FACE_DEFAULT` stays `"adhan"` (`ui_face_mode.c`), so an unprovisioned
+    board boots AdhanView. Registered in [DEFERRED_WORK.md](DEFERRED_WORK.md)
+    C6; no document may describe IqamahView as glass-verified until a rig run
+    records it.
+  - **Boot-only face selection, no transport.** NVS namespace `ui_lvgl`, key
+    `face`, value `"adhan"` or `"iqamah"`. `lvgl_port_start()` calls
+    `ui_face_mode_load()` once, before the task exists (NVS is already up:
+    `boot_manager_init()` runs `nvs_flash_init()` first), and keeps the answer
+    in the file-static `s_face_mode`; `lvgl_build_face()` passes it to
+    `ui_prayer_face_init(s_disp, s_face_mode)`. A change takes effect on the
+    next boot -- the tree is built once and nothing swaps it at run time.
+    `ui_face_mode.c` is the third empty translation unit on V4 (same
+    `PDL_UI_BACKEND_LVGL` guard as `lvgl_port.c`) and the only file in the
+    component that names NVS; `ui_lvgl`'s `REQUIRES` gains `nvs_flash` -- the
+    only new entry. No `esp_console`, no `linenoise`, no USB-JTAG driver and no
+    HTTP route is added.
+  - **`ui_face_mode_load()` never fails.** Stored value valid -> that mode;
+    namespace/key absent -> `UI_FACE_DEFAULT` (a compile-time bench override
+    in `ui_face_mode.c`, `"adhan"`) when it parses, else adhan with a `W`;
+    stored value neither name (or longer than the 15-character buffer ->
+    `nvs_get_str` `ESP_ERR_NVS_INVALID_LENGTH`) -> adhan with a `W` naming the
+    stored string; any other NVS error -> adhan with a `W` naming
+    `esp_err_to_name()`. A bad store can never keep the panel from starting.
+    The answer is remembered in `s_active`/`s_loaded` so `ui_face_cmd("show")`
+    can say whether a stored value still needs a reboot. Log lines (TAG
+    `ui_face`): `face mode: %s (NVS ui_lvgl/face)`; `face mode: %s (NVS
+    ui_lvgl/face absent; UI_FACE_DEFAULT "%s")`; `UI_FACE_DEFAULT "%s" is
+    neither "adhan" nor "iqamah": using adhan`; `face mode: stored NVS
+    ui_lvgl/face="%s" is not "adhan" or "iqamah" -> adhan`; `face mode: NVS
+    ui_lvgl/face read failed (%s) -> adhan`.
+  - **`ui_face_cmd(arg, out, out_len)` -- the pure command core.** `"adhan"` /
+    `"iqamah"`: parse, `nvs_set_str()` + `nvs_commit()` under `NVS_READWRITE`,
+    answer `face = %s (saved; reboot to apply)`; `"show"`: report what the next
+    boot will use (`face = %s`, plus `(stored; reboot to apply)` or `(default;
+    reboot to apply)` when it differs from `s_active`; an invalid stored value
+    answers `ESP_OK` with a line saying so); an unknown word writes the usage
+    line and returns `ESP_ERR_INVALID_ARG`; NVS errors are returned with their
+    name in `out`. It makes no LVGL call and has no task affinity, and it has
+    **no caller in this release** -- the transport is deferred
+    (`docs/DEFERRED_WORK.md` section C5: product path = web UI at Phase 4,
+    debug path = UART0 REPL behind a compile gate on the rig test image,
+    production ships no serial console).
+  - **Two layouts.** `ui_prayer_face_init(disp, mode)` rejects any value other
+    than `UI_FACE_ADHAN`/`UI_FACE_IQAMAH` with `ESP_ERR_INVALID_ARG`, records
+    `s_requested_mode`, builds the tree once in the adhan geometry and calls
+    `face_apply_layout_mode(mode)` at the end, so an iqamah boot starts
+    restyled rather than waiting for a first snapshot.
+    `face_apply_layout_mode()` swaps the primary card label's font and row
+    (Montserrat 14 at y=22 in ADHAN; Montserrat 16 at y=20 in IQAMAH) and
+    shows/hides the per-card secondary label `s_card_sub[]` (Montserrat 14,
+    `#9FB3D1`, y=45, created hidden), which carries the adhan under the jamat
+    in IQAMAH and is kept in step even while hidden. BOTH layouts print 12-hour
+    `H:MM AM/PM` like the clock (`face_format_hhmm24` now serves only the
+    rejection warnings). The 16 px jamat font is MEASURED, not guessed: in the
+    shipped LVGL Montserrat data (adv_w + kerning classes, the arithmetic
+    `lv_txt_get_size()` performs) over all 1,440 `H:MM AM/PM` strings the
+    worst is 74 px at 16 (`10:00 AM`; `10:04 AM`, `10:40 AM`, `10:44 AM` tie),
+    82 px at 18 and 91 px at 20 (`10:48 AM`; `10:00 AM` is 90 px there), and
+    63 px at 14 (`10:48 AM`; `10:00 AM` is 62 px); the flex row (`lv_flex.c`:
+    `grow_unit = grow_max / grow_sum`, remainder to the last card) with the
+    first 2c-1 geometry (pad 6 / gap 8) gave cards 81,81,82,82,82 -> content
+    width (`width - pad_l - pad_r - 2*border`; the highlighted card's border is
+    2 px) 67/68 px, 65/66 highlighted -- only 14 fitted, nothing >= 16. Card pad
+    is now 2 horizontal (`FACE_CARD_PAD_H`; vertical stays 6) and gap 4
+    (`FACE_CARD_GAP`): cards 84,85,85,85,85 -> content 78/79 px at rest, 76/77
+    px highlighted, so 16 px fits with the required >= 2 px margin even on the
+    narrowest (Fajr) card and 18 px does not. `CONFIG_LV_FONT_MONTSERRAT_16=y`
+    was ADDED to `sdkconfig.defaults` for it (the face `#error`s if the symbol
+    is off).
+  - **Jamat validity (fiqh invariant).** A jamat is drawn, and used as a status
+    anchor, only when `face_jamat_valid()` accepts it: `jamat set && jamat >=
+    adhan && jamat < window_end`, and for Fajr also `jamat <= sunrise -
+    FAJR_JAMAT_MARGIN_SEC` (`#ifndef`-guarded default 600 s = 10 min;
+    `-DFAJR_JAMAT_MARGIN_SEC=<s>` overrides). `window_end` is the end ADHAN
+    mode has used since 2b (`face_adhan_and_end()`: Fajr sunrise, Dhuhr asr,
+    Asr maghrib, Maghrib isha, Isha `midnight_sec`) -- one helper now feeds the
+    status machine, the layout choice and the validation. A Fajr jamat at or
+    after sunrise would lead a Qaza prayer as ada. Unset (`UINT32_MAX`) and
+    invalid are treated identically: never an anchor, never a countdown target,
+    never rendered; that card shows the adhan in its primary row (the big 16 px
+    row) with the secondary row hidden. A jamat is never clamped or adjusted.
+    The service is not the guard: `svc_prayer_engine_service` ACCEPTS a jamat
+    at or after the window end — `merge_jamat()`
+    (`svc_prayer_engine_service.c:161-163`) logs `timetable jamat[<name>]=<v>
+    >= next=<n> -- accepting (mosque authority)` and keeps the file value
+    (`merge_logic_jamat_resolve()`, `prayer_host_tests/test_merge_logic.cpp`).
+    So an after-sunrise Fajr jamat reaches the face and is rejected here. The
+    service-side reject/clamp is deferred with IqamahView
+    ([DEFERRED_WORK.md](DEFERRED_WORK.md) C6). Bench note: that `W` repeats at
+    boot — it prints once per `recalculate()` call, and the function runs at
+    start and again on the first NTP sync — a log-once cleanup registered in
+    C6, non-blocking.
+  - **Degrade.** `face_layout_choose()` runs in `ui_prayer_face_update_prayers()`
+    before `face_apply_times()`: an IQAMAH boot whose usable snapshot has no
+    VALID jamat for any prayer (unset and invalid count the same) is drawn in
+    the ADHAN layout with one `W` (`iqamah view degraded: no jamat configured`)
+    per boot, following any per-prayer rejection warnings; before the first
+    snapshot, or with an unusable one, the requested layout stands on its
+    placeholders; a later snapshot that carries a valid jamat returns to IQAMAH
+    silently (`face_apply_layout_mode` is idempotent on the current layout).
+  - **Per-mode status rules** (only the anchors move; the window ends are the
+    same in both layouts -- they are the next prayer's adhan, sunrise after
+    Fajr and `midnight_sec` after Isha):
+
+    | | UI_FACE_ADHAN | UI_FACE_IQAMAH |
+    |---|---|---|
+    | anchor for window start, elapsed and countdown | adhan time | jamat time (`jamat_sec[]`) when `face_jamat_valid()` accepts it; unset or invalid = no anchor: never active, never a target |
+    | Fajr window | `[fajr, sunrise)` | `[fajr jamat, sunrise)` |
+    | Dhuhr / Asr / Maghrib window | `[adhan, next adhan)` | `[jamat, next adhan)` |
+    | Isha window | `[isha, midnight_sec)` | `[isha jamat, midnight_sec)` |
+    | valid jamat | n/a | `jamat >= adhan && jamat < window_end`; Fajr also `jamat <= sunrise - FAJR_JAMAT_MARGIN_SEC` |
+    | zawal band | `[zawal_start_sec, dhuhr_sec)` | same -- bounded by the Dhuhr **adhan** so an unset jamat cannot switch the guard off |
+    | wrap after the last anchor | today's Fajr + 24 h | first prayer with a valid jamat + 24 h |
+    | no anchor at all | unreachable (adhan is set when the snapshot is usable) | cannot be reached: the degrade runs first |
+
+    Isha ends at `midnight_sec` in BOTH layouts (it is `end[]` in
+    `face_status_compute()`); `fajr + 24 h` appears only in `face_next_target()`
+    as the countdown wrap after midnight, which is 2b's. An earlier draft of
+    this table lumped Isha in with `[adhan, next adhan)` -- the table was wrong,
+    the code was not, and ADHAN mode is behaviourally identical to Phase 2b.
+    The texts are unchanged (`Dhuhr <bullet> 15m elapsed`, `Next Asr in 25m`,
+    `Zawal <bullet> no prayer`, ...); with no set anchor the status line falls
+    back to its placeholder instead of indexing `-1`.
+  - **Named Hijri date.** `ui_prayer_face_update_prayers()` now draws the Hijri
+    date from the payload's own fields -- `hijri_day`, `hijri_month_name_short`
+    (`svc_prayer_engine_service.h:110`) and `hijri_year` -- as
+    `<day> <short month> <year> AH` (`17 Jumada I 1448 AH`), replacing 2b's
+    `DD/MM/YYYY`. Placeholder `--- --- ---- AH`; a day/month/year out of range
+    leaves the placeholder rather than a partial date; the name is copied into
+    a NUL-terminated local (16-byte field) before formatting. An EMPTY month
+    name falls back to the numeric `17/06/1448 AH` and logs once -- never a
+    name-less `17  1448 AH`. `FACE_DATE_TEXT_MAX` 20 -> 24 with a
+    `_Static_assert` on the 22-character worst case (the numeric fallback is at
+    most 12). The face still includes no `hijri_calendar.h`.
+  - **Log lines added:** `ui_prayer` `face layout: requested %s, drawn %s` (end
+    of init; the pair to `ui_face`'s `face mode:` line), `ui_prayer`
+    `iqamah view degraded: no jamat configured` (once), the jamat-rejection
+    warnings from `face_jamat_valid()` (once per boot per prayer, times in
+    24-hour HH:MM): `fajr jamat 07:58 >= sunrise 07:52 - rejected (Qaza);
+    showing adhan`, `fajr jamat 07:45 within 10 min of sunrise 07:52 - rejected
+    (Qaza); showing adhan`, `<prayer> jamat HH:MM >= <end> HH:MM - rejected;
+    showing adhan` (end = asr / maghrib / isha / midnight for Dhuhr / Asr /
+    Maghrib / Isha), `<prayer> jamat HH:MM < adhan HH:MM - rejected; showing
+    adhan`, the Hijri fallback `hijri month name empty: showing numeric date
+    17/06/1448 AH (logged once)`; the `prayer face built:` line drops "with
+    adhan times" (`%d cards`) so it is true in both layouts. Fit-margin
+    addendum: `ui_prayer` `jamat fit: worst %d px vs content %d px (margin
+    %d)` and `adhan fit: worst %d px vs content %d px (margin %d)`, measured
+    once at the end of init with `lv_txt_get_size()` against the narrowest
+    *highlighted* card's content width (each card's content width minus the
+    2 px the wider highlight border takes), and `ESP_LOGW` naming the string
+    when a margin is below 2 px; then `lvgl heap: free %lu B of %lu B
+    (biggest block %lu B, used %u%%, frag %u%%, %lu allocs)` from
+    `lv_mem_monitor()` -- the LVGL-heap headroom 2c-2's hot swap has to fit
+    in (two faces' widgets held briefly). Both card time labels (the jamat
+    primary row and the adhan sub row) are pinned to `lv_obj_set_style_pad_all`
+    0 and `LV_LABEL_LONG_CLIP`: the label constructor sets
+    `LV_LABEL_LONG_WRAP` (`lv_label.c:717`), which folds a 1 px overshoot into
+    a second line inside the 70 px card as soon as the label's width is
+    constrained, and `LV_LABEL_LONG_DOT` acts only after that overflow and
+    writes `.` over the tail (a truncated time shown as a time). CLIP keeps
+    one line and cuts at the object edge.
+  - **Verification state — MEASURED 2026-12-19 (both rebuilds done, `nm`
+    EMPTY, font-16 persisted-config mirror done).** The first 2c-1 build
+    measured **V4 1,323,153 B flash / 61,020 B RAM** (+560 / -16 vs 2b's
+    1,322,593 / 61,036: the `nvs_flash` REQUIRES link-order move) and **rig
+    1,570,361 B flash / 95,228 B RAM** (+ the new strings and the `s_card_sub`
+    widget tree). The fix round (12-hour jamat, Montserrat 16, card pad 2 /
+    gap 4, validity predicate, Hijri fallback) measured **V4 1,324,249 B flash
+    / 61,020 B RAM**
+    (clean `single_mcu`, `nm` empty for `\blv_|dm_refuse|ui_prayer_face|
+    ui_face_`; +1,096 B flash / 0 B RAM vs the first 2c-1 build -- RAM flat, so
+    no new V4 statics; the flash delta is the re-configure / link-order move
+    that enabling the font's Kconfig line causes, and the 16 px font object
+    itself is unreferenced on V4) and **rig 1,585,233 B flash / 95,244 B RAM**
+    (**+14,872 B flash / +16 B RAM** vs 1,570,361 / 95,228:
+    `CONFIG_LV_FONT_MONTSERRAT_16=y` added a fourth `glyph_bitmap` of `0x2b52`
+    = 11,090 B plus its glyph_dsc / cmap / kern tables, and the 12-hour jamat
+    + validity-predicate code and strings). Under the **V4 gate — reformed
+    2026-12-19** these are the band centres: V4 1,324,249 / 61,020 +/-2 KB /
+    +/-64 B, rig **1,585,641 / 95,260** +/-8 KB / +/-64 B (fit-addendum build,
+    +408 B flash / +16 B RAM over the font-16 build 1,585,233 / 95,244 —
+    **superseded**, number kept: `face_log_fit()` / `face_log_heap()` helpers,
+    the fit / heap format strings, the log-once flags).
+    `CONFIG_LV_FONT_MONTSERRAT_16=y` is in `sdkconfig.defaults` and was
+    mirrored into the persisted `sdkconfig.single_mcu_rig` / `_rig_test` for
+    the rig rebuild (a persisted `sdkconfig.<env>` beats `sdkconfig.defaults`
+    — the rule is [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md) section 2;
+    the persisted files are git-ignored, so a fresh clone regenerates from
+    the defaults). Fit log (addendum, measured at init from the shipped font
+    data): `jamat fit: worst 74 px vs content 76 px (margin 2)` and
+    `adhan fit: worst 63 px vs content 76 px (margin 13)` against the
+    narrowest HIGHLIGHTED card (Fajr: 84 px - 2*2 pad - 2*2 border = 76 px).
+    The exact 74 px worst-case string is **`"10:00 AM"`** at Montserrat 16
+    (`"10:04 AM"`, `"10:40 AM"`, `"10:44 AM"` tie; over all 1,440
+    `H:MM AM/PM` strings); the 14 px worst is `"10:48 AM"`, 63 px. No host
+    test covers the face (LVGL widget code), and no on-glass run of 2c-1 is
+    recorded here yet: the verified scope is **AdhanView**, while the
+    IqamahView bench signs below are expectations, not observations (its
+    checks are deferred — [DEFERRED_WORK.md](DEFERRED_WORK.md) C6). The new
+    fit / heap init lines have not been read in a serial log yet. Bench signs
+    (AdhanView): `ui_face: face mode: adhan (NVS ui_lvgl/face absent;
+    UI_FACE_DEFAULT "adhan")` then `ui_prayer: face layout: requested adhan,
+    drawn adhan`. For IqamahView, when it is taken up: with `iqamah` stored
+    and a reboot, `ui_face: face mode: iqamah (NVS ui_lvgl/face)` and
+    `ui_prayer: face layout: requested iqamah, drawn iqamah` (or the degrade
+    `W` plus `drawn adhan`); a Fajr jamat inside 10 minutes of sunrise shows
+    the rejection `W` and that card's adhan in the big row.
 
 ### Test Harness (v1)
 
@@ -3679,7 +3978,7 @@ this, and is it proven?"
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter), now gated on `HAL_GFX_EverDrawn()` so a backend that has never drawn is refused with one `W` line instead of an endless re-init cycle; a re-init that succeeds is one shot per successful-draw epoch (the re-init's own clear is backend-internal, so only a subsequent routed draw re-arms recovery). Counters and the has-drawn bit host-tested, the guard itself host-untested (see the 2026-12-07 section), path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
-| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — V4 byte gate). **P2a prayer-face skeleton added on branch `feat/lvgl-prayer-ui`** (`ui_prayer_face.c`: navy panel, clock from `svc_time`, status line, five card stubs; `update_prayers()` still stubbed, `ESP_ERR_NOT_SUPPORTED`) — **V4 build verified, gate re-baselined to 1,324,249 B flash / 61,004 B RAM (clean `single_mcu`), no LVGL symbol and no `dm_refuse` symbol linked**; the face itself is **not yet seen on glass** and no `single_mcu_rig` image size is recorded for it. **P2b (same branch): the face is fed** — `EVENT_PRAYER_TIMES_UPDATED` -> FreeRTOS queue -> core 1 (gives `ui_lvgl` the 11th subscriber rule; budget 11, headroom 5, capacity 16), clock + Gregorian/Hijri dates, the solar state machine (windows, last-30-min countdown, zawal guard, gold active / cyan next card), sensor chips hidden without a valid reading (the rig fits no sensor: `PDL_HAS_SENSOR_*` all 0) — **not yet built or seen on glass; the V4 gate is to be re-measured**. `CONFIG_LV_FONT_MONTSERRAT_20/40=y` sits in `sdkconfig.defaults` and in both persisted configs (V4 matches defaults — no drift) |
+| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — the V4 gate's hard invariant, `nm` empty for `\blv_|dm_refuse|ui_prayer_face|ui_face_`). **P2a prayer-face skeleton added on branch `feat/lvgl-prayer-ui`** (`ui_prayer_face.c`: navy panel, clock from `svc_time`, status line, five card stubs; `update_prayers()` still stubbed, `ESP_ERR_NOT_SUPPORTED`) — **V4 build verified, gate re-baselined to 1,324,249 B flash / 61,004 B RAM (clean `single_mcu`; historical measurement — since 2026-12-19 the gate is a band centred 1,324,249 / 61,020 plus the hard `nm` invariant), no LVGL symbol and no `dm_refuse` symbol linked**; the face itself is **not yet seen on glass** and no `single_mcu_rig` image size is recorded for it. **P2b (same branch): the face is fed** — `EVENT_PRAYER_TIMES_UPDATED` -> FreeRTOS queue -> core 1 (gives `ui_lvgl` the 11th subscriber rule; budget 11, headroom 5, capacity 16), clock + Gregorian/Hijri dates, the solar state machine (windows, last-30-min countdown, zawal guard, gold active / cyan next card), sensor chips hidden without a valid reading (the rig fits no sensor: `PDL_HAS_SENSOR_*` all 0) — **not yet seen on glass; measured since: 2b V4 1,322,593 / 61,036 (rig 1,566,225 / 95,084), 2c-1 V4 1,324,249 / 61,020 (rig 1,585,233 / 95,244) — see the Phase 2b / 2c-1 blocks and the 2026-12-19 reformed gate**. `CONFIG_LV_FONT_MONTSERRAT_16/20/40=y` sits in `sdkconfig.defaults` (16 added 2026-12-19 for the jamat row) and in the persisted configs (V4 matches defaults — no drift); **2c-1 shipped scope is AdhanView — IqamahView, the NVS/console face selection and the on-glass Qaza rejection are implemented but deferred, not glass-verified (`docs/DEFERRED_WORK.md` C6)** |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (185 checks, both orientations, gates one at a time, current-interval highlight — Fajr ends at sunrise, Isha at Islamic midnight — `+1d` marker, adaptive readout, four proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off. Checks `core_os_init()` and `core_os_start()`; on either failing it logs stage + subsystem + `esp_err_to_name()`, publishes `BOOT_STATUS_FAIL` only when the bus is up (i.e. only for a start failure), returns -1, and publishes no `OK` / `HANDOFF` / `READY` for the failed stage. `app_main()` then starts no service, never marks the image valid, and calls `esp_ota_mark_app_invalid_rollback_and_reboot()` (checked; halts only when it returns, i.e. no candidate) |

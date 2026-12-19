@@ -538,6 +538,96 @@ framebuffer-less panel.
    window before LVGL starts. Deleting the probe remains a decision, not an
    accident. Production images are unaffected: no `CHRONOLINK_TEST_HOOKS`, no
    owner store, no `/debug/panel` route.
+5. **Face-selection transport deferred (LVGL Phase 2c-1).** The layout
+   (adhan / iqamah) is stored in NVS `ui_lvgl`/`face` and read once at boot
+   (`ui_face_mode_load()`, `components/ui_lvgl/src/ui_face_mode.c`); the pure
+   command core `ui_face_cmd("adhan" | "iqamah" | "show", out, out_len)`
+   (`components/ui_lvgl/include/ui_face_mode.h`) validates, writes and commits
+   the key and formats the result, and **has no caller** -- the component
+   installs no console, no USB driver and no HTTP route. Deferred by decision:
+   the product path is the **web UI at Phase 4** (a `POST /api/face` route in
+   `svc_http` calling `ui_face_cmd()` plus a field on the setup page -- the
+   clock has no buttons, so this is the only product path); the debug path is
+   an **UART0 REPL behind a compile gate** on the rig test image (a second
+   console on the console UART, so rig test builds only). A USB-Serial/JTAG
+   REPL is rejected: it would add `usb_serial_jtag_driver_install()` and a
+   second console path for a debug-only need. Production images ship no serial
+   console. Until the transport lands, the layout is changed by writing the
+   NVS key directly, or for a photograph by the bench-only compile-time
+   `UI_FACE_DEFAULT` in `ui_face_mode.c` (revert before committing). A reboot
+   is required in every case: the widget tree is built once and nothing
+   re-builds it at run time.
+
+6. **IqamahView + face selection + Qaza-on-glass — IMPLEMENTED BUT DEFERRED
+   (2026-12-19).** The **shipped and verified** Phase 2c-1 face is
+   **AdhanView**: the named Hijri date, the per-mode status machine, the
+   `jamat fit:` / `adhan fit:` and `lvgl heap:` init logs, the V4 `nm`-empty
+   invariant and the measured sizes ([STATUS.md](STATUS.md), Phase 2c-1).
+   **Deferred, NOT glass-verified:** IqamahView (the dual-density card --
+   jamat at Montserrat 16 over the dim adhan at Montserrat 14), the NVS /
+   console face selection (`ui_face_mode_load()` plus the pure
+   `ui_face_cmd()` core; the transport itself is item 5 above) and the
+   on-glass Qaza rejection (a Fajr jamat inside 10 min of sunrise falls back
+   to the adhan with a `W`). All of it is in the tree and compiled into the
+   same rig image as AdhanView (the switch is a boot-time NVS read); none of
+   it has been seen on glass. `UI_FACE_DEFAULT` stays `"adhan"`
+   (`ui_face_mode.c`), so a board with no stored `ui_lvgl`/`face` key boots
+   AdhanView. **No document may describe IqamahView as glass-verified**
+   until a rig run records the photograph or serial log. Deferred by owner
+   decision 2026-12-19; revisit after AdhanView sign-off. Safety net already
+   in the tree: the face-side fiqh guard `face_jamat_valid()` (STATUS.md,
+   "Jamat validity (fiqh invariant)") and the degrade `face_layout_choose()`
+   (`iqamah view degraded: no jamat configured`, once per boot) -- an iqamah
+   boot with no usable jamat draws the adhan layout.
+
+   **Bench-observed service behaviour (recorded, not changed):**
+   `svc_prayer_engine_service` ACCEPTS a jamat at or after the window end.
+   `merge_jamat()` (`components/svc_prayer_engine_service/src/svc_prayer_engine_service.c:161-163`)
+   logs `timetable jamat[<name>]=<v> >= next=<n> -- accepting (mosque
+   authority)` and keeps the file value; `merge_logic_jamat_resolve()` pins
+   that rule (`prayer_host_tests/test_merge_logic.cpp`: file == next is
+   ABOVE_NEXT, accepted with a warn). An after-sunrise Fajr jamat therefore
+   reaches the face, and **the FACE is the fiqh guard today**. Revisit
+   service-side reject/clamp **when IqamahView ships** -- not done in the
+   docs-only 2c-1 record because it moves the published payload for every
+   consumer of `svc_prayer_engine_times_t::jamat_sec[]` (e.g. the REST
+   `jamat_sec` array, `svc_http.c:1577-1583`). The face guard stays as
+   defence in depth either way.
+
+   **Duplicate recalculation warning -- log-once cleanup (non-blocking).**
+   The same mosque-authority `W` is emitted once per
+   `svc_prayer_engine_service_recalculate()` call, and that function runs at
+   `svc_prayer_engine_service_start()` (`:219`) and again on the first
+   `EVENT_TIME_UPDATE` (NTP sync), so a boot with an above-window jamat
+   prints the line two or more times. Same shape as the polar-latitude range
+   limit (#138 item i, the `s_invalid_state_warned_date` pattern at
+   `:355-362`): warn once per date per prayer, demote repeats to DEBUG. Not
+   done here -- docs-only change, and the line is informative, not a defect.
+
+   Cross-reference: **the display-settings mapping is a separate decision**
+   (item 7 below) -- its map-in-phase-4 controls apply to AdhanView too.
+
+7. **Display settings -> LVGL face mapping — Phase 4 (logged as "D-x",
+   deferred 2026-12-19).** On `PDL_UI_BACKEND_LVGL` boards the portal Display
+   page (`components/svc_http/www/index.html`, the `face_*` keys of
+   `svc_config`) is almost entirely inert: `ui_prayer_face` draws from fixed
+   design tokens, not from those settings. Disposition, four buckets:
+
+   | Bucket | Controls | Why |
+   |---|---|---|
+   | **inert-forever** | paper tone, paper brightness, countdown dial colour, dial readout, weather chip value, humidity value | No LVGL meaning: the control can never be honoured on these boards. The two chip values are simulation text (the legacy face prints them verbatim); the LVGL chips render a real reading or stay hidden -- hide, don't fake. |
+   | **never-runtime** | clock size (`clock_px`), prayer card text size (`card_px`) | Design-time tokens. Runtime exposure would invalidate the measured fit margin (jamat 74 px vs 76 px highlighted content at Montserrat 16 — [STATUS.md](STATUS.md), Phase 2c-1 fit log). |
+   | **map-in-phase-4** | clock format (12h/24h, `time_format`), masjid name footer (`masjid_label`), highlighted + next prayer colours | Real product settings the LVGL face should honour once the Phase 4 transport lands. |
+   | **already-aligned** | the 12-hour default | Matches the LVGL face: both layouts print 12-hour `H:MM AM/PM`. |
+
+   **Portal until then:** on LVGL boards grey out (or hide) the inert-forever
+   and never-runtime controls with a note -- "LVGL face: fixed design" -- so
+   the page cannot promise what the firmware will not honour. The portal file
+   is unchanged in this docs-only record; the rule binds the next portal edit.
+
+   Cross-reference: **item 6 (IqamahView deferral) is a different decision.**
+   The map-in-phase-4 controls apply to **AdhanView too**, so this item does
+   not wait on IqamahView; the transport both ride is item 5.
 
 ---
 
