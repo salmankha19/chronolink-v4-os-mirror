@@ -243,12 +243,14 @@ flowchart TB
   the caller (`boot_manager`) then reports the stage as failed instead of
   claiming `READY`. Subscriber fan-out (queue-forward) exists as of PR 5b-1:
   `event_bus_dispatch()` forwards matching events to registered
-  subscriber queues (16 slots since 2026-11-29; 10 rules are live). `svc_time`
+  subscriber queues (16 slots since 2026-11-29; 11 rules are live since Phase 2b,
+  which added `ui_lvgl`'s `EVENT_PRAYER_TIMES_UPDATED` on the rig). `svc_time`
   registers the first subscriber (`EVENT_NETWORK_CONNECTED`, PR 5b-2).
   `event_bus_subscribe()` has exactly two failure modes -- a NULL queue and a
-  full table -- and `event_bus.h` makes both boot-time impossibilities: the ten
-  boot registrations are budgeted there (`EVENT_BUS_BOOT_SUBSCRIPTIONS`, plus
-  six spare slots) and a `_Static_assert` keeps the capacity at exactly budget
+  full table -- and `event_bus.h` makes both boot-time impossibilities: the
+  eleven boot registrations are budgeted there
+  (`EVENT_BUS_BOOT_SUBSCRIPTIONS`, plus five spare slots) and a `_Static_assert`
+  keeps the capacity at exactly budget
   plus headroom, so a trimmed table fails the build instead of silently
   deafening one service at boot. Nothing escalates a `false`: each service has
   a documented fallback (poll tick, backoff retry) and `svc_audio` is

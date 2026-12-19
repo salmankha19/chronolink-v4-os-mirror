@@ -47,6 +47,9 @@
 #include "esp_timer.h"
 #include "hal_display.h"
 #include "lvgl.h"
+#include "event_bus.h"
+#include "sensor_api.h"              /* HIL: sensor_get_temperature/humidity */
+#include "svc_prayer_engine_service.h"
 #include "svc_time.h"
 #include "ui_prayer_face.h"
 
@@ -123,6 +126,15 @@ static lv_disp_draw_buf_t s_draw_buf;
 static lv_disp_drv_t s_disp_drv;
 static lv_disp_t *s_disp = NULL;
 static esp_timer_handle_t s_tick_timer = NULL;
+
+/* The prayer-times signal queue (Phase 2b). EVENT_PRAYER_TIMES_UPDATED is a
+ * SIGNAL ONLY -- event_t.data is 32 bytes and svc_prayer_engine_times_t is 156,
+ * so the payload is never copied (svc_prayer_engine_service.h:10-13). The bus
+ * fan-out runs on the kernel dispatcher's task on core 0 and can only enqueue
+ * the signal here; this task, on core 1, drains it and reads the snapshot with
+ * svc_prayer_engine_service_get_times() (a mutex-protected copy). That queue is
+ * the whole cross-core hand-off: no lv_* call is ever made from core 0. */
+static QueueHandle_t s_prayer_q = NULL;
 
 /* --- Tick ----------------------------------------------------------------- */
 
@@ -266,11 +278,13 @@ _Static_assert(pdMS_TO_TICKS(LVGL_CLOCK_POLL_MS) > 0,
  * error -- which is also why this is a poll in the loop and not a one-shot
  * call at build time.
  *
- * Phase 2b replaces the poll with the event-bus wiring the rest of the face
- * needs (EVENT_TIME_UPDATE, the prayer snapshots). The cost until then is one
- * throttled snapshot read five times a second and -- because
- * ui_prayer_face_update_time() compares the formatted string before it draws --
- * one label invalidation per second. */
+ * The clock stays a poll in Phase 2b: svc_time publishes EVENT_TIME_UPDATE only
+ * on a successful NTP sync, never on the second turning, so there is no event
+ * to subscribe to for a 1 Hz label. What the event bus does feed is the prayer
+ * snapshot (lvgl_feed_prayers), which is the only other input the status line
+ * needs. The cost of the poll is one throttled snapshot read five times a second
+ * and -- because ui_prayer_face_update_time() compares the formatted string
+ * before it draws -- one label invalidation per second. */
 static void lvgl_feed_clock(bool face_ok, bool *warned_once)
 {
     static bool       polled = false;
@@ -287,15 +301,137 @@ static void lvgl_feed_clock(bool face_ok, bool *warned_once)
     polled = true;
     last_poll = now_tick;
 
+    /* Trust first, then the epoch. svc_time marks a snapshot valid even when the
+       RTC lost power -- `s_snapshot.valid = true` sits beside `rtc_untrusted`
+       (svc_time.c:999-1014) -- so reading only the epoch would paint an
+       untrusted time on the wall. The legacy face draws "--:--" in that state
+       (ui_producer.c:1728-1733); here nothing new is drawn and the placeholder
+       stays. The epoch itself still comes from svc_time's own getter rather
+       than a second timegm() in this file. */
+    svc_time_snapshot_t snap;
+    if (svc_time_get_snapshot(&snap) != ESP_OK || !snap.valid ||
+        snap.rtc_untrusted) {
+        return;   /* no trustworthy time yet: the face keeps its placeholder */
+    }
+
     time_t now = 0;
     if (svc_time_get_epoch(&now) != ESP_OK) {
-        return;   /* no valid time yet: the face keeps its placeholder */
+        return;
     }
 
     const esp_err_t err = ui_prayer_face_update_time((uint32_t)now);
     if (err != ESP_OK && !*warned_once) {
         *warned_once = true;
         ESP_LOGW(TAG, "ui_prayer_face_update_time() failed: %s (logged once)",
+                 esp_err_to_name(err));
+    }
+}
+
+/* --- Prayer times --------------------------------------------------------- */
+
+/* How long a prayer snapshot may be held without a re-read when no signal
+ * arrives. The service recomputes on EVENT_TIME_UPDATE, on date change and on a
+ * 60 s cache-key poll of its own, and publishes after every recalculation, so
+ * this is the safety net for a signal the subscriber queue dropped (a full
+ * subscriber queue drops that copy and counts it, event_bus.c:142-151) -- not
+ * the normal path. One mutex take and one 156-byte copy every 30 s. */
+#define LVGL_PRAYER_POLL_MS     30000
+_Static_assert(pdMS_TO_TICKS(LVGL_PRAYER_POLL_MS) > 0,
+               "LVGL_PRAYER_POLL_MS must be a whole tick at this "
+               "configTICK_RATE_HZ or the safety poll would run every pass");
+
+/* Where the prayer payload enters this task. Everything here runs on lvgl_task
+ * (core 1): the queue drain cannot block (timeout 0), the snapshot copy is the
+ * service's own mutex-protected one, and the face refuses any other caller
+ * anyway. Runs before lvgl_feed_clock() in the loop so the status line is
+ * re-derived from fresh times in the same pass. */
+static void lvgl_feed_prayers(bool face_ok, bool *warned_once)
+{
+    static bool       polled = false;
+    static TickType_t last_poll = 0;
+
+    if (!face_ok) {
+        return;
+    }
+
+    bool refresh = false;
+
+    /* The signal: one or more events queued since the last pass. Drain them all
+       -- the newest snapshot is the one that matters. */
+    if (s_prayer_q != NULL) {
+        event_t evt;
+        while (xQueueReceive(s_prayer_q, &evt, 0) == pdTRUE) {
+            refresh = true;
+        }
+    }
+
+    /* The safety poll, whether or not a signal arrived. */
+    const TickType_t now_tick = xTaskGetTickCount();
+    if (!polled || (now_tick - last_poll) >= pdMS_TO_TICKS(LVGL_PRAYER_POLL_MS)) {
+        polled = true;
+        last_poll = now_tick;
+        refresh = true;
+    }
+
+    if (!refresh) {
+        return;
+    }
+
+    svc_prayer_engine_times_t times;
+    if (svc_prayer_engine_service_get_times(&times) != ESP_OK) {
+        return;   /* no valid times yet: the face keeps its placeholders */
+    }
+
+    const esp_err_t err = ui_prayer_face_update_prayers(&times);
+    if (err != ESP_OK && !*warned_once) {
+        *warned_once = true;
+        ESP_LOGW(TAG, "ui_prayer_face_update_prayers() failed: %s (logged once)",
+                 esp_err_to_name(err));
+    }
+}
+
+/* --- Sensors -------------------------------------------------------------- */
+
+/* The chips are the most slowly changing thing on the panel and a read is an
+ * I2C transaction on the bus svc_touch polls at 50 Hz from core 0, so this is
+ * throttled hard: a reading every 5 s, on the drawing core, through the HIL.
+ * The HAL answers false for a quantity with no driver compiled in or initialised
+ * (hal_sensors.c:64-85 returns HAL_ERR_DEV when nothing is inited), which is
+ * the case on the ES3C40P rig -- PDL_HAS_SENSOR_* are all 0 there -- and the
+ * face hides the chip for every false. */
+#define LVGL_SENSOR_POLL_MS     5000
+_Static_assert(pdMS_TO_TICKS(LVGL_SENSOR_POLL_MS) > 0,
+               "LVGL_SENSOR_POLL_MS must be a whole tick at this "
+               "configTICK_RATE_HZ or the throttle would be a no-op");
+
+static void lvgl_feed_sensors(bool face_ok, bool *warned_once)
+{
+    static bool       polled = false;
+    static TickType_t last_poll = 0;
+
+    if (!face_ok) {
+        return;
+    }
+
+    const TickType_t now_tick = xTaskGetTickCount();
+    if (polled && (now_tick - last_poll) < pdMS_TO_TICKS(LVGL_SENSOR_POLL_MS)) {
+        return;
+    }
+    polled = true;
+    last_poll = now_tick;
+
+    /* Each getter sets *out = 0.0f on failure, so the bool -- never the value --
+     * decides whether the chip is drawn. */
+    float temp_c = 0.0f;
+    float humidity_pct = 0.0f;
+    const bool have_temp = sensor_get_temperature(&temp_c);
+    const bool have_hum  = sensor_get_humidity(&humidity_pct);
+
+    const esp_err_t err = ui_prayer_face_update_sensors(have_temp, temp_c,
+                                                        have_hum, humidity_pct);
+    if (err != ESP_OK && !*warned_once) {
+        *warned_once = true;
+        ESP_LOGW(TAG, "ui_prayer_face_update_sensors() failed: %s (logged once)",
                  esp_err_to_name(err));
     }
 }
@@ -323,11 +459,23 @@ static void lvgl_task(void *arg)
     uint32_t frames = 0;
     bool wdt_warned = false;
     bool clock_warned = false;
+    bool prayer_warned = false;
+    bool sensor_warned = false;
 
     for (;;) {
+        /* Prayer times first: lvgl_feed_prayers() drains the signal queue and
+           applies a snapshot, lvgl_feed_clock() then re-derives the status line
+           from the fresh snapshot in the same pass. Both are throttled on their
+           own clocks, so most iterations do nothing here. Every one of these
+           calls is on this task (core 1): nothing on core 0 touches LVGL. */
+        lvgl_feed_prayers(face_ok, &prayer_warned);
+
         /* Before the handler, so a second that has just turned is drawn in
            this iteration rather than the next one. */
         lvgl_feed_clock(face_ok, &clock_warned);
+
+        /* Sensor chips, 5 s throttle; hidden for every false (see the function). */
+        lvgl_feed_sensors(face_ok, &sensor_warned);
 
         /* The only LVGL entry point called from this task. Returns once the
            timers that are due have run, which includes any pending flush --
@@ -509,6 +657,35 @@ esp_err_t lvgl_port_start(void)
         ESP_LOGE(TAG, "esp_timer_start_periodic(lvgl_tick, 1000 us) failed: %s",
                  esp_err_to_name(err));
         return ESP_FAIL;
+    }
+
+    /* The prayer-times subscription (Phase 2b), before the task that drains it
+       exists: a rule registered late would miss an event, and the queue is
+       what makes the hand-off thread-safe -- the bus fan-out runs on the
+       dispatcher task on core 0 and only ever enqueues the signal; the LVGL
+       task on core 1 drains it (lvgl_feed_prayers). Depth 4: a snapshot does
+       not change more often than a few times a minute, and the drain collapses
+       everything queued into one read.
+     *
+     * Failure is NOT fatal and NOT silent: a queue or a rule that cannot be
+     * created leaves the face on its 30 s safety poll -- degraded (stale by up
+     * to 30 s), never blind -- which is the fallback this project's subscriber
+     * failure policy asks a feature service to document (event_bus.h). It is a
+     * feature, not time-essential: the clock, the status line and the portal
+     * are unaffected. */
+    s_prayer_q = xQueueCreate(4, sizeof(event_t));
+    if (s_prayer_q == NULL) {
+        ESP_LOGW(TAG, "prayer event queue not created: prayer times refresh on "
+                      "the %d s safety poll only",
+                 LVGL_PRAYER_POLL_MS / 1000);
+    } else if (!event_bus_subscribe(s_prayer_q, EVENT_PRAYER_TIMES_UPDATED)) {
+        ESP_LOGW(TAG, "EVENT_PRAYER_TIMES_UPDATED not subscribed: prayer times "
+                      "refresh on the %d s safety poll only "
+                      "(event bus table full?)",
+                 LVGL_PRAYER_POLL_MS / 1000);
+    } else {
+        ESP_LOGI(TAG, "subscribed to EVENT_PRAYER_TIMES_UPDATED (queue depth 4, "
+                      "signal only; snapshot read on core 1)");
     }
 
     /* The drawing task, created last: everything it touches is already

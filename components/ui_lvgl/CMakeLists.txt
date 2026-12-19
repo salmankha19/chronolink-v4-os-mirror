@@ -22,8 +22,19 @@
 # where both objects are empty and nothing links against them.
 #
 # `hil` is here for the same reason ui_producer lists it: svc_time.h includes
-# rtc_api.h, so the include path has to be in this component's set -- no
-# hil_* call is made from either source, and no HAL header is included.
+# rtc_api.h, so the include path has to be in this component's set. P2b also
+# reads the sensor chips through it (`sensor_api.h`: sensor_get_temperature /
+# _humidity), which is the layer order's own direction -- app calls HIL, the
+# adapter that already wraps HAL_Sensors_Read(). No HAL header is included.
+#
+# `event_bus` is P2b: lvgl_port_start() registers ONE subscriber rule
+# (EVENT_PRAYER_TIMES_UPDATED -> a queue this component owns, drained on
+# lvgl_task). That rule raises the boot subscription budget in event_bus.h by
+# one (10 -> 11, headroom 6 -> 5, capacity unchanged at 16), which is a
+# compile-time constant only -- the V4 binary is not meant to move. Adding a
+# REQUIRES entry DOES reorder the archives on the V4 link line, so any V4 byte
+# delta from this change has to be explained the same way Phase 2a's was
+# (docs/STATUS.md "Phase 2a change").
 #
 # The managed dependency is declared in idf_component.yml beside this file
 # (lvgl/lvgl ~8.3, unconditional). It is NOT switched per board: no -D BOARD_*
@@ -46,6 +57,7 @@ idf_component_register(
         esp_hw_support
         esp_system
         esp_timer
+        event_bus
         freertos
         heap
         hil
