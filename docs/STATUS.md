@@ -3692,6 +3692,61 @@ authority; this section is the **record**.
     block owns the countdown (`Fajr` / `5h 18m`); cards vertically balanced;
     speaker glyph rendered; Hijri date named (`10 Rajab 1448 AH`).
 
+- **Phase 2c-3 change (moon phase disc + header place name; not yet built or
+  seen on hardware).** Files: `components/ui_lvgl/src/ui_prayer_face.c`,
+  `components/ui_lvgl/include/ui_prayer_face.h`,
+  `components/ui_lvgl/src/lvgl_port.c`, this document. No `REQUIRES` change.
+  - **Moon disc replaces the lv_arc ring.** At 86% the ring read as a thin
+    sliver. The dial is now ONE plain transparent 50x50 box at the same
+    y (`FACE_MOON_TOP`), painted by `face_moon_draw()` on `LV_EVENT_DRAW_MAIN`
+    -- the same custom-draw pattern as the solar arc strip (`face_arc_draw()`),
+    no canvas, no mask, no image, no new font. It draws the SVG's own fills
+    (`#16203A` disc with the 1 px `#2C3C60` rim, via the existing
+    `face_arc_disc()` helper) and then the lit `#E8F0FF` region row by row:
+    for scanline `dy` (`u = dy / r`, `f = sqrt(1 - u^2)`, `r = 21` = the spec's
+    27 in a 64 viewBox scaled to the 50 px dial) the limb is `r * f` and the
+    terminator is `sgn * a * f` from the centre with `a = |2k - 1| * r`
+    (`|cos(theta)|`; `k` = illuminated fraction, `theta = 2 pi age / syn`) and
+    `sgn = +1` while `k <= 0.5` (bulges towards the lit side: crescent) and
+    `-1` while `k > 0.5` (bulges away: gibbous). `k = 0.5` gives the straight
+    diameter; `k = 1` gives the full row. Side rule: **waxing (age < syn/2) is
+    lit on the right, waning on the left** (`[cx + xoff, cx + limb]` vs
+    `[cx - limb, cx - xoff]`). A lit circle with a bg-coloured ellipse punched
+    out is NOT this shape (it leaves a sliver on both limbs at every phase).
+    Exact for crescent, quarter, gibbous and full; 43 one-pixel `lv_draw_rect`
+    calls on the stack when the object is invalidated; `face_moon_update()`
+    sets `s_moon_k` / `s_moon_wax` and calls `lv_obj_invalidate()`, so the
+    per-tick cost and the lv_mem delta are ~0 (`lv_arc` -> plain box is one
+    widget of the same count, no new object, no new label; the only lv_mem
+    change is the one-shot `lv_obj_add_event_cb` at init, same as the arc
+    strip's). The `"Moon: NN%"` gold line, the phase name, the `"Day n of 29"`
+    line and the strip height are unchanged. `LV_USE_ARC` is no longer required
+    by this file (the `#if !LV_USE_ARC` `#error` is removed; the Kconfig
+    default stays on, no `sdkconfig.defaults` edit). Deviation: the spec's
+    drop-shadow glow and three crater circles are omitted.
+  - **Header place name.** The header is "ChronoLink <place>": a new label
+    (`s_place`, Montserrat 8, `#93A6C4` = `--muted`, `.p-head` size per
+    tools/face1.html:106-110) 7 px after the brand, filled by the new
+    `ui_prayer_face_update_place(const char *place)` from `lvgl_port.c`'s
+    existing 10 s `svc_config_get()` read with `cfg.location_name` (the full
+    field, **verbatim**: the spec's `split(',')[0]` and CSS `uppercase` are
+    NOT done in the view). Created EMPTY and HIDDEN; NULL or `""` hides it
+    (never a blank or `"--"`). Slot: `sun_up_x = 480 - (11 + date_w + 8 +
+    sun_dn_w + 7 + sun_up_w) = 256`, `place_x = 11 + brand_w + 7 = 65`,
+    `slot = 184 px` (~) -- brand 47, date 88, sun lines 55 + 55 from the
+    shipped font data; `LV_LABEL_LONG_CLIP` at that width, the exact runtime
+    pair is logged at init (`place=<w>/<slot>`). The sunrise / sunset lines and
+    the Gregorian date do not move (right-aligned). The Zawal pill now follows
+    the brand + place group (`face_header_pill_place()`) and is clamped to the
+    slot's end. "Horsham, UK" at M8 is ~54 px, so the preset fits untouched.
+  - **Cross-checks.** (a) The spec's Hijri crescent is an inline SVG
+    (`.moon-i`, 11x11 gold), not a glyph; the shipped Montserrat subsets hold
+    no crescent codepoint (`U+263D`, `U+263E`, `U+1F319` all absent -- the
+    sparse cmap lists only ASCII + the FontAwesome offsets), so the mark is
+    **skipped** (no new font, no drawn glyph added). (b) The `tabular hijri .
+    adjustment 0 d` micro-line stays **omitted** (deviation 2 unchanged: the
+    snapshot carries the offset already applied).
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
