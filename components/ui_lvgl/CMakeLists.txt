@@ -2,7 +2,7 @@
 #
 # App-band LVGL v8 owner (layer 6, LVGL_MIGRATION_PLAN.md P1/P2). Three sources:
 # lvgl_port.c (the port: task, draw strips, display driver, tick),
-# ui_prayer_face.c (the product face, P2a/P2b/P2c-1) and ui_face_mode.c (Phase
+# ui_prayer_face.c (the product face, P2a/P2b/P2c-1/P2c-2) and ui_face_mode.c (Phase
 # 2c-1: the boot-time NVS read of the face layout and the pure ui_face_cmd()
 # dispatcher -- no LVGL call, no transport). Each has its whole body under the
 # board guard `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)` (set
@@ -54,6 +54,17 @@
 # "face-selection transport deferred"). Like the entries above it, it reorders
 # the archives on the V4 link line at most -- all three objects are empty there.
 #
+# `svc_led` is Phase 2c-2 and the only REQUIRES entry that change adds:
+# lvgl_port.c's 1 s indicator poll reads the night-lamp state with
+# svc_led_get_state() on the LVGL task (core 1), the same downward app-band ->
+# service call the clock and the prayer snapshot already make. The speaker
+# indicator needs no new entry: its state is svc_config's `adhan_mode`, and
+# svc_config is already listed above. svc_led.h includes svc_config.h, so the
+# include path is the header only. Again this reorders the V4 link line at most
+# -- all three objects are empty on V4 and `nm` stays empty for the four gate
+# prefixes; the V4 byte band (STATUS.md "V4 gate -- reformed 2026-12-19")
+# covers whatever link-order move it causes.
+#
 # The managed dependency is declared in idf_component.yml beside this file
 # (lvgl/lvgl ~8.3, unconditional). It is NOT switched per board: no -D BOARD_*
 # build flag reaches CMake's configure step on either PlatformIO env, so a
@@ -82,6 +93,7 @@ idf_component_register(
         log
         nvs_flash
         svc_config
+        svc_led
         svc_prayer_engine_service
         svc_time
 )

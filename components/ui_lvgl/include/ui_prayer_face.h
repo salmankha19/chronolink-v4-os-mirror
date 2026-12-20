@@ -9,12 +9,16 @@
  *
  * App band (layer 6, LVGL_MIGRATION_PLAN.md section 0). The product face of
  * Phase 2: deep-navy panel, 12-hour clock with the Gregorian and Hijri dates
- * beside it, a solar-status line, temperature / humidity chips, and a row of
- * five prayer cards (Fajr, Dhuhr, Asr, Maghrib, Isha). Phase 2c-1 gives the
- * cards two layouts, chosen at boot by `ui_face_mode_load()` and passed to
+ * beside it, a solar-status line, a next-prayer block (NEXT / prayer name /
+ * countdown) on the left of the middle band, temperature / humidity chips and
+ * a speaker + night-lamp indicator row on the right of it, and a row of five
+ * prayer cards (Fajr, Dhuhr, Asr, Maghrib, Isha). Phase 2c-1 gives the cards
+ * two layouts, chosen at boot by `ui_face_mode_load()` and passed to
  * `ui_prayer_face_init()`: UI_FACE_ADHAN (one adhan time per card) and
- * UI_FACE_IQAMAH (jamat time large, adhan small beneath it). `lvgl_port.c`
- * feeds all of it; nothing here calls a service.
+ * UI_FACE_IQAMAH (jamat time large, adhan small beneath it). Phase 2c-2
+ * promotes the adhan time row to Montserrat 16, centres the name + time block
+ * in the card, fills the middle band and adds the two status indicators.
+ * `lvgl_port.c` feeds all of it; nothing here calls a service.
  *
  * The implementation is compiled only when the selected board header
  * (pdl_pins.h -> pdl_pins_<board>.h) defines PDL_UI_BACKEND_LVGL, exactly as
@@ -42,23 +46,30 @@ extern "C" {
  * adds the large 12-hour clock label (Montserrat 40, near-white #F8FAFC, top
  * left), the status line below it (Montserrat 20, gold #F5B041), the Gregorian
  * and Hijri dates right-aligned in the header (Montserrat 20, near-white over
- * #9FB3D1), the two sensor chips (right-aligned, created HIDDEN) and a flex row
- * along the bottom holding five equal-width cards (#1F2C46 fill, 1 px #33456F
- * border, white name), one per prayer in `svc_config_prayer_t` order.
+ * #9FB3D1), the next-prayer block on the left of the middle band (NEXT,
+ * Montserrat 14 dim at y=96; prayer name, Montserrat 20 white at y=114; bare
+ * countdown, Montserrat 40 gold at y=140; all on the `face_next_target()`
+ * answer the status machine already uses), the two sensor chips (right-aligned,
+ * created HIDDEN), the speaker and night-lamp indicators under them
+ * (Montserrat 16 glyph / drawn 12 px dot at y=152, both created HIDDEN) and a
+ * flex row along the bottom holding five equal-width cards (#1F2C46 fill, 1 px
+ * #33456F border, white name), one per prayer in `svc_config_prayer_t` order.
  *
  * `mode` picks the card layout and the clock the status line runs on:
  *
  *   UI_FACE_ADHAN   one time per card: the adhan (12-hour H:MM AM/PM,
- *                   Montserrat 14)
+ *                   Montserrat 16, with the Montserrat 14 name above it and the
+ *                   pair vertically centred in the card's content box)
  *   UI_FACE_IQAMAH  two rows: the jamat (12-hour H:MM AM/PM, Montserrat 16)
  *                   with the adhan beneath it (12-hour, Montserrat 14, dim)
  *
- * Both layouts print the clock's own 12-hour form. The 16 px jamat font is the
- * largest that fits the card's measured content width: over all 1,440
- * `H:MM AM/PM` strings the widest at Montserrat 16 is 74 px (`"10:00 AM"`;
- * `"10:04 AM"`, `"10:40 AM"`, `"10:44 AM"` tie) against 76 px of content on
- * the narrowest highlighted card (see `FACE_CARD_PAD_H` in the source;
- * `CONFIG_LV_FONT_MONTSERRAT_16=y` in sdkconfig.defaults).
+ * Both layouts print the clock's own 12-hour form and both use the same
+ * Montserrat 16 primary time row (Phase 2c-2; ADHAN was 14 before it). The
+ * 16 px row is the largest that fits the card's measured content width: over
+ * all 1,440 `H:MM AM/PM` strings the widest at Montserrat 16 is 74 px
+ * (`"10:00 AM"`; `"10:04 AM"`, `"10:40 AM"`, `"10:44 AM"` tie) against 76 px of
+ * content on the narrowest highlighted card (see `FACE_CARD_PAD_H` in the
+ * source; `CONFIG_LV_FONT_MONTSERRAT_16=y` in sdkconfig.defaults).
  * A jamat is drawn, and used as a status anchor, only when it is VALID: inside
  * `[adhan, window_end)` (window ends: sunrise after Fajr, the next prayer's
  * adhan, `midnight_sec` after Isha) and, for Fajr, at least
@@ -82,12 +93,25 @@ extern "C" {
  * of LVGL and logs it (`lv_obj_get_style_bg_opa` / `_bg_color`) plus the
  * object's identity, so the style is verified at run time, not by eye. It also
  * measures, once and at the end of init, the widest card time against the
- * narrowest highlighted card (`jamat fit:` / `adhan fit:`; `ESP_LOGW` below
- * 2 px) and the free LVGL heap (`lvgl heap:`), the headroom a later face swap
- * has to fit in. Both card time labels are pinned to `pad_all` 0 and
- * `LV_LABEL_LONG_CLIP` -- the label default is `LV_LABEL_LONG_WRAP` (a width
- * constraint would fold a time into a second line inside the card) and
- * `LV_LABEL_LONG_DOT` only dots text that has already overflowed.
+ * narrowest highlighted card (`jamat fit:` is the Montserrat 16 primary row,
+ * which since 2c-2 is the adhan row too; `adhan fit:` is the Montserrat 14
+ * IQAMAH sub-row; `ESP_LOGW` below 2 px) and the free LVGL heap (`lvgl heap:`),
+ * the headroom a later face swap has to fit in. Both card time labels are
+ * pinned to `pad_all` 0 and `LV_LABEL_LONG_CLIP` -- the label default is
+ * `LV_LABEL_LONG_WRAP` (a width constraint would fold a time into a second
+ * line inside the card) and `LV_LABEL_LONG_DOT` only dots text that has
+ * already overflowed.
+ *
+ * The middle band (y=88..222) is filled deliberately: the next-prayer block on
+ * the left (rows at y=96, 114, 140 from the Montserrat 14 / 20 / 40 real line
+ * heights: 16, 22 and 44 px) and, on the right, the temperature / humidity
+ * chips at y=96 / 126 with the indicator row under them at y=152 (a Montserrat
+ * 16 glyph in an 18 px line, the lamp dot centred at y=155). Every indicator is
+ * created HIDDEN and is only shown by `ui_prayer_face_update_indicators()`: a
+ * feature that is absent on the board, or whose service has not started, draws
+ * NOTHING -- never an "off" state for hardware that is not there. The face
+ * reads no service; the next-prayer block starts on the `--` placeholder and
+ * the indicators stay hidden until the first update reports a live feature.
  *
  * Must be called from the LVGL task. Called once, by `lvgl_task`, right after
  * the port is up -- never from `lvgl_port_start()` itself, which runs on the
@@ -109,17 +133,25 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode);
  *
  * Formats `epoch_sec` in local time (the POSIX TZ `svc_time` installs) as
  * 12-hour `H:MM:SS AM/PM`, the same broken-down value as `%a %d %b %Y` for the
- * Gregorian date, and re-derives the solar-status line and the card highlight
- * from the local time-of-day and the snapshot last given to
+ * Gregorian date, and re-derives the solar-status line, the card highlight and
+ * the next-prayer block (name + bare remaining time, the same
+ * `face_next_target()` answer the status machine and the cyan card use) from the
+ * local time-of-day and the snapshot last given to
  * `ui_prayer_face_update_prayers()`:
  *
- *   inside a window    "Dhuhr \u2022 15m elapsed" (hours once past 60 min)
- *   last 30 min of it  "Next Asr in 25m"
- *   between windows    "Next Asr in 25m" / "Next Asr in 2h 05m"
+ *   inside a window    "Dhuhr \u2022 15m elapsed" (hours once past 60 min;
+ *                      through the window's last 30 minutes too)
+ *   between windows    "" -- empty: no window is running, so there is no
+ *                      current state to report. The label object stays (layout
+ *                      is stable) and the countdown to the next prayer is the
+ *                      next-prayer block's row and NOTHING else's
  *   zawal band         "Zawal \u2022 no prayer"
  *   no payload yet     "Waiting for prayer times"
  *
- * Each label is written only when its text changed -- a label invalidates on
+ * The status line renders the current state only; the next-prayer block is the
+ * sole owner of the next-prayer countdown (Phase 2c-2 -- before it, a gap
+ * printed the same number twice). Each label is written only when its text
+ * changed -- a label invalidates on
  * every `lv_label_set_text()` even for identical text, so the face keeps what
  * it has already shown: the clock redraws once a second, the status line once a
  * minute, the highlight only when the state moves. Must be called from the
@@ -190,6 +222,39 @@ esp_err_t ui_prayer_face_update_prayers(const svc_prayer_engine_times_t *times);
  */
 esp_err_t ui_prayer_face_update_sensors(bool have_temp_c, float temp_c,
                                         bool have_humidity, float humidity_pct);
+
+/**
+ * @brief Show the speaker (adhan mute) and night-lamp status indicators.
+ *
+ * Phase 2c-2. Two indicators sit under the sensor chips, right-aligned at
+ * y=152: the speaker glyph at Montserrat 16 (`LV_SYMBOL_MUTE` when the adhan
+ * is OFF, `LV_SYMBOL_VOLUME_MAX` otherwise; both are in the FontAwesome5
+ * subset of the shipped Montserrat data) and, in a fixed slot to its left, a
+ * drawn 12 px dot for the night lamp (gold when lit, dim outline when the lamp
+ * is configured and dark -- no moon glyph exists in the shipped fonts and no
+ * new font is added for one).
+ *
+ * HIDDEN is the resting state: `have_audio` / `have_lamp` false hides that
+ * indicator entirely, so a board with no audio output or no lamp, or a service
+ * that has not started, draws NOTHING -- never an "off" state for a feature
+ * that is not there. `lvgl_port.c` builds the four arguments on the LVGL task
+ * from `svc_config_get()` (`adhan_mode == SVC_CONFIG_ADHAN_OFF`) and
+ * `svc_led_get_state()` (`mode != SVC_LED_MODE_OFF`, `commanded_on`), guarded
+ * by the board header's I2S DOUT / WS2812B DIN pins; nothing here reads a
+ * service. A repeated state invalidates nothing (glyph text compare, cached
+ * dot state). Must be called from the LVGL task.
+ *
+ * @param have_audio   True when the board has an I2S output and the adhan mode
+ *                     is known (indicator shown).
+ * @param audio_muted  True when the adhan mode is OFF (mute glyph).
+ * @param have_lamp    True when the board has a night lamp and `svc_led` reports
+ *                     a mode other than OFF (indicator shown).
+ * @param lamp_on      True when `svc_led` commands the lamp on.
+ * @return ESP_OK when applied; ESP_ERR_INVALID_STATE when the face is not built
+ *         or the caller is not the LVGL task.
+ */
+esp_err_t ui_prayer_face_update_indicators(bool have_audio, bool audio_muted,
+                                           bool have_lamp, bool lamp_on);
 
 #ifdef __cplusplus
 }

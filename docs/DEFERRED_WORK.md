@@ -594,15 +594,19 @@ framebuffer-less panel.
    `jamat_sec` array, `svc_http.c:1577-1583`). The face guard stays as
    defence in depth either way.
 
-   **Duplicate recalculation warning -- log-once cleanup (non-blocking).**
-   The same mosque-authority `W` is emitted once per
-   `svc_prayer_engine_service_recalculate()` call, and that function runs at
-   `svc_prayer_engine_service_start()` (`:219`) and again on the first
-   `EVENT_TIME_UPDATE` (NTP sync), so a boot with an above-window jamat
-   prints the line two or more times. Same shape as the polar-latitude range
-   limit (#138 item i, the `s_invalid_state_warned_date` pattern at
-   `:355-362`): warn once per date per prayer, demote repeats to DEBUG. Not
-   done here -- docs-only change, and the line is informative, not a defect.
+   **Two `timetable jamat[fajr]=29400 >= next=...` warnings are NOT duplicates
+   -- correct by design (corrected record).** A bench boot printed the pair
+   `next=28860` and `next=28920`. They are two different dates, not a repeat:
+   `next=28860` is TODAY's sunrise (08:01) and `next=28920` is TOMORROW's
+   (08:02). One `svc_prayer_engine_service_recalculate()` validates the same
+   invalid mosque-authority jamat twice -- `result.jamat_sec[p]` against its
+   own day's window end (`svc_prayer_engine_service.c:526`) and
+   `result.jamat_tomorrow_sec[p]` against tomorrow's
+   (`svc_prayer_engine_service.c:575`) -- so the second line is a legitimate
+   warning for the second day. Do **not** add a log-once gate here: a
+   per-prayer-per-boot "warn once" would suppress that second-day warning.
+   Nothing to clean up; the service accepting the value is still the
+   mosque-authority rule above and the FACE stays the fiqh guard.
 
    Cross-reference: **the display-settings mapping is a separate decision**
    (item 7 below) -- its map-in-phase-4 controls apply to AdhanView too.
