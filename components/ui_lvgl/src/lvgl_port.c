@@ -49,6 +49,8 @@
 #include "lvgl.h"
 #include "event_bus.h"
 #include "sensor_api.h"              /* HIL: sensor_get_temperature/humidity */
+#include "svc_config.h"              /* adhan_mode: the speaker indicator (2c-2) */
+#include "svc_led.h"                 /* svc_led_get_state(): the lamp indicator */
 #include "svc_prayer_engine_service.h"
 #include "svc_time.h"
 #include "ui_prayer_face.h"
@@ -446,6 +448,135 @@ static void lvgl_feed_sensors(bool face_ok, bool *warned_once)
     }
 }
 
+/* --- Status indicators (Phase 2c-2) --------------------------------------- */
+
+/* The speaker glyph (adhan mute state) and the night-lamp dot are read ON THIS
+ * TASK from the same core-1 poll path the clock and the sensors use: no new
+ * cross-core call, and the face still refuses any caller that is not
+ * lvgl_task. That is also why the getters run here and not on the service
+ * tasks: each is a mutex-protected snapshot, safe from any task, and a lock
+ * wait on this task stalls the UI rather than the service.
+ *
+ * The two reads get DIFFERENT cadences because their worst-case cost and their
+ * change rate differ:
+ *
+ *   night lamp   1 s    svc_led_get_state(): 100 ms lock timeout, so the
+ *                       worst case is a 100 ms stall of the 10 ms loop, once a
+ *                       second. A lamp window boundary can move the state at
+ *                       any second, so this stays at 1 s.
+ *   adhan cfg   10 s    svc_config_get(): 1 s lock timeout, so a failed lock is
+ *                       a 1 s UI stall. adhan_mode only changes when an
+ *                       operator saves it on the web portal, so a 10 s lag on
+ *                       the glyph costs nothing, while polling at 1 Hz would
+ *                       put that 1 s stall in front of the loop ten times as
+ *                       often. Hence the separate, slower counter.
+ *
+ * Both getters answer ESP_ERR_INVALID_STATE before their service starts --
+ * main.c starts svc_led at step 9, AFTER this port at step 5, so the first lamp
+ * polls leave the dot hidden and it appears the second svc_led starts; the
+ * speaker's state stays absent (hidden) until the first successful config
+ * read. A read that fails keeps the last reported state: a transient lock
+ * timeout must not blink an indicator off.
+ *
+ * Board gating is compile-time on the board header's pins (pdl_pins.h ->
+ * pdl_pins_<board>.h), never a runtime if: a board with no I2S output
+ * (PDL_PIN_I2S_DOUT < 0) or no WS2812B (PDL_PIN_WS2812B_DIN < 0) reports the
+ * feature absent for ever, so the face keeps that indicator hidden instead of
+ * drawing an "off" state for hardware the board does not have. The
+ * svc_config_t snapshot is function-static on purpose: it is several hundred
+ * bytes and this task's stack is 8 KB, and only lvgl_task runs this. */
+#define LVGL_LAMP_POLL_MS       1000
+#define LVGL_AUDIO_CFG_POLL_MS 10000
+_Static_assert(pdMS_TO_TICKS(LVGL_LAMP_POLL_MS) > 0 &&
+               pdMS_TO_TICKS(LVGL_AUDIO_CFG_POLL_MS) > 0,
+               "both indicator cadences must be whole ticks at this "
+               "configTICK_RATE_HZ or the throttle would be a no-op");
+_Static_assert(LVGL_AUDIO_CFG_POLL_MS >= LVGL_LAMP_POLL_MS,
+               "the config poll must not be faster than the lamp poll");
+
+static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
+{
+#if (PDL_PIN_I2S_DOUT < 0) && (PDL_PIN_WS2812B_DIN < 0)
+    /* No indicator source on this board: the face keeps both hidden for ever
+       and this task never calls either getter. */
+    (void)face_ok;
+    (void)warned_once;
+#else
+    /* Last reported state, kept across calls so a pass that refreshes only one
+       source hands the face the other source's previous answer instead of a
+       zeroed "absent". The face caches per indicator, so re-sending an
+       unchanged pair restyles nothing and costs no draw. */
+    static bool have_audio  = false;
+    static bool audio_muted = false;
+    static bool have_lamp   = false;
+    static bool lamp_on     = false;
+
+    if (!face_ok) {
+        return;
+    }
+
+    const TickType_t now_tick = xTaskGetTickCount();
+    bool due = false;
+
+#if (PDL_PIN_I2S_DOUT >= 0)
+    {
+        static bool       audio_polled = false;
+        static TickType_t audio_tick   = 0;
+
+        if (!audio_polled ||
+            (now_tick - audio_tick) >= pdMS_TO_TICKS(LVGL_AUDIO_CFG_POLL_MS)) {
+            audio_polled = true;
+            audio_tick = now_tick;
+            /* lvgl_task-only, so no lock is needed for the buffer;
+               svc_config_get itself takes the service lock (1 s timeout) for
+               its copy. A failed read leaves the previous answer in place. */
+            static svc_config_t cfg;
+            if (svc_config_get(&cfg) == ESP_OK) {
+                have_audio  = true;
+                audio_muted = (cfg.adhan_mode == SVC_CONFIG_ADHAN_OFF);
+            }
+            due = true;
+        }
+    }
+#endif
+
+#if (PDL_PIN_WS2812B_DIN >= 0)
+    {
+        static bool       lamp_polled = false;
+        static TickType_t lamp_tick   = 0;
+
+        if (!lamp_polled ||
+            (now_tick - lamp_tick) >= pdMS_TO_TICKS(LVGL_LAMP_POLL_MS)) {
+            lamp_polled = true;
+            lamp_tick = now_tick;
+            svc_led_state_t led;
+            if (svc_led_get_state(&led) == ESP_OK) {
+                /* A lamp in mode OFF is the factory default and means the
+                   feature is not configured: have_lamp stays false and the dot
+                   is hidden, never drawn as a dark "off" lamp. */
+                have_lamp = (led.mode != SVC_LED_MODE_OFF);
+                lamp_on   = led.commanded_on;
+            }
+            due = true;
+        }
+    }
+#endif
+
+    if (!due) {
+        return;
+    }
+
+    const esp_err_t err =
+        ui_prayer_face_update_indicators(have_audio, audio_muted,
+                                         have_lamp, lamp_on);
+    if (err != ESP_OK && !*warned_once) {
+        *warned_once = true;
+        ESP_LOGW(TAG, "ui_prayer_face_update_indicators() failed: %s "
+                      "(logged once)", esp_err_to_name(err));
+    }
+#endif
+}
+
 /* --- Task ----------------------------------------------------------------- */
 
 static void lvgl_task(void *arg)
@@ -471,6 +602,7 @@ static void lvgl_task(void *arg)
     bool clock_warned = false;
     bool prayer_warned = false;
     bool sensor_warned = false;
+    bool indicator_warned = false;
 
     for (;;) {
         /* Prayer times first: lvgl_feed_prayers() drains the signal queue and
@@ -486,6 +618,12 @@ static void lvgl_task(void *arg)
 
         /* Sensor chips, 5 s throttle; hidden for every false (see the function). */
         lvgl_feed_sensors(face_ok, &sensor_warned);
+
+        /* Speaker + night-lamp indicators (Phase 2c-2): the same core-1 poll
+           path, lamp every 1 s (100 ms getter timeout), adhan config every
+           10 s (1 s getter timeout); each hidden until its source reports a
+           live feature. */
+        lvgl_feed_indicators(face_ok, &indicator_warned);
 
         /* The only LVGL entry point called from this task. Returns once the
            timers that are due have run, which includes any pending flush --

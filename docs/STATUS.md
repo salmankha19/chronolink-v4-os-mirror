@@ -2990,7 +2990,9 @@ authority; this section is the **record**.
       below is unchanged.
   - **Rig band — re-centred 2026-12-19 (Phase 2c-1 fit addendum):
     1,585,641 B flash / 95,260 B RAM**, band width unchanged: **+/-8 KB flash /
-    +/-64 B RAM** (clean `single_mcu_rig`). **Superseded: 1,585,233 / 95,244**
+    +/-64 B RAM** (clean `single_mcu_rig`). **Superseded since by Phase 2c-2:
+    1,589,725 / 95,644** is the rig centre of record (de-dup build — the 2c-2
+    verification block). **Superseded: 1,585,233 / 95,244**
     (the font-16 build, number kept for the record; the fit addendum adds +408
     B flash / +16 B RAM -- `face_log_fit()` / `face_log_heap()` helpers, the
     fit / heap format strings, the log-once flags). Previous centre 1,570,361 /
@@ -3284,7 +3286,10 @@ authority; this section is the **record**.
     `[zawal_start_sec, dhuhr_sec)` suspends all of it with `"Zawal* no prayer"`.
     Inside a window: `"Dhuhr* 15m elapsed"` (`"1h 05m elapsed"` past an hour),
     switching in the window's **last 30 min** to `"Next Asr in 25m"`; outside
-    every window `"Next Asr in 25m"` / `"Next Asr in 2h 05m"`. Countdowns round
+    every window `"Next Asr in 25m"` / `"Next Asr in 2h 05m"` (**status-line
+    countdown superseded by Phase 2c-2**: the line renders the current state
+    only and is empty in a gap; the countdown is the next-prayer block's).
+    Countdowns round
     **up** (never "0m"); before Fajr and after Islamic midnight the target wraps
     to today's Fajr + 24 h. A sentinel (`UINT32_MAX`), an empty window or
     `valid == false` leaves the cards on `--:--` and the status line on its
@@ -3392,7 +3397,10 @@ authority; this section is the **record**.
     `face_apply_layout_mode(mode)` at the end, so an iqamah boot starts
     restyled rather than waiting for a first snapshot.
     `face_apply_layout_mode()` swaps the primary card label's font and row
-    (Montserrat 14 at y=22 in ADHAN; Montserrat 16 at y=20 in IQAMAH) and
+    (Montserrat 14 at y=22 in ADHAN; Montserrat 16 at y=20 in IQAMAH --
+    **superseded for ADHAN by 2c-2**, both layouts now use Montserrat 16 and the
+    ADHAN rows are derived from the real font line heights, see "Phase 2c-2
+    change" below) and
     shows/hides the per-card secondary label `s_card_sub[]` (Montserrat 14,
     `#9FB3D1`, y=45, created hidden), which carries the adhan under the jamat
     in IQAMAH and is kept in step even while hidden. BOTH layouts print 12-hour
@@ -3465,7 +3473,8 @@ authority; this section is the **record**.
     this table lumped Isha in with `[adhan, next adhan)` -- the table was wrong,
     the code was not, and ADHAN mode is behaviourally identical to Phase 2b.
     The texts are unchanged (`Dhuhr <bullet> 15m elapsed`, `Next Asr in 25m`,
-    `Zawal <bullet> no prayer`, ...); with no set anchor the status line falls
+    `Zawal <bullet> no prayer`, ...; the status-line countdown in that list
+    was removed by Phase 2c-2); with no set anchor the status line falls
     back to its placeholder instead of indexing `-1`.
   - **Named Hijri date.** `ui_prayer_face_update_prayers()` now draws the Hijri
     date from the payload's own fields -- `hijri_day`, `hijri_month_name_short`
@@ -3525,7 +3534,9 @@ authority; this section is the **record**.
     + validity-predicate code and strings). Under the **V4 gate — reformed
     2026-12-19** these are the band centres: V4 1,324,249 / 61,020 +/-2 KB /
     +/-64 B, rig **1,585,641 / 95,260** +/-8 KB / +/-64 B (fit-addendum build,
-    +408 B flash / +16 B RAM over the font-16 build 1,585,233 / 95,244 —
+    since superseded by the 2c-2 rig centre 1,589,725 / 95,644; V4 measured
+    1,322,473 / 61,020 for 2c-2, inside the band; +408 B flash / +16 B RAM over
+    the font-16 build 1,585,233 / 95,244 —
     **superseded**, number kept: `face_log_fit()` / `face_log_heap()` helpers,
     the fit / heap format strings, the log-once flags).
     `CONFIG_LV_FONT_MONTSERRAT_16=y` is in `sdkconfig.defaults` and was
@@ -3552,6 +3563,134 @@ authority; this section is the **record**.
     `ui_prayer: face layout: requested iqamah, drawn iqamah` (or the degrade
     `W` plus `drawn adhan`); a Fajr jamat inside 10 minutes of sunrise shows
     the rejection `W` and that card's adhan in the big row.
+
+- **Phase 2c-2 change** (branch `feat/lvgl-adhan-composition`; additions to
+  `ui_lvgl` only, no V4 source path touched). AdhanView composition: the adhan
+  time row is promoted to Montserrat 16 and centred with the name, the middle
+  band is filled (next-prayer block + speaker / night-lamp indicators), and the
+  two indicators are fed from the existing core-1 poll path. Files:
+  `components/ui_lvgl/src/ui_prayer_face.c`,
+  `components/ui_lvgl/include/ui_prayer_face.h`,
+  `components/ui_lvgl/src/lvgl_port.c`, `components/ui_lvgl/CMakeLists.txt`
+  (`REQUIRES` gains `svc_led` only), this document.
+  - **Card balance (ADHAN).** The primary time label is Montserrat 16 in BOTH
+    layouts now (ADHAN was 14): the worst 12-hour string at 16 is 74 px
+    (`10:00 AM`) against 76 px of highlighted content on the narrowest card, so
+    the fit margin is still 2 px; `face_log_fit()` measures the same two strings
+    as before (`jamat fit:` is the Montserrat 16 row -- now the adhan row too;
+    `adhan fit:` is the Montserrat 14 IQAMAH sub-row, 63 px, margin 13) and
+    does not warn. Rows are DERIVED at init from the real font line heights
+    (`lv_font_get_line_height()`: 16 px at 14, 18 px at 16) and the resting
+    card geometry in `face_card_adhan_rows()`: content height 84 - 2*6 pad -
+    2*1 border = 70, block 16 + 4 gap + 18 = 38, so **name y=16, time y=36**
+    (was name 2 / time 22, 2 px above the block and 32 px below it); 16 px
+    above and 16 px below at rest, 16/14 on a highlighted card (2 px border).
+    IQAMAH rows untouched (name 2, jamat 20, adhan 45). `pad_all` 0 and
+    `LV_LABEL_LONG_CLIP` unchanged.
+  - **Middle band (y=88..222, 134 px between the status line and the card
+    row), two columns on one top line.** Left, the next-prayer block from the
+    existing `face_next_target()` answer (no new time maths; `face_refresh_
+    status()` writes it from the same `next`/diff the cyan card uses; since the
+    amendment below it is the only countdown on the face): `NEXT` caption
+    Montserrat 14 dim (#9FB3D1) **y=96** (16 px line
+    96..112), prayer name Montserrat 20 white **y=114** (22 px line 114..136),
+    bare countdown Montserrat 40 gold **y=140** (44 px line 140..184, 38 px
+    above the card row top edge at 222). `--` placeholder on each row until a
+    usable snapshot and a clock exist (no sentinel rendered); the countdown
+    text is `face_format_remaining()` ("25m", "1h 59m", "1d 23h"),
+    round-up-to-the-minute; the status line's separate countdown formatter was
+    removed by the amendment below. Measured
+    widths from the shipped font data: widest countdown "10h 05m" 172 px and
+    widest name "Maghrib" 87 px from x=20 -> ends at most x=192; the chips are
+    right-aligned against x=460 and the widest ("-12.3 C" with the degree sign)
+    is 82 px -> starts at x=378. Right, unchanged sensor chips (temp y=96, hum
+    y=126, Montserrat 20, hidden when absent) with the **indicator row at
+    y=152** under them: speaker glyph at Montserrat 16 right-aligned
+    (`-FACE_PAD_X`), night-lamp dot (12 px circle) in a fixed slot to its left
+    at right offset 46 (x 422..434, 8 px clear of the widest glyph) and **y=155**
+    (152 + (18 - 12) / 2 from the real line height).
+  - **Status indicators.** Speaker: `LV_SYMBOL_MUTE` when the adhan is OFF,
+    `LV_SYMBOL_VOLUME_MAX` otherwise -- both glyphs present in the FontAwesome5
+    subset of the shipped Montserrat 14/16/20 (`0xF026`/`0xF028`; measured at 16:
+    8x14 and 18x16 px). Night lamp: a **drawn** circle because no moon glyph
+    exists in that subset and no new font is added -- gold filled when
+    `commanded_on`, dim 2 px outline when configured and dark, HIDDEN when the
+    lamp is off/absent. Source of the two states: there is **no svc_audio
+    getter** (svc_audio.h exports only `svc_audio_start()`), so the adhan
+    enable/mute state is `svc_config_get()` -> `adhan_mode ==
+    SVC_CONFIG_ADHAN_OFF`; the night lamp is `svc_led_get_state()` -> `mode !=
+    SVC_LED_MODE_OFF`, `commanded_on` (svc_backlight has no night-lamp state --
+    `night_lamp_enable` is a stored-only LCD-night-mode key). Both getters are
+    documented safe from any task and are called by the new
+    `lvgl_feed_indicators()` on lvgl_task (core 1), guarded at compile time by
+    `#if (PDL_PIN_I2S_DOUT >= 0)` / `#if (PDL_PIN_WS2812B_DIN >= 0)`, on **two
+    separate cadences** because their worst-case cost and change rate differ:
+    the lamp is polled every **1 s** (`svc_led_get_state()`, 100 ms lock
+    timeout -> worst case a 100 ms stall of the 10 ms loop, once a second)
+    because a lamp window boundary can move it at any second; the adhan
+    config is polled every **10 s** (`svc_config_get()`, 1 s lock timeout ->
+    worst case a 1 s UI stall, once every 10 s) because `adhan_mode` only
+    changes when an operator saves it on the web portal, so a 10 s lag on the
+    glyph costs nothing while a 1 Hz poll would put that 1 s stall in front of
+    the loop ten times as often. The last reported pair is kept in
+    function-static state, so a pass that refreshes only one source hands the
+    face the other source's previous answer, and a read that fails keeps the
+    last state (a transient lock timeout cannot blink an indicator off). The
+    `svc_config_t` snapshot is function-static (8 KB task stack). `svc_led`
+    starts at main.c step 9, after lvgl_port at step 5, so the lamp indicator
+    appears on the first 1 s poll after svc_led starts. `ui_lvgl`'s `REQUIRES`
+    gains **`svc_led`** only (svc_config was already listed).
+  - **Log lines added/changed (TAG `ui_prayer`):** `prayer face built: clock 40
+    px, status 20 px, %d cards, Gregorian + Hijri dates, next-prayer block;
+    sensor chips, speaker and lamp indicators hidden until their source reports
+    (board: SHT4x=%d, BME280=%d, I2S DOUT=%d, WS2812B DIN=%d)`; new `status
+    indicators: speaker y=%d slot=%d (I2S DOUT pin %d), lamp y=%d d=%d right
+    offset=%d (WS2812B DIN pin %d); next block y=%d/%d/%d` (one line at init,
+    the board-fact pair to the sensor line). TAG `ui_lvgl`: `ui_prayer_face_
+    update_indicators() failed: %s (logged once)` if the face refuses a call.
+    The fit / heap lines are unchanged in text.
+  - **Amendment (2026-12-19, observed on glass at 00:23): the status line
+    renders the CURRENT state only; the next-prayer block owns the countdown.**
+    At 00:23 the status line read `Next Fajr in 5h 58m` while the block showed
+    `NEXT / Fajr / 5h 58m` — in a gap the 2b status rule IS the countdown the
+    block now prints, so the same number appeared twice. Fixed by
+    construction: `face_countdown_text()` and `FACE_LAST30_SEC` are deleted
+    (dead after the change) and `face_status_compute()` renders
+
+    | state | status line | NEXT block |
+    |---|---|---|
+    | active window (incl. its last 30 min) | `Dhuhr <bullet> 15m elapsed` | next anchor name + remaining time |
+    | gap (no window running) | *(empty string; label object kept, nothing moves)* | next anchor name + remaining time |
+    | zawal band | `Zawal <bullet> no prayer` | next anchor name + remaining time |
+    | no snapshot / no clock | `Waiting for prayer times` | `--` / `--` |
+
+    `face_next_target()` and the window maths are untouched: the target and its
+    seconds still leave `face_status_compute()` for the cyan card and the
+    block. The Phase 2b lines that name a status-line countdown
+    (`Next Asr in 25m`) are history — that text now exists only in the block.
+  - **Verification state — measured 2026-12-19/20; superseded numbers kept.**
+    Rig, clean `single_mcu_rig`, **de-dup build 1,589,725 B flash / 95,644 B
+    RAM** — the rig centre, **-272 B flash / 0 B RAM** vs **1,589,997 / 95,644**
+    (**superseded, number kept**: the pre-de-dup 2c-2 build), the delta being
+    `face_countdown_text()` + the last-30-min branch + its `"Next %s in ..."`
+    format string removed. 1,589,997 was +4,356 B flash / +384 B RAM over the
+    previous centre 1,585,641 / 95,260 (outside +/-64 B on RAM, which is why it
+    was re-centred); attribution: the static `svc_config_t` snapshot in
+    `lvgl_feed_indicators()`, the latched indicator state (last reported audio
+    / lamp pair), the two throttle counters, five new label pointers (next
+    title / name / count, speaker, lamp) and the lamp-state cache. V4, clean
+    `single_mcu`, **1,322,473 B flash / 61,020 B RAM**: `nm` EMPTY for
+    `\blv_|dm_refuse|ui_prayer_face|ui_face_`, **-1,776 B flash / 0 B RAM**
+    against the band centre 1,324,249 / 61,020 — inside the +/-2 KB band;
+    attribution: `svc_led` added to `ui_lvgl` `REQUIRES` (link-order shift;
+    every `ui_lvgl` object is empty on V4, no new V4 static). lvgl heap at
+    init: **20,968 B free, biggest 20,860 B, 37% used, 266 allocations**; fit:
+    `jamat fit:` margin 2, `adhan fit:` margin 13. `REQUIRES` changed -> the
+    root `CMakeLists.txt` mtime bump (`.clinerules` "Build gotchas") is required
+    for this build.
+  - **On glass, rig, 20 Dec 2026 01:03.** Status line EMPTY in a gap; the NEXT
+    block owns the countdown (`Fajr` / `5h 18m`); cards vertically balanced;
+    speaker glyph rendered; Hijri date named (`10 Rajab 1448 AH`).
 
 ### Test Harness (v1)
 

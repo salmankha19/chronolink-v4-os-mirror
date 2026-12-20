@@ -297,7 +297,17 @@ reformed 2026-12-19". Rig band re-centred 2026-12-19 (Phase 2c-1 fit
 addendum): 1,585,641 B flash / 95,260 B RAM (+/-8 KB flash / +/-64 B RAM; +408
 B flash / +16 B RAM over the font-16 build 1,585,233 / 95,244 — superseded,
 number kept: fit/heap log helpers, format strings, log-once flags; before that
-1,570,361 / 95,228, +14,872 B flash / +16 B RAM).
+1,570,361 / 95,228, +14,872 B flash / +16 B RAM). **Phase 2c-2 measurements
+(2026-12-19/20):** rig clean `single_mcu_rig` **1,589,725 B flash / 95,644 B
+RAM** is the rig centre of record (de-dup build): -272 B flash / 0 B RAM vs
+**1,589,997 / 95,644 (superseded, number kept** — the pre-de-dup 2c-2 build:
+`face_countdown_text()`, the last-30-min branch and its format string removed;
+1,589,997 was itself +4,356 B flash / +384 B RAM over 1,585,641 / 95,260).
+V4 clean `single_mcu` **1,322,473 B flash / 61,020 B RAM**: `nm` EMPTY for
+`\blv_|dm_refuse|ui_prayer_face|ui_face_`, -1,776 B flash / 0 B RAM against the
+1,324,249 centre — inside the +/-2 KB band, attributed to `svc_led` added to
+`ui_lvgl` `REQUIRES` (link-order shift). Record in [STATUS.md](STATUS.md)
+"Phase 2c-2 change".
 **Measure clean builds only, and a clean that errors is invalid** (§0 "Gate
 numbers").
 
