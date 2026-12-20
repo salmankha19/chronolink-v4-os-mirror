@@ -469,7 +469,11 @@ static void lvgl_feed_sensors(bool face_ok, bool *warned_once)
  *                       operator saves it on the web portal, so a 10 s lag on
  *                       the glyph costs nothing, while polling at 1 Hz would
  *                       put that 1 s stall in front of the loop ten times as
- *                       often. Hence the separate, slower counter.
+ *                       often. Hence the separate, slower counter. The same
+ *                       snapshot's `location_name` feeds the header's place
+ *                       label (ui_prayer_face_update_place(), verbatim) on the
+ *                       same read and cadence: a name edited on the portal
+ *                       shows within 10 s.
  *
  * Both getters answer ESP_ERR_INVALID_STATE before their service starts --
  * main.c starts svc_led at step 9, AFTER this port at step 5, so the first lamp
@@ -534,6 +538,20 @@ static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
             if (svc_config_get(&cfg) == ESP_OK) {
                 have_audio  = true;
                 audio_muted = (cfg.adhan_mode == SVC_CONFIG_ADHAN_OFF);
+                /* The header's place name: svc_config's location_name,
+                   VERBATIM (empty when unset -> the face hides the label).
+                   Same task, same snapshot, same 10 s cadence. The read sits
+                   inside the I2S gate, and the face only exists on boards
+                   whose header sets PDL_UI_BACKEND_LVGL -- the rig, which
+                   defines PDL_PIN_I2S_DOUT (6), so the gate is always open
+                   where ui_prayer_face.c is compiled. */
+                const esp_err_t perr =
+                    ui_prayer_face_update_place(cfg.location_name);
+                if (perr != ESP_OK && !*warned_once) {
+                    *warned_once = true;
+                    ESP_LOGW(TAG, "ui_prayer_face_update_place() failed: %s "
+                                  "(logged once)", esp_err_to_name(perr));
+                }
             }
             due = true;
         }

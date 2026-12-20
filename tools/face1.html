@@ -1,532 +1,1629 @@
-﻿<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChronoLink · Face 1 — Parchment</title>
+<title>ChronoLink · Solar Prayer Panel 480×320</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700;900&family=Roboto+Mono:wght@400;500;600;700&family=Roboto+Condensed:wght@400;700&display=swap" rel="stylesheet">
 <style>
 :root{
-  --room:#171310;--room2:#211b15;--ov:#2c241c;--scrim:rgba(14,11,8,.9);
-  --ink:#f0e7d5;--sil:#d8cdb8;--sla:#9b8f7d;
-  --parch:#F4E7D0;--pcard:#FBF2E2;--pink:#1d1a16;--pmut:#8a7f6c;
-  --gold:#c9a227;--goldh:#e8c15a;--teal:#2ec4b6;--verm:#d92b1c;--vermh:#f0503c;
-  --orange:#f08c1e;--green:#3ddc84;--cyan:#6fb3c9;
-  --ok:#3ddc84;--warn:#f08c1e;--bad:#d92b1c;--info:#6fb3c9;
-  --line:rgba(201,162,39,.26);--glow:rgba(240,140,30,.28);
-  --mono:ui-monospace,"Cascadia Mono",Consolas,monospace;--sans:system-ui,"Segoe UI",Roboto,sans-serif;
-  --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+  --night:#0B101B; --deep:#070B14; --surface:#121A2B; --surface2:#182238; --surface3:#1F2C46;
+  --line:#26355A; --line2:#33456F;
+  --gold:#F5B041; --amber:#FFA23A; --dawn:#FF7A6B; --cyan:#4CC9F0; --green:#7BE495;
+  --magenta:#F72585; --indigo:#6C8CFF; --twilight:#EAF2FF;
+  --paper:#F8FAFC; --muted:#93A6C4; --slate:#5F7398;
+  --sky-a:#0B101B; --sky-b:#1B2A4A; --sky-c:#2A3A62;
+  --nav-h:60px; --scale:1;
+  --clockpx:44; --secpx:20; --appx:14; --hijripx:13;
+  --decktop:230; --deckh:54; --tsize:24; --iqstart:13; --iqtime:15;
+  --ff-d:"Roboto",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Arial,sans-serif;
+  --ff-b:"Roboto",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Arial,sans-serif;
+  --ff-c:"Roboto Condensed","Roboto",ui-sans-serif,system-ui,sans-serif;
+  --ff-m:"Roboto Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --ff-num:"Roboto",ui-sans-serif,system-ui,sans-serif;
+  --rs:8px; --rm:14px; --rl:22px; --sh:0 18px 50px -12px rgba(0,0,0,.7);
 }
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--room);color:var(--ink);font-family:var(--sans);min-height:100vh;overflow-x:hidden}
-body::before{content:"";position:fixed;inset:0;z-index:-1;background:
-  radial-gradient(900px 560px at 12% -10%,rgba(201,162,39,.22),transparent 62%),
-  radial-gradient(820px 600px at 92% 10%,rgba(46,196,182,.12),transparent 60%),
-  radial-gradient(760px 540px at 50% 116%,rgba(217,43,28,.12),transparent 62%),
-  linear-gradient(165deg,var(--room),var(--room2) 55%,var(--room))}
-body::after{content:"";position:fixed;inset:0;z-index:-1;opacity:.06;pointer-events:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E")}
-header{position:sticky;top:0;z-index:40;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 20px;background:var(--scrim);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);flex-wrap:wrap}
-.brand{display:flex;gap:12px;align-items:center}
-.mark{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;color:#181206;font-size:17px;background:radial-gradient(circle at 35% 32%,var(--goldh),var(--gold) 62%,var(--verm));box-shadow:0 0 20px var(--glow)}
-h1{font-size:18px;font-weight:800}
-h1 em{font-style:normal;color:var(--goldh)}
-.brand p{font-size:11px;color:var(--sla)}
-.hright{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.chip{font-family:var(--mono);font-size:11px;padding:7px 11px;border-radius:9px;border:1px solid var(--line);background:var(--ov);color:var(--goldh);white-space:nowrap}
-.chip.face{color:#180a00;background:linear-gradient(135deg,var(--goldh),var(--orange));border-color:transparent;font-weight:700}
-button{font-family:var(--sans);cursor:pointer}
-#mute{display:flex;gap:6px;align-items:center;background:var(--ov);border:1px solid var(--line);color:var(--ink);border-radius:9px;padding:7px 11px;font-size:12px}
-#mute.off{color:var(--sla);border-color:rgba(217,43,28,.45)}
-#mute svg{width:14px;height:14px}
-#fail{display:none;margin:10px 20px 0;padding:8px 12px;border:1px solid rgba(217,43,28,.5);border-radius:9px;background:rgba(217,43,28,.14);color:var(--vermh);font-size:12px}
-.stage{display:grid;grid-template-columns:minmax(0,1fr) 356px;gap:20px;padding:20px;max-width:1620px;margin:0 auto;align-items:start}
-@media(max-width:1080px){.stage{grid-template-columns:1fr}}
-.left{display:flex;flex-direction:column;gap:16px;min-width:0}
-.scrub{background:rgba(33,27,21,.86);border:1px solid var(--line);border-radius:14px;padding:12px 14px;animation:rise .4s ease both}
-.scrub-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
-.slabel{font-family:var(--serif);font-style:italic;font-size:14px;color:var(--goldh)}
-.stime{font-family:var(--mono);font-size:15px;font-weight:800;color:var(--goldh)}
-.play{border:1px solid rgba(111,179,201,.5);background:rgba(111,179,201,.14);color:var(--cyan);border-radius:8px;padding:6px 11px;font-size:11.5px;font-weight:700}
-.play.on{background:linear-gradient(135deg,var(--cyan),var(--teal));color:#03202c;border-color:transparent}
-.snote{font-size:10.5px;color:var(--sla)}
-/* BOOT RULE: the preview always opens on the real clock (live / off / day are
-   session state, never persisted). This badge is on whenever live=false, so a
-   scrubbed time can never be mistaken for what the panel would show. */
-.sim{display:none;font-family:var(--mono);font-size:9.5px;font-weight:800;letter-spacing:.12em;padding:4px 9px;border-radius:999px;border:1px solid rgba(240,140,30,.6);background:rgba(240,140,30,.16);color:var(--orange);white-space:nowrap}
-.sim.on{display:inline-block}
-.scrub-track{position:relative;padding-top:12px}
-.marks{position:absolute;left:0;right:0;top:0;height:12px;pointer-events:none}
-.marks i{position:absolute;top:0;width:2px;height:7px;border-radius:1px;background:var(--sil);opacity:.8}
-.marks i.s{background:var(--pcard)}
-input[type=range].dayrange{-webkit-appearance:none;appearance:none;width:100%;height:12px;border-radius:7px;outline:none;cursor:pointer;border:1px solid rgba(255,255,255,.14);background:linear-gradient(90deg,#241c12 0%,#241c12 22%,#f08c1e 26%,#e8c15a 33%,#e8c15a 62%,#d92b1c 67%,#241c12 76%,#241c12 100%)}
-input[type=range].dayrange::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:22px;border-radius:6px;background:var(--goldh);border:2px solid #181206;box-shadow:0 0 12px var(--glow);cursor:grab}
-input[type=range].dayrange::-moz-range-thumb{width:16px;height:20px;border-radius:6px;background:var(--goldh);border:2px solid #181206;cursor:grab}
-.scrub-legend{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-.lg{font-family:var(--mono);font-size:9px;padding:2px 7px;border-radius:999px;border:1px solid var(--line);color:var(--sil);background:var(--ov)}
-.lg.s{color:var(--pcard)}
-.glassbox{background:rgba(33,27,21,.86);border:1px solid var(--line);border-radius:16px;padding:16px;animation:rise .45s .05s ease both}
-.gb-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
-.gb-head h2{font-family:var(--serif);font-style:italic;font-size:16px;color:var(--goldh)}
-.gb-head .sub{font-size:11px;color:var(--sla)}
-.bezel{margin:0 auto;background:linear-gradient(180deg,#26221e,#0c0a08);border-radius:22px;padding:14px;box-shadow:0 24px 56px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.12);width:max-content;max-width:100%}
-.wrap{overflow:hidden;border-radius:10px;background:var(--parch);box-shadow:inset 0 0 0 1px rgba(0,0,0,.4)}
-.glass{position:relative;transform-origin:top left;overflow:hidden;width:480px;height:320px;transform:scale(1);color:var(--pink);font-family:var(--sans)}
-.glass .ct{position:absolute;inset:0}
-.glass .band{position:absolute;left:0;right:0;height:12px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='12' viewBox='0 0 28 12'%3E%3Cg fill='none' stroke='%23c9a227' stroke-width='1'%3E%3Cpath d='M14 1 21 6 14 11 7 6Z'/%3E%3Cpath d='M0 6 7 1 14 6 7 11Z'/%3E%3Cpath d='M14 6 21 1 28 6 21 11Z'/%3E%3Ccircle cx='14' cy='6' r='2'/%3E%3C/g%3E%3C/svg%3E");background-size:28px 12px;opacity:.9;animation:shimmer 7s linear infinite}
-@keyframes shimmer{from{background-position-x:0}to{background-position-x:28px}}
-.glass .band.t{top:0}.glass .band.b{bottom:0}
-/* WATERMARK -- what face 0 actually draws: one faint gold RULE set 8 px inside
-   the cartouche (bake page 0: a single draw_rect, gold scaled to
-   brightness*40/100). The arabesque field this preview used to paint is NOT in
-   the render: the same field as a bitmap costs ~288 KB of flash
-   (480 x 300 x 2 B), so it is a DEFERRED OPTIONAL ASSET -- still gated by
-   watermark_enable, swappable later without touching the bridge payload. */
-.glass .wmr{position:absolute;inset:8px;border:1px solid color-mix(in srgb,var(--gold) 40%,transparent);border-radius:8px;pointer-events:none}
-.glass .nx{font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.05em;white-space:nowrap;color:var(--hl);margin-top:4px}
-/* PREVIEW-ONLY GLOSS. The firmware marks tomorrow's Fajr with "+1d" INSIDE the
-   7-column name field, so the panel itself has no word for it. Spelled out here
-   in muted gold, one size down and letter-spaced, so the marker reads as chrome
-   rather than as part of the prayer name. It exists exactly when the +1d marker
-   does -- render() refuses to draw a mismatch (structureOk()). */
-.glass .nx .gl{/* gloss, not a firmware string */color:var(--gold);font-size:8px;font-weight:700;letter-spacing:.12em;margin-left:5px;opacity:.9}
-.glass .trk{position:absolute;left:12px;right:12px;bottom:12px;height:8px;border-radius:4px;overflow:hidden;background:color-mix(in srgb,var(--pcard) 78%,#000);pointer-events:none}
-.glass .trk i{display:block;height:100%;background:var(--hl)}
-/* (the arabesque "breathe" animation went with the field it animated) */
-.glass .bd{position:absolute;inset:12px 0;display:flex;flex-direction:column;justify-content:space-between;padding:6px 10px 5px}
-.glass .tp{position:relative;display:flex;justify-content:center}
-.glass .prow{display:flex;justify-content:space-between;align-items:flex-start;gap:6px;margin-bottom:5px}
-.glass .hero{background:var(--pcard);border:1px solid var(--gold);border-radius:12px;box-shadow:0 5px 14px rgba(0,0,0,.16);padding:6px 14px 22px;text-align:center;width:62%;position:relative;transition:box-shadow .3s}
-.glass .hero::before{content:"";position:absolute;inset:3px;border:1px solid var(--gold);border-radius:9px;pointer-events:none}
-.glass .hero:hover{box-shadow:0 8px 20px rgba(0,0,0,.22)}
-.glass .ht{font-family:var(--serif);font-weight:500;line-height:1.02;white-space:nowrap}
-.glass .ht .ap{font-size:.42em;font-weight:600;margin-left:.1em}
-.glass .hd{font-size:6.5px;letter-spacing:.1em;color:var(--pmut);margin-top:2px;text-transform:uppercase;white-space:nowrap}
-.glass .wx{position:absolute;top:4px;right:6px;font-size:6.5px;background:rgba(29,26,22,.06);border-radius:6px;padding:2px 5px;white-space:nowrap;display:flex;gap:3px;align-items:center}
-.glass .wx svg{width:9px;height:9px;stroke:var(--orange);fill:none;stroke-width:2}
-.glass .mp{background:linear-gradient(180deg,var(--orange),#b45309);color:#fff;border-radius:8px;padding:2px 7px;text-align:center;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.2)}
-.glass .mp b{display:block;font-size:5.5px;letter-spacing:.1em}
-.glass .mp span{font-size:8px;font-weight:700}
-.glass .mpl{position:absolute;left:0;top:1px}
-.glass .mpr{position:absolute;right:0;top:1px;display:flex;flex-direction:column;gap:4px}
-.glass .bot{display:flex;gap:6px;align-items:stretch}
-.glass .cards{flex:1;display:flex;gap:4px;min-width:0}
-.glass .pc{flex:1;background:var(--pcard);border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,.13);padding:3px 1px;text-align:center;display:flex;flex-direction:column;gap:1px;justify-content:center;min-width:0;transition:transform .18s,background .4s,box-shadow .3s}
-.glass .pc:hover{transform:translateY(-2px)}
-.glass .pc .mi{font-size:5px;letter-spacing:.12em;color:var(--pmut)}
-.glass .pc .at{font-family:var(--mono);font-weight:700;white-space:nowrap}
-.glass .pc .nm{font-size:6px;letter-spacing:.08em;white-space:nowrap}
-.glass .pc .iq{font-family:var(--mono);font-size:7px;font-weight:600;white-space:nowrap}
-.glass .pc.now{background:linear-gradient(180deg,var(--hl),color-mix(in srgb,var(--hl) 76%, #000));box-shadow:0 4px 14px color-mix(in srgb,var(--hl) 45%, transparent)}
-.glass .pc.now *{color:#fff}
-.glass .dial{position:relative;flex:0 0 auto;align-self:center}
-.glass .dial svg{width:100%;height:100%;display:block}
-/* DIAL -- the firmware's draw list, no more: page 2 bakes a gold ring and a 2 px
-   hub, the tick clears the interior and repaints a SECONDS HAND, and the
-   interval progress is the hero's linear track (.trk), not an arc on the ring.
-   There are no tick marks in any draw command, so none are drawn here. */
-.glass .ft{display:flex;gap:6px;align-items:center;padding-right:22px}
-.glass .plus{width:13px;height:13px;border-radius:50%;background:var(--green);color:#08301c;font-size:10px;font-weight:800;display:grid;place-items:center;flex:0 0 13px;box-shadow:0 2px 8px rgba(61,220,132,.4)}
-.glass .mas{font-size:5.5px;letter-spacing:.12em;color:var(--pmut);text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.glass .gear{position:absolute;right:5px;bottom:5px;width:16px;height:16px;border-radius:5px;border:1px solid rgba(201,162,39,.6);background:rgba(251,247,238,.85);color:#8a6d1d;font-size:9px;display:grid;place-items:center;z-index:8;padding:0}
-.glass .gear:hover{background:rgba(201,162,39,.25)}
-.glass .menu{position:absolute;inset:0;background:rgba(20,16,10,.6);z-index:9;display:flex;align-items:center;justify-content:center}
-.glass .mpn{width:82%;max-width:320px;background:rgba(251,247,238,.97);border:1px solid rgba(201,162,39,.6);border-radius:10px;padding:8px;box-shadow:0 10px 30px rgba(0,0,0,.4)}
-.glass .mt{display:flex;justify-content:space-between;font-family:var(--mono);font-size:8px;font-weight:800;letter-spacing:.18em;color:#8a6d1d;margin-bottom:6px}
-.glass .mt button{background:none;border:0;color:inherit;font-size:10px}
-.glass .mg{display:grid;grid-template-columns:1fr 1fr;gap:5px}
-.glass .mbtn{min-height:26px;border:1px solid rgba(201,162,39,.5);border-radius:7px;background:rgba(201,162,39,.12);color:var(--pink);font-family:var(--mono);font-size:7.5px;font-weight:700;padding:4px 6px;text-align:left}
-.glass .mbtn:hover{background:rgba(201,162,39,.28)}
-.glass .mbtn.w{grid-column:1/-1;text-align:center}
-.glass .mbtn b{color:#8a6d1d}
-.gb-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
-.gb-foot .path{font-family:var(--mono);font-size:11px;color:var(--cyan);flex:1;min-width:140px}
-.gb-foot button{border:1px solid var(--line);background:var(--ov);color:var(--ink);border-radius:8px;padding:7px 11px;font-size:11.5px;font-weight:600}
-.gb-foot button.primary{background:linear-gradient(135deg,var(--goldh),var(--orange));color:#180a00;border:0}
-.ctrl{background:rgba(33,27,21,.9);border:1px solid var(--line);border-radius:16px;padding:15px;max-height:calc(100vh - 100px);overflow-y:auto;position:sticky;top:80px;animation:rise .45s .08s ease both}
-@media(max-width:1080px){.ctrl{position:static;max-height:none}}
-.ctrl::-webkit-scrollbar{width:9px}
-.ctrl::-webkit-scrollbar-track{background:var(--room2);border-radius:8px}
-.ctrl::-webkit-scrollbar-thumb{background:linear-gradient(180deg,var(--gold),var(--orange),var(--verm));border-radius:8px;border:2px solid var(--room2)}
-.ctrl::-webkit-scrollbar-thumb:hover{background:var(--goldh)}
-.ctrl{scrollbar-width:thin;scrollbar-color:var(--gold) var(--room2)}
-.grp{padding:11px 0;border-bottom:1px solid var(--line)}
-.grp h3{font-size:10px;text-transform:uppercase;letter-spacing:.18em;color:var(--goldh);margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;gap:6px}
-.fld{display:flex;justify-content:space-between;align-items:center;gap:9px;margin-bottom:8px}
-.fld:last-child{margin-bottom:0}
-.fld label{font-size:12px;flex:1;display:flex;flex-direction:column;gap:1px}
-.fld label code{font-family:var(--mono);font-size:8.5px;color:var(--sla)}
-.fld label code.chg{color:var(--cyan)}
-.fld .v{font-family:var(--mono);font-size:10.5px;color:var(--goldh);min-width:44px;text-align:right}
-select,input[type=text],input[type=color]{background:var(--ov);color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:6px 8px;font-size:12px;outline:none;max-width:150px}
-input[type=text]{width:150px;font-family:var(--mono);font-size:11px}
-input[type=color]{padding:2px;height:30px;width:50px;cursor:pointer}
-input[type=range]{-webkit-appearance:none;appearance:none;width:118px;height:6px;border-radius:6px;background:linear-gradient(90deg,var(--teal),var(--gold),var(--verm));outline:none;cursor:pointer}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;border-radius:50%;background:var(--ink);border:3px solid var(--gold);cursor:grab}
-input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;background:var(--ink);border:3px solid var(--gold);cursor:grab}
-.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.seg button{background:var(--ov);color:var(--sla);border:0;padding:6px 10px;font-size:11.5px}
-.seg button.on{background:linear-gradient(135deg,var(--goldh),var(--orange));color:#180a00;font-weight:700}
-.sw{position:relative;width:42px;height:22px;flex:0 0 42px;cursor:pointer}
-.sw input{opacity:0;width:0;height:0;position:absolute}
-.sw i{position:absolute;inset:0;border-radius:22px;background:var(--ov);border:1px solid var(--line);transition:.2s}
-.sw i:before{content:"";position:absolute;width:14px;height:14px;left:3px;top:3px;border-radius:50%;background:var(--sla);transition:.2s}
-.sw input:checked+i{background:rgba(201,162,39,.34);border-color:var(--gold)}
-.sw input:checked+i:before{transform:translateX(20px);background:var(--goldh)}
-.stp{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
-.stp button{background:var(--ov);border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:4px 7px;font-size:10.5px;font-family:var(--mono)}
-.stp button:hover{border-color:var(--gold);color:var(--goldh)}
-.bridge{background:#120e0a;border:1px solid rgba(111,179,201,.35);border-radius:10px;padding:9px}
-.bridge pre{font-family:var(--mono);font-size:9.5px;line-height:1.5;color:var(--sil);white-space:pre-wrap;max-height:180px;overflow-y:auto;margin:6px 0}
-.bridge pre::-webkit-scrollbar{width:7px}
-.bridge pre::-webkit-scrollbar-track{background:#1a1510;border-radius:6px}
-.bridge pre::-webkit-scrollbar-thumb{background:var(--ov);border-radius:6px}
-.bridge pre::-webkit-scrollbar-thumb:hover{background:var(--cyan)}
-.bridge pre .k{color:var(--sla)}
-.bridge pre .chg{color:var(--cyan);font-weight:700}
-.bacts{display:grid;grid-template-columns:1fr 1fr;gap:5px}
-.bacts button{border:1px solid rgba(111,179,201,.4);border-radius:7px;padding:6px 4px;font-size:10.5px;font-weight:600;background:rgba(111,179,201,.12);color:var(--cyan)}
-.bacts button:hover{background:rgba(111,179,201,.28)}
-.acts2{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding:12px 0 3px}
-.acts2 button{border:1px solid var(--line);border-radius:9px;padding:9px 6px;font-size:12px;font-weight:600}
-#bReset{background:var(--ov);color:var(--ink)}
-#bRand{background:var(--ov);color:var(--cyan);border-color:rgba(111,179,201,.45)}
-#bExp{background:linear-gradient(135deg,var(--goldh),var(--orange));color:#180a00;border:0}
-#bPrompt{background:linear-gradient(135deg,var(--teal),var(--cyan));color:#03202c;border:0}
-footer{padding:6px 20px 24px;text-align:center;font-size:11px;color:var(--sla);line-height:1.55}
-footer .truth{margin-top:9px;max-width:1000px;margin-left:auto;margin-right:auto;text-align:left;font-size:10.5px;color:var(--sil);border-top:1px solid var(--line);padding-top:8px}
-footer .truth b{color:var(--goldh);letter-spacing:.14em;text-transform:uppercase;font-size:9.5px}
-footer code{font-family:var(--mono);color:var(--goldh)}
-.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,18px);opacity:0;z-index:60;background:var(--ov);border:1px solid var(--gold);color:var(--goldh);padding:9px 15px;border-radius:11px;font-size:12px;font-family:var(--mono);pointer-events:none;transition:.25s;display:flex;gap:9px;align-items:center}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:calc(var(--nav-h) + 18px)}
+body{margin:0;background:var(--deep);color:var(--paper);font-family:var(--ff-b);font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+
+/* ---------- background ---------- */
+.bg{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+.bg-base{position:absolute;inset:0;transition:background 1.2s linear;
+  background:radial-gradient(120% 90% at 50% -10%,var(--sky-c) 0%,transparent 60%),
+  linear-gradient(180deg,var(--sky-a) 0%,var(--deep) 55%,#05080F 100%)}
+.blob{position:absolute;border-radius:50%;filter:blur(92px);opacity:.4;mix-blend-mode:screen;transition:background 1.2s linear}
+.b1{width:52vw;height:52vw;left:-12vw;top:-14vw;background:var(--sky-b);animation:d1 34s ease-in-out infinite}
+.b2{width:44vw;height:44vw;right:-10vw;top:6vh;background:var(--gold);opacity:.18;animation:d2 44s ease-in-out infinite}
+.b3{width:60vw;height:60vw;left:22vw;bottom:-26vw;background:var(--sky-c);animation:d3 52s ease-in-out infinite}
+@keyframes d1{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(6vw,4vh) scale(1.12)}}
+@keyframes d2{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(-5vw,6vh) scale(1.16)}}
+@keyframes d3{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(-7vw,-5vh) scale(1.1)}}
+.grain{position:absolute;inset:0;opacity:.05;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>")}
+.stars{position:absolute;inset:0}
+.star{position:absolute;width:2px;height:2px;border-radius:50%;background:#DCE8FF;animation:tw 4s ease-in-out infinite}
+@keyframes tw{0%,100%{opacity:.14;transform:scale(.7)}50%{opacity:.85;transform:scale(1.2)}}
+.scrim{position:absolute;inset:0;background:linear-gradient(180deg,rgba(5,8,15,.34),rgba(5,8,15,.8))}
+
+/* ---------- nav ---------- */
+nav{position:fixed;top:0;left:0;right:0;height:var(--nav-h);z-index:60;display:flex;align-items:center;gap:16px;
+  padding:0 20px;background:rgba(9,13,22,.84);backdrop-filter:blur(16px) saturate(140%);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-family:var(--ff-d);font-weight:900;font-size:16px;white-space:nowrap;letter-spacing:-.01em}
+.brand .dot{width:11px;height:11px;border-radius:50%;background:var(--gold);animation:pl 3.4s ease-in-out infinite}
+@keyframes pl{0%,100%{box-shadow:0 0 0 4px rgba(245,176,65,.14),0 0 12px var(--gold)}50%{box-shadow:0 0 0 8px rgba(245,176,65,.06),0 0 22px var(--gold)}}
+.brand small{font-weight:500;color:var(--muted);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase}
+.navlinks{display:flex;gap:4px}
+.navlinks a{color:var(--muted);text-decoration:none;font-size:13px;font-weight:500;padding:7px 11px;border-radius:999px;border:1px solid transparent;transition:.18s}
+.navlinks a:hover{color:var(--paper);background:var(--surface2);border-color:var(--line)}
+.navlinks a.on{color:var(--night);background:var(--gold);border-color:var(--gold);font-weight:700}
+.nav-r{margin-left:auto;display:flex;align-items:center;gap:10px}
+.navclock{font-family:var(--ff-m);font-size:13px;font-weight:600;color:var(--gold);background:rgba(245,176,65,.09);
+  border:1px solid rgba(245,176,65,.3);padding:6px 11px;border-radius:999px;white-space:nowrap}
+.btn{font-family:var(--ff-b);font-size:13px;font-weight:500;cursor:pointer;border-radius:999px;padding:8px 15px;
+  border:1px solid var(--line2);background:var(--surface2);color:var(--paper);transition:.16s;white-space:nowrap}
+.btn:hover{background:var(--surface3);border-color:var(--gold);transform:translateY(-1px)}
+.btn:active{transform:none}
+.btn.primary{background:linear-gradient(135deg,var(--gold),var(--amber));color:#241703;border-color:transparent;font-weight:700;box-shadow:0 6px 20px -6px rgba(245,176,65,.6)}
+.btn.ghost{background:transparent}
+.btn.sm{padding:6px 11px;font-size:12px}
+.btn:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+
+/* ---------- layout ---------- */
+main{position:relative;z-index:10;max-width:1520px;margin:0 auto;padding:calc(var(--nav-h) + 26px) 20px 140px}
+.hero{margin-bottom:22px}
+.eyebrow{font-family:var(--ff-m);font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--gold);margin-bottom:10px}
+h1{font-family:var(--ff-d);font-size:clamp(28px,4.4vw,46px);line-height:1.06;margin:0 0 12px;font-weight:900;letter-spacing:-.025em;max-width:26ch}
+h1 em{font-style:normal;background:linear-gradient(100deg,var(--twilight),var(--gold) 45%,var(--dawn));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lede{color:var(--muted);max-width:84ch;font-size:16px}
+.lede b{color:var(--paper);font-weight:500}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 356px;gap:22px;align-items:start}
+.card{background:linear-gradient(180deg,rgba(24,34,56,.93),rgba(18,26,43,.93));border:1px solid var(--line);border-radius:var(--rl);box-shadow:var(--sh);overflow:hidden}
+.card-h{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--line);background:rgba(11,16,27,.5);flex-wrap:wrap}
+.card-h h2{font-family:var(--ff-d);font-size:13.5px;margin:0;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.tag{font-family:var(--ff-m);font-size:10px;color:var(--muted);border:1px solid var(--line2);padding:2px 7px;border-radius:999px}
+.tag.ok{color:var(--green);border-color:rgba(123,228,149,.4)}
+.tag.bad{color:#FF8FC0;border-color:rgba(247,37,133,.5)}
+.card-h .sp{margin-left:auto;display:flex;gap:6px;align-items:center}
+.card-b{padding:18px}
+section{margin-bottom:22px;scroll-margin-top:calc(var(--nav-h) + 18px)}
+
+/* ---------- device ---------- */
+.stage{display:flex;flex-direction:column;align-items:center;gap:13px}
+.bezel-wrap{width:100%;display:flex;justify-content:center;overflow:auto;padding:4px}
+.bezel{position:relative;padding:16px;border-radius:26px;background:linear-gradient(160deg,#2B3448,#151C2B 40%,#0C111B);
+  border:1px solid #3A4763;box-shadow:var(--sh),inset 0 1px 0 rgba(255,255,255,.08)}
+.bezel::after{content:"";position:absolute;left:50%;transform:translateX(-50%);bottom:5px;width:52px;height:4px;border-radius:99px;background:#39445C}
+.panel-box{width:calc(480px * var(--scale));height:calc(320px * var(--scale));position:relative}
+.panel{position:absolute;top:0;left:0;width:480px;height:320px;transform:scale(var(--scale));transform-origin:top left;
+  background:#0B101B;overflow:hidden;border-radius:4px;font-family:var(--ff-d);color:var(--paper);box-shadow:inset 0 0 0 1px rgba(255,255,255,.05)}
+.panel.guides::before{content:"";position:absolute;inset:0;pointer-events:none;z-index:9;
+  background-image:linear-gradient(90deg,rgba(76,201,240,.15) 1px,transparent 1px),linear-gradient(180deg,rgba(76,201,240,.15) 1px,transparent 1px);background-size:40px 40px}
+.panel.budget::after{content:"";position:absolute;left:0;right:0;top:calc(var(--decktop) * 1px);height:calc(var(--deckh) * 1px);
+  pointer-events:none;z-index:10;box-shadow:inset 0 0 0 1px rgba(247,37,133,.85);border-radius:8px}
+
+.p-head{position:absolute;top:0;left:0;right:0;height:22px;display:flex;align-items:center;gap:7px;padding:0 11px;
+  font-size:8px;letter-spacing:.14em;text-transform:uppercase;font-weight:500;
+  background:linear-gradient(90deg,rgba(245,176,65,.13),transparent 62%);border-bottom:1px solid rgba(245,176,65,.22)}
+.p-brand{color:var(--gold);font-weight:700}
+.p-loc{color:var(--muted);letter-spacing:.08em}
+.p-zawal{color:#2A0714;background:var(--magenta);padding:1px 5px;border-radius:99px;font-weight:700;font-size:7px;letter-spacing:.08em;animation:zp 1.3s ease-in-out infinite}
+@keyframes zp{0%,100%{opacity:1}50%{opacity:.42}}
+.p-sun{margin-left:auto;display:flex;align-items:center;gap:7px;font-family:var(--ff-m);font-size:8.5px;letter-spacing:0}
+.p-sun .up{color:var(--twilight)}.p-sun .dn{color:var(--amber)}.p-sun i{font-style:normal;opacity:.75}
+.p-greg{color:var(--paper);font-family:var(--ff-m);font-size:8.5px;letter-spacing:.02em;padding-left:7px;border-left:1px solid var(--line)}
+
+.p-arc{position:absolute;top:22px;left:0;width:480px;height:66px}
+
+.p-clockrow{position:absolute;top:88px;left:0;right:0;height:84px;display:flex;padding:0 11px;gap:10px;align-items:center}
+.p-clockwrap{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:5px}
+/* seconds + AM/PM sit ON the same baseline as HH:MM — never floated to the cap line */
+.p-clock{display:flex;align-items:baseline;gap:5px;font-family:var(--ff-num);line-height:.9;white-space:nowrap}
+.p-clock .hm{font-size:calc(var(--clockpx) * 1px);font-weight:700;letter-spacing:-.035em;color:var(--paper);
+  text-shadow:0 0 26px rgba(248,250,252,.2);font-variant-numeric:tabular-nums}
+.p-clock .sec{font-size:calc(var(--secpx) * 1px);font-weight:500;color:var(--gold);letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.p-clock .ap{font-size:calc(var(--appx) * 1px);font-weight:700;color:var(--muted);letter-spacing:.08em}
+.p-hijri{display:flex;align-items:center;gap:6px;font-size:calc(var(--hijripx) * 1px);font-weight:700;
+  color:var(--paper);letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p-hijri .moon-i{width:11px;height:11px;flex:0 0 auto;color:var(--gold)}
+.p-hijri .ah{color:var(--gold);font-weight:500}
+.p-hijri-adj{font-family:var(--ff-m);font-size:7.5px;color:var(--slate);letter-spacing:.08em;text-transform:uppercase}
+
+.p-moonblk{width:154px;flex:0 0 auto;display:flex;align-items:center;gap:9px}
+.p-moon{width:50px;height:50px;flex:0 0 auto;filter:drop-shadow(0 0 14px rgba(220,232,255,.28))}
+.p-moontxt{min-width:0}
+.p-moontxt .l1{font-size:11px;font-weight:700;color:var(--paper);white-space:nowrap;letter-spacing:.01em}
+.p-moontxt .l1 b{color:var(--gold)}
+.p-moontxt .l2{font-size:8px;font-weight:500;color:var(--muted);letter-spacing:.1em;text-transform:uppercase;white-space:nowrap;margin-top:1px}
+.p-moontxt .l3{font-family:var(--ff-m);font-size:7.5px;color:var(--slate);letter-spacing:.04em;white-space:nowrap;margin-top:2px}
+
+.p-sensrow{position:absolute;top:172px;left:11px;right:11px;height:22px;display:flex;align-items:center;gap:6px}
+.chip{font-family:var(--ff-m);font-size:9px;font-weight:500;padding:3px 7px;border-radius:5px;white-space:nowrap;
+  background:rgba(76,201,240,.1);color:var(--cyan);box-shadow:inset 0 0 0 1px rgba(76,201,240,.28)}
+.chip.h{background:rgba(123,228,149,.1);color:var(--green);box-shadow:inset 0 0 0 1px rgba(123,228,149,.28)}
+.chip .k{color:var(--slate);letter-spacing:.1em;text-transform:uppercase;font-size:7.5px;margin-right:3px}
+.p-status{margin-left:auto;display:flex;align-items:center;gap:6px;min-width:0;
+  padding:3px 8px;border-radius:6px;background:rgba(31,44,70,.55);box-shadow:inset 0 0 0 1px var(--line);transition:.3s}
+.p-status.elapsed{background:rgba(123,228,149,.12);box-shadow:inset 0 0 0 1px rgba(123,228,149,.42)}
+.p-status.countdown{background:rgba(245,176,65,.13);box-shadow:inset 0 0 0 1px rgba(245,176,65,.45)}
+.p-status.zawal{background:rgba(247,37,133,.16);box-shadow:inset 0 0 0 1px rgba(247,37,133,.5)}
+.p-status.iqamah{background:rgba(76,201,240,.13);box-shadow:inset 0 0 0 1px rgba(76,201,240,.45)}
+.p-badge{font-family:var(--ff-m);font-size:7px;font-weight:600;letter-spacing:.12em;padding:2px 5px;border-radius:4px;white-space:nowrap;flex:0 0 auto;
+  background:rgba(147,166,196,.16);color:var(--muted)}
+.p-status.elapsed .p-badge{background:rgba(123,228,149,.2);color:var(--green)}
+.p-status.countdown .p-badge{background:rgba(245,176,65,.22);color:var(--gold)}
+.p-status.zawal .p-badge{background:rgba(247,37,133,.24);color:#FF8FC0}
+.p-status.iqamah .p-badge{background:rgba(76,201,240,.22);color:var(--cyan)}
+.p-stext{font-size:11px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--paper)}
+.p-stext .hi{color:var(--gold);font-weight:700}
+.p-stext .num{font-family:var(--ff-m);font-weight:600}
+.p-stext .dim{color:var(--muted)}
+.p-stext .warn{color:#FF8FC0;font-weight:700}
+
+.p-sub{position:absolute;top:196px;left:11px;right:11px;height:14px;display:flex;align-items:center;
+  font-family:var(--ff-m);font-size:8.5px;color:var(--slate);letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p-sub b{color:var(--muted);font-weight:500}
+
+.p-cards{position:absolute;top:calc(var(--decktop) * 1px);left:11px;right:11px;height:calc(var(--deckh) * 1px);display:flex;gap:5px}
+.pcard{flex:1;min-width:0;border-radius:8px;padding:3px 3px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
+  background:rgba(31,44,70,.5);box-shadow:inset 0 0 0 1px var(--line);overflow:hidden;transition:background .35s,box-shadow .35s,transform .35s}
+.pcard .n{font-size:7px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:700;line-height:1.15}
+.pcard .big{font-family:var(--ff-num);font-size:calc(var(--tsize) * 1px);font-weight:700;color:var(--paper);line-height:1.02;letter-spacing:-.03em;white-space:nowrap;font-variant-numeric:tabular-nums}
+.pcard .big .m{font-size:.42em;color:var(--muted);margin-left:2px;letter-spacing:.06em;font-weight:500}
+.pcard .s{font-size:6px;letter-spacing:.11em;text-transform:uppercase;color:var(--slate);font-family:var(--ff-m);line-height:1.15}
+.pcard .row1{display:flex;align-items:baseline;gap:3px;white-space:nowrap}
+.pcard .row1 .k{font-size:6px;letter-spacing:.1em;text-transform:uppercase;color:var(--slate);font-family:var(--ff-m)}
+.pcard .row1 .v{font-family:var(--ff-num);font-size:calc(var(--iqstart) * 1px);font-weight:500;color:var(--muted);line-height:1.05;font-variant-numeric:tabular-nums}
+.pcard .div{width:58%;height:1px;background:var(--line2);margin:2px 0}
+.pcard .iq{display:flex;align-items:baseline;gap:3px;white-space:nowrap}
+.pcard .iq .k{font-size:6px;letter-spacing:.1em;text-transform:uppercase;color:var(--cyan);font-family:var(--ff-m);font-weight:600}
+.pcard .iq .v{font-family:var(--ff-num);font-size:calc(var(--iqtime) * 1px);font-weight:700;color:var(--cyan);line-height:1.05;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.pcard .iq .v.unset{color:var(--slate);font-weight:400}
+.pcard.past{opacity:.42}
+.pcard.next{box-shadow:inset 0 0 0 1.5px var(--gold);background:rgba(245,176,65,.09)}
+.pcard.next .n{color:var(--gold)}
+.pcard.active{background:linear-gradient(160deg,var(--gold),var(--amber));transform:translateY(-2px);box-shadow:0 7px 20px -8px rgba(245,176,65,.85)}
+.pcard.active .n,.pcard.active .big,.pcard.active .s,.pcard.active .big .m,
+.pcard.active .row1 .v,.pcard.active .row1 .k{color:#241703}
+.pcard.active .div{background:rgba(36,23,3,.3)}
+.pcard.active .iq .k{color:rgba(36,23,3,.72)}
+.pcard.active .iq .v{color:#241703}
+.pcard.active .iq .v.unset{color:rgba(36,23,3,.5)}
+.pcard.iqsoon{box-shadow:inset 0 0 0 1.5px var(--cyan),0 0 18px -6px rgba(76,201,240,.7)}
+
+.p-foot{position:absolute;bottom:0;left:0;right:0;height:32px;display:flex;flex-direction:column;justify-content:center;gap:4px;
+  padding:0 11px;border-top:1px solid var(--line);background:rgba(7,11,20,.62)}
+.p-meals{display:flex;align-items:center;gap:10px;font-family:var(--ff-m);font-size:9px;white-space:nowrap}
+.p-meals .k{color:var(--slate);font-size:7px;letter-spacing:.13em;text-transform:uppercase}
+.p-meals .sehri{color:var(--cyan);font-weight:600}
+.p-meals .iftar{color:var(--amber);font-weight:600}
+.p-meals .sep{color:var(--line2)}
+.p-meals .st{margin-left:auto;color:var(--muted);font-size:7.5px;letter-spacing:.09em;text-transform:uppercase}
+.p-prog{height:4px;border-radius:99px;background:rgba(147,166,196,.16);overflow:hidden}
+.p-prog i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--twilight),var(--gold),var(--dawn));transition:width .3s linear}
+.panel-note{font-family:var(--ff-m);font-size:11px;color:var(--slate);text-align:center;max-width:60ch}
+.warnbar{display:none;gap:8px;align-items:flex-start;font-size:12.5px;color:#FFD9A0;background:rgba(245,176,65,.1);
+  border:1px solid rgba(245,176,65,.32);border-radius:var(--rm);padding:10px 13px;max-width:660px}
+.warnbar.show{display:flex}
+.warnbar.err{color:#FFB3D2;background:rgba(247,37,133,.12);border-color:rgba(247,37,133,.45)}
+
+/* ---------- inspector ---------- */
+.insp{display:grid;gap:12px}
+.mode-hero{display:flex;align-items:center;gap:12px;padding:14px 16px;border-radius:var(--rm);background:var(--surface2);border:1px solid var(--line);transition:.35s}
+.mode-hero.elapsed{border-color:rgba(123,228,149,.45);background:linear-gradient(120deg,rgba(123,228,149,.12),var(--surface2))}
+.mode-hero.countdown{border-color:rgba(245,176,65,.45);background:linear-gradient(120deg,rgba(245,176,65,.12),var(--surface2))}
+.mode-hero.iqamah{border-color:rgba(76,201,240,.45);background:linear-gradient(120deg,rgba(76,201,240,.12),var(--surface2))}
+.mode-hero.zawal{border-color:rgba(247,37,133,.5);background:linear-gradient(120deg,rgba(247,37,133,.14),var(--surface2))}
+.mode-ring{width:44px;height:44px;border-radius:50%;flex:0 0 auto;display:grid;place-items:center;font-family:var(--ff-m);font-size:15px;font-weight:600;border:2px solid currentColor;color:var(--muted);transition:.35s}
+.mode-hero.elapsed .mode-ring{color:var(--green)}
+.mode-hero.countdown .mode-ring{color:var(--gold)}
+.mode-hero.iqamah .mode-ring{color:var(--cyan)}
+.mode-hero.zawal .mode-ring{color:var(--magenta)}
+.mode-name{font-family:var(--ff-d);font-size:17px;font-weight:700}
+.mode-why{font-size:12.5px;color:var(--muted);line-height:1.45}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:13px;margin:0}
+.kv dt{color:var(--slate);font-family:var(--ff-m);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;align-self:center}
+.kv dd{margin:0;font-family:var(--ff-m);color:var(--paper);text-align:right;font-weight:500}
+.kv dd.g{color:var(--green)}.kv dd.c{color:var(--cyan)}.kv dd.y{color:var(--gold)}.kv dd.m{color:#FF8FC0}.kv dd.w{color:var(--twilight)}
+.render-out{background:var(--deep);border:1px solid var(--line);border-radius:var(--rm);padding:12px 14px}
+.lab{font-family:var(--ff-m);font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--slate);margin-bottom:6px}
+.render-out .big{font-family:var(--ff-d);font-size:19px;font-weight:700;line-height:1.3}
+.render-out .small{font-family:var(--ff-m);font-size:11.5px;color:var(--muted);margin-top:5px}
+.log{max-height:168px;overflow:auto;display:flex;flex-direction:column;gap:5px}
+.log-row{display:flex;gap:8px;align-items:baseline;font-family:var(--ff-m);font-size:11.5px;padding:5px 8px;border-radius:6px;
+  background:var(--surface2);border-left:2px solid var(--line2);animation:si .3s ease}
+@keyframes si{from{opacity:0;transform:translateX(-8px)}to{opacity:1;transform:none}}
+.log-row.e{border-left-color:var(--green)}.log-row.c{border-left-color:var(--gold)}.log-row.z{border-left-color:var(--magenta)}.log-row.i{border-left-color:var(--cyan)}
+.log-row .lt{color:var(--gold);flex:0 0 auto}.log-row .lm{color:var(--muted)}
+.empty{color:var(--slate);font-size:12.5px;font-style:italic;padding:6px 2px}
+
+/* ---------- budget ---------- */
+.budget{display:grid;gap:10px}
+.bmeter{position:relative;height:26px;border-radius:8px;overflow:hidden;background:var(--deep);border:1px solid var(--line);display:flex}
+.bseg{height:100%;display:flex;align-items:center;justify-content:center;font-family:var(--ff-m);font-size:8px;
+  color:rgba(7,11,20,.82);letter-spacing:.05em;text-transform:uppercase;overflow:hidden;white-space:nowrap;transition:width .25s}
+.bseg.dark{color:var(--muted)}
+.brow{display:flex;flex-wrap:wrap;gap:6px 14px;font-family:var(--ff-m);font-size:11.5px;color:var(--muted)}
+.brow b{color:var(--paper);font-weight:600}
+.brow .ok{color:var(--green)}.brow .bad{color:#FF8FC0}
+
+/* ---------- timeline ---------- */
+.tl{position:relative;height:80px;border-radius:var(--rm);overflow:hidden;background:var(--deep);border:1px solid var(--line);cursor:crosshair;touch-action:none}
+.seg{position:absolute;top:0;bottom:22px;display:flex;align-items:center;justify-content:center;overflow:hidden;border-right:1px solid rgba(7,11,20,.7);transition:filter .2s}
+.seg:hover{filter:brightness(1.25)}
+.seg .sl{font-family:var(--ff-m);font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:rgba(7,11,20,.82);white-space:nowrap;padding:0 4px;pointer-events:none}
+.seg.gapseg{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.09) 0 5px,transparent 5px 10px)}
+.seg.gapseg .sl{color:var(--muted)}
+.seg.cur{box-shadow:inset 0 0 0 2px var(--paper)}
+.zone{position:absolute;top:0;height:8px;pointer-events:none}
+.zone.lead{background:repeating-linear-gradient(90deg,rgba(76,201,240,.95) 0 3px,transparent 3px 6px)}
+.zone.zawal{background:repeating-linear-gradient(45deg,#F72585 0 4px,#8C0E45 4px 8px)}
+.zone.twi{background:repeating-linear-gradient(90deg,rgba(234,242,255,.9) 0 2px,transparent 2px 5px)}
+.zone.iq{background:repeating-linear-gradient(90deg,#F5B041 0 2px,transparent 2px 4px);top:8px;height:6px}
+.tl-hours{position:absolute;left:0;right:0;bottom:0;height:22px;border-top:1px solid var(--line);background:rgba(11,16,27,.86)}
+.tl-hours span{position:absolute;top:0;transform:translateX(-50%);font-family:var(--ff-m);font-size:9px;color:var(--slate);padding-top:5px}
+.tl-hours span::before{content:"";position:absolute;left:50%;top:-1px;width:1px;height:4px;background:var(--line2)}
+.playhead{position:absolute;top:0;bottom:22px;width:2px;background:var(--paper);pointer-events:none;box-shadow:0 0 12px rgba(248,250,252,.9);z-index:5}
+.playhead::before{content:"";position:absolute;top:-1px;left:50%;transform:translateX(-50%);width:11px;height:11px;border-radius:50%;background:var(--paper);box-shadow:0 0 12px rgba(248,250,252,.9)}
+.ph-lab{position:absolute;top:15px;transform:translateX(-50%);font-family:var(--ff-m);font-size:10px;font-weight:600;background:var(--paper);color:var(--night);padding:2px 6px;border-radius:5px;pointer-events:none;z-index:6;white-space:nowrap}
+.tl-legend{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:12px}
+.lg{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);font-family:var(--ff-m)}
+.lg i{width:12px;height:12px;border-radius:3px;display:block}
+.lg i.hatch{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.35) 0 3px,transparent 3px 6px)}
+.scenes{display:flex;flex-wrap:wrap;gap:7px;margin-top:14px}
+.scene{font-family:var(--ff-m);font-size:11.5px;padding:7px 11px;border-radius:999px;cursor:pointer;background:var(--surface2);border:1px solid var(--line2);color:var(--muted);transition:.16s}
+.scene:hover{color:var(--night);background:var(--gold);border-color:var(--gold);transform:translateY(-1px)}
+.scene.on{color:var(--night);background:var(--cyan);border-color:var(--cyan);font-weight:600}
+.scene.danger:hover{background:var(--magenta);border-color:var(--magenta);color:#fff}
+
+/* ---------- rules / table ---------- */
+.rule-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.rc{border-radius:var(--rm);padding:15px;border:1px solid var(--line);background:var(--surface2)}
+.rc.a{border-color:rgba(245,176,65,.34);background:linear-gradient(150deg,rgba(245,176,65,.08),var(--surface2))}
+.rc.b{border-color:rgba(76,201,240,.34);background:linear-gradient(150deg,rgba(76,201,240,.08),var(--surface2))}
+.rc h3{font-family:var(--ff-d);font-size:12.5px;margin:0 0 10px;letter-spacing:.09em;text-transform:uppercase;font-weight:700}
+.rc.a h3{color:var(--gold)}.rc.b h3{color:var(--cyan)}
+.rc ul{margin:0;padding-left:18px;font-size:13px;color:var(--muted);display:grid;gap:6px}
+.rc code{font-family:var(--ff-m);font-size:12px;color:var(--paper)}
+pre{margin:0;font-family:var(--ff-m);font-size:12.5px;line-height:1.65;color:#CFE0FF;background:var(--deep);border:1px solid var(--line);border-radius:var(--rm);padding:14px 16px;overflow:auto;white-space:pre}
+pre .k{color:var(--magenta)}pre .f{color:var(--gold)}pre .s{color:var(--green)}pre .c{color:var(--slate);font-style:italic}pre .n{color:var(--cyan)}
+.oneliner{font-family:var(--ff-d);font-size:clamp(17px,2.3vw,23px);font-weight:700;line-height:1.35;padding:15px 18px;border-radius:var(--rm);margin-bottom:16px;
+  background:linear-gradient(100deg,rgba(234,242,255,.1),rgba(245,176,65,.14),rgba(76,201,240,.1));border:1px solid rgba(245,176,65,.3)}
+.oneliner b{color:var(--gold)}
+.tbl-scroll{overflow:auto;border-radius:var(--rm);border:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
+th{font-family:var(--ff-m);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--slate);text-align:left;padding:10px 12px;background:var(--deep);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2;white-space:nowrap}
+td{padding:9px 12px;border-bottom:1px solid rgba(38,53,90,.6);font-family:var(--ff-m);white-space:nowrap}
+tbody tr{cursor:pointer;transition:.14s}
+tbody tr:hover{background:var(--surface3)}
+tbody tr.cur{background:linear-gradient(90deg,rgba(245,176,65,.16),transparent)}
+tbody tr.cur td:first-child{box-shadow:inset 3px 0 0 var(--gold)}
+.pill{font-size:10px;padding:2px 7px;border-radius:99px}
+.pill.a{background:rgba(123,228,149,.16);color:var(--green)}
+.pill.g{background:rgba(147,166,196,.14);color:var(--muted)}
+.pill.i{background:rgba(245,176,65,.16);color:var(--gold)}
+.swatch{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:7px;vertical-align:middle}
+.tests{display:grid;gap:6px;margin-top:10px}
+.test{display:flex;gap:9px;align-items:flex-start;font-family:var(--ff-m);font-size:12px;padding:7px 10px;border-radius:7px;background:var(--surface2)}
+.test .ic{flex:0 0 auto;font-weight:700}
+.test.pass{border-left:2px solid var(--green)}.test.pass .ic{color:var(--green)}
+.test.fail{border-left:2px solid var(--magenta)}.test.fail .ic{color:var(--magenta)}
+.test .tx{color:var(--muted)}
+
+/* ---------- rail ---------- */
+.rail{position:sticky;top:calc(var(--nav-h) + 20px);display:grid;gap:0;max-height:calc(100vh - var(--nav-h) - 40px);overflow:auto;padding-right:4px}
+.rgroup{padding:4px 0 10px}
+.rgroup>h4{font-family:var(--ff-m);font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--gold);
+  margin:10px 0 4px;padding:5px 0;border-bottom:1px solid rgba(245,176,65,.22);position:sticky;top:0;
+  background:linear-gradient(180deg,rgba(18,26,43,.98),rgba(18,26,43,.9));z-index:2}
+.ctl{display:grid;gap:6px;padding:10px 0;border-bottom:1px dashed rgba(38,53,90,.7)}
+.ctl:last-child{border-bottom:0}
+.ctl-h{display:flex;align-items:baseline;gap:8px}
+.ctl-h label{font-family:var(--ff-m);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.ctl-h .val{margin-left:auto;font-family:var(--ff-m);font-size:12.5px;font-weight:600;color:var(--gold)}
+.hint{font-size:11px;color:var(--slate);line-height:1.4}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:22px;background:transparent;cursor:pointer;margin:0}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:99px;background:linear-gradient(90deg,var(--twilight),var(--gold) 45%,var(--dawn));box-shadow:inset 0 0 0 1px rgba(0,0,0,.4)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:var(--paper);border:3px solid var(--gold);margin-top:-6px;box-shadow:0 0 0 4px rgba(245,176,65,.16),0 2px 8px rgba(0,0,0,.6);transition:.14s}
+input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.14);box-shadow:0 0 0 7px rgba(245,176,65,.2)}
+input[type=range]::-moz-range-track{height:6px;border-radius:99px;background:linear-gradient(90deg,var(--twilight),var(--gold) 45%,var(--dawn))}
+input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:var(--paper);border:3px solid var(--gold)}
+select,input[type=date]{width:100%;font-family:var(--ff-m);font-size:12.5px;color:var(--paper);background:var(--deep);border:1px solid var(--line2);border-radius:var(--rs);padding:8px 10px;cursor:pointer;appearance:none;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><path d='M1 1l5 5 5-5' stroke='%23F5B041' stroke-width='1.8' fill='none' stroke-linecap='round'/></svg>");background-repeat:no-repeat;background-position:right 10px center}
+input[type=date]{background-image:none}
+select:hover{border-color:var(--gold)}
+.toggles{display:grid;gap:8px}
+.tg{display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none}
+.tg input{position:absolute;opacity:0;pointer-events:none}
+.tg .sw{width:38px;height:21px;border-radius:99px;background:var(--surface3);border:1px solid var(--line2);position:relative;flex:0 0 auto;transition:.2s}
+.tg .sw::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:var(--slate);transition:.2s}
+.tg input:checked + .sw{background:rgba(245,176,65,.24);border-color:var(--gold)}
+.tg input:checked + .sw::after{left:19px;background:var(--gold);box-shadow:0 0 10px var(--gold)}
+.tg input:focus-visible + .sw{outline:2px solid var(--cyan);outline-offset:2px}
+.tg .tl2{font-size:12.5px}
+.tg .tl2 small{display:block;color:var(--slate);font-size:10.5px}
+.seg-btns{display:flex;gap:5px;flex-wrap:wrap}
+.sb{flex:1;min-width:50px;font-family:var(--ff-m);font-size:11.5px;padding:7px 4px;border-radius:var(--rs);cursor:pointer;background:var(--deep);border:1px solid var(--line2);color:var(--muted);transition:.15s;text-align:center}
+.sb:hover{border-color:var(--gold);color:var(--paper)}
+.sb.on{background:var(--gold);color:#241703;border-color:var(--gold);font-weight:600}
+.row-btns{display:flex;gap:7px}
+.row-btns .btn{flex:1;text-align:center}
+.iqrow{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.iqrow .nm{font-family:var(--ff-m);font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);width:60px;flex:0 0 auto}
+.iqrow .at{font-family:var(--ff-m);font-size:11px;color:var(--cyan);min-width:58px;text-align:right}
+.iqrow .stp{display:flex;align-items:center;gap:4px;margin-left:auto}
+.iqrow .stp button{width:24px;height:24px;border-radius:6px;background:var(--deep);border:1px solid var(--line2);color:var(--gold);cursor:pointer;font-family:var(--ff-m);font-size:13px;line-height:1;transition:.14s}
+.iqrow .stp button:hover{border-color:var(--gold);background:var(--surface3)}
+.iqrow .stp .v{font-family:var(--ff-m);font-size:12px;font-weight:600;color:var(--paper);min-width:46px;text-align:center}
+
+/* ---------- dock / toast ---------- */
+.dock{position:fixed;left:0;right:0;bottom:0;z-index:70;display:none;gap:11px;align-items:center;padding:10px 14px;
+  background:rgba(9,13,22,.95);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
+.dk-play{width:40px;height:40px;flex:0 0 auto;border-radius:50%;display:grid;place-items:center;background:var(--gold);color:#241703;border:none;cursor:pointer;font-size:15px}
+.dk-mid{flex:1;min-width:0}
+.dk-t{font-family:var(--ff-m);font-size:12px;color:var(--gold);font-weight:600}
+.dock input[type=range]{height:18px}
+.dk-badge{font-family:var(--ff-m);font-size:9px;padding:3px 7px;border-radius:5px;letter-spacing:.1em;flex:0 0 auto;background:rgba(147,166,196,.16);color:var(--muted)}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,26px);z-index:90;opacity:0;pointer-events:none;transition:.3s;
+  background:var(--paper);color:var(--night);font-weight:700;font-size:13px;padding:11px 18px;border-radius:999px;box-shadow:0 14px 40px -8px rgba(0,0,0,.7);display:flex;gap:9px;align-items:center}
 .toast.show{opacity:1;transform:translate(-50%,0)}
-.toast button{background:var(--gold);color:#180a00;border:0;border-radius:6px;padding:3px 8px;font-size:10.5px;font-weight:700;pointer-events:auto}
-@keyframes rise{from{opacity:0;transform:translateY(11px)}to{opacity:1;transform:none}}
+.toast .ok{color:#0B7A3B}
+footer{position:relative;z-index:10;border-top:1px solid var(--line);margin-top:26px;padding:22px 20px 30px;text-align:center;color:var(--slate);font-size:12px;font-family:var(--ff-m)}
+footer b{color:var(--muted)}
+
+*{scrollbar-width:thin;scrollbar-color:var(--gold) var(--surface)}
+::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar-track{background:var(--surface);border-radius:99px}
+::-webkit-scrollbar-thumb{background:linear-gradient(180deg,var(--gold),var(--amber));border-radius:99px;border:2px solid var(--surface)}
+::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,var(--dawn),var(--gold))}
+::-webkit-scrollbar-corner{background:var(--surface)}
+
+.rise{opacity:0;transform:translateY(22px);animation:rs .7s cubic-bezier(.2,.8,.25,1) forwards}
+@keyframes rs{to{opacity:1;transform:none}}
+.d1{animation-delay:.05s}.d2{animation-delay:.14s}.d3{animation-delay:.23s}.d4{animation-delay:.32s}.d5{animation-delay:.41s}.d6{animation-delay:.5s}
+
+@media (max-width:1140px){.grid{grid-template-columns:1fr}.rail{position:static;max-height:none;overflow:visible}.rule-grid{grid-template-columns:1fr}.rgroup>h4{position:static}}
+@media (max-width:820px){.navlinks{display:none}main{padding-bottom:118px}.dock{display:flex}h1{max-width:none}.card-b{padding:14px}.bezel{padding:11px;border-radius:18px}}
+@media (max-width:520px){nav{padding:0 12px;gap:10px}.brand small{display:none}main{padding-left:12px;padding-right:12px}.navclock{display:none}.kv{grid-template-columns:1fr;gap:2px 0}.kv dd{text-align:left;margin-bottom:5px}}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}html{scroll-behavior:auto}}
 </style>
 </head>
 <body>
-<header>
-  <div class="brand"><span class="mark">◈</span><div><h1>ChronoLink <em>Face 1 · Parchment</em></h1><p>The first display, built full-size and to the firmware's own page budget: parchment glass, iqamah cards, gold-ring dial with a red seconds hand — live and steerable.</p></div></div>
-  <div class="hright"><span class="chip face">FACE 1</span><span class="chip" id="hCur">—</span><span class="chip" id="hNext">—</span><span class="chip" id="hClock">--:--:--</span>
-    <button id="mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path class="wv" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><span id="mLbl">Sound on</span></button></div>
-</header>
-<div id="fail">Live engine error — the static face below remains visible.</div>
-<main class="stage">
-  <section class="left">
-    <div class="scrub">
-      <div class="scrub-head"><span class="slabel">Day scrubber</span><span class="stime" id="sTime">12:40</span><button class="play" id="bPlay">▶ Run day</button><span class="sim" id="bSim">SIMULATED TIME — press Now</span><span class="snote">drag to any minute — the dial, highlight and pills follow; white tick = sunrise</span></div>
-      <div class="scrub-track"><div class="marks" id="marks"></div><input type="range" class="dayrange" id="cScrub" min="0" max="1439" value="760" aria-label="Time of day"></div>
-      <div class="scrub-legend" id="legend"></div>
-    </div>
-    <div class="glassbox">
-      <div class="gb-head"><h2>Face 1 on glass</h2><span class="sub" id="gbSub">480×320 · parchment</span></div>
-      <div class="bezel"><div class="wrap" id="wrap"><div class="glass" id="glass"><div class="ct" id="ct">
-        <div class="band t"></div><div class="band b"></div>
-        <div class="bd">
-          <div class="tp"><span class="mp mpl"><b>JUMU'AH</b><span>1:00pm</span></span>
-            <div class="hero"><span class="wmr"></span><span class="wx" title="weather_line is face_weather when the service has one, else temp_c / humidity_pct">12°C · 93%</span><div class="ht" style="font-size:44px">12:40<span class="ap">PM</span></div><div class="hd">Jumada II 23, 1448AH | Thu, Dec 03</div><div class="nx">ASR     IN 58</div><div class="trk"><i style="width:42%"></i></div></div>
-            <span class="mpr"><span class="mp"><b>SUNRISE</b><span>7:45am</span></span><span class="mp"><b>SUNSET</b><span>4:00pm</span></span></span></div>
-          <div class="bot"><div class="cards">
-            <div class="pc"><span class="mi">ATHAN</span><span class="at" style="font-size:15px">6:06am</span><span class="nm">FAJR</span><span class="iq">6:26am</span><span class="mi">IQAMAH</span></div>
-            <div class="pc now"><span class="mi">ATHAN</span><span class="at" style="font-size:15px">11:56am</span><span class="nm">DHUHR</span><span class="iq">12:11pm</span><span class="mi">IQAMAH</span></div>
-            <div class="pc"><span class="mi">ATHAN</span><span class="at" style="font-size:15px">1:38pm</span><span class="nm">ASR</span><span class="iq">1:53pm</span><span class="mi">IQAMAH</span></div>
-            <div class="pc"><span class="mi">ATHAN</span><span class="at" style="font-size:15px">4:00pm</span><span class="nm">MAGHRIB</span><span class="iq">4:05pm</span><span class="mi">IQAMAH</span></div>
-            <div class="pc"><span class="mi">ATHAN</span><span class="at" style="font-size:15px">5:31pm</span><span class="nm">ISHA</span><span class="iq">5:46pm</span><span class="mi">IQAMAH</span></div>
-          </div><div class="dial" style="width:83px;height:83px"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="none" stroke="#c9a227" stroke-width="2"/><line x1="50" y1="50" x2="82" y2="50" stroke="#d92b1c" stroke-width="2"/><circle cx="50" cy="50" r="2" fill="#d92b1c"/></svg></div></div>
-          <div class="ft"><span class="plus">+</span><span class="mas">PRAYER TIMINGS FOR DEMO MASJID</span></div>
-        </div>
-        <button class="gear" data-m="tg" aria-label="Touch menu">⚙</button>
-      </div></div></div></div>
-      <div class="gb-foot"><span class="path">tools/face1.html · display_face = 0</span><button id="bTab">↗ Open gallery</button><button class="primary" id="bPrompt2">Copy firmware prompt</button></div>
-    </div>
-  </section>
 
-  <aside class="ctrl">
-    <div class="grp"><h3>Firmware config bridge <span class="chip" id="bDiff" style="padding:3px 8px;font-size:9.5px">0Δ</span></h3>
-      <div class="bridge"><pre id="bJson"></pre>
-        <div class="bacts"><button id="bPost">Copy POST body</button><button id="bCurl">Copy curl</button><button id="bCfg">Download config.json</button><button id="bDef">Reset parameters</button></div>
-      </div>
+<div class="bg" aria-hidden="true">
+  <div class="bg-base"></div><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
+  <div class="stars" id="stars"></div><div class="grain"></div><div class="scrim"></div>
+</div>
+
+<nav>
+  <div class="brand"><span class="dot"></span>ChronoLink <small>Solar Panel Lab</small></div>
+  <div class="navlinks" id="navlinks">
+    <a href="#panel" class="on">Panel</a><a href="#budget">Layout</a><a href="#timeline">Timeline</a><a href="#rule">Rules</a><a href="#firmware">Firmware</a>
+  </div>
+  <div class="nav-r"><span class="navclock" id="navClock">--:--:--</span><button class="btn primary" id="btnExportTop">Export spec</button></div>
+</nav>
+
+<main>
+  <header class="hero rise d1">
+    <div class="eyebrow">480 × 320 · Roboto · hijri restored · baseline-locked clock</div>
+    <h1>Seconds sit <em>on the baseline</em>. The Hijri date sits <em>under the clock</em>.</h1>
+    <p class="lede">Three fixes: the seconds and AM/PM no longer float at the cap line — they share one baseline with the big digits.
+      The Islamic date is back as its own prominent line beneath the clock, with the Gregorian date moved to the header.
+      And the whole panel is now set in <b>Roboto</b> (Apache 2.0), with tabular numerals so nothing jitters as time ticks.</p>
+  </header>
+
+  <div class="grid">
+    <div>
+      <section id="panel" class="card rise d2">
+        <div class="card-h"><h2>Panel · 480 × 320</h2><span class="tag" id="modeTag">start-only</span>
+          <div class="sp"><span class="tag" id="fitTag">clearance —</span><span class="tag" id="scaleTag">1.00×</span><button class="btn sm ghost" id="btnGuides">Guides</button></div></div>
+        <div class="card-b">
+          <div class="stage">
+            <div class="warnbar" id="warnBar"><span>▲</span><span id="warnTxt"></span></div>
+            <div class="bezel-wrap" id="bezelWrap">
+              <div class="bezel">
+                <div class="panel-box" id="panelBox">
+                  <div class="panel" id="panelEl">
+                    <div class="p-head">
+                      <span class="p-brand">ChronoLink</span>
+                      <span class="p-loc" id="pLoc">Horsham</span>
+                      <span class="p-zawal" id="pZawal" style="display:none">Zawal · no prayer</span>
+                      <span class="p-sun">
+                        <span class="up"><i>▲</i> <span id="pRise">--:--</span></span>
+                        <span class="dn"><i>▼</i> <span id="pSet">--:--</span></span>
+                      </span>
+                      <span class="p-greg" id="pGreg">—</span>
+                    </div>
+
+                    <svg class="p-arc" viewBox="0 0 480 66" id="pArc" aria-hidden="true">
+                      <defs>
+                        <linearGradient id="arcG" x1="0" y1="0" x2="1" y2="0">
+                          <stop offset="0" stop-color="#EAF2FF" stop-opacity=".55"/><stop offset=".18" stop-color="#FF9E7A"/>
+                          <stop offset=".5" stop-color="#F5B041"/><stop offset=".82" stop-color="#F72585"/>
+                          <stop offset="1" stop-color="#EAF2FF" stop-opacity=".55"/>
+                        </linearGradient>
+                        <radialGradient id="sunWarm"><stop offset="0" stop-color="#FFF6DC"/><stop offset=".5" stop-color="#F5B041"/><stop offset="1" stop-color="#F5B041" stop-opacity="0"/></radialGradient>
+                        <radialGradient id="sunPale"><stop offset="0" stop-color="#FFFFFF"/><stop offset=".5" stop-color="#EAF2FF"/><stop offset="1" stop-color="#EAF2FF" stop-opacity="0"/></radialGradient>
+                        <pattern id="noPray" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+                          <rect width="6" height="6" fill="#F72585" opacity=".16"/><rect width="3" height="6" fill="#F72585" opacity=".5"/>
+                        </pattern>
+                      </defs>
+                      <line x1="12" y1="52" x2="468" y2="52" stroke="#26355A" stroke-width="1"/>
+                      <rect id="zawalBand" x="0" y="9" width="0" height="43" fill="url(#noPray)" rx="2"/>
+                      <path id="arcBase" d="" fill="none" stroke="url(#arcG)" stroke-width="2" stroke-linecap="round" opacity=".9"/>
+                      <path id="arcTwiL" d="" fill="none" stroke="#EAF2FF" stroke-width="2" stroke-dasharray="3 3" opacity=".7"/>
+                      <path id="arcTwiR" d="" fill="none" stroke="#EAF2FF" stroke-width="2" stroke-dasharray="3 3" opacity=".7"/>
+                      <path id="arcDone" d="" fill="none" stroke="#F8FAFC" stroke-width="2.4" stroke-linecap="round" opacity=".45"/>
+                      <g id="arcTicks"></g>
+                      <text id="zawalLab" x="240" y="7" text-anchor="middle" fill="#FF8FC0" font-family="Roboto Mono, monospace" font-size="6" letter-spacing="1.4">ZAWAL · NO PRAYER</text>
+                      <circle id="sunGlow" cx="0" cy="0" r="14" fill="url(#sunWarm)" opacity=".85"/>
+                      <circle id="sunDot" cx="0" cy="0" r="5" fill="#FFF3D0" stroke="#F5B041" stroke-width="1.5"/>
+                      <text id="twiLab" x="0" y="0" fill="#EAF2FF" font-family="Roboto Mono, monospace" font-size="6" letter-spacing="1.1" opacity=".85">TWILIGHT</text>
+                      <text id="nightLab" x="240" y="34" text-anchor="middle" fill="#5F7398" font-family="Roboto Mono, monospace" font-size="8" letter-spacing="2">NIGHT · SUN BELOW HORIZON</text>
+                    </svg>
+
+                    <div class="p-clockrow">
+                      <div class="p-clockwrap">
+                        <div class="p-clock" id="pClock">
+                          <span class="hm" id="pHM">--:--</span><span class="sec" id="pSS">--</span><span class="ap" id="pAP">AM</span>
+                        </div>
+                        <div class="p-hijri" id="pHijri">
+                          <svg class="moon-i" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M15.5 2.5a9.5 9.5 0 1 0 6 15.9A10.5 10.5 0 0 1 15.5 2.5z"/><path fill="currentColor" d="M19.2 3.4l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
+                          <span id="pHijriTxt">—</span>
+                        </div>
+                        <div class="p-hijri-adj" id="pHijriAdj">tabular hijri · adjustment 0 d</div>
+                      </div>
+                      <div class="p-moonblk" id="pMoonBlk">
+                        <svg class="p-moon" id="pMoon" viewBox="0 0 64 64" aria-hidden="true">
+                          <circle cx="32" cy="32" r="27" fill="#16203A" stroke="#2C3C60" stroke-width="1"/>
+                          <path id="moonLit" d="" fill="#E8F0FF"/>
+                          <circle cx="24" cy="24" r="4.5" fill="#0B101B" opacity=".1"/>
+                          <circle cx="40" cy="38" r="6" fill="#0B101B" opacity=".08"/>
+                          <circle cx="30" cy="44" r="3" fill="#0B101B" opacity=".08"/>
+                        </svg>
+                        <div class="p-moontxt">
+                          <div class="l1">Moon: <b id="pMoonPct">—</b></div>
+                          <div class="l2" id="pMoonPhase">—</div>
+                          <div class="l3" id="pMoonDay">—</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="p-sensrow">
+                      <span class="chip" id="chipTemp"><span class="k">Temp</span><span id="vTemp">22.4°C</span></span>
+                      <span class="chip h" id="chipHum"><span class="k">Hum</span><span id="vHum">48%</span></span>
+                      <span class="p-status" id="pStatus"><span class="p-badge" id="pBadge">—</span><span class="p-stext" id="pStext">—</span></span>
+                    </div>
+                    <div class="p-sub" id="pSub">—</div>
+
+                    <div class="p-cards" id="pCards"></div>
+
+                    <div class="p-foot">
+                      <div class="p-meals">
+                        <span><span class="k">Sehri end</span> <span class="sehri" id="pSehri">--:--</span></span>
+                        <span class="sep">·</span>
+                        <span><span class="k">Iftar</span> <span class="iftar" id="pIftar">--:--</span></span>
+                        <span class="st" id="pFootSt">—</span>
+                      </div>
+                      <div class="p-prog"><i id="pProg" style="width:0%"></i></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="panel-note">Roboto throughout · seconds &amp; AM/PM baseline-aligned · Hijri line under the clock · Gregorian in the header</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="budget" class="card rise d3">
+        <div class="card-h"><h2>Pixel budget · 320 px column</h2><span class="tag">live</span>
+          <div class="sp"><button class="btn sm" id="btnAutoFit">Auto-fit deck</button><button class="btn sm ghost" id="btnShowBudget">Outline deck</button></div></div>
+        <div class="card-b">
+          <div class="budget">
+            <div class="bmeter" id="bmeter"></div>
+            <div class="brow" id="brow"></div>
+            <div class="hint">Header 22 · arc 66 · clock + Hijri 84 · sensor/status 22 · detail 14 · deck · footer 32. The deck absorbs whatever is left, and grows further when iqamah rows appear. Clearance is measured against the footer top at <b>288 px</b>.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card rise d3">
+        <div class="card-h"><h2>Decision inspector</h2><span class="tag">live</span><div class="sp"><span class="tag" id="segTag">—</span></div></div>
+        <div class="card-b">
+          <div class="insp">
+            <div class="mode-hero" id="modeHero">
+              <div class="mode-ring" id="modeRing">—</div>
+              <div><div class="mode-name" id="modeName">—</div><div class="mode-why" id="modeWhy">—</div></div>
+            </div>
+            <div class="render-out"><div class="lab">Rendered on panel</div><div class="big" id="outPrimary" aria-live="polite">—</div><div class="small" id="outSecondary">—</div></div>
+            <dl class="kv">
+              <dt>Hijri</dt><dd class="y" id="kvHijri">—</dd>
+              <dt>Segment</dt><dd id="kvSeg">—</dd>
+              <dt>Window</dt><dd id="kvWin">—</dd>
+              <dt>Elapsed</dt><dd class="g" id="kvEl">—</dd>
+              <dt>Remaining</dt><dd class="c" id="kvRe">—</dd>
+              <dt>Iqamah</dt><dd class="y" id="kvIq">—</dd>
+              <dt>Zawal</dt><dd class="m" id="kvZawal">—</dd>
+              <dt>Dhuhr guard</dt><dd class="y" id="kvGuard">—</dd>
+              <dt>Sun</dt><dd class="w" id="kvSun">—</dd>
+              <dt>Sehri / Iftar</dt><dd id="kvMeals">—</dd>
+              <dt>Next</dt><dd id="kvNext">—</dd>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <section id="timeline" class="card rise d4">
+        <div class="card-h"><h2>Day timeline</h2><span class="tag">click / drag to seek</span>
+          <div class="sp"><button class="btn sm ghost" id="btnClearLog">Clear log</button></div></div>
+        <div class="card-b">
+          <div class="tl" id="tl" tabindex="0" role="slider" aria-label="Time of day" aria-valuemin="0" aria-valuemax="86399" aria-valuenow="0">
+            <div id="tlSegs"></div><div id="tlZones"></div><div class="tl-hours" id="tlHours"></div>
+            <div class="playhead" id="playhead" style="left:0%"></div><div class="ph-lab" id="phLab" style="left:0%">--:--</div>
+          </div>
+          <div class="tl-legend" id="tlLegend"></div>
+          <div class="scenes" id="scenes"></div>
+          <div style="margin-top:16px"><div class="lab">Transition log</div>
+            <div class="log" id="log"><div class="empty">Press play or scrub — mode, iqamah and Hijri-day changes are recorded here.</div></div></div>
+        </div>
+      </section>
+
+      <section id="rule" class="card rise d5">
+        <div class="card-h"><h2>Rules baked in</h2><span class="tag">type · hijri · zawal · iqamah</span></div>
+        <div class="card-b">
+          <div class="oneliner">One baseline for the clock, <b>one line for the Hijri date</b>, one conditional for the status.</div>
+          <div class="rule-grid">
+            <div class="rc a"><h3>This revision</h3><ul>
+              <li><b>Baseline lock.</b> <code>display:flex; align-items:baseline</code> across HH:MM, seconds and AM/PM. Nothing is superscripted or vertically centred, so the seconds can never drift to the cap line.</li>
+              <li><b>Hijri restored</b> as its own 13 px line directly under the clock, with a crescent mark and the <code>AH</code> suffix in gold. Gregorian moved to the header.</li>
+              <li><b>Roboto</b> (Apache 2.0) for text, <b>Roboto Mono</b> for telemetry, with <code>font-variant-numeric: tabular-nums</code> so digits do not shift width as they tick.</li>
+              <li>Tabular Hijri conversion with a <b>±2 day adjustment</b> control for local moon sighting.</li>
+            </ul></div>
+            <div class="rc b"><h3>Carried forward</h3><ul>
+              <li>Arc anchored to <b>sunrise → sunset</b>; Fajr and Isha stay on the line in pale dashed twilight; apex x is <b>zawal</b>.</li>
+              <li><code>Dhuhr = zawal + margin</code>, always clear of the hatched no-prayer band.</li>
+              <li>Deck sits lower with a real gap; big start time when iqamah is unset, two rows and a taller deck when it is set.</li>
+              <li>Sehri end &amp; Iftar in the footer; absent sensors remove their chip rather than faking a value.</li>
+            </ul></div>
+          </div>
+          <pre id="ruleCode" style="margin-top:16px"></pre>
+        </div>
+      </section>
+
+      <section id="table" class="card rise d6">
+        <div class="card-h"><h2>Prayer deck data</h2><span class="tag">click a row to jump</span>
+          <div class="sp"><button class="btn sm" id="btnTest">Run self-test</button></div></div>
+        <div class="card-b">
+          <div class="tbl-scroll"><table>
+            <thead><tr><th>Prayer</th><th>Start</th><th>Window ends</th><th>Iqamah</th><th>Δ</th><th>Card state</th><th>Reads as</th></tr></thead>
+            <tbody id="tblBody"></tbody></table></div>
+          <div class="tests" id="tests"></div>
+        </div>
+      </section>
+
+      <section id="firmware" class="card rise d6">
+        <div class="card-h"><h2>Firmware hand-off</h2><span class="tag">generated live</span>
+          <div class="sp"><button class="btn sm" id="btnCopyC">Copy C</button><button class="btn sm" id="btnDlC">Download .c</button><button class="btn sm primary" id="btnCopySpec">Copy spec</button></div></div>
+        <div class="card-b"><pre id="cCode"></pre>
+          <div class="hint" style="margin-top:10px">Solar times computed in-browser (±1–2 min) for layout and logic validation; Hijri is the tabular arithmetic conversion with the chosen sighting offset. Production reads <code>svc_prayer_engine</code> and <code>hijri_calendar.c</code>. Roboto is Apache 2.0 — ship the licence file alongside the converted glyph bitmaps.</div>
+        </div>
+      </section>
     </div>
-    <div class="grp"><h3>Glass</h3>
-      <div class="fld"><label>Orientation</label><span class="seg" id="cOr"><button data-v="l" class="on">480×320</button><button data-v="p">320×480</button></span></div>
-      <div class="fld"><label for="cZoom">Preview zoom</label><input type="range" id="cZoom" min="60" max="160" step="5" value="100"><span class="v" id="vZoom">1.00×</span></div>
-      <div class="fld"><label for="cPaper">Paper tone<code>paper_tone</code></label><select id="cPaper"><option value="cream">cream</option><option value="ivory">ivory</option><option value="sand">sand</option><option value="sage">sage</option><option value="slate">slate</option></select></div>
-      <div class="fld"><label for="cBright">Brightness<code>brightness_pct</code></label><input type="range" id="cBright" min="50" max="100" step="5" value="100"><span class="v" id="vBright">100%</span></div>
-      <div class="fld"><label for="cLattice">Gold lattice<code>lattice_enable</code></label><span class="sw"><input type="checkbox" id="cLattice" checked><i></i></span></div>
-      <div class="fld"><label for="cWm">Cartouche watermark rule<code>watermark_enable</code></label><span class="sw"><input type="checkbox" id="cWm" checked><i></i></span></div>
-    </div>
-    <div class="grp"><h3>Type &amp; cards</h3>
-      <div class="fld"><label for="cClock">Clock size<code>clock_px</code></label><input type="range" id="cClock" min="28" max="64" step="2" value="44"><span class="v" id="vClock">44</span></div>
-      <div class="fld"><label for="cCard">Card time size<code>card_px</code></label><input type="range" id="cCard" min="10" max="22" step="1" value="15"><span class="v" id="vCard">15</span></div>
-      <div class="fld"><label for="cTf">Clock format<code>time_format</code></label><select id="cTf"><option value="12">12-hour</option><option value="24">24-hour</option></select></div>
-      <div class="fld"><label for="cMicro">ATHAN / IQAMAH labels (landscape)<code>micro_labels</code></label><span class="sw"><input type="checkbox" id="cMicro" checked><i></i></span></div>
-      <div class="fld"><label for="cIq">Iqamah times<code>iqamah_enable</code></label><span class="sw"><input type="checkbox" id="cIq" checked><i></i></span></div>
-      <div class="fld"><label style="font-size:10px;line-height:1.45;color:var(--sla)">Portrait 320×480 has no third row in a card and no room under the countdown, so the micro captions and the masjid footer are <b>dropped</b> there — never squeezed. Landscape keeps both.</label></div>
-    </div>
-    <div class="grp"><h3>Content</h3>
-      <div class="fld"><label for="cPills">Sunrise / sunset pills<code>pills_enable</code></label><span class="sw"><input type="checkbox" id="cPills" checked><i></i></span></div>
-      <div class="fld"><label for="cJum">Jumu'ah pill<code>jumuah_enable</code></label><span class="sw"><input type="checkbox" id="cJum" checked><i></i></span></div>
-      <div class="fld"><label for="cWx">Weather chip<code>weather_enable</code></label><span class="sw"><input type="checkbox" id="cWx" checked><i></i></span></div>
-      <div class="fld"><label style="font-size:10px;line-height:1.45;color:var(--sla)">Chip text is <code>temp_c</code> / <code>humidity_pct</code>. When the weather service hands the face a sentence it prints that instead (<code>weather_line</code> := <code>face_weather</code>): an override that lives in firmware, not in this payload.</label></div>
-      <div class="fld"><label for="cTemp">Temperature<code>temp_c</code></label><input type="range" id="cTemp" min="-10" max="45" value="12"><span class="v" id="vTemp">12°</span></div>
-      <div class="fld"><label for="cHum">Humidity<code>humidity_pct</code></label><input type="range" id="cHum" min="0" max="100" value="93"><span class="v" id="vHum">93%</span></div>
-      <div class="fld"><label for="cMas">Masjid line<code>masjid_label</code></label><input type="text" id="cMas" value="DEMO MASJID" maxlength="26"></div>
-    </div>
-    <div class="grp"><h3>Dial &amp; colour</h3>
-      <div class="fld"><label for="cDialMode">Countdown line<code>dial_mode</code></label><select id="cDialMode"><option value="min">whole minutes</option><option value="mmss">hh:mm of minutes</option></select></div>
-      <div class="fld"><label for="cHl">Highlighted card<code>hl_rgb565</code></label><input type="color" id="cHl" value="#2ec4b6"></div>
-      <div class="fld"><label for="cDial">Dial hand colour<code>dial_rgb565</code></label><input type="color" id="cDial" value="#d92b1c"></div>
-    </div>
-    <div class="grp"><h3>Clock state (simulation)</h3>
-      <div class="fld"><label for="cLive">Real time</label><span class="sw"><input type="checkbox" id="cLive" checked><i></i></span></div>
-      <div class="fld"><label for="cOff">Offset</label><input type="range" id="cOff" min="-720" max="720" value="0"><span class="v" id="vOff">+0m</span></div>
-      <div class="fld"><label>Jump</label><span class="stp"><button data-j="-60">−1h</button><button data-j="-1">−1m</button><button data-j="1">+1m</button><button data-j="60">+1h</button><button data-j="now">Now</button></span></div>
-      <div class="fld"><label>Day</label><span class="stp"><button data-d="-1">‹</button><button data-d="0">Today</button><button data-d="1">›</button></span></div>
-    </div>
-    <div class="acts2"><button id="bReset">Reset all</button><button id="bRand">Randomize</button><button id="bExp">Export face spec</button><button id="bPrompt">Copy prompt</button></div>
-  </aside>
+
+    <aside class="card rise d3" style="position:sticky;top:calc(var(--nav-h) + 20px)">
+      <div class="card-h"><h2>Controls</h2><span class="tag">all live</span></div>
+      <div class="card-b"><div class="rail">
+
+        <div class="rgroup"><h4>Time &amp; date</h4>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cTime">Time of day</label><span class="val" id="vTime">--:--:--</span></div>
+            <input type="range" id="cTime" min="0" max="86399" step="1" value="38700">
+            <div class="row-btns"><button class="btn sm" id="btnPlay">▶ Play</button><button class="btn sm ghost" id="btnNow">Now</button></div>
+            <div class="seg-btns" id="speedBtns"><div class="sb" data-sp="1">1×</div><div class="sb on" data-sp="60">60×</div><div class="sb" data-sp="300">300×</div><div class="sb" data-sp="1800">1800×</div></div>
+          </div>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cDate">Gregorian date</label><span class="val" id="vDate">—</span></div>
+            <input type="date" id="cDate">
+            <div class="ctl-h" style="margin-top:4px"><label for="cHijriAdj">Hijri sighting offset</label><span class="val" id="vHijriAdj">0 d</span></div>
+            <input type="range" id="cHijriAdj" min="-2" max="2" step="1" value="0">
+            <div class="hint">Tabular conversion; shift ±2 days to match local moon sighting.</div>
+          </div>
+        </div>
+
+        <div class="rgroup"><h4>Prayer windows</h4>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cLoc">Place</label></div><select id="cLoc"></select>
+            <div class="ctl-h" style="margin-top:4px"><label for="cMethod">Fajr / Isha method</label></div>
+            <select id="cMethod"><option value="MWL">Muslim World League · 18° / 17°</option><option value="ISNA">ISNA · 15° / 15°</option><option value="Karachi">Karachi · 18° / 18°</option><option value="Egypt">Egypt · 19.5° / 17.5°</option><option value="Makkah">Umm al-Qura · 18.5° / 90 min</option></select>
+            <div class="ctl-h" style="margin-top:4px"><label>Asr juristic</label></div>
+            <div class="seg-btns" id="asrBtns"><div class="sb on" data-asr="1">Standard</div><div class="sb" data-asr="2">Hanafi</div></div>
+          </div>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cZawal">Zawal → Dhuhr margin</label><span class="val" id="vZawal">5 min</span></div>
+            <input type="range" id="cZawal" min="1" max="20" step="1" value="5">
+            <div class="ctl-h"><label for="cSehri">Sehri end angle</label></div>
+            <select id="cSehri"><option value="19.5">19.5° — astronomical / stricter</option><option value="18">18° — same as MWL Fajr</option><option value="18.5">18.5° — Umm al-Qura style</option><option value="15">15° — ISNA (later sehri)</option></select>
+          </div>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cLead">Lead time</label><span class="val" id="vLead">30 min</span></div>
+            <input type="range" id="cLead" min="0" max="90" step="5" value="30">
+            <div class="ctl-h" style="margin-top:4px"><label for="cWord">Elapsed wording</label></div>
+            <select id="cWord"><option value="elapsed">12m elapsed</option><option value="in">12m in</option><option value="ago">started 12m ago</option><option value="ongoing">ongoing · 12m</option></select>
+          </div>
+        </div>
+
+        <div class="rgroup"><h4>Iqamah</h4>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cIqSrc">Source</label></div>
+            <select id="cIqSrc"><option value="firmware">Firmware — all unset (UINT32_MAX)</option><option value="offsets">Congregation offsets</option></select>
+            <div class="hint">Unset forces the big single-row deck, exactly as the rig behaves today.</div>
+          </div>
+          <div class="ctl" id="iqRows"></div>
+        </div>
+
+        <div class="rgroup"><h4>Clock &amp; type</h4>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cClock">Clock size</label><span class="val" id="vClock">44 px</span></div>
+            <input type="range" id="cClock" min="30" max="54" step="1" value="44">
+            <div class="ctl-h"><label for="cSec">Seconds size</label><span class="val" id="vSec">20 px</span></div>
+            <input type="range" id="cSec" min="12" max="30" step="1" value="20">
+            <div class="ctl-h"><label for="cAp">AM/PM size</label><span class="val" id="vAp">14 px</span></div>
+            <input type="range" id="cAp" min="9" max="22" step="1" value="14">
+            <div class="ctl-h"><label for="cHijri">Hijri line size</label><span class="val" id="vHijri">13 px</span></div>
+            <input type="range" id="cHijri" min="9" max="18" step="1" value="13">
+          </div>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cNumFont">Numeral face</label></div>
+            <select id="cNumFont"><option value="roboto">Roboto — proportional, tabular figures</option><option value="mono">Roboto Mono — fixed pitch</option><option value="cond">Roboto Condensed — narrow</option></select>
+            <div class="hint">All three are Apache 2.0. Baseline alignment holds for every face.</div>
+          </div>
+        </div>
+
+        <div class="rgroup"><h4>Deck layout</h4>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cGap">Gap above deck</label><span class="val" id="vGap">6 px</span></div>
+            <input type="range" id="cGap" min="0" max="26" step="1" value="6">
+            <div class="ctl-h"><label for="cH">Deck height · start-only</label><span class="val" id="vH">54 px</span></div>
+            <input type="range" id="cH" min="42" max="80" step="1" value="54">
+            <div class="ctl-h"><label for="cT">Start time size</label><span class="val" id="vT">24 px</span></div>
+            <input type="range" id="cT" min="15" max="32" step="1" value="24">
+          </div>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cHI">Deck height · iqamah</label><span class="val" id="vHI">62 px</span></div>
+            <input type="range" id="cHI" min="54" max="96" step="1" value="62">
+            <div class="ctl-h"><label for="cTS">Start row size</label><span class="val" id="vTS">13 px</span></div>
+            <input type="range" id="cTS" min="10" max="20" step="1" value="13">
+            <div class="ctl-h"><label for="cTI">Iqamah row size</label><span class="val" id="vTI">15 px</span></div>
+            <input type="range" id="cTI" min="11" max="24" step="1" value="15">
+          </div>
+        </div>
+
+        <div class="rgroup"><h4>Display</h4>
+          <div class="ctl">
+            <div class="toggles">
+              <label class="tg"><input type="checkbox" id="cH12" checked><span class="sw"></span><span class="tl2">12-hour everywhere<small>off = 24-hour, AM/PM hidden</small></span></label>
+              <label class="tg"><input type="checkbox" id="cSecOn" checked><span class="sw"></span><span class="tl2">Show seconds</span></label>
+              <label class="tg"><input type="checkbox" id="cMer"><span class="sw"></span><span class="tl2">AM/PM on cards<small>optional — Fajr is obviously AM</small></span></label>
+              <label class="tg"><input type="checkbox" id="cTemp" checked><span class="sw"></span><span class="tl2">Temperature sensor<small>off = chip removed</small></span></label>
+              <label class="tg"><input type="checkbox" id="cHum" checked><span class="sw"></span><span class="tl2">Humidity sensor<small>absent ≠ zero</small></span></label>
+              <label class="tg"><input type="checkbox" id="cMoon" checked><span class="sw"></span><span class="tl2">Moon block</span></label>
+              <label class="tg"><input type="checkbox" id="cGuides"><span class="sw"></span><span class="tl2">40 px strip guides</span></label>
+            </div>
+          </div>
+          <div class="ctl">
+            <div class="ctl-h"><label for="cScale">Panel scale</label><span class="val" id="vScale">1.00×</span></div>
+            <input type="range" id="cScale" min="0.6" max="2.4" step="0.05" value="1">
+          </div>
+        </div>
+
+        <div class="rgroup"><h4>Actions</h4>
+          <div class="ctl">
+            <div class="row-btns"><button class="btn sm" id="btnRand">Randomize</button><button class="btn sm ghost" id="btnReset">Reset</button></div>
+            <div class="row-btns" style="margin-top:6px"><button class="btn sm primary" id="btnExport">Export spec</button></div>
+          </div>
+        </div>
+
+      </div></div>
+    </aside>
+  </div>
 </main>
-<footer><div>Face 1 = registry index 0 (<code>parchment</code>). Bridge keys map 1:1 to <code>svc_config</code> / <code>/api/config</code>; preview-only state never enters the payload.</div>
-<div class="truth"><b>Firmware truth</b> — the bake is <b>five pages</b>, one per poll (~1.2 s to re-bake, gold bands included): <code>0</code> sheet + bands + watermark rule + cartouche + chip pill + progress track · <code>1</code> five card bodies · <code>2</code> five label/time pairs + dial ring and hub · <code>3</code> the micro captions · <code>4</code> the pill row + the masjid footer. The tick is <b>14 commands</b> with everything on (<b>13</b> with a 24-hour clock or the chip off, <b>12</b> with both) and <code>DM_MAX_CMDS_PER_FRAME</code> is <code>16</code>, so a bake layer can never be folded into the per-second path — and a frame that overflows 16 slots drops the extra commands silently, which is why the page count is a budget and not a preference.</div>
-<div class="truth"><b>Highlight &amp; readout</b> — the filled card is the interval you are <b>in</b>, i.e. the previous prayer in the cycle (before Fajr it is already yesterday's Isha, after Isha it is today's Isha) — <b>not</b> the next adhan, which is what the hero line counts to. After Isha that count crosses midnight and the 7-column name field carries the firmware's <code>FAJR+1d</code>. The value is whole minutes below an hour and <code>hh:mm</code> from an hour up (<code>dial_mode=min</code>), or always <code>hh:mm</code> of the remaining minutes (<code>dial_mode=mmss</code>), five columns either way, so the line stays 16 across and the tick stays at <b>14</b> commands. <b>TOMORROW</b> after the marker is preview-only gloss — the panel has no word for it, and this page refuses to draw a mismatch. The preview always boots on the real clock; when you scrub, it says so.</div></footer>
-<div class="toast" id="toast"><span id="tMsg"></span><button id="tUndo" style="display:none">Undo</button></div>
+
+<div class="dock">
+  <button class="dk-play" id="dkPlay" aria-label="Play or pause">▶</button>
+  <div class="dk-mid"><div class="dk-t" id="dkTime">--:--:--</div><input type="range" id="dkSlider" min="0" max="86399" step="1" value="38700" aria-label="Time of day"></div>
+  <span class="dk-badge" id="dkBadge">—</span>
+</div>
+
+<div class="toast" id="toast"><span class="ok">✔</span><span id="toastTxt">Copied</span></div>
+
+<footer>ChronoLink v4 · solar prayer panel · <b>Roboto / Roboto Mono — Apache 2.0</b> · baseline-locked clock · Hijri under the clock · Dhuhr after zawal</footer>
+
 <script>
 "use strict";
-var PT=[[405,725,850,965,1055],[375,730,880,1005,1090],[330,730,910,1040,1125],[330,785,990,1140,1220],[280,780,1020,1180,1260],[250,785,1040,1210,1290],[260,790,1040,1210,1290],[290,790,1010,1180,1250],[320,780,970,1130,1190],[350,770,920,1070,1140],[380,715,860,970,1050],[365,716,820,961,1052]];
-var SR=[485,440,380,370,310,285,295,325,355,385,425,470];
-var PN=["Fajr","Dhuhr","Asr","Maghrib","Isha"],JAM=[20,15,15,5,15];
-function $(i){return document.getElementById(i)}
-var DEF={or:"l",zoom:100,paper:"cream",bright:100,lattice:true,wm:true,clock:44,card:15,tf:"12",micro:true,iq:true,pills:true,jum:true,wx:true,temp:12,hum:93,mas:"DEMO MASJID",dialMode:"min",hl:"#2ec4b6",dial:"#d92b1c",live:true,off:0,day:0,mute:false,play:false,menu:false};
-var S=JSON.parse(JSON.stringify(DEF));
-try{var sv=JSON.parse(localStorage.getItem("cl-face1-v1")||"null");if(sv){for(var k in sv){if(k in S)S[k]=sv[k]}}}catch(e){}
-S.play=false;S.menu=false;
-/* BOOT RULE: the preview always opens on the real clock. live / off / day are
-   SESSION state -- a remembered scrub time would misrepresent what the panel is
-   showing, so the stored blob is filtered on save (EPHEM below) and overridden
-   again here, because a blob written by an older build may still carry them. */
-S.live=true;S.off=0;S.day=0;
-/* brightness_pct has a floor of 50 in svc_config (the legacy 0..100 field is
-   aliased onto it), so a value stored before the floor existed must not paint a
-   preview the firmware would refuse. */
-if(!(S.bright>=50))S.bright=50;
-/* Five tones, straight out of display_faces.c k_papers[] (sheet / card RGB888;
-   svc_config stores the 565 words and the firmware scales them by brightness). */
-var PAPERS={cream:["#F4E7D0","#FBF2E2"],ivory:["#F4F0E4","#FDFBF4"],sand:["#E8D8B4","#F2E6C9"],sage:["#DCE3CE","#E8ECDD"],slate:["#DCE2EA","#E7ECF2"]};
-function rgb565(hex){var n=parseInt(hex.slice(1),16);var r=(n>>16)&255,g=(n>>8)&255,b=n&255;return "0x"+(((r>>3)<<11)|((g>>2)<<5)|(b>>3)).toString(16).toUpperCase().padStart(4,"0")}
-function from565(v){var n=parseInt(v.slice(2),16);var r=(n>>11)&31,g=(n>>5)&63,b=n&31;
- function ex(x,bits){return Math.round(x*255/((1<<bits)-1)).toString(16).padStart(2,"0")}
- return "#"+ex(r,5)+ex(g,6)+ex(b,5)}
-function payload(){return{display_face:0,clock_px:S.clock,card_px:S.card,time_format:S.tf,micro_labels:S.micro,iqamah_enable:S.iq,pills_enable:S.pills,jumuah_enable:S.jum,weather_enable:S.wx,temp_c:S.temp,humidity_pct:S.hum,masjid_label:S.mas,dial_mode:S.dialMode,hl_rgb565:rgb565(S.hl),dial_rgb565:rgb565(S.dial),lattice_enable:S.lattice,watermark_enable:S.wm,brightness_pct:S.bright,paper_tone:S.paper}}
-var DEFP=payload();
-function diffKeys(){var p=payload(),o=[];for(var k in p){if(JSON.stringify(p[k])!==JSON.stringify(DEFP[k]))o.push(k)}return o}
-var AC=null;function ac(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)()}catch(e){}}if(AC&&AC.state==="suspended")AC.resume();return AC}
-function tone(f,t,d,v,ty){var c=ac();if(!c||S.mute)return;var o=c.createOscillator(),g=c.createGain();o.type=ty||"sine";o.frequency.value=f;g.gain.setValueAtTime(0.0001,c.currentTime+t);g.gain.exponentialRampToValueAtTime(v,c.currentTime+t+0.02);g.gain.exponentialRampToValueAtTime(0.0001,c.currentTime+t+d);o.connect(g);g.connect(c.destination);o.start(c.currentTime+t);o.stop(c.currentTime+t+d+0.05)}
-function chime(){tone(660,0,0.5,0.08);tone(880,0.16,0.6,0.06)}
-function tick(){tone(1568,0,0.035,0.02,"triangle")}
-function clk(){tone(1180,0,0.06,0.045)}
-function db(d){return new Date(d.getFullYear(),d.getMonth(),d.getDate())}
-function bn(){return new Date(Date.now()+(S.live?0:S.off*60000))}
-function en(){return new Date(bn().getTime()+S.day*86400000)}
-function fT(d,tf){var h=d.getHours(),m=d.getMinutes();if(tf==="12"){var a=h>=12?"pm":"am";h=h%12||12;return{t:h+":"+String(m).padStart(2,"0"),a:a}}return{t:String(h).padStart(2,"0")+":"+String(m).padStart(2,"0"),a:""}}
-function fC(d,tf){var f=fT(d,tf);return f.t+f.a}
-function dc(s){s=Math.max(0,Math.floor(s));var m=Math.floor(s/60),x=s%60;return String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")}
-/* The hero countdown line, character for character what df_build_next() prints:
-   the name padded to 7 columns, " IN ", then five columns of value -- whole
-   minutes ("DHUHR   IN 42") below an hour in dial_mode=min, hh:mm from an hour up
-   ("DHUHR   IN 01:15"), and hh:mm of the remaining minutes in dial_mode=mmss
-   ("DHUHR   IN 00:42"). Five columns either way, so the line is 16 across and the
-   number never widens the field. It is a line in the hero, not a dial readout:
-   the dial is 40 px on the panel and cannot hold five glyphs.
+/* ================= constants ================= */
+const DAY=86400, HEAD_H=22, ARC_H=66, CLOCK_TOP=88, CLOCK_H=84, SENS_TOP=172, SENS_H=22, SUB_TOP=196, SUB_H=14, FOOT_TOP=288;
+const ARC_BASE=52, ARC_AMP=40;
+const PRAYERS=["Fajr","Dhuhr","Asr","Maghrib","Isha"];
+const PCOL={Fajr:"#FF7A6B",Dhuhr:"#F5B041",Asr:"#FFA23A",Maghrib:"#F72585",Isha:"#6C8CFF"};
+const GAPCOL="#3A4A6E", UNSET=4294967295;
+const HMONTHS=["Muharram","Safar","Rabiʿ al-Awwal","Rabiʿ al-Thani","Jumada al-Ula","Jumada al-Akhira","Rajab","Shaʿban","Ramadan","Shawwal","Dhu al-Qiʿda","Dhu al-Hijja"];
+const HMONTHS_SHORT=["Muharram","Safar","Rabiʿ I","Rabiʿ II","Jumada I","Jumada II","Rajab","Shaʿban","Ramadan","Shawwal","Dhu al-Qiʿda","Dhu al-Hijja"];
+const PLACES=[
+ {id:"horsham",name:"Horsham, UK",lat:51.062,lng:-0.328,tz:"Europe/London"},
+ {id:"london",name:"London, UK",lat:51.507,lng:-0.128,tz:"Europe/London"},
+ {id:"birm",name:"Birmingham, UK",lat:52.486,lng:-1.890,tz:"Europe/London"},
+ {id:"makkah",name:"Makkah, SA",lat:21.389,lng:39.857,tz:"Asia/Riyadh"},
+ {id:"karachi",name:"Karachi, PK",lat:24.861,lng:67.010,tz:"Asia/Karachi"},
+ {id:"istanbul",name:"Istanbul, TR",lat:41.008,lng:28.978,tz:"Europe/Istanbul"},
+ {id:"newyork",name:"New York, US",lat:40.713,lng:-74.006,tz:"America/New_York"},
+ {id:"jakarta",name:"Jakarta, ID",lat:-6.208,lng:106.846,tz:"Asia/Jakarta"},
+ {id:"tromso",name:"Tromsø, NO (polar)",lat:69.649,lng:18.955,tz:"Europe/Oslo"}
+];
+const METHODS={MWL:{fajr:18,isha:17},ISNA:{fajr:15,isha:15},Karachi:{fajr:18,isha:18},Egypt:{fajr:19.5,isha:17.5},Makkah:{fajr:18.5,ishaMin:90}};
+const todayISO=(()=>isoOf(new Date()))();
 
-   After Isha the count runs to TOMORROW's Fajr and the name field carries the
-   firmware's "+1d" marker inside its 7 columns ("FAJR+1d IN 07:19"); st() sets
-   `tmrw` for exactly that case. The panel pads the 16th column with spaces when
-   the count is two digits; trailing spaces are invisible here, the glyphs are
-   identical. */
-function pad7(t){while(t.length<7)t+=" ";return t}
-function nextName(s){return pad7(s.tmrw?"FAJR+1d":PN[s.ni].toUpperCase())}
-function nextVal(s,now){var m=Math.max(0,Math.ceil((s.na-now)/60000));
- if(m>=6000)return "--";                                  /* df_fmt_hhmm(none) */
- return (S.dialMode==="min"&&m<60)?String(m):dc(m)}
-function nextLine(s,now){return nextName(s)+" IN "+nextVal(s,now)}
-/* The gloss is preview-only chrome: "<firmware line>" + "· TOMORROW". It must
-   exist iff the +1d marker does (structureOk() enforces that in render()). */
-function nextMarkup(s,now){return nextLine(s,now)+(s.tmrw?'<span class="gl">· TOMORROW</span>':"")}
-function hj(d){try{return new Intl.DateTimeFormat("en-u-ca-islamic-umalqura",{day:"numeric",month:"short",year:"numeric"}).format(d).replace(/\sAH$/,"")+"AH"}catch(e){return "HIJRI"}}
-function times(date){var b=db(date),r=PT[date.getMonth()];
- return{sr:new Date(b.getTime()+SR[date.getMonth()]*60000),ss:new Date(b.getTime()+r[3]*60000),
-  pr:[new Date(b.getTime()+r[0]*60000),new Date(b.getTime()+r[1]*60000),new Date(b.getTime()+r[2]*60000),new Date(b.getTime()+r[3]*60000),new Date(b.getTime()+r[4]*60000)]}}
-function st(now){var T=times(now),pr=T.pr,jm=pr.map(function(p,i){return new Date(p.getTime()+JAM[i]*60000)});
- var y=new Date(db(now).getTime()-86400000),tm=new Date(db(now).getTime()+86400000);
- /* `cur` is the interval we are IN -- the prayer the highlighted card shows.
-    Before Fajr that is yesterday's Isha, after Isha it is today's Isha; it is
-    never simply the next adhan. `ni`/`na` are the NEXT adhan, which is what the
-    hero line counts to; after Isha that one is tomorrow's Fajr and `tmrw` says
-    so (the firmware prints "FAJR+1d"). */
- var cur=-1,i;for(i=0;i<5;i++){if(now>=pr[i])cur=i}
- var cs,ni,na,tmrw=false;
- if(cur<0){cur=4;cs=new Date(y.getTime()+PT[y.getMonth()][4]*60000);ni=0;na=pr[0]}
- else{cs=pr[cur];var n=-1;for(i=0;i<5;i++){if(pr[i]>now){n=i;break}}if(n<0){ni=0;na=new Date(tm.getTime()+PT[tm.getMonth()][0]*60000);tmrw=true}else{ni=n;na=pr[n]}}
- return{sr:T.sr,ss:T.ss,pr:pr,jm:jm,cur:cur,cs:cs,ni:ni,na:na,tmrw:tmrw}}
+const S={t:10*3600+45*60+14, lead:1800, word:"elapsed", place:"horsham", method:"MWL", asr:1, date:todayISO,
+  hijriAdj:0, zawalMargin:5, sehriAngle:19.5, iqSrc:"firmware", iqOff:{Fajr:25,Dhuhr:20,Asr:20,Maghrib:7,Isha:20},
+  clock:44, sec:20, ap:14, hijriPx:13, numFont:"roboto",
+  gap:6, hN:54, tN:24, hI:62, tIqStart:13, tIqTime:15,
+  h12:true, secOn:true, cardMer:false, temp:true, hum:true, moon:true, guides:false, budget:false,
+  scale:1, playing:false, speed:60};
 
-var SUN='<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
-function menuHTML(){return '<div class="menu"><div class="mpn"><div class="mt"><span>CONTROL · FACE 1</span><button data-m="cl">✕</button></div><div class="mg"><button class="mbtn" data-m="tf">Clock: <b>'+S.tf+'h</b></button><button class="mbtn" data-m="dm">Dial: <b>'+S.dialMode+'</b></button><button class="mbtn" data-m="iq">Iqamah: <b>'+(S.iq?"on":"off")+'</b></button><button class="mbtn" data-m="pl">Pills: <b>'+(S.pills?"on":"off")+'</b></button><button class="mbtn" data-m="bm">Bright − <b>'+S.bright+'%</b></button><button class="mbtn" data-m="bp">Bright + <b>'+S.bright+'%</b></button><button class="mbtn w" data-m="cl">BACK TO CLOCK</button></div></div></div>'}
-function face(d,now){var s=st(now),H=d[1],port=d[0]<d[1];
- var ht=Math.min(S.clock,port?H*0.12:H*0.16);
- var cp=Math.min(S.card,port?H*0.035:H*0.05);
- var dl=Math.min(port?H*0.16:H*0.26,port?64:86);
- var f=fT(now,S.tf);
- var p=Math.min(1,Math.max(0,(now-s.cs)/((s.na-s.cs)||1)));
- var hand=now.getSeconds()*6;      /* the tick's seconds hand: 6 deg per second */
-/* No tick marks, no progress arc and no centre readout: the firmware bakes the
-   gold ring and a 2 px hub, repaints a hand, and draws the interval progress as
-   the hero's linear track. The countdown is nextLine() on the hero line. */
+let day=null, segs=[], logRows=[], lastSig=null, rafId=null, lastFrame=0, lastPaint=0;
 
- var hero='<div class="hero" style="width:'+(port?"92%":"62%")+'">'+(S.wm?'<span class="wmr"></span>':"")+(S.wx?'<span class="wx" title="weather_line: the face_weather override when set, else temp_c / humidity_pct">'+SUN+S.temp+'°C · '+S.hum+'%</span>':"")+'<div class="ht" style="font-size:'+ht+'px">'+f.t+(f.a?'<span class="ap">'+f.a.toUpperCase()+'</span>':"")+'</div><div class="hd">'+hj(now)+' | '+now.toLocaleDateString("en-GB",{weekday:"short",day:"2-digit",month:"short"})+'</div><div class="nx">'+nextMarkup(s,now)+'</div><div class="trk"><i style="width:'+(p*100).toFixed(1)+'%"></i></div></div>';
- var jum=S.jum?'<span class="mp'+(port?"":" mpl")+'"><b>JUMU\'AH</b><span>'+fC(new Date(db(now).getTime()+46800000),S.tf)+'</span></span>':"<span></span>";
- var pills=S.pills?'<span class="'+(port?"":"mpr")+'" style="'+(port?"display:flex;gap:4px":"")+'"><span class="mp"><b>SUNRISE</b><span>'+fC(s.sr,S.tf)+'</span></span><span class="mp"><b>SUNSET</b><span>'+fC(s.ss,S.tf)+'</span></span></span>':"<span></span>";
- var top=port?'<div class="prow">'+jum+pills+'</div>'+hero:'<div class="tp">'+jum+hero+pills+'</div>';
- var micro=!port&&S.micro;   /* portrait cards are too short for a third row */
- var cards='<div class="cards">'+s.pr.map(function(t,i2){return '<div class="pc'+(i2===s.cur?" now":"")+'">'+(micro?'<span class="mi">ATHAN</span>':"")+'<span class="at" style="font-size:'+cp+'px">'+fC(t,S.tf)+'</span><span class="nm">'+PN[i2].toUpperCase()+'</span>'+(S.iq?'<span class="iq" style="font-size:'+Math.max(6,cp*0.55)+'px">'+fC(s.jm[i2],S.tf)+'</span>'+(micro?'<span class="mi">IQAMAH</span>':""):"")+'</div>'}).join("")+'</div>';
- /* ring + hub are baked, the hand is the tick; the firmware sweeps from +x, so
-    0 s points right. Nothing else lives in the dial. */
- var dial='<div class="dial" style="width:'+dl+'px;height:'+dl+'px"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="none" stroke="#c9a227" stroke-width="1.6"/><line x1="50" y1="50" x2="'+(50+32*Math.cos(hand*Math.PI/180)).toFixed(1)+'" y2="'+(50+32*Math.sin(hand*Math.PI/180)).toFixed(1)+'" stroke="'+S.dial+'" stroke-width="1.6"/><circle cx="50" cy="50" r="2" fill="'+S.dial+'"/></svg></div>';
- var bot=port?'<div style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0">'+cards+'<div style="display:flex;justify-content:center">'+dial+'</div></div>':'<div class="bot">'+cards+dial+'</div>';
- /* No room under the countdown in portrait: the masjid footer is dropped there,
-    exactly as face0_hero_layout() drops it, never squeezed. */
- var foot=port?"":'<div class="ft"><span class="plus">+</span><span class="mas">PRAYER TIMINGS FOR '+S.mas.toUpperCase()+'</span></div>';
- return (S.lattice?'<div class="band t"></div><div class="band b"></div>':"")+'<div class="bd">'+top+bot+foot+'</div><button class="gear" data-m="tg" aria-label="Touch menu">⚙</button>'+(S.menu?menuHTML():"")}
-var glass=$("glass"),ct=$("ct"),wrap=$("wrap");
-function dims(){return S.or==="l"?[480,320]:[320,480]}
-function fit(){var d=dims();var box=document.querySelector(".glassbox");
- var availW=box.clientWidth-60,availH=Math.max(260,window.innerHeight-330);
- var s=Math.min(S.zoom/100,availW/d[0],availH/d[1]);
- wrap.style.width=Math.round(d[0]*s)+"px";wrap.style.height=Math.round(d[1]*s)+"px";
- glass.style.width=d[0]+"px";glass.style.height=d[1]+"px";glass.style.transform="scale("+s+")";
- $("vZoom").textContent=s.toFixed(2)+"×";$("gbSub").textContent=d.join("×")+" · "+S.paper}
-function scrubUI(now){var T=times(now);function mins(d){return d.getHours()*60+d.getMinutes()}
- $("cScrub").value=mins(now);$("sTime").textContent=String(now.getHours()).padStart(2,"0")+":"+String(now.getMinutes()).padStart(2,"0");
- function pc(v){return (v/1440*100).toFixed(2)+"%"}
- var stops=[[0,"#241c12"],[Math.max(0,mins(T.pr[0])-45),"#241c12"],[mins(T.pr[0]),"#f08c1e"],[mins(T.sr),"#e8c15a"],[Math.max(0,mins(T.ss)-50),"#e8c15a"],[mins(T.ss),"#d92b1c"],[Math.min(1439,mins(T.pr[4])+40),"#241c12"],[1440,"#241c12"]];
- $("cScrub").style.background="linear-gradient(90deg,"+stops.map(function(x){return x[1]+" "+pc(x[0])}).join(",")+")";
- var mk=[[mins(T.pr[0]),"","Fajr"],[mins(T.sr),"s","Sunrise"],[mins(T.pr[1]),"","Dhuhr"],[mins(T.pr[2]),"","Asr"],[mins(T.ss),"","Maghrib"],[mins(T.pr[4]),"","Isha"]];
- $("marks").innerHTML=mk.map(function(x){return '<i class="'+x[1]+'" style="left:'+pc(x[0])+'" title="'+x[2]+'"></i>'}).join("");
- $("legend").innerHTML='<span class="lg">Fajr '+fC(T.pr[0],S.tf)+'</span><span class="lg s">Sunrise '+fC(T.sr,S.tf)+'</span><span class="lg">Dhuhr '+fC(T.pr[1],S.tf)+'</span><span class="lg">Asr '+fC(T.pr[2],S.tf)+'</span><span class="lg">Maghrib '+fC(T.ss,S.tf)+'</span><span class="lg">Isha '+fC(T.pr[4],S.tf)+'</span>'}
-function bridge(){var p=payload(),dk=diffKeys(),lines=[];for(var k in p){var ch=dk.indexOf(k)>=0;lines.push('<span class="'+(ch?"chg":"k")+'">"'+k+'": '+JSON.stringify(p[k])+(ch?"  ← changed":"")+"</span>")}
- $("bJson").innerHTML=lines.join("\n");$("bDiff").textContent=dk.length+"Δ";
- document.querySelectorAll(".fld label code").forEach(function(c){c.classList.toggle("chg",dk.indexOf(c.textContent)>=0)})}
-var lSec=-1,lNi=-1,lDial="";
-/* Structure check on the rendered hero (not a test suite): the TOMORROW gloss is
-   preview chrome and must exist EXACTLY when the firmware's +1d marker does, so a
-   drift between nextLine() and the hero markup cannot survive one render. The
-   gloss is stripped before comparing, and the panel's trailing pad columns are
-   ignored (invisible either way). */
-function structureOk(now){var s=st(now),nx=document.querySelector("#ct .nx");if(!nx)return false;
- var c=nx.cloneNode(true);c.querySelectorAll(".gl").forEach(function(g){g.remove()});
- var gl=nx.querySelectorAll(".gl").length,txt=c.textContent.replace(/\s+$/,""),want=nextLine(s,now).replace(/\s+$/,"");
- return (gl===1)===!!s.tmrw&&(/\+1d/.test(txt)===!!s.tmrw)&&txt.indexOf("TOMORROW")<0&&txt===want}
-function render(force){var now=en(),sec=Math.floor(now.getTime()/1000);if(!force&&sec===lSec)return;lSec=sec;
- var s=st(now);
- if(lNi!==-1&&s.ni!==lNi)chime();lNi=s.ni;
- var dv=nextLine(s,now);
- if(lDial&&dv!==lDial)tick();lDial=dv;
- var pp=PAPERS[S.paper]||PAPERS.cream;
- glass.style.background=pp[0];glass.style.setProperty("--pcard",pp[1]);
- glass.style.setProperty("--hl",S.hl);   /* --hl drives the countdown line, the fill and the now-card */
- glass.style.filter="brightness("+S.bright/100+")";
- ct.innerHTML=face(dims(),now);
- /* A mismatch paints the banner; a later frame that agrees clears it again, so a
-    scrub out of the bad state does not leave a stale complaint on screen. The
-    preview must not show a TOMORROW it cannot justify, nor hide one it should
-    show. */
- if(structureOk(now))$("fail").style.display="none";
- else{$("fail").style.display="block";$("fail").textContent="Preview structure check failed — the TOMORROW gloss must exist iff the +1d marker does."}
- $("hCur").textContent="current: "+PN[s.cur];$("hNext").textContent="next: "+nextLine(s,now).replace(/\s+/g," ");
- $("hClock").textContent=now.toLocaleTimeString("en-GB")+(S.live?"":" · sim"+(S.off>=0?"+":"")+S.off+"m")+(S.day?" · "+(S.day>0?"+":"")+S.day+"d":"");
- scrubUI(now);bridge();fit()}
-function sync(){$("cZoom").value=S.zoom;$("cPaper").value=S.paper;$("cBright").value=S.bright;$("vBright").textContent=S.bright+"%";
- $("cLattice").checked=S.lattice;$("cWm").checked=S.wm;$("cClock").value=S.clock;$("vClock").textContent=S.clock;
- $("cCard").value=S.card;$("vCard").textContent=S.card;$("cTf").value=S.tf;$("cMicro").checked=S.micro;$("cIq").checked=S.iq;
- $("cPills").checked=S.pills;$("cJum").checked=S.jum;$("cWx").checked=S.wx;$("cTemp").value=S.temp;$("vTemp").textContent=S.temp+"°";
- $("cHum").value=S.hum;$("vHum").textContent=S.hum+"%";$("cMas").value=S.mas;$("cDialMode").value=S.dialMode;$("cHl").value=S.hl;$("cDial").value=S.dial;
- $("cLive").checked=S.live;$("cOff").value=Math.max(-720,Math.min(720,S.off));$("vOff").textContent=(S.off>=0?"+":"")+S.off+"m";
- $("bPlay").classList.toggle("on",S.play);$("bPlay").textContent=S.play?"⏸ Pause":"▶ Run day";
- $("bSim").classList.toggle("on",!S.live);   /* never let a scrubbed clock pass for real */
- document.querySelectorAll("#cOr button").forEach(function(x){x.classList.toggle("on",x.getAttribute("data-v")===S.or)});
- $("mute").classList.toggle("off",S.mute);$("mLbl").textContent=S.mute?"Sound off":"Sound on";$("mute").querySelector(".wv").style.display=S.mute?"none":""}
-/* Only design parameters survive a reload. live / off / day / play / menu are
-   session state and are dropped here (the boot rule above reads the remainder). */
-var EPHEM={live:1,off:1,day:1,play:1,menu:1};
-function save(){var o={};for(var k in S){if((k in DEF)&&!EPHEM[k])o[k]=S[k]}
- try{localStorage.setItem("cl-face1-v1",JSON.stringify(o))}catch(e){}}
-function changed(){save();sync();render(true)}
-var undoFn=null;
-function toast(m,fn){undoFn=fn||null;$("tMsg").textContent=m;$("tUndo").style.display=fn?"":"none";var t=$("toast");t.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(function(){t.classList.remove("show")},2800)}
-$("tUndo").onclick=function(){if(undoFn){var f=undoFn;undoFn=null;f()}};
-glass.addEventListener("click",function(e){var b=e.target.closest("[data-m]");if(!b)return;var a=b.getAttribute("data-m");
- if(a==="tg"){S.menu=!S.menu;clk();render(true);return}
- if(a==="cl"){S.menu=false;clk();render(true);return}
- if(a==="tf")S.tf=S.tf==="12"?"24":"12";else if(a==="dm")S.dialMode=S.dialMode==="min"?"mmss":"min";
- else if(a==="iq")S.iq=!S.iq;else if(a==="pl")S.pills=!S.pills;
- else if(a==="bm")S.bright=Math.max(50,S.bright-10);else if(a==="bp")S.bright=Math.min(100,S.bright+10);
- clk();changed()});
-document.querySelectorAll("#cOr button").forEach(function(b){b.onclick=function(){S.or=b.getAttribute("data-v");changed()}});
-$("cZoom").oninput=function(e){S.zoom=+e.target.value;save();fit()};
-$("cPaper").onchange=function(e){S.paper=e.target.value;changed()};
-$("cBright").oninput=function(e){S.bright=+e.target.value;changed()};
-$("cLattice").onchange=function(e){S.lattice=e.target.checked;changed()};
-$("cWm").onchange=function(e){S.wm=e.target.checked;changed()};
-$("cClock").oninput=function(e){S.clock=+e.target.value;changed()};
-$("cCard").oninput=function(e){S.card=+e.target.value;changed()};
-$("cTf").onchange=function(e){S.tf=e.target.value;changed()};
-$("cMicro").onchange=function(e){S.micro=e.target.checked;changed()};
-$("cIq").onchange=function(e){S.iq=e.target.checked;changed()};
-$("cPills").onchange=function(e){S.pills=e.target.checked;changed()};
-$("cJum").onchange=function(e){S.jum=e.target.checked;changed()};
-$("cWx").onchange=function(e){S.wx=e.target.checked;changed()};
-$("cTemp").oninput=function(e){S.temp=+e.target.value;changed()};
-$("cHum").oninput=function(e){S.hum=e.target.value;changed()};
-$("cMas").oninput=function(e){S.mas=e.target.value;changed()};
-$("cDialMode").onchange=function(e){S.dialMode=e.target.value;changed()};
-$("cHl").oninput=function(e){S.hl=e.target.value;changed()};
-$("cDial").oninput=function(e){S.dial=e.target.value;changed()};
-$("cLive").onchange=function(e){S.live=e.target.checked;changed()};
-$("cOff").oninput=function(e){S.off=+e.target.value;S.live=false;changed()};
-$("cScrub").oninput=function(e){var v=+e.target.value,base=db(en());var off=Math.round((base.getTime()+v*60000-Date.now())/60000);while(off>720)off-=1440;while(off<-720)off+=1440;S.off=off;S.live=false;S.play=false;changed()};
-$("bPlay").onclick=function(){S.play=!S.play;if(S.play)S.live=false;clk();sync();save();toast(S.play?"Running the day — watch the dial and highlight sweep":"Day run paused",null)};
-document.querySelectorAll(".stp button").forEach(function(b){b.onclick=function(){var dd=b.getAttribute("data-d");
- if(dd!==null){S.day=dd==="0"?0:Math.max(-7,Math.min(7,S.day+(+dd)));changed();return}
- var j=b.getAttribute("data-j");if(j==="now"){S.off=0;S.live=true}else{S.off=Math.max(-720,Math.min(720,S.off+(+j)));S.live=false}
- S.play=false;changed()}});
-$("mute").onclick=function(){S.mute=!S.mute;if(!S.mute){ac();clk()}sync();save();toast(S.mute?"Sound muted":"Sound on",null)};
-function copyTxt(t,msg){function ok(){toast(msg,null)}
- if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(ok,function(){leg()})}else leg();
- function leg(){var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();try{document.execCommand("copy")}catch(e){}a.remove();ok()}}
-$("bPost").onclick=function(){copyTxt(JSON.stringify(payload(),null,2),"POST body copied")};
-$("bCurl").onclick=function(){copyTxt("curl -X POST http://chronolink.local/api/config -H 'Content-Type: application/json' -H 'X-Api-Token: <TOKEN>' -d '"+JSON.stringify(payload())+"'","curl copied")};
-$("bCfg").onclick=function(){var b=new Blob([JSON.stringify(payload(),null,2)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="chronolink-face1-config.json";document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href)},2000);toast("config.json downloaded",null)};
-$("bDef").onclick=function(){var prev=payload();var keep={or:S.or,zoom:S.zoom,live:S.live,off:S.off,day:S.day,mute:S.mute,play:S.play,menu:S.menu};
- S=JSON.parse(JSON.stringify(DEF));for(var k in keep)S[k]=keep[k];changed();
- toast("Parameters reset to firmware defaults",function(){S.clock=prev.clock_px;S.card=prev.card_px;S.tf=prev.time_format;S.micro=prev.micro_labels;S.iq=prev.iqamah_enable;S.pills=prev.pills_enable;S.jum=prev.jumuah_enable;S.wx=prev.weather_enable;S.temp=prev.temp_c;S.hum=prev.humidity_pct;S.mas=prev.masjid_label;S.dialMode=prev.dial_mode;S.hl=from565(prev.hl_rgb565);S.dial=from565(prev.dial_rgb565);S.lattice=prev.lattice_enable;S.wm=prev.watermark_enable;S.bright=prev.brightness_pct;S.paper=prev.paper_tone;changed();toast("Parameters restored",null)})};
-$("bReset").onclick=function(){var keep={or:S.or,zoom:S.zoom,live:S.live,off:S.off,day:S.day,mute:S.mute};S=JSON.parse(JSON.stringify(DEF));for(var k in keep)S[k]=keep[k];changed();toast("Defaults restored",null)};
-$("bRand").onclick=function(){var prev=payload();
- S.paper=["cream","ivory","sand","sage","slate"][Math.floor(Math.random()*5)];S.clock=28+Math.floor(Math.random()*19)*2;S.card=10+Math.floor(Math.random()*13);
- S.hl=["#2ec4b6","#f08c1e","#2dd4bf","#d92b1c","#c9a227"][Math.floor(Math.random()*5)];
- S.dial=["#d92b1c","#e8b34b","#fb7185","#c9a227"][Math.floor(Math.random()*4)];
- S.dialMode=Math.random()<0.5?"min":"mmss";S.micro=Math.random()<0.8;S.iq=Math.random()<0.85;S.pills=Math.random()<0.85;S.jum=Math.random()<0.8;
- S.off=Math.floor(Math.random()*1441)-720;S.live=false;S.play=false;clk();changed();
- toast("Randomized face + time",function(){S.clock=prev.clock_px;S.card=prev.card_px;S.hl=from565(prev.hl_rgb565);S.dial=from565(prev.dial_rgb565);S.dialMode=prev.dial_mode;S.micro=prev.micro_labels;S.iq=prev.iqamah_enable;S.pills=prev.pills_enable;S.jum=prev.jumuah_enable;S.paper=prev.paper_tone;changed();toast("Randomize undone",null)})};
-function spec(){var now=en(),s=st(now);return{generated:new Date().toISOString(),display_face:0,face_name:"parchment",config:payload(),changed_keys:diffKeys(),
- layout:{bands:"gold eight-point lattice top+bottom (1 bitmap cmd per band, baked once)",watermark:"one faint gold rule inset 8 px in the cartouche (the arabesque bitmap is a deferred optional asset, watermark_enable)",hero:"parchment card: serif clock + Hijri|Gregorian + weather chip + the countdown line to the next adhan (name padded to 7 -- 'FAJR+1d' after Isha -- then IN, then 5 columns: whole minutes below an hour in dial_mode=min, hh:mm from an hour up, hh:mm of remaining minutes in dial_mode=mmss) + linear interval progress",pills:"Jumu'ah left, sunrise/sunset right (orange)",cards:"five cards ATHAN/time/NAME/IQAMAH/time; the card of the CURRENT interval -- the prayer we are in, not the next adhan -- filled in hl colour; portrait drops the ATHAN/IQAMAH captions",dial:"gold ring + 2 px hub, red seconds hand repainted by the tick, no arc, no readout; the hero countdown line is the only readout",foot:"green plus + masjid line (landscape only); gear opens on-device control page"},
- live:{current:PN[s.cur],next:PN[s.ni],next_line:nextLine(s,now).replace(/\s+$/,""),next_tomorrow:s.tmrw,next_in_s:Math.max(0,Math.round((s.na-now)/1000))}}}
-$("bExp").onclick=function(){var b=new Blob([JSON.stringify(spec(),null,2)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="chronolink-face1-spec.json";document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href)},2000);toast("Face 1 spec exported",null)};
-function promptText(){var p=payload();
- return "Task: implement ChronoLink display_face=0 (parchment) as the FIRST face in the display_faces registry, exactly as approved in tools/face1.html, and extend svc_config with EXACTLY these keys/defaults:\n"+JSON.stringify(p,null,1)+"\n- Layout (landscape 480x320, portrait 320x480 variant): gold eight-point-star lattice bands top+bottom (pre-baked bitmap, 1 cmd, optional slow shimmer); faint gold RULE inset 8 px in the cartouche as the watermark (the arabesque bitmap is a deferred optional asset, ~288 KB, sharing the same watermark_enable gate); centre parchment hero card with serif clock glyph bitmap at clock_px + Hijri|Gregorian date line + weather chip (weather_enable gates temp_c/humidity_pct; the chip prints those two values unless the service passes face_weather, which the face prints verbatim) + the countdown line under the date to the NEXT adhan, formatted exactly 'NAME padded to 7 columns + IN + value', where value is whole minutes below an hour and hh:mm from an hour up in dial_mode=min, and always hh:mm of the remaining minutes in dial_mode=mmss (the value field is 5 columns either way, so the line stays 16 across); after Isha the count carries to TOMORROW's Fajr and the 7-column name field reads 'FAJR+1d', marker included; orange Jumu'ah pill left (13:00) and sunrise/sunset pills right (pills_enable, jumuah_enable); bottom row of five iqamah cards (micro_labels ATHAN/IQAMAH captions, landscape only, adhan time at card_px, name, iqamah time = adhan + offsets "+JSON.stringify(JAM)+" min when iqamah_enable); the card of the prayer whose INTERVAL is currently running filled in hl_rgb565 with white text -- that is NOT the next adhan (after Isha and before Fajr the highlighted card is Isha, while the countdown line counts to tomorrow's Fajr); vermilion dial right: baked gold ring + 2 px hub with a red seconds hand repainted once per second (no tick marks, no arc, no centre readout; the interval progress is a linear bar across the bottom of the hero card); footer green plus + masjid_label on landscape only -- portrait 320x480 drops the micro captions and the footer rather than shrinking glyphs; gear bottom-right opens on-device control page (time_format, dial_mode, iqamah_enable, pills_enable, brightness ±, BACK) with 300 ms debounce.\n- Engine: Horsham seasonal adhan table (Dec 06:05/11:56/13:40/16:01/17:32), sunrise table, sunset=Maghrib; before Fajr current=previous night Isha and next=today Fajr; after Isha next=tomorrow Fajr displayed as 'FAJR+1d'; the highlighted card is the CURRENT interval, the line counts to the next adhan.\n- paper_tone selects one of FIVE parchment/card RGB565 pairs from display_faces.c k_papers[] (cream/ivory/sand/sage/slate); brightness_pct applies to the whole glass and has a floor of 50; lattice_enable/watermark_enable gate their bitmaps.\n- svc_config: validating setters for every key above (clock_px 28..64, card_px 10..22 and < clock_px, brightness 50..100, temp -10..45, humidity 0..100, masjid_label <=26 chars); /api/config GET/POST; portal Display card with face select defaulting to 0; regenerate index_html.c.\n- Rendering: single producer, polled render-on-change; the bake is FIVE pages (~1.2 s to re-bake with the gold bands) -- page 0 sheet+bands+watermark rule+cartouche+chip pill+progress track, page 1 card bodies, page 2 card values+dial ring and hub, page 3 micro captions, page 4 pill row+masjid footer; the tick is 14 commands with everything on (13 with a 24 h clock or the chip off) and DM_MAX_CMDS_PER_FRAME is 16, so no bake page can ride the per-second path and an over-full frame drops commands silently; orientation-aware layout table; AP-mode branch untouched; NTP banner only when unsynced.\n- Host-test: payload round-trip, current-interval highlight index (the prayer we are IN, i.e. the previous one in the cycle, wrapping to Isha before Fajr), countdown-line formatting (whole minutes below an hour in dial_mode=min, hh:mm from an hour up, hh:mm of remaining minutes in dial_mode=mmss, with the 42/59/60-minute boundaries), the '+1d' tomorrow marker after Isha, iqamah offsets, before-Fajr/after-Isha wrap, paper tone mapping, brightness clamp, menu mutations, per-face command budget; docs STATUS/ROADMAP/Architecture; run pio run; report budget."}
-$("bPrompt").onclick=function(){copyTxt(promptText(),"Face 1 firmware prompt + config copied")};
-$("bPrompt2").onclick=function(){copyTxt(promptText(),"Face 1 firmware prompt + config copied")};
-$("bTab").onclick=function(){window.open("bench.html","_blank");clk()};
-window.addEventListener("resize",fit);
-document.addEventListener("pointerdown",function(){ac()},{once:true});
-try{sync();render(true);setInterval(function(){if(S.play){S.off+=2;if(S.off>720)S.off=-720;save();sync();render(true)}else render(false)},250);window.__f1OK=true}
-catch(err){var fb=$("fail");fb.style.display="block";fb.textContent="Live engine error: "+(err&&err.message?err.message:err)+" — static face remains visible."}
-setTimeout(function(){if(!window.__f1OK){$("fail").style.display="block"}},600);
+/* ================= helpers ================= */
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const D2R=d=>d*Math.PI/180, R2D=r=>r*180/Math.PI;
+const sin=d=>Math.sin(D2R(d)),cos=d=>Math.cos(D2R(d)),tan=d=>Math.tan(D2R(d));
+const asinD=x=>R2D(Math.asin(clamp(x,-1,1))),acosD=x=>R2D(Math.acos(clamp(x,-1,1)));
+const atan2D=(y,x)=>R2D(Math.atan2(y,x)),acotD=x=>R2D(Math.atan(1/x));
+const wrap360=x=>((x%360)+360)%360, wrap24=h=>((h%24)+24)%24;
+function isoOf(d){return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`}
+function dateFromISO(s){const[y,m,d]=s.split("-").map(Number);return new Date(y,m-1,d,12,0,0)}
+function addDaysISO(s,n){const d=dateFromISO(s);d.setDate(d.getDate()+n);return isoOf(d)}
+function place(){return PLACES.find(p=>p.id===S.place)||PLACES[0]}
+function gregJDN(y,m,d){const a=Math.floor((14-m)/12),yy=y+4800-a,mm=m+12*a-3;
+  return d+Math.floor((153*mm+2)/5)+365*yy+Math.floor(yy/4)-Math.floor(yy/100)+Math.floor(yy/400)-32045}
+/* tabular Islamic (civil epoch JD 1948439) — matches 10 Dec 2026 → 21 Jumada II 1448 */
+function hijriOf(iso,adj){
+  const d=dateFromISO(iso);
+  const jdn=gregJDN(d.getFullYear(),d.getMonth()+1,d.getDate())+(adj|0);
+  const l0=jdn-1948439;
+  const n=Math.floor((11*l0+3)/30);
+  let l=l0-Math.floor((30*n+3)/11);
+  const m=Math.min(12,Math.ceil(l/29.5)||1);
+  l-=Math.floor(29.5001*(m-1)+0.99);
+  const day=Math.max(1,l);
+  const y=30*n+Math.floor((jdn-1948439-Math.floor((30*Math.floor((11*(jdn-1948439)+3)/30)+3)/11))/354)+1;
+  const year=Math.floor((30*(jdn-1948439)+10646)/10631);
+  return {y:year,m,d:day,month:HMONTHS[m-1],short:HMONTHS_SHORT[m-1]};
+}
+function hijriStr(h,short){return `${h.d} ${short?h.short:h.month} ${h.y} AH`}
+function tzOffset(date,tz){try{
+  const f=new Intl.DateTimeFormat("en-US",{timeZone:tz,hour12:false,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  const p={};f.formatToParts(date).forEach(x=>{if(x.type!=="literal")p[x.type]=x.value});
+  let h=Number(p.hour);if(h===24)h=0;
+  return (Date.UTC(+p.year,+p.month-1,+p.day,h,+p.minute,+p.second)-date.getTime())/3600000;
+}catch(e){return 0}}
+function julian(y,m,d){if(m<=2){y-=1;m+=12}const A=Math.floor(y/100),B=2-A+Math.floor(A/4);
+  return Math.floor(365.25*(y+4716))+Math.floor(30.6001*(m+1))+d+B-1524.5}
+function sunPos(jd){const D=jd-2451545,g=wrap360(357.529+.98560028*D),q=wrap360(280.459+.98564736*D);
+  const L=wrap360(q+1.915*sin(g)+.020*sin(2*g)),e=23.439-.00000036*D;
+  const dec=asinD(sin(e)*sin(L));let RA=wrap24(atan2D(cos(e)*sin(L),cos(L))/15);
+  let eqT=q/15-RA;eqT=((eqT+12)%24+24)%24-12;return{dec,eqT}}
+function hourAngle(alt,lat,dec){const den=cos(lat)*cos(dec);if(!den)return null;
+  const x=(-sin(alt)-sin(lat)*sin(dec))/den;if(x>1||x<-1)return null;return acosD(x)/15}
+function asrAlt(f,lat,dec){return -acotD(f+tan(Math.abs(lat-dec)))}
+
+/* ================= schedule ================= */
+function computeRaw(iso,pl,mk,asrF,sehriAngle){
+  const d=dateFromISO(iso),jd=julian(d.getFullYear(),d.getMonth()+1,d.getDate());
+  const {dec,eqT}=sunPos(jd),off=tzOffset(d,pl.tz),M=METHODS[mk]||METHODS.MWL;
+  const transitUTC=12-pl.lng/15-eqT;
+  const L=h=>(h===null||!isFinite(h))?null:Math.round(wrap24(h+off)*3600);
+  const T0=hourAngle(.833,pl.lat,dec),Tf=hourAngle(M.fajr,pl.lat,dec),
+        Ta=hourAngle(asrAlt(asrF,pl.lat,dec),pl.lat,dec),Ti=M.ishaMin?null:hourAngle(M.isha,pl.lat,dec),
+        Ts=hourAngle(sehriAngle,pl.lat,dec);
+  const zawal=L(transitUTC),sunrise=T0===null?null:L(transitUTC-T0),sunset=T0===null?null:L(transitUTC+T0),
+        fajr=Tf===null?null:L(transitUTC-Tf),asr=Ta===null?null:L(transitUTC+Ta),
+        maghrib=sunset===null?null:(sunset+60)%DAY;
+  let isha=M.ishaMin?(maghrib===null?null:(maghrib+M.ishaMin*60)%DAY):(Ti===null?null:L(transitUTC+Ti));
+  const sehri=Ts===null?null:L(transitUTC-Ts);
+  return {zawal,sunrise,sunset,fajr,asr,maghrib,isha,sehri};
+}
+function computeDay(){
+  const pl=place(),a=computeRaw(S.date,pl,S.method,S.asr,S.sehriAngle),
+        b=computeRaw(addDaysISO(S.date,1),pl,S.method,S.asr,S.sehriAngle),warn=[];
+  const missing=["zawal","sunrise","sunset","fajr","asr","isha"].filter(k=>a[k]===null);
+  if(missing.length){
+    warn.push(`At ${pl.name} on this date the sun never reaches the altitude needed for ${missing.join(", ")}. Firmware falls back to its nearest-day / angle-based rule; the simulator substitutes a fixed offset so layout and logic stay inspectable.`);
+    const base=a.zawal??43200;
+    if(a.zawal===null)a.zawal=base;
+    if(a.sunrise===null)a.sunrise=(base-6*3600+DAY)%DAY;
+    if(a.sunset===null)a.sunset=(base+6*3600)%DAY;
+    if(a.fajr===null)a.fajr=(a.sunrise-90*60+DAY)%DAY;
+    if(a.isha===null)a.isha=(a.sunset+90*60)%DAY;
+    if(a.asr===null)a.asr=(base+3.5*3600)%DAY;
+    if(a.maghrib===null)a.maghrib=(a.sunset+60)%DAY;
+    if(a.sehri===null)a.sehri=(a.fajr-20*60+DAY)%DAY;
+  }
+  const dhuhr=(a.zawal+S.zawalMargin*60)%DAY, nextFajr=b.fajr??a.fajr;
+  let midnight=Math.round(a.maghrib+((nextFajr+DAY)-a.maghrib)/2);
+  if(midnight>=DAY){midnight=DAY-1;warn.push("Islamic midnight falls after 24:00 at this latitude/date; clamped to 23:59:59 for display.")}
+  if(midnight<=a.isha)midnight=Math.min(DAY-1,a.isha+3600);
+  const mAngle=(METHODS[S.method]||METHODS.MWL).fajr;
+  if(S.sehriAngle<mAngle)warn.push(`Sehri angle ${S.sehriAngle}° is less strict than the Fajr method's ${mAngle}°, so Sehri end lands after Fajr begins. Choose ${mAngle}° or stricter for a coherent fast.`);
+  const starts={Fajr:a.fajr,Dhuhr:dhuhr,Asr:a.asr,Maghrib:a.maghrib,Isha:a.isha};
+  const iqamah={};PRAYERS.forEach(p=>{iqamah[p]=S.iqSrc==="offsets"?(starts[p]+S.iqOff[p]*60)%DAY:UNSET});
+  const iqAny=PRAYERS.some(p=>iqamah[p]!==UNSET);
+  return {...a,dhuhr,nextFajr,midnight,warnings:warn,place:pl,methodFajrAngle:mAngle,starts,iqamah,iqAny,
+    hijri:hijriOf(S.date,S.hijriAdj)};
+}
+function buildSegments(d){
+  const raw=[
+   {label:"Late night",start:0,end:d.fajr,active:null,next:"Fajr",nextAt:d.fajr,endLabel:"Fajr"},
+   {label:"Fajr",start:d.fajr,end:d.sunrise,active:"Fajr",next:"Dhuhr",nextAt:d.dhuhr,endLabel:"sunrise"},
+   {label:"Morning · Duha",start:d.sunrise,end:d.dhuhr,active:null,next:"Dhuhr",nextAt:d.dhuhr,endLabel:"Dhuhr"},
+   {label:"Dhuhr",start:d.dhuhr,end:d.asr,active:"Dhuhr",next:"Asr",nextAt:d.asr,endLabel:"Asr"},
+   {label:"Asr",start:d.asr,end:d.maghrib,active:"Asr",next:"Maghrib",nextAt:d.maghrib,endLabel:"Maghrib"},
+   {label:"Maghrib",start:d.maghrib,end:d.isha,active:"Maghrib",next:"Isha",nextAt:d.isha,endLabel:"Isha"},
+   {label:"Isha",start:d.isha,end:d.midnight,active:"Isha",next:"Fajr",nextAt:d.nextFajr+DAY,endLabel:"Islamic midnight"},
+   {label:"After midnight",start:d.midnight,end:DAY,active:null,next:"Fajr",nextAt:d.nextFajr+DAY,endLabel:"Fajr (tomorrow)"}
+  ];
+  const out=[];raw.forEach((s,i)=>{if(s.end>s.start)out.push({...s,id:i,color:s.active?PCOL[s.active]:GAPCOL})});
+  return out;
+}
+function locate(t){for(const s of segs)if(t>=s.start&&t<s.end)return s;return segs[segs.length-1]}
+function zawalWindow(){const half=Math.max(60,S.zawalMargin*60);return{a:Math.max(0,day.zawal-half),b:Math.min(DAY-1,day.zawal+half)}}
+function inZawal(t){const w=zawalWindow();return t>=w.a&&t<=w.b}
+function pendingIqamah(t){if(!day.iqAny)return null;
+  for(const p of PRAYERS){const iq=day.iqamah[p];if(iq===UNSET)continue;
+    if(t>=day.starts[p]&&t<iq)return{p,at:iq,left:iq-t}}return null}
+function nextIqamah(t){if(!day.iqAny)return null;let best=null;
+  for(const p of PRAYERS){const iq=day.iqamah[p];if(iq===UNSET)continue;
+    let d=iq-t;if(d<0)d+=DAY;if(!best||d<best.left)best={p,at:iq,left:d}}return best}
+function decide(t,seg,lead){const elapsed=t-seg.start,remaining=seg.end-t;
+  const countdown=!(seg.active&&remaining>lead);
+  return{mode:countdown?(seg.active?"countdown":"gap"):"elapsed",elapsed,remaining,seg}}
+
+/* ================= format ================= */
+function dur(sec){sec=Math.max(0,Math.round(sec));const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60);
+  if(sec<60)return"<1m";return h?`${h}h ${m}m`:`${m}m`}
+function durHMS(sec){sec=Math.max(0,Math.round(sec));const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;
+  return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`}
+function durLong(sec){sec=Math.max(0,Math.round(sec));const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;
+  return h?`${h}h ${m}m ${s}s`:m?`${m}m ${s}s`:`${s}s`}
+function clock(sec,h12){sec=((Math.round(sec)%DAY)+DAY)%DAY;let h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60,ap="";
+  if(h12){ap=h>=12?"PM":"AM";h=h%12||12}
+  return{hm:`${h12?h:String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}`,ss:String(s).padStart(2,"0"),ap}}
+function cs(sec,h12){const c=clock(sec,h12===undefined?S.h12:h12);return c.hm+(c.ap?" "+c.ap:"")}
+function elapsedPhrase(sec,w){if(sec<60)return"just started";const d=dur(sec);
+  return w==="in"?`${d} in`:w==="ago"?`started ${d} ago`:w==="ongoing"?`ongoing · ${d}`:`${d} elapsed`}
+
+/* ================= dom ================= */
+const el={};
+["stars","navClock","btnExportTop","panelBox","panelEl","pLoc","pGreg","pZawal","pRise","pSet","arcBase","arcTwiL","arcTwiR","arcDone",
+ "arcTicks","zawalBand","zawalLab","sunGlow","sunDot","twiLab","nightLab","pClock","pHM","pSS","pAP","pHijri","pHijriTxt","pHijriAdj",
+ "pMoonBlk","pMoon","moonLit","pMoonPct","pMoonPhase","pMoonDay","chipTemp","vTemp","chipHum","vHum","pStatus","pBadge","pStext","pSub",
+ "pCards","pSehri","pIftar","pFootSt","pProg","warnBar","warnTxt","scaleTag","modeTag","fitTag","btnGuides","bmeter","brow","btnAutoFit",
+ "btnShowBudget","modeHero","modeRing","modeName","modeWhy","outPrimary","outSecondary","kvHijri","kvSeg","kvWin","kvEl","kvRe","kvIq",
+ "kvZawal","kvGuard","kvSun","kvMeals","kvNext","segTag","tl","tlSegs","tlZones","tlHours","playhead","phLab","tlLegend","scenes","log",
+ "btnClearLog","ruleCode","tblBody","tests","btnTest","cCode","btnCopyC","btnDlC","btnCopySpec","cTime","vTime","btnPlay","btnNow",
+ "speedBtns","cDate","vDate","cHijriAdj","vHijriAdj","cLoc","cMethod","asrBtns","cZawal","vZawal","cSehri","cLead","vLead","cWord",
+ "cIqSrc","iqRows","cClock","vClock","cSec","vSec","cAp","vAp","cHijri","vHijri","cNumFont","cGap","vGap","cH","vH","cT","vT","cHI","vHI",
+ "cTS","vTS","cTI","vTI","cH12","cSecOn","cMer","cTemp","cHum","cMoon","cGuides","cScale","vScale","btnRand","btnReset","btnExport",
+ "bezelWrap","dkPlay","dkTime","dkSlider","dkBadge","toast","toastTxt","navlinks"].forEach(k=>el[k]=$(k));
+
+(function(){const f=document.createDocumentFragment();
+ for(let i=0;i<46;i++){const s=document.createElement("div");s.className="star";
+  s.style.left=(Math.random()*100).toFixed(2)+"%";s.style.top=(Math.random()*72).toFixed(2)+"%";
+  s.style.animationDelay=(Math.random()*4).toFixed(2)+"s";s.style.opacity=(.2+Math.random()*.5).toFixed(2);f.appendChild(s)}
+ el.stars.appendChild(f)})();
+
+/* ================= sky / moon ================= */
+const hex2rgb=h=>[parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)];
+const rgb2hex=a=>"#"+a.map(v=>clamp(Math.round(v),0,255).toString(16).padStart(2,"0")).join("");
+const mix=(a,b,t)=>{const A=hex2rgb(a),B=hex2rgb(b);return rgb2hex(A.map((v,i)=>v+(B[i]-v)*t))};
+const SKY={night:["#070B14","#141F3A","#1E2C50"],dawn:["#1A1024","#FF7A6B","#F5B041"],day:["#0A1728","#4CC9F0","#F5B041"],dusk:["#1C0E20","#F72585","#FFA23A"]};
+function skyFor(t){const d=day;
+  const st=[{at:0,v:SKY.night},{at:d.fajr,v:SKY.night},{at:d.fajr+1800,v:SKY.dawn},{at:d.sunrise,v:SKY.dawn},
+    {at:d.sunrise+2400,v:SKY.day},{at:d.zawal,v:SKY.day},{at:d.sunset-2400,v:SKY.day},{at:d.sunset,v:SKY.dusk},
+    {at:d.sunset+2400,v:SKY.dusk},{at:d.isha,v:SKY.night},{at:DAY,v:SKY.night}].sort((a,b)=>a.at-b.at);
+  let i=0;while(i<st.length-1&&t>st[i+1].at)i++;
+  const A=st[i],B=st[Math.min(i+1,st.length-1)],k=clamp((t-A.at)/Math.max(1,B.at-A.at),0,1);
+  return[mix(A.v[0],B.v[0],k),mix(A.v[1],B.v[1],k),mix(A.v[2],B.v[2],k)]}
+function moonInfo(iso){const d=dateFromISO(iso),jd=julian(d.getFullYear(),d.getMonth()+1,d.getDate()),syn=29.530588853;
+  let age=(jd-2451550.1)%syn;if(age<0)age+=syn;
+  const k=(1-Math.cos(2*Math.PI*age/syn))/2,wax=age<syn/2;
+  const names=["New moon","Waxing crescent","First quarter","Waxing gibbous","Full moon","Waning gibbous","Last quarter","Waning crescent"];
+  return{k,wax,age,day:Math.floor(age)+1,name:names[Math.floor((age/syn)*8+.5)%8]}}
+function moonPath(k,wax){const r=27,cx=32,cy=32,rx=(Math.abs(2*k-1)*r).toFixed(2),o=wax?1:0,i=k>.5?o:1-o;
+  return `M ${cx},${cy-r} A ${r},${r} 0 0 ${o} ${cx},${cy+r} A ${rx},${r} 0 0 ${i} ${cx},${cy-r} Z`}
+
+/* ================= arc ================= */
+function arcT(t){return clamp((t-day.fajr)/Math.max(1,day.isha-day.fajr),0,1)}
+function arcPoint(t){
+  const span=Math.max(1,day.isha-day.fajr),tz=clamp((day.zawal-day.fajr)/span,.05,.95);
+  const x=24+432*t;let y;
+  if(t<=tz)y=ARC_BASE-ARC_AMP*Math.sin(Math.PI/2*(t/Math.max(tz,1e-6)));
+  else y=ARC_BASE-ARC_AMP*Math.cos(Math.PI/2*((t-tz)/Math.max(1-tz,1e-6)));
+  return[x,y]}
+function arcPath(t0,t1,steps){let d="";const N=steps||44;
+  for(let i=0;i<=N;i++){const tt=t0+(t1-t0)*(i/N),[x,y]=arcPoint(tt);d+=(i?" L ":"M ")+x.toFixed(2)+","+y.toFixed(2)}return d}
+
+/* ================= layout ================= */
+function layout(){
+  const iq=day.iqAny, top=SUB_TOP+SUB_H+S.gap, h=iq?S.hI:S.hN, bottom=top+h;
+  return{iq,top,h,bottom,clear:FOOT_TOP-bottom,tSize:iq?S.tIqStart:S.tN};
+}
+
+/* ================= static render ================= */
+function recompute(){day=computeDay();segs=buildSegments(day);renderStatic();lastSig=null}
+function renderStatic(){
+  if(!el.cLoc.options.length)PLACES.forEach(p=>{const o=document.createElement("option");o.value=p.id;o.textContent=p.name;el.cLoc.appendChild(o)});
+  el.cLoc.value=S.place;el.cMethod.value=S.method;el.cDate.value=S.date;el.cSehri.value=String(S.sehriAngle);el.cIqSrc.value=S.iqSrc;el.cNumFont.value=S.numFont;
+  el.vDate.textContent=dateFromISO(S.date).toLocaleDateString(undefined,{day:"2-digit",month:"short"});
+
+  el.iqRows.innerHTML="";
+  PRAYERS.forEach(p=>{
+    const row=document.createElement("div");row.className="iqrow";
+    row.innerHTML=`<span class="nm">${p}</span><span class="at" data-at="${p}">—</span>
+      <span class="stp"><button type="button" data-d="-1" data-p="${p}" aria-label="less">−</button>
+      <span class="v" data-v="${p}">+${S.iqOff[p]}m</span>
+      <button type="button" data-d="1" data-p="${p}" aria-label="more">+</button></span>`;
+    el.iqRows.appendChild(row)});
+  el.iqRows.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{
+    const p=b.dataset.p,d=Number(b.dataset.d);
+    S.iqOff[p]=clamp(S.iqOff[p]+d,0,90);
+    if(S.iqSrc!=="offsets"){S.iqSrc="offsets";el.cIqSrc.value="offsets"}
+    recompute();render()}));
+
+  el.tlSegs.innerHTML="";
+  segs.forEach(s=>{const d=document.createElement("div");d.className="seg"+(s.active?"":" gapseg");
+    d.style.left=(s.start/DAY*100)+"%";d.style.width=((s.end-s.start)/DAY*100)+"%";d.style.background=s.color;d.dataset.id=s.id;
+    const w=(s.end-s.start)/DAY,l=document.createElement("span");l.className="sl";
+    l.textContent=w>.075?s.label:w>.035?s.label.split(" ")[0]:"";d.appendChild(l);
+    d.title=`${s.label} · ${cs(s.start,false)} → ${cs(s.end,false)}`;el.tlSegs.appendChild(d)});
+  el.tlHours.innerHTML="";
+  for(let h=0;h<=24;h+=3){const s=document.createElement("span");s.style.left=(h/24*100)+"%";s.textContent=String(h).padStart(2,"0");
+    if(h===0)s.style.transform="translateX(0)";if(h===24)s.style.transform="translateX(-100%)";el.tlHours.appendChild(s)}
+
+  el.tlLegend.innerHTML="";
+  PRAYERS.forEach(p=>{const d=document.createElement("div");d.className="lg";d.innerHTML=`<i style="background:${PCOL[p]}"></i>${p}`;el.tlLegend.appendChild(d)});
+  [["Gap · nothing active",`background-color:${GAPCOL}`,"hatch"],
+   ["Lead → countdown","background:repeating-linear-gradient(90deg,#4CC9F0 0 3px,transparent 3px 6px)",""],
+   ["Iqamah marks","background:repeating-linear-gradient(90deg,#F5B041 0 2px,transparent 2px 4px)",""],
+   ["Zawal · no prayer","background:repeating-linear-gradient(45deg,#F72585 0 4px,#8C0E45 4px 8px)",""],
+   ["Twilight · sun below horizon","background:repeating-linear-gradient(90deg,#EAF2FF 0 2px,transparent 2px 5px)",""]
+  ].forEach(([t,st,c])=>{const d=document.createElement("div");d.className="lg";d.innerHTML=`<i class="${c}" style="${st}"></i>${t}`;el.tlLegend.appendChild(d)});
+
+  el.pCards.innerHTML="";
+  PRAYERS.forEach(p=>{const c=document.createElement("div");c.className="pcard";c.dataset.p=p;el.pCards.appendChild(c)});
+
+  el.arcBase.setAttribute("d",arcPath(0,1,64));
+  el.arcTwiL.setAttribute("d",arcPath(arcT(day.fajr),arcT(day.sunrise),20));
+  el.arcTwiR.setAttribute("d",arcPath(arcT(day.sunset),arcT(day.isha),20));
+  const w=zawalWindow(),zx1=arcPoint(arcT(w.a))[0],zx2=arcPoint(arcT(w.b))[0];
+  el.zawalBand.setAttribute("x",zx1.toFixed(1));el.zawalBand.setAttribute("width",Math.max(4,zx2-zx1).toFixed(1));
+  el.zawalLab.setAttribute("x",clamp(arcPoint(arcT(day.zawal))[0],74,406).toFixed(1));
+  el.arcTicks.innerHTML="";
+  [[day.fajr,"FAJR","#EAF2FF"],[day.sunrise,"SUNRISE","#FF9E7A"],[day.sunset,"SUNSET","#F72585"],[day.isha,"ISHA","#EAF2FF"]]
+   .forEach(([at,lab,col])=>{const[x,y]=arcPoint(arcT(at));
+     const g=document.createElementNS("http://www.w3.org/2000/svg","g");
+     g.innerHTML=`<line x1="${x.toFixed(1)}" y1="${(y+4).toFixed(1)}" x2="${x.toFixed(1)}" y2="${ARC_BASE}" stroke="#33456F" stroke-width="1" stroke-dasharray="2 2"/>
+       <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.2" fill="#0B101B" stroke="${col}" stroke-width="1"/>
+       <text x="${clamp(x,26,454).toFixed(1)}" y="62" text-anchor="middle" fill="${col}" font-family="Roboto Mono, monospace" font-size="6" letter-spacing=".9">${lab}</text>`;
+     el.arcTicks.appendChild(g)});
+
+  const sc=[{lab:"Sehri end",t:day.sehri},{lab:"Fajr begins",t:day.fajr+60}];
+  if(day.iqamah.Fajr!==UNSET)sc.push({lab:"Fajr iqamah",t:day.iqamah.Fajr-120});
+  sc.push({lab:"Sunrise",t:day.sunrise+60},{lab:"Zawal peak",t:day.zawal,danger:true},{lab:"Dhuhr begins",t:day.dhuhr+60});
+  if(day.iqamah.Dhuhr!==UNSET)sc.push({lab:"Dhuhr iqamah",t:day.iqamah.Dhuhr-120});
+  sc.push({lab:"Lead → Asr",t:day.asr-Math.min(S.lead,Math.max(60,(day.asr-day.dhuhr)/2))/2},
+    {lab:"Asr",t:day.asr+60},{lab:"Sunset · Iftar",t:day.sunset},{lab:"Isha",t:day.isha+60},
+    {lab:"Islamic midnight",t:Math.min(DAY-60,day.midnight+60)},{lab:"02:00 gap",t:7200});
+  el.scenes.innerHTML="";
+  sc.forEach(s=>{const b=document.createElement("button");b.type="button";b.className="scene"+(s.danger?" danger":"");
+    b.textContent=s.lab;b.dataset.t=Math.round(clamp(s.t,0,DAY-1));
+    b.addEventListener("click",()=>{S.t=Number(b.dataset.t);S.playing=false;syncPlay();render()});el.scenes.appendChild(b)});
+
+  el.tblBody.innerHTML="";
+  PRAYERS.forEach(p=>{const tr=document.createElement("tr");tr.dataset.p=p;
+    tr.addEventListener("click",()=>{S.t=Math.min(DAY-1,day.starts[p]+60);S.playing=false;syncPlay();render()});
+    el.tblBody.appendChild(tr)});
+
+  renderRule();renderC();
+}
+
+/* ================= code panels ================= */
+function renderRule(){
+  el.ruleCode.innerHTML=
+`<span class="c">// CLOCK — one baseline. Seconds and AM/PM never float to the cap line.</span>
+.clock { <span class="f">display</span>:flex; <span class="f">align-items</span>:<span class="s">baseline</span>; gap:<span class="n">5px</span>; }
+.hm  { font-size:<span class="n">${S.clock}px</span>; font-weight:<span class="n">700</span>; font-variant-numeric:<span class="s">tabular-nums</span>; }
+.sec { font-size:<span class="n">${S.sec}px</span>;  color:<span class="s">GOLD</span>; }   <span class="c">// same baseline, not superscript</span>
+.ap  { font-size:<span class="n">${S.ap}px</span>;  color:<span class="s">MUTED</span>; }
+
+<span class="c">// HIJRI — its own line under the clock; Gregorian lives in the header.</span>
+hijri = <span class="f">tabular_islamic</span>(gregorian_date + <span class="n">${S.hijriAdj}</span>);   <span class="c">// sighting offset</span>
+render(<span class="s">"%d %s %d AH"</span>, hijri.d, hijri.month, hijri.y);   <span class="c">// ${hijriStr(day.hijri,false)}</span>
+
+<span class="c">// TYPE — Roboto, Apache 2.0. Ship the licence with the glyph bitmaps.</span>
+face = <span class="s">"${S.numFont==="mono"?"Roboto Mono":S.numFont==="cond"?"Roboto Condensed":"Roboto"}"</span>; subset = <span class="s">"0-9 : A P M ° C %"</span> + labels;
+
+<span class="c">// DECK — type follows the data, height follows the type.</span>
+deck.top = <span class="n">${SUB_TOP+SUB_H}</span> + gap(<span class="n">${S.gap}</span>);  deck.height = iqamah_any ? <span class="n">${S.hI}</span> : <span class="n">${S.hN}</span>;
+<span class="f">assert</span>(deck.bottom &lt;= <span class="n">${FOOT_TOP}</span> - <span class="n">2</span>);
+
+<span class="c">// STATUS — zawal suspends, iqamah leads, otherwise one conditional.</span>
+<span class="k">if</span> (<span class="f">in_zawal</span>(now))                       show(<span class="s">"Zawal · no prayer for %s"</span>, dur(band_end - now));
+<span class="k">else if</span> (<span class="f">pending_iqamah</span>(now))              show(<span class="s">"%s iqamah in %s"</span>, p, dur(left));
+<span class="k">else if</span> (seg.active &amp;&amp; remaining &gt; <span class="n">LEAD</span>)  show(<span class="s">"%s · %s ${S.word}"</span>, seg.active, dur(now - seg.start));
+<span class="k">else</span>                                    show(<span class="s">"Next %s in %s"</span>, seg.next, dur(remaining));`;
+}
+function renderC(){
+  const d=day,g=layout(),L=Math.round(S.lead),h=d.hijri;
+  const rows=segs.map(s=>`  { ${String(s.start).padStart(5)}u, ${String(s.end).padStart(5)}u, ${(s.active?"P_"+s.active.toUpperCase():"P_NONE").padEnd(9)}, ${("P_"+s.next.toUpperCase()).padEnd(9)}, "${s.label}" }`).join(",\n");
+  const iq=PRAYERS.map(p=>`  ${("P_"+p.toUpperCase()).padEnd(9)}, ${d.iqamah[p]===UNSET?"UINT32_MAX":String(d.iqamah[p])+"u"}${d.iqamah[p]===UNSET?"        /* unset */":`        /* +${S.iqOff[p]} min */`}`).join("\n");
+  el.cCode.textContent=
+`/* ChronoLink v4 — solar panel: clock baseline, Hijri line, deck, status
+ * generated ${new Date().toISOString().slice(0,19).replace("T"," ")}
+ * place ${d.place.name} · date ${S.date} · ${S.method} · asr ${S.asr===1?"standard":"Hanafi"}
+ * Typeface: Roboto / Roboto Mono — Apache License 2.0 (ship LICENSE-2.0.txt).
+ * Simulator values for layout/logic validation. Production: svc_prayer_engine,
+ * hijri_calendar.c.
+ */
+#define PANEL_W               480u
+#define PANEL_H               320u
+#define HEAD_H                ${HEAD_H}u
+#define ARC_H                 ${ARC_H}u
+#define CLOCK_TOP             ${CLOCK_TOP}u
+#define CLOCK_H               ${CLOCK_H}u
+#define SENS_ROW_TOP          ${SENS_TOP}u
+#define DETAIL_ROW_TOP        ${SUB_TOP}u
+#define FOOT_TOP              ${FOOT_TOP}u
+
+/* Clock: seconds and AM/PM share the HH:MM baseline (LVGL: align BASELINE). */
+#define CLOCK_PX              ${S.clock}u
+#define CLOCK_SEC_PX          ${S.sec}u
+#define CLOCK_AMPM_PX         ${S.ap}u
+#define HIJRI_PX              ${S.hijriPx}u
+#define NUM_FACE              "${S.numFont==="mono"?"roboto_mono":S.numFont==="cond"?"roboto_condensed":"roboto"}"
+/* lv_obj_align(sec, LV_ALIGN_BASELINE) — never LV_ALIGN_TOP_MID. */
+
+/* Hijri: tabular arithmetic + local sighting offset (days). */
+#define HIJRI_SIGHTING_ADJ    (${S.hijriAdj})
+/* today → ${hijriStr(h,false)}  (month index ${h.m}) */
+
+#define DECK_GAP              ${S.gap}u
+#define DECK_H_START_ONLY     ${S.hN}u
+#define DECK_H_IQAMAH         ${S.hI}u
+#define TIME_PX_START_ONLY    ${S.tN}u
+#define TIME_PX_IQ_START      ${S.tIqStart}u
+#define TIME_PX_IQ_TIME       ${S.tIqTime}u
+#define STATUS_LEAD_SECONDS   ${L}u
+#define ZAWAL_MARGIN_SECONDS  ${S.zawalMargin*60}u
+#define SEHRI_FAJR_ANGLE      ${S.sehriAngle}f
+
+typedef enum { P_FAJR, P_DHUHR, P_ASR, P_MAGHRIB, P_ISHA, P_NONE } prayer_id_t;
+
+/* Iqamah: UINT32_MAX == unset. Never render it, never do arithmetic on it. */
+typedef struct { prayer_id_t id; uint32_t at; } iqamah_t;
+static const iqamah_t IQAMAH[] = {
+${iq}
+};
+static bool iqamah_any(void)
+{ for (unsigned i=0;i<5u;i++) if (IQAMAH[i].at != UINT32_MAX) return true; return false; }
+
+typedef struct { uint16_t top, height, bottom; uint8_t time_px, rows; } deck_geo_t;
+static deck_geo_t deck_layout(void)
+{
+  deck_geo_t g; bool iq = iqamah_any();
+  g.top     = DETAIL_ROW_TOP + 14u + DECK_GAP;
+  g.height  = iq ? DECK_H_IQAMAH : DECK_H_START_ONLY;
+  g.bottom  = g.top + g.height;
+  g.rows    = iq ? 2u : 1u;
+  g.time_px = iq ? TIME_PX_IQ_START : TIME_PX_START_ONLY;
+  assert(g.bottom <= FOOT_TOP - 2u);   /* now ${g.bottom} <= ${FOOT_TOP-2} */
+  return g;
+}
+
+/* Today: fajr ${cs(d.fajr,false)}  sunrise ${cs(d.sunrise,false)}  zawal ${cs(d.zawal,false)}
+ *        dhuhr ${cs(d.dhuhr,false)}  asr ${cs(d.asr,false)}  sunset ${cs(d.sunset,false)}
+ *        maghrib ${cs(d.maghrib,false)}  isha ${cs(d.isha,false)}
+ *        sehri ${cs(d.sehri,false)}  islamic midnight ${cs(d.midnight,false)}
+ */
+typedef struct { uint32_t start, end; prayer_id_t active, next; const char *label; } status_seg_t;
+static const status_seg_t SEG[] = {
+${rows}
+};
+#define SEG_N (sizeof(SEG)/sizeof(SEG[0]))
+
+typedef enum { ST_ELAPSED, ST_COUNTDOWN, ST_ZAWAL, ST_IQAMAH } status_mode_t;
+typedef struct { status_mode_t mode; prayer_id_t subject; uint32_t seconds; } status_t;
+
+static const status_seg_t *seg_locate(uint32_t now)
+{ for (unsigned i=0;i<SEG_N;i++) if (now>=SEG[i].start && now<SEG[i].end) return &SEG[i];
+  return &SEG[SEG_N-1u]; }
+
+static bool in_zawal(uint32_t now, uint32_t zawal, uint32_t half)
+{ return (now + half >= zawal) && (now <= zawal + half); }
+
+static bool pending_iqamah(uint32_t now, const uint32_t *start, prayer_id_t *out, uint32_t *left)
+{
+  for (unsigned i=0;i<5u;i++) { uint32_t at = IQAMAH[i].at;
+    if (at == UINT32_MAX) continue;
+    if (now >= start[i] && now < at) { *out = IQAMAH[i].id; *left = at - now; return true; } }
+  return false;
+}
+
+status_t status_at(uint32_t now, uint32_t zawal, uint32_t half, const uint32_t *start)
+{
+  const status_seg_t *s = seg_locate(now);
+  status_t out; prayer_id_t p; uint32_t left;
+  if (in_zawal(now, zawal, half)) {
+    out.mode = ST_ZAWAL; out.subject = P_NONE; out.seconds = (zawal + half) - now;
+  } else if (pending_iqamah(now, start, &p, &left)) {
+    out.mode = ST_IQAMAH; out.subject = p; out.seconds = left;
+  } else if (s->active != P_NONE && (s->end - now) > STATUS_LEAD_SECONDS) {
+    out.mode = ST_ELAPSED;   out.subject = s->active; out.seconds = now - s->start;
+  } else {
+    out.mode = ST_COUNTDOWN; out.subject = s->next;   out.seconds = s->end - now;
+  }
+  return out;
+}
+
+/* Arc apex anchored to zawal; twilight legs pale + dashed; sun hidden at night.
+ * Absent sensors: remove the chip and reflow. All lv_* calls on the LVGL task.
+ */`;
+}
+
+/* ================= main render ================= */
+function render(){
+  const t=Math.floor(S.t),seg=locate(t),dec=decide(t,seg,S.lead),c=clock(t,S.h12),zaw=inZawal(t);
+  const g=layout(),pend=pendingIqamah(t),h=day.hijri;
+  const sky=skyFor(t),root=document.documentElement.style;
+  root.setProperty("--sky-a",sky[0]);root.setProperty("--sky-b",sky[1]);root.setProperty("--sky-c",sky[2]);
+  root.setProperty("--clockpx",S.clock);root.setProperty("--secpx",S.sec);root.setProperty("--appx",S.ap);
+  root.setProperty("--hijripx",S.hijriPx);
+  root.setProperty("--decktop",g.top);root.setProperty("--deckh",g.h);
+  root.setProperty("--tsize",g.tSize);root.setProperty("--iqstart",S.tIqStart);root.setProperty("--iqtime",S.tIqTime);
+  root.setProperty("--ff-num",S.numFont==="mono"?'"Roboto Mono",ui-monospace,monospace':
+    S.numFont==="cond"?'"Roboto Condensed","Roboto",sans-serif':'"Roboto",ui-sans-serif,sans-serif');
+
+  const full=`${c.hm}:${c.ss}${c.ap?" "+c.ap:""}`;
+  el.navClock.textContent=full;el.dkTime.textContent=full;el.vTime.textContent=full;
+  if(document.activeElement!==el.cTime)el.cTime.value=t;
+  if(document.activeElement!==el.dkSlider)el.dkSlider.value=t;
+
+  el.modeTag.textContent=g.iq?"start + iqamah":"start-only";
+  el.fitTag.textContent=`clearance ${g.clear}px`;
+  el.fitTag.className="tag "+(g.clear>=2?"ok":"bad");
+  el.panelEl.classList.toggle("guides",S.guides);
+  el.panelEl.classList.toggle("budget",S.budget);
+
+  el.pLoc.textContent=day.place.name.split(",")[0];
+  el.pGreg.textContent=dateFromISO(S.date).toLocaleDateString(undefined,{weekday:"short",day:"2-digit",month:"short",year:"numeric"});
+  el.pRise.textContent=cs(day.sunrise);el.pSet.textContent=cs(day.sunset);
+  el.pZawal.style.display=zaw?"":"none";
+
+  /* clock — baseline aligned by CSS, never re-positioned in JS */
+  el.pHM.textContent=c.hm;
+  el.pSS.textContent=c.ss;el.pSS.style.display=S.secOn?"":"none";
+  el.pAP.textContent=c.ap;el.pAP.style.display=c.ap?"":"none";
+  el.pHijriTxt.innerHTML=`${h.d} ${h.month} <span class="ah">${h.y} AH</span>`;
+  el.pHijriAdj.textContent=`tabular hijri · sighting ${S.hijriAdj>=0?"+":""}${S.hijriAdj} d`;
+
+  /* status */
+  let badge,bcls,html,plain,sub;
+  if(zaw){
+    const w=zawalWindow(),left=Math.max(0,w.b-t);
+    badge="ZAWAL";bcls="zawal";
+    html=`<span class="warn">No prayer</span> <span class="dim">for</span> <span class="num">${dur(left)}</span>`;
+    plain=`Zawal · no prayer for ${dur(left)}`;
+    sub=`Dhuhr ${cs(day.dhuhr)} — zawal ${cs(day.zawal)} + ${S.zawalMargin} min margin`;
+  } else if(pend){
+    badge="IQAMAH";bcls="iqamah";
+    html=`<span class="hi">${pend.p}</span> <span class="dim">iqamah in</span> <span class="num">${durHMS(pend.left)}</span>`;
+    plain=`${pend.p} iqamah in ${dur(pend.left)}`;
+    sub=`Started ${cs(day.starts[pend.p])} · congregation ${cs(pend.at)} · ${seg.label}`;
+  } else if(dec.mode==="elapsed"){
+    badge="ELAPSED";bcls="elapsed";const ph=elapsedPhrase(dec.elapsed,S.word);
+    html=`<span class="hi">${seg.active}</span> <span class="dim">·</span> <span class="num">${ph}</span>`;
+    plain=`${seg.active} · ${ph}`;
+    sub=`Ends ${cs(seg.end)} (${seg.endLabel}) · then ${seg.next} ${cs(seg.nextAt)}`;
+  } else {
+    badge="NEXT";bcls="countdown";
+    const ds=dec.remaining<60?"now":durHMS(seg.nextAt-t);
+    html=`<span class="dim">Next</span> <span class="hi">${seg.next}</span> <span class="dim">in</span> <span class="num">${ds}</span>`;
+    plain=`Next ${seg.next} in ${dec.remaining<60?"now":dur(seg.nextAt-t)}`;
+    sub=`${seg.next} at ${cs(seg.nextAt)}${seg.active?` · ${seg.active} until ${seg.endLabel}`:` · ${seg.label}`}`;
+  }
+  el.pStatus.className="p-status "+bcls;
+  el.pBadge.textContent=badge;el.pStext.innerHTML=html;el.pSub.innerHTML=sub;
+  el.dkBadge.textContent=badge;
+  el.dkBadge.style.background=bcls==="zawal"?"rgba(247,37,133,.22)":bcls==="iqamah"?"rgba(76,201,240,.22)":bcls==="elapsed"?"rgba(123,228,149,.2)":"rgba(245,176,65,.22)";
+  el.dkBadge.style.color=bcls==="zawal"?"#FF8FC0":bcls==="iqamah"?"#4CC9F0":bcls==="elapsed"?"#7BE495":"#F5B041";
+
+  /* inspector */
+  el.modeHero.className="mode-hero "+(zaw?"zawal":pend?"iqamah":dec.mode==="elapsed"?"elapsed":dec.mode==="gap"?"":"countdown");
+  el.modeRing.textContent=zaw?"✕":pend?"◆":dec.mode==="elapsed"?"↑":"↓";
+  el.modeName.textContent=zaw?"Zawal · prayer withheld":pend?`Iqamah · ${pend.p}`:dec.mode==="elapsed"?`Elapsed · ${seg.active}`:dec.mode==="gap"?`Gap · ${seg.label}`:`Countdown · ${seg.next}`;
+  el.modeWhy.textContent=zaw?"The sun is on the meridian; nothing is offered at the apex, so the normal status is suspended until the band clears."
+    :pend?`The window is open and congregation has not started. Iqamah leads the status for ${durLong(pend.left)}, then the elapsed rule resumes.`
+    :dec.mode==="elapsed"?`A window is open with ${durLong(dec.remaining)} left — more than the ${Math.round(S.lead/60)} min lead, so count up.`
+    :dec.mode==="gap"?"No prayer is active in this segment, so there is nothing to count up from — always count down."
+    :`Only ${durLong(dec.remaining)} left in ${seg.active}, inside the ${Math.round(S.lead/60)} min lead — switch to the next prayer.`;
+  el.outPrimary.textContent=plain;el.outSecondary.textContent=sub.replace(/<[^>]+>/g,"");
+  el.kvHijri.textContent=hijriStr(h,true);
+  el.kvSeg.textContent=seg.label;el.kvWin.textContent=`${cs(seg.start,false)} → ${cs(seg.end,false)}`;
+  el.kvEl.textContent=durLong(dec.elapsed);el.kvRe.textContent=durLong(dec.remaining);
+  const ni=nextIqamah(t);
+  el.kvIq.textContent=!day.iqAny?"all unset":pend?`${pend.p} in ${dur(pend.left)}`:ni?`${ni.p} ${cs(ni.at,false)}`:"—";
+  const w=zawalWindow();
+  el.kvZawal.textContent=`${cs(w.a,false)}–${cs(w.b,false)}`;
+  el.kvGuard.textContent=day.dhuhr>w.b?`OK · +${Math.round((day.dhuhr-w.b)/60)} min`:"VIOLATION";
+  const below=t<day.sunrise||t>day.sunset,vis=t>=day.fajr&&t<=day.isha;
+  el.kvSun.textContent=!vis?"below horizon · hidden":below?"twilight · pale white":"daylight · gold";
+  el.kvMeals.textContent=`${cs(day.sehri)} / ${cs(day.sunset)}`;
+  el.kvNext.textContent=`${seg.next} · ${cs(seg.nextAt)}`;
+  el.segTag.textContent=seg.label;
+
+  el.pSehri.textContent=cs(day.sehri);el.pIftar.textContent=cs(day.sunset);
+  const prog=clamp((t-seg.start)/Math.max(1,seg.end-seg.start),0,1);
+  el.pProg.style.width=(prog*100).toFixed(2)+"%";
+  el.pFootSt.textContent=`${seg.label} ${Math.round(prog*100)}%`;
+
+  /* sun */
+  const tt=arcT(t),[sx,sy]=arcPoint(tt);
+  el.sunDot.setAttribute("cx",sx.toFixed(2));el.sunDot.setAttribute("cy",sy.toFixed(2));
+  el.sunGlow.setAttribute("cx",sx.toFixed(2));el.sunGlow.setAttribute("cy",sy.toFixed(2));
+  el.sunDot.style.opacity=vis?1:0;el.sunGlow.style.opacity=vis?(below?.5:.85):0;
+  el.sunDot.setAttribute("fill",below?"#FFFFFF":"#FFF3D0");
+  el.sunDot.setAttribute("stroke",below?"#EAF2FF":"#F5B041");
+  el.sunGlow.setAttribute("fill",below?"url(#sunPale)":"url(#sunWarm)");
+  el.nightLab.style.display=vis?"none":"";
+  el.twiLab.style.display=(vis&&below)?"":"none";
+  if(vis&&below){el.twiLab.setAttribute("x",clamp(sx+9,10,410).toFixed(1));el.twiLab.setAttribute("y",clamp(sy-8,11,50).toFixed(1))}
+  el.arcDone.setAttribute("d",vis?arcPath(arcT(day.fajr),tt,40):"");
+
+  /* moon */
+  if(S.moon){const mi=moonInfo(S.date);el.pMoonBlk.style.display="";
+    el.moonLit.setAttribute("d",moonPath(mi.k,mi.wax));
+    el.pMoonPct.textContent=Math.round(mi.k*100)+"%";
+    el.pMoonPhase.textContent=mi.name;
+    el.pMoonDay.textContent=`Day ${mi.day} of 29 · ${mi.wax?"waxing":"waning"}`;
+  } else el.pMoonBlk.style.display="none";
+
+  /* sensors — hide, never fake */
+  el.chipTemp.style.display=S.temp?"":"none";
+  el.chipHum.style.display=S.hum?"":"none";
+  if(S.temp)el.vTemp.textContent=(18+6*Math.sin((t/DAY)*2*Math.PI-Math.PI/2)).toFixed(1)+"°C";
+  if(S.hum)el.vHum.textContent=Math.round(52-12*Math.sin((t/DAY)*2*Math.PI-Math.PI/2))+"%";
+
+  /* deck */
+  [...el.pCards.children].forEach(card=>{
+    const p=card.dataset.p,at=day.starts[p],cc=clock(at,S.h12),iq=day.iqamah[p];
+    const isA=seg.active===p&&!zaw,isN=seg.next===p&&!isA;
+    const endAt=segs.find(s=>s.active===p)?.end??at,isP=t>=endAt;
+    const soon=pend&&pend.p===p;
+    card.className="pcard"+(isA?" active":isN?" next":isP?" past":"")+(soon?" iqsoon":"");
+    const mer=(S.cardMer&&cc.ap)?`<span class="m">${cc.ap}</span>`:"";
+    if(!g.iq){
+      card.innerHTML=`<span class="n">${p}</span><span class="big">${cc.hm}${mer}</span><span class="s">${isA?"now":isN?"next":isP?"done":"later"}</span>`;
+    } else {
+      const ic=iq===UNSET?null:clock(iq,S.h12);
+      card.innerHTML=`<span class="n">${p}</span>
+        <span class="row1"><span class="k">start</span><span class="v">${cc.hm}${mer}</span></span>
+        <span class="div"></span>
+        <span class="iq"><span class="k">iqamah</span><span class="v${ic?"":" unset"}">${ic?ic.hm:"—"}</span></span>`;
+    }
+  });
+
+  renderBudget(g);
+
+  /* timeline */
+  const pct=t/DAY*100;
+  el.playhead.style.left=pct+"%";el.phLab.style.left=clamp(pct,3,97)+"%";el.phLab.textContent=c.hm+(c.ap?" "+c.ap:"");
+  el.tl.setAttribute("aria-valuenow",t);el.tl.setAttribute("aria-valuetext",`${c.hm} — ${plain}`);
+  [...el.tlSegs.children].forEach(s=>s.classList.toggle("cur",Number(s.dataset.id)===seg.id));
+  el.tlZones.innerHTML="";
+  const add=(l,wd,cls)=>{const z=document.createElement("div");z.className="zone "+cls;
+    z.style.left=(l/DAY*100)+"%";z.style.width=(wd/DAY*100)+"%";el.tlZones.appendChild(z)};
+  segs.filter(s=>s.active).forEach(s=>{const len=Math.min(S.lead,s.end-s.start);if(len>0)add(s.end-len,len,"lead")});
+  add(day.fajr,Math.max(0,day.sunrise-day.fajr),"twi");
+  add(day.sunset,Math.max(0,day.isha-day.sunset),"twi");
+  PRAYERS.forEach(p=>{const iq=day.iqamah[p];if(iq!==UNSET)add(Math.max(0,iq-60),120,"iq")});
+  add(w.a,Math.max(1,w.b-w.a),"zawal");
+
+  /* table */
+  [...el.tblBody.children].forEach(tr=>{
+    const p=tr.dataset.p,at=day.starts[p],iq=day.iqamah[p];
+    const endAt=segs.find(s=>s.active===p)?.end??at;
+    const isA=seg.active===p&&!zaw,isN=seg.next===p&&!isA,isP=t>=endAt;
+    tr.classList.toggle("cur",isA);
+    tr.innerHTML=`<td><span class="swatch" style="background:${PCOL[p]}"></span>${p}</td>
+      <td>${cs(at,false)}</td><td>${cs(endAt,false)}</td>
+      <td>${iq===UNSET?'<span class="pill g">unset</span>':`<span class="pill i">${cs(iq,false)}</span>`}</td>
+      <td>${iq===UNSET?"—":"+"+S.iqOff[p]+"m"}</td>
+      <td>${isA?'<span class="pill a">active</span>':isN?'<span class="pill i">next</span>':isP?'<span class="pill g">done</span>':'<span class="pill g">later</span>'}</td>
+      <td>${g.iq?"start + iqamah":"big start only"}</td>`});
+  el.iqRows.querySelectorAll("[data-at]").forEach(n=>{const p=n.dataset.at,iq=day.iqamah[p];n.textContent=iq===UNSET?"unset":cs(iq,false)});
+  el.iqRows.querySelectorAll("[data-v]").forEach(n=>{n.textContent="+"+S.iqOff[n.dataset.v]+"m"});
+
+  const sig=seg.id+"|"+dec.mode+"|"+(zaw?"Z":pend?"I":"-")+"|"+(g.iq?"IQ":"N")+"|"+h.d+"-"+h.m;
+  if(sig!==lastSig){if(lastSig!==null)pushLog(t,zaw?"zawal":pend?"iqamah":dec.mode,plain);lastSig=sig}
+  [...el.scenes.children].forEach(b=>b.classList.toggle("on",Math.abs(Number(b.dataset.t)-t)<45));
+
+  if(g.clear<2){el.warnBar.classList.add("show","err");
+    el.warnTxt.textContent=`Deck overflows the footer by ${2-g.clear} px (bottom ${g.bottom} vs limit ${FOOT_TOP-2}). Reduce the gap or deck height, or press Auto-fit.`}
+  else if(day.warnings.length){el.warnBar.classList.add("show");el.warnBar.classList.remove("err");el.warnTxt.textContent=day.warnings.join(" ")}
+  else el.warnBar.classList.remove("show","err");
+}
+
+function renderBudget(g){
+  const parts=[
+    {k:"head",h:HEAD_H,c:"#33456F",dark:true},
+    {k:"arc",h:ARC_H,c:"#F5B041"},
+    {k:"clock+hijri",h:CLOCK_H,c:"#4CC9F0"},
+    {k:"sensors",h:SENS_H,c:"#7BE495"},
+    {k:"detail",h:SUB_H,c:"#6C8CFF"},
+    {k:"gap",h:S.gap,c:"#1F2C46",dark:true},
+    {k:"deck",h:g.h,c:g.iq?"#FFA23A":"#FF7A6B"}
+  ].filter(p=>p.h>0);
+  const used=parts.reduce((a,b)=>a+b.h,0),free=Math.max(0,FOOT_TOP-used);
+  if(free>0)parts.push({k:"free",h:free,c:"#121A2B",dark:true});
+  parts.push({k:"footer",h:32,c:"#26355A",dark:true});
+  const over=Math.max(0,g.bottom-(FOOT_TOP-2));
+  if(over>0)parts.push({k:"over",h:over,c:"#F72585"});
+  const total=parts.reduce((a,b)=>a+b.h,0);
+  el.bmeter.innerHTML=parts.map(p=>`<div class="bseg${p.dark?" dark":""}" style="width:${(p.h/total*100).toFixed(3)}%;background:${p.c}" title="${p.k} ${p.h}px">${p.h>=22?p.k:""}</div>`).join("");
+  el.brow.innerHTML=`<span>deck top <b>${g.top}</b></span><span>height <b>${g.h}</b></span><span>bottom <b>${g.bottom}</b></span>
+    <span>clearance <b class="${g.clear>=2?"ok":"bad"}">${g.clear}px</b></span>
+    <span>clock <b>${S.clock}px</b></span><span>sec <b>${S.sec}px</b></span><span>hijri <b>${S.hijriPx}px</b></span>
+    <span>start type <b>${g.tSize}px</b></span>${over>0?`<span class="bad">overflow <b>${over}px</b></span>`:""}`;
+}
+
+function pushLog(t,mode,text){
+  const cls=mode==="elapsed"?"e":mode==="zawal"?"z":mode==="iqamah"?"i":"c";
+  logRows.unshift({t:cs(t,false),mode:mode.toUpperCase(),text,cls});
+  if(logRows.length>40)logRows.pop();
+  el.log.innerHTML=logRows.map(r=>`<div class="log-row ${r.cls}"><span class="lt">${r.t}</span><span class="lm">${r.mode}</span><span>${r.text}</span></div>`).join("");
+}
+function applyScale(){
+  const fit=Math.max(.4,(el.bezelWrap.clientWidth-40)/480),eff=Math.min(S.scale,fit);
+  document.documentElement.style.setProperty("--scale",eff.toFixed(3));
+  el.vScale.textContent=S.scale.toFixed(2)+"×";el.scaleTag.textContent=eff.toFixed(2)+"×";
+}
+function frame(ts){
+  rafId=requestAnimationFrame(frame);
+  if(!lastFrame)lastFrame=ts;
+  const dt=Math.min(.25,(ts-lastFrame)/1000);lastFrame=ts;
+  if(S.playing){S.t+=dt*S.speed;
+    if(S.t>=DAY){S.t-=DAY;S.date=addDaysISO(S.date,1);recompute();pushLog(0,"gap","— new day · schedule + Hijri recomputed —")}}
+  if(S.playing||ts-lastPaint>60){lastPaint=ts;render()}
+}
+function syncPlay(){el.btnPlay.textContent=S.playing?"❚❚ Pause":"▶ Play";el.btnPlay.classList.toggle("primary",S.playing);el.dkPlay.textContent=S.playing?"❚❚":"▶"}
+function bindRange(input,key,after){input.addEventListener("input",()=>{S[key]=Number(input.value);if(after)after();render()})}
+bindRange(el.cTime,"t",()=>{S.playing=false;syncPlay()});
+bindRange(el.dkSlider,"t",()=>{S.playing=false;syncPlay()});
+bindRange(el.cLead,"lead",()=>{el.vLead.textContent=Math.round(S.lead/60)+" min";renderStatic()});
+bindRange(el.cZawal,"zawalMargin",()=>{el.vZawal.textContent=S.zawalMargin+" min";recompute()});
+bindRange(el.cHijriAdj,"hijriAdj",()=>{el.vHijriAdj.textContent=(S.hijriAdj>=0?"+":"")+S.hijriAdj+" d";recompute()});
+bindRange(el.cScale,"scale",applyScale);
+bindRange(el.cClock,"clock",()=>el.vClock.textContent=S.clock+" px");
+bindRange(el.cSec,"sec",()=>el.vSec.textContent=S.sec+" px");
+bindRange(el.cAp,"ap",()=>el.vAp.textContent=S.ap+" px");
+bindRange(el.cHijri,"hijriPx",()=>el.vHijri.textContent=S.hijriPx+" px");
+bindRange(el.cGap,"gap",()=>{el.vGap.textContent=S.gap+" px";renderRule()});
+bindRange(el.cH,"hN",()=>{el.vH.textContent=S.hN+" px";renderRule()});
+bindRange(el.cT,"tN",()=>{el.vT.textContent=S.tN+" px";renderRule()});
+bindRange(el.cHI,"hI",()=>{el.vHI.textContent=S.hI+" px";renderRule()});
+bindRange(el.cTS,"tIqStart",()=>{el.vTS.textContent=S.tIqStart+" px";renderRule()});
+bindRange(el.cTI,"tIqTime",()=>{el.vTI.textContent=S.tIqTime+" px";renderRule()});
+el.cWord.addEventListener("change",()=>{S.word=el.cWord.value;renderRule();render()});
+el.cNumFont.addEventListener("change",()=>{S.numFont=el.cNumFont.value;renderRule();renderC();render();toast("Numeral face: "+el.cNumFont.options[el.cNumFont.selectedIndex].text.split(" — ")[0])});
+el.cSehri.addEventListener("change",()=>{S.sehriAngle=Number(el.cSehri.value);recompute();render()});
+el.cIqSrc.addEventListener("change",()=>{S.iqSrc=el.cIqSrc.value;recompute();render();toast(S.iqSrc==="offsets"?"Iqamah on — deck grows, two rows":"Iqamah unset — big single-row deck")});
+el.cLoc.addEventListener("change",()=>{S.place=el.cLoc.value;recompute();render()});
+el.cMethod.addEventListener("change",()=>{S.method=el.cMethod.value;recompute();render()});
+el.cDate.addEventListener("change",()=>{if(el.cDate.value){S.date=el.cDate.value;recompute();render()}});
+[["cH12","h12"],["cSecOn","secOn"],["cMer","cardMer"],["cTemp","temp"],["cHum","hum"],["cMoon","moon"],["cGuides","guides"]].forEach(([id,k])=>{
+  el[id].addEventListener("change",()=>{S[k]=el[id].checked;applyScale();render()})});
+el.speedBtns.addEventListener("click",e=>{const b=e.target.closest(".sb");if(!b)return;S.speed=Number(b.dataset.sp);
+  [...el.speedBtns.children].forEach(x=>x.classList.toggle("on",x===b))});
+el.asrBtns.addEventListener("click",e=>{const b=e.target.closest(".sb");if(!b)return;S.asr=Number(b.dataset.asr);
+  [...el.asrBtns.children].forEach(x=>x.classList.toggle("on",x===b));recompute();render()});
+el.btnPlay.addEventListener("click",()=>{S.playing=!S.playing;syncPlay()});
+el.dkPlay.addEventListener("click",()=>{S.playing=!S.playing;syncPlay()});
+el.btnNow.addEventListener("click",()=>{const n=new Date();S.date=isoOf(n);S.t=n.getHours()*3600+n.getMinutes()*60+n.getSeconds();
+  S.playing=false;syncPlay();recompute();render();toast("Jumped to real local time")});
+el.btnGuides.addEventListener("click",()=>{S.guides=!S.guides;el.cGuides.checked=S.guides;render()});
+el.btnShowBudget.addEventListener("click",()=>{S.budget=!S.budget;el.btnShowBudget.classList.toggle("primary",S.budget);render()});
+el.btnAutoFit.addEventListener("click",()=>{
+  const maxH=FOOT_TOP-4-(SUB_TOP+SUB_H+S.gap);
+  if(day.iqAny){S.hI=clamp(maxH,54,96);el.cHI.value=S.hI;el.vHI.textContent=S.hI+" px"}
+  else{S.hN=clamp(maxH,42,80);el.cH.value=S.hN;el.vH.textContent=S.hN+" px"}
+  renderRule();render();toast(`Auto-fit: deck ${day.iqAny?S.hI:S.hN}px, clearance ${FOOT_TOP-(SUB_TOP+SUB_H+S.gap)-(day.iqAny?S.hI:S.hN)}px`)});
+el.btnClearLog.addEventListener("click",()=>{logRows=[];el.log.innerHTML='<div class="empty">Log cleared.</div>'});
+el.btnReset.addEventListener("click",()=>{
+  Object.assign(S,{t:10*3600+45*60+14,lead:1800,word:"elapsed",place:"horsham",method:"MWL",asr:1,date:todayISO,
+    hijriAdj:0,zawalMargin:5,sehriAngle:19.5,iqSrc:"firmware",clock:44,sec:20,ap:14,hijriPx:13,numFont:"roboto",
+    gap:6,hN:54,tN:24,hI:62,tIqStart:13,tIqTime:15,h12:true,secOn:true,cardMer:false,temp:true,hum:true,moon:true,
+    guides:false,budget:false,scale:1,playing:false,speed:60});
+  S.iqOff={Fajr:25,Dhuhr:20,Asr:20,Maghrib:7,Isha:20};
+  el.btnShowBudget.classList.remove("primary");
+  syncInputs();recompute();applyScale();syncPlay();logRows=[];lastSig=null;el.log.innerHTML='<div class="empty">Reset.</div>';render();toast("Reset to defaults")});
+el.btnRand.addEventListener("click",()=>{
+  S.place=PLACES[Math.floor(Math.random()*(PLACES.length-1))].id;
+  S.method=Object.keys(METHODS)[Math.floor(Math.random()*5)];
+  S.asr=Math.random()<.5?1:2;S.zawalMargin=1+Math.floor(Math.random()*15);
+  S.lead=[0,10,15,20,30,45,60][Math.floor(Math.random()*7)]*60;
+  S.t=Math.floor(Math.random()*DAY);S.word=["elapsed","in","ago","ongoing"][Math.floor(Math.random()*4)];
+  S.iqSrc=Math.random()<.5?"offsets":"firmware";S.hijriAdj=Math.floor(Math.random()*5)-2;
+  S.numFont=["roboto","mono","cond"][Math.floor(Math.random()*3)];
+  S.temp=Math.random()<.7;S.hum=Math.random()<.7;S.cardMer=Math.random()<.4;
+  syncInputs();recompute();render();toast("Randomized place, method, iqamah, Hijri offset and face")});
+function syncInputs(){
+  el.cTime.value=S.t;el.dkSlider.value=S.t;el.cLead.value=S.lead/60;el.vLead.textContent=Math.round(S.lead/60)+" min";
+  el.cZawal.value=S.zawalMargin;el.vZawal.textContent=S.zawalMargin+" min";el.cSehri.value=String(S.sehriAngle);
+  el.cIqSrc.value=S.iqSrc;el.cNumFont.value=S.numFont;
+  el.cHijriAdj.value=S.hijriAdj;el.vHijriAdj.textContent=(S.hijriAdj>=0?"+":"")+S.hijriAdj+" d";
+  el.cScale.value=S.scale;
+  el.cClock.value=S.clock;el.vClock.textContent=S.clock+" px";
+  el.cSec.value=S.sec;el.vSec.textContent=S.sec+" px";
+  el.cAp.value=S.ap;el.vAp.textContent=S.ap+" px";
+  el.cHijri.value=S.hijriPx;el.vHijri.textContent=S.hijriPx+" px";
+  el.cGap.value=S.gap;el.vGap.textContent=S.gap+" px";
+  el.cH.value=S.hN;el.vH.textContent=S.hN+" px";el.cT.value=S.tN;el.vT.textContent=S.tN+" px";
+  el.cHI.value=S.hI;el.vHI.textContent=S.hI+" px";
+  el.cTS.value=S.tIqStart;el.vTS.textContent=S.tIqStart+" px";el.cTI.value=S.tIqTime;el.vTI.textContent=S.tIqTime+" px";
+  el.cWord.value=S.word;el.cLoc.value=S.place;el.cMethod.value=S.method;el.cDate.value=S.date;
+  el.cH12.checked=S.h12;el.cSecOn.checked=S.secOn;el.cMer.checked=S.cardMer;el.cTemp.checked=S.temp;
+  el.cHum.checked=S.hum;el.cMoon.checked=S.moon;el.cGuides.checked=S.guides;
+  [...el.speedBtns.children].forEach(x=>x.classList.toggle("on",Number(x.dataset.sp)===S.speed));
+  [...el.asrBtns.children].forEach(x=>x.classList.toggle("on",Number(x.dataset.asr)===S.asr));
+  el.vDate.textContent=dateFromISO(S.date).toLocaleDateString(undefined,{day:"2-digit",month:"short"});
+}
+let dragging=false;
+function seek(e){const r=el.tl.getBoundingClientRect();S.t=Math.min(DAY-1,Math.floor(clamp((e.clientX-r.left)/r.width,0,1)*DAY));
+  S.playing=false;syncPlay();render()}
+el.tl.addEventListener("pointerdown",e=>{dragging=true;el.tl.setPointerCapture(e.pointerId);seek(e)});
+el.tl.addEventListener("pointermove",e=>{if(dragging)seek(e)});
+el.tl.addEventListener("pointerup",e=>{dragging=false;try{el.tl.releasePointerCapture(e.pointerId)}catch(_){}});
+el.tl.addEventListener("pointercancel",()=>dragging=false);
+el.tl.addEventListener("keydown",e=>{const st=e.shiftKey?3600:60;
+  if(e.key==="ArrowRight"){S.t=Math.min(DAY-1,S.t+st);S.playing=false;syncPlay();render();e.preventDefault()}
+  if(e.key==="ArrowLeft"){S.t=Math.max(0,S.t-st);S.playing=false;syncPlay();render();e.preventDefault()}
+  if(e.key==="Home"){S.t=0;render();e.preventDefault()}if(e.key==="End"){S.t=DAY-1;render();e.preventDefault()}});
+
+/* ================= self-test ================= */
+el.btnTest.addEventListener("click",()=>{
+  const out=[],ok=(c,m)=>out.push({pass:!!c,msg:m}),g=layout(),w=zawalWindow();
+  /* clock baseline — the actual rendered boxes must share a bottom edge */
+  const hm=el.pHM.getBoundingClientRect(),ss=el.pSS.getBoundingClientRect(),ap=el.pAP.getBoundingClientRect();
+  const baseTol=Math.max(1.5,hm.height*0.035);
+  ok(S.secOn?Math.abs(ss.bottom-hm.bottom)<=baseTol:true,
+     `Seconds share the HH:MM baseline (Δ ${Math.abs(ss.bottom-hm.bottom).toFixed(2)}px, tolerance ${baseTol.toFixed(2)}px)`);
+  ok(el.pAP.style.display==="none"||Math.abs(ap.bottom-hm.bottom)<=baseTol,
+     `AM/PM shares the HH:MM baseline (Δ ${Math.abs(ap.bottom-hm.bottom).toFixed(2)}px)`);
+  ok(ss.top>hm.top-0.5,"Seconds are not raised to the cap line");
+  /* hijri */
+  const anchor=hijriOf("2026-12-10",0);
+  ok(anchor.y===1448&&anchor.m===6&&anchor.d===21,`Hijri anchor 10 Dec 2026 → ${hijriStr(anchor,true)} (expected 21 Jumada II 1448 AH)`);
+  ok(el.pHijriTxt.textContent.includes("AH")&&el.pHijriTxt.textContent.trim().length>8,"Hijri line is rendered under the clock with the AH suffix");
+  const hijriBox=el.pHijri.getBoundingClientRect(),clockBox=el.pClock.getBoundingClientRect();
+  ok(hijriBox.top>=clockBox.bottom-1,"Hijri line sits below the clock, not overlapping it");
+  ok(el.pGreg.textContent.length>6,"Gregorian date is present in the header");
+  /* type */
+  const fam=getComputedStyle(el.pHM).fontFamily.toLowerCase();
+  ok(fam.includes("roboto"),`Clock resolves to a Roboto face (${fam.split(",")[0]})`);
+  ok(getComputedStyle(el.pHM).fontVariantNumeric.includes("tabular-nums"),"Tabular numerals active — digits will not jitter");
+  /* layout */
+  let cov=0,hole=0;segs.forEach((s,i)=>{cov+=s.end-s.start;if(i&&segs[i-1].end!==s.start)hole++});
+  ok(cov===DAY,`Segments cover the full day (${cov}s of ${DAY}s)`);
+  ok(hole===0,`No gaps or overlaps (${hole} discontinuities)`);
+  ok(g.clear>=2,`Deck clears the footer by ${g.clear}px (bottom ${g.bottom}, limit ${FOOT_TOP-2})`);
+  ok(!g.iq?g.tSize===S.tN:g.tSize===S.tIqStart,`Type size follows the mode (${g.tSize}px)`);
+  ok(!g.iq?g.h===S.hN:g.h===S.hI,`Deck height follows the mode (${g.h}px)`);
+  /* windows */
+  ok(day.dhuhr>day.zawal&&day.dhuhr>w.b,`Dhuhr ${cs(day.dhuhr,false)} clears the zawal band ending ${cs(w.b,false)}`);
+  const f=segs.find(s=>s.active==="Fajr");ok(f&&f.end===day.sunrise,"Fajr window ends at sunrise");
+  const i5=segs.find(s=>s.active==="Isha");ok(i5&&i5.end===day.midnight,"Isha window ends at Islamic midnight");
+  ok(day.sunrise>day.fajr&&day.sunset<day.isha,"Twilight legs exist on both ends of the arc");
+  const apexT=(day.zawal-day.fajr)/Math.max(1,day.isha-day.fajr);
+  ok(Math.abs(arcPoint(apexT)[1]-(ARC_BASE-ARC_AMP))<.6,"Arc apex sits exactly at zawal");
+  ok(day.sehri<=day.fajr,`Sehri end ${cs(day.sehri,false)} at or before Fajr ${cs(day.fajr,false)}`);
+  ok(day.iqAny?PRAYERS.every(p=>day.iqamah[p]!==UNSET):PRAYERS.every(p=>day.iqamah[p]===UNSET),
+     day.iqAny?"All five iqamah values resolved":"All five iqamah values are the unset sentinel");
+  if(day.iqAny)ok(PRAYERS.filter(p=>day.iqamah[p]<day.starts[p]).length===0,"Every iqamah is at or after its start");
+  let fails=0,probes=0;
+  segs.forEach(s=>{const len=s.end-s.start,at=x=>decide(Math.floor(clamp(x,s.start,s.end-1)),s,S.lead).mode;probes+=2;
+    if(!s.active){if(at(s.start+1)!=="gap")fails++;if(at(s.end-1)!=="gap")fails++}
+    else{if(at(s.start+1)!==(len>S.lead?"elapsed":"countdown"))fails++;if(at(s.end-1)!=="countdown")fails++}});
+  ok(fails===0,`Status rule correct at both ends of all ${segs.length} segments (${probes} probes)`);
+  ok(!/4294967295|NaN|undefined/.test(el.pCards.textContent+el.pStext.textContent+el.pHijriTxt.textContent),"No sentinel / NaN leaked into rendered text");
+  ok(S.temp||el.chipTemp.style.display==="none","Absent temperature chip hidden, not faked");
+  ok(S.hum||el.chipHum.style.display==="none","Absent humidity chip hidden, not faked");
+  const pr=el.panelEl.getBoundingClientRect(),cr=el.pCards.getBoundingClientRect(),sr=el.pStatus.getBoundingClientRect();
+  ok(cr.bottom<=pr.bottom+1,"Deck renders inside the panel box");
+  ok(sr.right<=pr.right+1&&sr.left>=pr.left-1,"Status pill stays inside the panel width");
+  el.tests.innerHTML=out.map(r=>`<div class="test ${r.pass?"pass":"fail"}"><span class="ic">${r.pass?"✔":"✘"}</span><span class="tx">${r.msg}</span></div>`).join("");
+  toast(`${out.filter(r=>r.pass).length}/${out.length} checks passed`);
+});
+
+/* ================= export ================= */
+function specText(){
+  const d=day,g=layout(),w=zawalWindow(),h=d.hijri;
+  return `# ChronoLink · solar prayer panel
+
+## This revision
+- **Clock baseline lock.** HH:MM ${S.clock}px / seconds ${S.sec}px / AM-PM ${S.ap}px share one baseline via \`display:flex; align-items:baseline\`. In LVGL use \`LV_ALIGN_BASELINE\`, never \`LV_ALIGN_TOP_MID\`, for the seconds and meridiem.
+- **Hijri restored** as its own ${S.hijriPx}px line under the clock: **${hijriStr(h,false)}**. Gregorian moved to the header. Tabular arithmetic conversion with sighting offset **${S.hijriAdj>=0?"+":""}${S.hijriAdj} d**.
+- **Typeface: Roboto** (Apache License 2.0). Numerals currently **${S.numFont==="mono"?"Roboto Mono":S.numFont==="cond"?"Roboto Condensed":"Roboto"}**, with \`font-variant-numeric: tabular-nums\`. Ship \`LICENSE-2.0.txt\` with the converted glyph bitmaps; subset to \`0-9 : A P M ° C %\` plus prayer/month labels.
+
+## Layout (320 px column)
+header ${HEAD_H} · arc ${ARC_H} · clock+Hijri ${CLOCK_H} (top ${CLOCK_TOP}) · sensors/status ${SENS_H} (top ${SENS_TOP}) · detail ${SUB_H} (top ${SUB_TOP}) · gap ${S.gap} · deck ${g.h} (top ${g.top}, bottom ${g.bottom}) · footer 32 (top ${FOOT_TOP}).
+Clearance **${g.clear}px** (must be ≥ 2). Deck height ${S.hN}px start-only / ${S.hI}px with iqamah; start type ${S.tN}px / ${S.tIqStart}px, iqamah type ${S.tIqTime}px.
+
+## Status rule
+\`\`\`c
+if (in_zawal(now))            show("Zawal · no prayer for %s", dur(band_end - now));
+else if (pending_iqamah(now)) show("%s iqamah in %s", p, dur(left));
+else if (seg.active && remaining > LEAD) show("%s · %s ${S.word}", seg.active, dur(now - seg.start));
+else                          show("Next %s in %s", seg.next, dur(remaining));
+\`\`\`
+LEAD = ${Math.round(S.lead/60)} min. Eight gap-free segments; a gap has \`active = NONE\` and always counts down.
+Fajr ends at **sunrise**; Isha at **Islamic midnight** = \`maghrib + (fajr(tomorrow) + 24h − maghrib)/2\`.
+Dhuhr = zawal + ${S.zawalMargin} min, clear of the no-prayer band (${cs(w.a,false)}–${cs(w.b,false)}).
+Arc anchored to sunrise→sunset; Fajr/Isha legs pale dashed twilight; apex x = zawal.
+Iqamah \`UINT32_MAX\` = unset: never rendered, never used in arithmetic; deck falls back to one big row.
+Absent sensors: remove the chip and reflow. All \`lv_*\` calls on the LVGL task.
+
+## Schedule — ${d.place.name} · ${S.date} (${hijriStr(h,true)}) · ${d.method||S.method} · Asr ${S.asr===1?"standard":"Hanafi"}
+| Prayer | Start | Iqamah | Δ | Window ends |
+|---|---|---|---|---|
+${PRAYERS.map(p=>{const e=segs.find(s=>s.active===p)?.end??d.starts[p];const iq=d.iqamah[p];
+  return `| ${p} | ${cs(d.starts[p])} | ${iq===UNSET?"unset":cs(iq)} | ${iq===UNSET?"—":"+"+S.iqOff[p]+"m"} | ${cs(e)} |`}).join("\n")}
+
+| Event | Time |
+|---|---|
+| Sehri end (${S.sehriAngle}°) | ${cs(d.sehri)} |
+| Sunrise | ${cs(d.sunrise)} |
+| Zawal (transit) | ${cs(d.zawal)} |
+| Sunset / Iftar | ${cs(d.sunset)} |
+| Islamic midnight | ${cs(d.midnight)} |
+| Fajr (tomorrow) | ${cs(d.nextFajr)} |
+
+*Times computed in-browser from solar geometry (±1–2 min); Hijri is tabular + sighting offset. Production reads svc_prayer_engine and hijri_calendar.c.*`;
+}
+async function copy(text,label){
+  try{await navigator.clipboard.writeText(text);toast(label+" copied")}
+  catch(_){const ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.opacity="0";
+    document.body.appendChild(ta);ta.select();try{document.execCommand("copy");toast(label+" copied")}catch(e){toast("Copy failed — select manually")}ta.remove()}
+}
+function download(name,text,mime){const b=new Blob([text],{type:mime||"text/plain"}),u=URL.createObjectURL(b),a=document.createElement("a");
+  a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1500);toast(name+" downloaded")}
+el.btnCopyC.addEventListener("click",()=>copy(el.cCode.textContent,"C source"));
+el.btnDlC.addEventListener("click",()=>download("chronolink_panel.c",el.cCode.textContent,"text/x-c"));
+el.btnCopySpec.addEventListener("click",()=>copy(specText(),"Markdown spec"));
+el.btnExport.addEventListener("click",()=>download("chronolink-panel-spec.md",specText(),"text/markdown"));
+el.btnExportTop.addEventListener("click",()=>download("chronolink-panel-spec.md",specText(),"text/markdown"));
+let tt=null;
+function toast(m){el.toastTxt.textContent=m;el.toast.classList.add("show");clearTimeout(tt);tt=setTimeout(()=>el.toast.classList.remove("show"),2400)}
+const io=new IntersectionObserver(en=>{en.forEach(e=>{if(e.isIntersecting)
+  [...el.navlinks.children].forEach(a=>a.classList.toggle("on",a.getAttribute("href")==="#"+e.target.id))})},
+  {rootMargin:"-70px 0px -65% 0px",threshold:0});
+["panel","budget","timeline","rule","firmware"].forEach(id=>{const n=$(id);if(n)io.observe(n)});
+window.addEventListener("resize",()=>{applyScale();render()});
+document.addEventListener("visibilitychange",()=>lastFrame=0);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(()=>{applyScale();render()});
+
+/* ================= boot ================= */
+syncInputs();recompute();applyScale();syncPlay();render();rafId=requestAnimationFrame(frame);
 </script>
 </body>
 </html>

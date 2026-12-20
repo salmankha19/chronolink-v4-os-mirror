@@ -1,30 +1,68 @@
 /* --------------------------------------------------------------------------
- * ui_prayer_face.c -- the product prayer face (LVGL v8). Rig only.
+ * ui_prayer_face.c -- the Solar Prayer Panel face (LVGL v8.3, rig only).
  *
- * LVGL_MIGRATION_PLAN.md P2: the panel is the product screen -- deep navy
- * background, a large 12-hour clock with the Gregorian and Hijri dates beside
- * it, a solar-status line, a next-prayer block (NEXT / prayer name /
- * countdown) on the left of the middle band, temperature / humidity chips and
- * a speaker + night-lamp indicator row on the right of it, and a row of five
- * prayer cards. Phase 2c-1 gives the cards two layouts, chosen at boot by
- * ui_face_mode_load() (ui_face_mode.h) and passed to ui_prayer_face_init():
- * UI_FACE_ADHAN (one adhan time per card) and UI_FACE_IQAMAH (the jamat time
- * large with the adhan beneath it); the status machine runs on the matching
- * anchors. Phase 2c-2 promotes the adhan time row to Montserrat 16 and centres
- * the name + time block in the card, fills the middle band (the next-prayer
- * block, the indicator row) and adds the two status indicators.
+ * The layout, the colours, the arc geometry and the state rules are the spec
+ * in tools/face1.html ("ChronoLink - Solar Prayer Panel 480x320", 2026-12-20):
+ * panel markup :427-511, geometry constants :746, arc point/path :947-955,
+ * deck layout :958-961, status/segment rules :865-890 and :1221-1244, card
+ * states :1308-1324, C hand-off :1071-1182, rules :578-589. This file is the
+ * port of that spec onto the rig's 480x320 glass.
  *
- * Where the data comes from: nothing in this file calls a service. lvgl_port.c
- * reads svc_time (the clock, 200 ms poll), drains the prayer-times signal queue
- * and reads the snapshot behind that signal into
- * ui_prayer_face_update_prayers(), reads the HIL sensors into
- * ui_prayer_face_update_sensors(), and reads the adhan mute state (svc_config)
- * and the night-lamp state (svc_led) into ui_prayer_face_update_indicators().
- * Every function below is a write-through of what those pass in.
+ * Where the HTML/CSS says X, this file does:
  *
- * The whole body sits under the same board guard lvgl_port.c uses, so on V4
- * this file is an empty translation unit and nothing here is linked: the V4
- * image does not move.
+ *   absolute top/left/height    lv_obj_align(..., LV_ALIGN_TOP_LEFT, x, y) /
+ *                               lv_obj_set_size() with the spec's pixels
+ *   display:flex row, gap N     lv_obj_set_flex_flow(LV_FLEX_FLOW_ROW) with
+ *                               style pad_column = N, flex_grow 1 on the cards
+ *   margin-left:auto            LV_FLEX_ALIGN_SPACE_BETWEEN, or an explicit
+ *                               LV_ALIGN_RIGHT_MID on the right-hand group
+ *   align-items:baseline        the base_line arithmetic in face_clock_place()
+ *                               (LVGL v8 has NO LV_ALIGN_BASELINE)
+ *   rgba(...) on a background   alpha blended ONCE here into a literal
+ *                               FACE_COLOR_* (LVGL v8 object backgrounds are
+ *                               either opaque or per-object alpha; the
+ *                               literals keep the glass byte-exact)
+ *   CSS gradient                bg_color + bg_grad_color + bg_grad_dir
+ *   SVG arc (Fajr -> Isha)      face_arc_draw(): a custom-drawn lv_draw_line
+ *                               polyline -- NOT lv_arc: the spec's arc is a
+ *                               432 x 40 ellipse inside a 66 px strip and
+ *                               lv_arc is a circle with no scale, so a
+ *                               semicircle would be 216 px tall
+ *   SVG dashes (3 3)            lv_draw_line_dsc_t dash_width / dash_gap
+ *   SVG 6-11 px captions        lv_draw_label() from the same draw callback
+ *                               (no widget per caption: LVGL's heap is 32 KB)
+ *   SVG moon disc               face_moon_draw(): a filled #16203A disc with
+ *                               its 1 px rim, then the lit region painted row
+ *                               by row between the terminator half-ellipse
+ *                               and the limb (no lv_arc ring, no canvas, no
+ *                               mask; see face_moon_draw() for the math)
+ *   Roboto / Roboto Mono        LVGL Montserrat placeholders, see FACE_FONT_*
+ *
+ * Deliberate deviations from the spec, each because the firmware input does
+ * not exist or the geometry cannot hold it:
+ *
+ *  1. The header's place name is svc_config's `location_name` rendered
+ *     VERBATIM (fed by ui_prayer_face_update_place() from lvgl_port.c): the
+ *     spec shows the city only (".pLoc = place.name.split(',')[0]") and the
+ *     CSS uppercases the header, neither of which a view may do to the
+ *     string. The Zawal pill follows the brand + place group.
+ *  2. The "tabular hijri . sighting +0 d" micro-line is omitted: the snapshot
+ *     carries the Hijri date with the offset already applied, not the offset.
+ *  3. The moon disc omits the spec's outer glow (a CSS drop-shadow) and its
+ *     three faint crater circles.
+ *  4. The zawal band is a translucent magenta box + outline, not the SVG
+ *     hatch pattern.
+ *  5. The arc apex is placed at zawal_start_sec (the transit minus the
+ *     engine's zawal buffer): the snapshot carries no bare transit instant.
+ *  6. The deck is start-only / iqamah by the boot mode (ui_face_mode.h) with
+ *     the no-jamat degrade, not by jamat presence alone -- an ADHAN boot must
+ *     stay reachable (ui_face_cmd()).
+ *  7. LVGL's font sizes stand in for Roboto's: 44 px -> Montserrat 40 (the
+ *     largest compiled), 6-7 px captions -> Montserrat 8.
+ *  8. The header's gold-tinted gradient background is omitted (transparent
+ *     over the navy; the gold .22 rule is kept), and the footer progress bar
+ *     is a two-stop twilight -> gold gradient (lv_bar carries two stops, not
+ *     the spec's three).
  *
  * Threading: everything in here runs on lvgl_task, the single owner of the
  * widget tree (plan section 5). LVGL is not thread-safe, so the event-bus
@@ -39,287 +77,488 @@
 #if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
 
 #include "ui_prayer_face.h"
-#include "ui_face_mode.h"  /* ui_face_mode_t: the layout this boot asked for */
-#include "svc_config.h"   /* SVC_CONFIG_PRAYER_*: the card order */
+#include "ui_face_mode.h"  /* ui_face_mode_t: the deck this boot asked for */
+#include "svc_config.h"    /* SVC_CONFIG_PRAYER_*: the card order */
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <math.h>          /* sin/cos, fabs, sqrt, floor, lround, fmod */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
 static const char *TAG = "ui_prayer";
 
-/* --- Palette and geometry ------------------------------------------------- */
+/* --- Palette: tools/face1.html :root (:11-20), verbatim ------------------- */
 
-/* Colours are the face's own (display_faces carries the legacy face's palette
- * the same way); nothing here is configuration. Every surface is painted
- * LV_OPA_COVER on purpose: the theme in use is the light one
- * (CONFIG_LV_THEME_DEFAULT_DARK is not set) and its screen style is a light
- * grey at LV_OPA_COVER (lv_theme_default.c:251-256, styles->scr), so a surface
- * left transparent or translucent shows that grey through, not the navy. */
-#define FACE_COLOR_BG         0x0B101Bu   /* deep navy, #0B101B */
-#define FACE_COLOR_CLOCK      0xF8FAFCu   /* the clock line, near-white */
-#define FACE_COLOR_TEXT       0xFFFFFFu   /* card names (and Phase 2b's times) */
-#define FACE_COLOR_ACCENT     0xF5B041u   /* gold, #F5B041 -- the status line */
-#define FACE_COLOR_CARD_BG    0x1F2C46u   /* card fill, a shade above the navy */
-#define FACE_COLOR_CARD_EDGE  0x33456Fu   /* the 1 px card border */
-#define FACE_COLOR_NEXT       0x38BDF8u   /* cyan -- the next prayer's card */
-#define FACE_COLOR_DIM        0x9FB3D1u   /* the Hijri line, a shade off the clock */
+#define FACE_COLOR_BG            0x0B101Bu  /* --night    the screen */
+#define FACE_COLOR_DEEP          0x070B14u  /* --deep     the footer base */
+#define FACE_COLOR_SURFACE3      0x1F2C46u  /* --surface3 cards */
+#define FACE_COLOR_LINE          0x26355Au  /* --line     resting edges */
+#define FACE_COLOR_LINE2         0x33456Fu  /* --line2    the arc drops */
+#define FACE_COLOR_GOLD          0xF5B041u  /* --gold     accent */
+#define FACE_COLOR_AMBER         0xFFA23Au  /* --amber    sunset, iftar */
+#define FACE_COLOR_DAWN          0xFF7A6Bu  /* --dawn     the arc's first stop */
+#define FACE_COLOR_CYAN          0x4CC9F0u  /* --cyan     jamat, humidity */
+#define FACE_COLOR_GREEN         0x7BE495u  /* --green    elapsed */
+#define FACE_COLOR_MAGENTA       0xF72585u  /* --magenta  zawal */
+#define FACE_COLOR_TWILIGHT      0xEAF2FFu  /* --twilight the pale arc ends */
+#define FACE_COLOR_PAPER         0xF8FAFCu  /* --paper    the clock */
+#define FACE_COLOR_MUTED         0x93A6C4u  /* --muted    secondary text */
+#define FACE_COLOR_SLATE         0x5F7398u  /* --slate    captions */
+#define FACE_COLOR_DARK_TEXT     0x241703u  /* text on gold (.pcard.active) */
+#define FACE_COLOR_WARN          0xFF8FC0u  /* zawal / no-prayer pink */
+#define FACE_COLOR_SUN_WARM      0xFFF3D0u  /* #sunDot daylight fill */
+#define FACE_COLOR_SUNSET_STOP   0xFF9E7Au  /* the arc's 0.18 stop */
 
-/* Landscape 480x320: clock, status and the date block in the header, cards
- * along the bottom. Every one is an offset from its anchor, so a different
- * resolved frame still lays out sensibly instead of clipping at a hard-coded
- * size. The dates are right-aligned in the header rather than under the clock
- * (P2b): the status line occupies y=66 on the left, and the right half of the
- * header is empty beside the 40 px clock. The Hijri line sits under the
- * Gregorian one. The middle band between the status line (ends at y=88) and the
- * card row (top edge y=222) is split into two columns that start on one line:
- * left the next-prayer block (NEXT / name / countdown), right the sensor chips
- * (HIDDEN until a reading exists) with the speaker and night-lamp indicators
- * under them (HIDDEN until their feature reports in). */
-#define FACE_PAD_X             20
-#define FACE_CLOCK_Y           14
-#define FACE_DATE_Y            14          /* Gregorian, top right */
-#define FACE_HIJRI_Y           42          /* Hijri, under it */
-#define FACE_STATUS_Y          66
-#define FACE_CHIP_TEMP_Y       96
-#define FACE_CHIP_HUM_Y       126
-/* The indicator row sits under the chips: Montserrat 16 (line box 18 px) for
- * the speaker glyph, so 152 + 18 = 170 and 52 px of air before the card row
- * (top edge 320 - 84 - 14 = 222). The lamp dot is centred in that line box:
- * 152 + (18 - 12) / 2 = 155. */
-#define FACE_IND_Y            152
-#define FACE_IND_LAMP_D        12          /* the drawn night-lamp dot, px */
-#define FACE_IND_SPEAKER_SLOT  18          /* widest glyph at Montserrat 16 */
-#define FACE_IND_GAP            8          /* gap between the dot and glyph */
-/* Middle band, left: the next-prayer block. Rows are stacked from the same
- * top y as the sensor chips (96) so the middle band has two columns that start
- * on one line, each row placed with the real font line heights
- * (lv_font_montserrat_14 = 16, _20 = 22, _40 = 44; the .line_height fields of
- * lv_font_montserrat_14/20/40.c):
- *   "NEXT"      M14  16 px line  96..112
- *   name        M20  22 px line 114..136  (2 px below the title)
- *   countdown   M40  44 px line 140..184  (4 px below the name)
- * 184 leaves 38 px above the card row's top edge at 222. Widths measured from
- * the shipped font data (adv_w, the arithmetic lv_txt_get_size() performs):
- * the widest countdown "10h 05m" is 172 px and the widest prayer name
- * "Maghrib" 87 px, both starting at x=20 -> the block ends at most at x=192;
- * the sensor chips are right-aligned against x=460 and the widest
- * ("-12.3 C" with the degree sign, 82 px) starts at x=378, so the two columns
- * cannot touch. */
-#define FACE_NEXT_TITLE_Y      96
-#define FACE_NEXT_NAME_Y      114
-#define FACE_NEXT_COUNT_Y     140
-#define FACE_CARD_ROW_H        84
-#define FACE_CARD_ROW_BOTTOM   14
-#define FACE_CARD_GAP           4          /* column gap between the cards */
-#define FACE_CARD_PAD_H         2          /* horizontal pad inside a card */
-#define FACE_CARD_PAD_V         6          /* vertical pad inside a card */
-#define FACE_CARD_NAME_Y_IQAMAH 2          /* the name label, IQAMAH layout */
-#define FACE_CARD_ROW_GAP       4          /* gap between the two ADHAN rows */
+/* The moon disc (.p-moon, tools/face1.html:479-480): the SVG's own fills. */
+#define FACE_COLOR_MOON_DARK     0x16203Au  /* the disc's unlit fill (r=27) */
+#define FACE_COLOR_MOON_EDGE     0x2C3C60u  /* its 1 px rim stroke */
+#define FACE_COLOR_MOON_LIT      0xE8F0FFu  /* #moonLit */
 
-/* ADHAN layout rows (Phase 2c-2): the name (Montserrat 14, line box 16 px) and
- * the adhan time (Montserrat 16, line box 18 px -- the same size the jamat row
- * uses, and the largest the card can hold: 74 px worst case vs 76 px on the
- * narrowest highlighted card) are ONE block, vertically centred in the card's
- * content box. The rows are DERIVED at init from the real font line heights
- * (lv_font_get_line_height(), i.e. .line_height in lv_font_montserrat_14.c /
- * _16.c) and the resting card geometry, not literals: content height 84 - 2*6
- * (pad) - 2*1 (border) = 70 px, block = 16 + 4 (FACE_CARD_ROW_GAP) + 18 = 38,
- * top = (70 - 38) / 2 = 16, time = 16 + 16 + 4 = 36. That replaces the old
- * hard-coded rows (name 2, time 22 at 14 px), which left 2 px above the block
- * and 32 px below it. A highlighted card's 2 px border takes 1 px off each side
- * of the content box (68 px): 16 px above, 14 px below -- visually centred.
- * IQAMAH keeps its own rows (name 2, jamat 20, adhan 45), untouched. */
-static lv_coord_t s_adhan_name_y = 0;
-static lv_coord_t s_adhan_time_y = 0;
+/* Alpha composited once, over the opaque #0B101B screen, because LVGL v8 has
+ * no per-pixel alpha on an object background: each literal is the spec's
+ * rgba() evaluated against the navy (the same arithmetic the CSS does). */
+#define FACE_COLOR_HEAD_RULE     0x3E3323u  /* gold .22 rule        */
+#define FACE_COLOR_CARD_BG       0x151E30u  /* surface3 .50         */
+#define FACE_COLOR_CARD_NEXT_BG  0x292B32u  /* gold .09 over card   */
+#define FACE_COLOR_FOOT_BG       0x090D17u  /* deep .62             */
+#define FACE_COLOR_PROG_BG       0x1F2533u  /* slate .16 over foot  */
+#define FACE_COLOR_CHIP_TEMP_BG  0x122230u  /* cyan .10             */
+#define FACE_COLOR_CHIP_HUM_BG   0x162527u  /* green .10            */
+#define FACE_COLOR_PILL_BG       0x161F33u  /* surface3 .55         */
+#define FACE_COLOR_PILL_ELAPSED_BG   0x18292Au
+#define FACE_COLOR_PILL_ELAPSED_EDGE 0x3A694Eu
+#define FACE_COLOR_PILL_COUNT_BG     0x292520u
+#define FACE_COLOR_PILL_COUNT_EDGE   0x74582Cu
+#define FACE_COLOR_PILL_ZAWAL_BG     0x31132Cu
+#define FACE_COLOR_PILL_ZAWAL_EDGE   0x811A50u
+#define FACE_COLOR_PILL_IQAMAH_BG    0x132837u
+#define FACE_COLOR_PILL_IQAMAH_EDGE  0x28637Bu
+#define FACE_COLOR_BADGE_BG          0x202836u  /* muted .16   */
+#define FACE_COLOR_BADGE_ELAPSED_BG  0x213A33u  /* green .20   */
+#define FACE_COLOR_BADGE_COUNT_BG    0x3E3323u  /* gold .22    */
+#define FACE_COLOR_BADGE_ZAWAL_BG    0x441534u  /* magenta .24 */
+#define FACE_COLOR_BADGE_IQAMAH_BG   0x19394Au  /* cyan .22    */
 
-/* IQAMAH layout rows: the jamat at Montserrat 16 (line box 18 px) and the
- * adhan beneath it at Montserrat 14 (line box 16 px). The card's inner height
- * is 84 - 2*6 (pad) - 2*1 (border) = 70 px, so 45 + 16 = 61 fits with room; the
- * name label's box ends at about y=18 and the jamat's digit tops start inside
- * its own line box, so the two rows read as separate lines.
- *
- * Why the horizontal numbers are what they are (measured, not guessed). Both
- * layouts print 12-hour times; over all 1,440 "H:MM AM/PM" strings, measured
- * in the shipped font data with the per-glyph arithmetic
- * lv_font_get_glyph_dsc_fmt_txt() + lv_txt_get_width() do ((adv_w + kern + 8)
- * >> 4, summed), the widest is 74 px at Montserrat 16 ("10:00 AM", "10:04 AM",
- * "10:40 AM", "10:44 AM" tie), 82 px at 18, 91 px at 20 and 63 px at 14
- * ("10:48 AM"; "10:00 AM" is 62 px there). The
- * flex row's real card widths (lv_flex.c: grow_unit = grow_max / grow_sum,
- * remainder to the last card) with the original pad 6 / gap 8 were
- * 81,81,82,82,82 px, so the content width (lv_obj_get_content_width: width -
- * pad_left - pad_right - 2*border, and the highlighted card's border is 2 px)
- * was 67/68 px, 65/66 highlighted: only Montserrat 14 fitted, nothing >= 16.
- * Padding 2 and gap 4 give cards of 84,85,85,85,85 px -> content 78/79 px at
- * rest and 76/77 px highlighted: Montserrat 16 (74 px worst case) fits with
- * the required 2 px margin even on the narrowest (Fajr) card, and Montserrat
- * 18 (82 px) still does not. That is why sdkconfig.defaults sets
- * CONFIG_LV_FONT_MONTSERRAT_16=y: it is the largest size the card can hold. */
-#define FACE_CARD_JAMAT_Y      20          /* IQAMAH layout: jamat time row */
-#define FACE_CARD_ADHAN_Y      45          /* IQAMAH layout: adhan time row */
+/* --- Geometry: tools/face1.html :746 and the .p-* rules ------------------- */
 
-/* Longest dynamic strings, each asserted against its format below. The source
- * stays pure ASCII: the two non-ASCII glyphs the face needs (U+2022 the bullet
- * separator, U+00B0 the degree sign) are written as universal character names
- * in the string literals, and both are inside the cmap ranges LVGL's shipped
- * Montserrat subsets were generated with (-r 0x20-0x7F,0xB0,0x2022, see the
- * Opts line of lv_font_montserrat_14/16/20/40.c). U+00B7 -- the "middle dot" a
- * status line like "Dhuhr <dot> 15m elapsed" would normally use -- is NOT in
- * that range and would render as a missing glyph, which is why the bullet is
- * used instead. The speaker indicator's LV_SYMBOL_MUTE / LV_SYMBOL_VOLUME_MAX
- * (U+F026 / U+F028) come from the FontAwesome5 subset the same Opts line
- * selects (-r 61441,...,61478,61479,61480,...) and are present in all four
- * sizes; the night-lamp indicator is a drawn circle because NO moon glyph is
- * in that subset. */
-#define FACE_STATUS_TEXT_MAX   48          /* "Maghrib <dot> 1h 59m elapsed" */
-#define FACE_DATE_TEXT_MAX     24          /* "17 Dhul Hijjah 1448 AH" + slack */
-#define FACE_TIME_TEXT_MAX     16          /* "12:59 PM", "10h 05m", "-0.4 C" */
-#define FACE_CLOCK_TEXT_MAX    16          /* "12:59:59 PM" + NUL */
-#define FACE_NEXT_NAME_MAX     16          /* "Maghrib" + slack */
-#define FACE_NEXT_PLACEHOLDER  "--"        /* no snapshot / no clock yet */
-#define FACE_SYMBOL_TEXT_MAX   8           /* a LV_SYMBOL_* UTF-8 glyph + NUL */
-#define FACE_NEXT_TITLE        "NEXT"      /* the block's caption, static */
+#define FACE_PANEL_W          480
+#define FACE_PANEL_H          320
+#define FACE_PAD_X             11
+#define FACE_CONTENT_W        (FACE_PANEL_W - 2 * FACE_PAD_X)  /* 458 */
 
-/* The widest string each card row can print -- the figures the fit log at the
- * end of init measures at run time -- and the margin the rows must keep. Both
- * come from enumerating all 1,440 "H:MM AM/PM" strings against the shipped
- * font data with the per-glyph arithmetic lv_font_get_glyph_dsc_fmt_txt() and
- * lv_txt_get_width() do ((adv_w + kern + 8) >> 4 per glyph, summed):
- *   Montserrat 16  "10:00 AM" (= "10:04 AM", "10:40 AM", "10:44 AM") = 74 px
- *   Montserrat 14  "10:48 AM" (= "10:48 PM")                          = 63 px
- * Since Phase 2c-2 the Montserrat 16 row is the PRIMARY time row in BOTH
- * layouts (the jamat in IQAMAH, the adhan in ADHAN), so the 74 px figure and
- * its 2 px margin are the binding constraint for the adhan card too; the
- * Montserrat 14 figure is the name row and the IQAMAH adhan sub-row.
- * FACE_FIT_MARGIN_MIN is the 2 px the 16 px row was chosen to have on the
- * narrowest (Fajr, highlighted) card, see FACE_CARD_PAD_H above;
- * face_log_fit() warns below it. */
-#define FACE_JAMAT_WORST_STR   "10:00 AM"  /* 74 px at Montserrat 16 (primary) */
-#define FACE_ADHAN_WORST_STR   "10:48 AM"  /* 63 px at Montserrat 14 (sub row) */
-#define FACE_FIT_MARGIN_MIN    2
+#define FACE_HEAD_H            22
+#define FACE_ARC_TOP           FACE_HEAD_H                     /*  22 */
+#define FACE_ARC_H             66
+#define FACE_CLOCK_TOP        (FACE_ARC_TOP + FACE_ARC_H)      /*  88 */
+#define FACE_CLOCK_H           84
+#define FACE_SENS_TOP         (FACE_CLOCK_TOP + FACE_CLOCK_H)  /* 172 */
+#define FACE_SENS_H            22
+#define FACE_SUB_TOP          (FACE_SENS_TOP + FACE_SENS_H)    /* 194 */
+#define FACE_SUB_H             14
+#define FACE_DECK_GAP           6  /* --gap, the air above the deck */
+#define FACE_DECK_TOP         (FACE_SUB_TOP + FACE_SUB_H + FACE_DECK_GAP)
+#define FACE_DECK_H_START      54  /* --deckh, start-only */
+#define FACE_DECK_H_IQ         62  /* --deckh, iqamah */
+#define FACE_FOOT_TOP         288
+#define FACE_FOOT_H            32
+#define FACE_DECK_LIMIT       (FACE_FOOT_TOP - 2)  /* the spec's assert */
 
-/* --- Compile-time gates on the fonts this face names ---------------------- */
+#define FACE_CARD_GAP           5  /* .p-cards gap */
+#define FACE_CARD_RADIUS        8  /* .pcard border-radius */
+#define FACE_CARD_BORDER_REST   1
+#define FACE_CARD_BORDER_HI     2  /* .pcard.next / .iqsoon 1.5 px -> 2 px */
 
-/* Four sizes, all from Kconfig (sdkconfig.defaults, LVGL's own entries):
- * 40 for the clock and the next-prayer countdown, 20 for the status line, the
- * dates, the next-prayer name and the sensor chips, 16 for the card time row
- * in BOTH layouts (the jamat in IQAMAH, the adhan in ADHAN -- the largest size
- * that fits the measured card, see FACE_CARD_PAD_H above) and the speaker
- * indicator, 14 for the card names, the "NEXT" caption and the IQAMAH adhan
- * sub-row. LVGL's Kconfig defaults only Montserrat 14, so naming a size that
- * is off would be an undeclared symbol; the error here says which CONFIG_ line
- * is missing instead of leaving a bare "lv_font_montserrat_40 undeclared". */
+/* The spec's own budget assert (tools/face1.html:1129-1130) as a build gate:
+ * the deck must clear the footer top at 288 px by at least 2 px. */
+_Static_assert(FACE_FOOT_TOP + FACE_FOOT_H == FACE_PANEL_H,
+               "the footer ends the 320 px column");
+_Static_assert(FACE_DECK_TOP == 214, "detail row ends at 208, gap 6");
+_Static_assert(FACE_DECK_TOP + FACE_DECK_H_START <= FACE_DECK_LIMIT,
+               "start-only deck (214..268) clears the footer top at 288");
+_Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
+               "iqamah deck (214..276) clears the footer top at 288");
+
+/* Solar arc strip (tools/face1.html:746-747): baseline y=52, 40 px rise,
+ * x from 24 to 456, Fajr at t=0 and Isha at t=1. */
+#define FACE_ARC_X0            24
+#define FACE_ARC_X1           456
+#define FACE_ARC_BASE          52
+#define FACE_ARC_AMP           40
+#define FACE_ARC_BAND_Y         9  /* #zawalBand y */
+#define FACE_ARC_BAND_H        43  /* #zawalBand height */
+#define FACE_ARC_STEPS         44  /* the SVG's default polyline steps */
+
+/* Clock block rows, from the real Montserrat line boxes (base_line is the
+ * distance from the BOTTOM of the line box to the baseline, lv_font.h):
+ *   HH:MM   M40 line 44, base 8 -> baseline at top + 36
+ *   SS      M20 line 22, base 4 -> baseline at top + 18 -> top + 18
+ *   AM/PM   M14 line 16, base 3 -> baseline at top + 13 -> top + 23
+ * The stack (44 + 5 + 16 = 65 px) is centred in the 84 px row: HM top = 90. */
+#define FACE_CLOCK_X           FACE_PAD_X
+#define FACE_CLOCK_HM_Y       (FACE_CLOCK_TOP + 2)
+#define FACE_CLOCK_SS_DY       18  /* 36 - (22 - 4) */
+#define FACE_CLOCK_AP_DY       23  /* 36 - (16 - 3) */
+#define FACE_CLOCK_SS_GAP       5  /* .p-clock gap */
+#define FACE_CLOCK_AP_GAP       6
+#define FACE_HIJRI_DY          49  /* 44 (HM line) + 5 (gap) */
+#define FACE_HIJRI_GAP          5
+
+/* Moon block (.p-moonblk): 154 px on the right of the clock row, 50 px dial,
+ * 9 px gap; the three text lines stacked beside it. It is vertically centred
+ * in the 84 px row: (84 - 50) / 2 = 17. */
+#define FACE_MOON_BLOCK_W     154
+#define FACE_MOON_SIZE         50
+#define FACE_MOON_GAP           9
+#define FACE_MOON_TOP         (FACE_CLOCK_TOP + (FACE_CLOCK_H - FACE_MOON_SIZE) / 2)
+#define FACE_MOON_X           (FACE_PANEL_W - FACE_PAD_X - FACE_MOON_BLOCK_W)
+#define FACE_MOON_TEXT_X      (FACE_MOON_X + FACE_MOON_SIZE + FACE_MOON_GAP)
+#define FACE_MOON_TEXT_W      (FACE_MOON_BLOCK_W - FACE_MOON_SIZE - FACE_MOON_GAP)
+#define FACE_MOON_L1_DY         7  /* the 36 px text stack centred in 50 px */
+#define FACE_MOON_L2_DY        23  /* l1 15 + 1 */
+#define FACE_MOON_L3_DY        35  /* l2 10 + 2 */
+
+/* The disc itself: the SVG's 64 px viewBox scaled to the 50 px dial --
+ * r = 27 * 50 / 64 = 21.09 -> 21 px, centred at (25, 25) in the object
+ * (.p-moon: 50x50 flex item; the remaining 4 px per side is the CSS
+ * drop-shadow glow, deviation 3). */
+#define FACE_MOON_R            21
+#define FACE_MOON_C           (FACE_MOON_SIZE / 2)
+
+/* Footer rows (.p-foot): .p-meals at the top, 4 px gap, the 4 px progress bar.
+ * Content box starts 1 px below the top border: meals at 5, bar at 20. */
+#define FACE_FOOT_MEALS_Y       5
+#define FACE_FOOT_BAR_Y        20
+#define FACE_FOOT_BAR_H         4
+
+/* Card content rows. The card content box is height - 2 (1 px border) and,
+ * for the highlighted card, height - 4 (2 px border); labels are aligned to
+ * the TOP_MID of the content box, so these offsets are relative to it.
+ *   start-only (54 px -> 52): name 10, primary 27, state 10 = 47 + 2 gaps
+ *                              -> top (52 - 49) / 2 = 1: 1 / 12 / 40
+ *   iqamah     (62 px -> 60): name 10, primary 18, start 16 = 44 + 4 gaps
+ *                              -> top (60 - 48) / 2 = 6: 6 / 18 / 38 */
+#define FACE_CARD_NAME_Y_START   1
+#define FACE_CARD_PRIM_Y_START  12
+#define FACE_CARD_SEC_Y_START   40
+#define FACE_CARD_NAME_Y_IQ      6
+#define FACE_CARD_PRIM_Y_IQ     18
+#define FACE_CARD_SEC_Y_IQ      38
+
+/* Sensor row internals: chip padding 3/7, radius 5 (.chip); pill padding 3/8,
+ * radius 6 (.p-status); badge padding 2/5, radius 4 (.p-badge); column gaps
+ * 6 px (.p-sensrow gap, .p-status gap); lamp dot 12 px. */
+#define FACE_CHIP_PAD_H          7
+#define FACE_CHIP_PAD_V          3
+#define FACE_CHIP_RADIUS         5
+#define FACE_CHIP_GAP            6
+#define FACE_PILL_PAD_H          8
+#define FACE_PILL_PAD_V          3
+#define FACE_PILL_RADIUS         6
+#define FACE_BADGE_PAD_H         5
+#define FACE_BADGE_PAD_V         2
+#define FACE_BADGE_RADIUS        4
+#define FACE_SENS_GAP            6
+#define FACE_IND_LAMP_D         12
+
+/* Header internals (.p-head padding 0 11, gap 7; .p-zawal pill 5/1). */
+#define FACE_HEAD_GAP            7
+#define FACE_HEAD_DATE_GAP       8  /* the border-left + padding-left */
+#define FACE_SUN_GAP             7
+
+/* --- Fonts: the spec's Roboto sizes, stood in by Montserrat ---------------
+ * TODO: Swap to Roboto (the spec's typeface, Apache 2.0 -- ship the licence
+ * with the converted glyph bitmaps; subset "0-9 : A P M . C %" + labels).
+ * Each row maps one CSS size from tools/face1.html to the Montserrat size
+ * that stands in for it. Sizes 8, 10, 12 and 24 are NOT in sdkconfig.defaults
+ * yet: the gates below name the CONFIG line to add. */
+#define FACE_FONT_TINY   (&lv_font_montserrat_8)   /* TODO: Roboto  6-8 px  */
+#define FACE_FONT_SMALL  (&lv_font_montserrat_10)  /* TODO: Roboto  8.5-9 px */
+#define FACE_FONT_MED    (&lv_font_montserrat_12)  /* TODO: Roboto  11 px   */
+#define FACE_FONT_BODY   (&lv_font_montserrat_14)  /* TODO: Roboto  13-14 px */
+#define FACE_FONT_HIJRI  (&lv_font_montserrat_14)  /* TODO: Roboto  13 px   */
+#define FACE_FONT_TIME   (&lv_font_montserrat_16)  /* TODO: Roboto  15 px   */
+#define FACE_FONT_SEC    (&lv_font_montserrat_20)  /* TODO: Roboto  20 px   */
+#define FACE_FONT_CARD   (&lv_font_montserrat_24)  /* TODO: Roboto  24 px   */
+#define FACE_FONT_CLOCK  (&lv_font_montserrat_40)  /* TODO: Roboto  44 px   */
+#define FACE_FONT_SYMBOL (&lv_font_montserrat_16)  /* FontAwesome5 subset  */
+
+#if !LV_FONT_MONTSERRAT_8
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_8=y (card name, card keys, arc captions)"
+#endif
+#if !LV_FONT_MONTSERRAT_10
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_10=y (header, chips, footer, detail line)"
+#endif
+#if !LV_FONT_MONTSERRAT_12
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_12=y (status sentence, moon line 1)"
+#endif
 #if !LV_FONT_MONTSERRAT_14
-#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_14=y (card names, NEXT caption, adhan sub-row)"
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_14=y (Hijri line, card start row, AM/PM)"
 #endif
 #if !LV_FONT_MONTSERRAT_16
-#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_16=y (card time row, speaker glyph)"
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_16=y (iqamah row, speaker glyph)"
 #endif
 #if !LV_FONT_MONTSERRAT_20
-#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_20=y (status line)"
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_20=y (seconds)"
+#endif
+#if !LV_FONT_MONTSERRAT_24
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_24=y (start-only card time)"
 #endif
 #if !LV_FONT_MONTSERRAT_40
-#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_40=y (clock, countdown)"
+#error "ui_prayer_face.c needs CONFIG_LV_FONT_MONTSERRAT_40=y (clock)"
 #endif
 
-/* The card row is a flex row (lv_obj_set_flex_flow / lv_obj_set_flex_grow), so
- * the layout engine is a correctness dependency of this file, the same way the
- * colour depth and the tick are for lvgl_port.c. It is LVGL's default-on and is
- * not pinned in sdkconfig.defaults; this gate is what makes a future Kconfig
- * default flip a build error here instead of five overlapping cards. */
+/* The deck is a flex row: a correctness dependency, so a Kconfig default
+ * flip is a build error here. (The moon disc and the sun arc are both custom
+ * draw callbacks on plain lv_obj: no LV_USE_ARC dependency any more.) */
 #if !LV_USE_FLEX
 #error "ui_prayer_face.c needs CONFIG_LV_USE_FLEX=y (the card row is a flex row)"
 #endif
 
-/* --- State ---------------------------------------------------------------- */
+/* --- Text buffers and placeholders ---------------------------------------- */
 
-/* Every handle is file-static and NULL until ui_prayer_face_init() fills it.
- * Kept, not local: the update functions below are the only writers of these
- * labels. */
+#define FACE_CLOCK_HM_MAX      10  /* "12:59" + NUL */
+#define FACE_CLOCK_SS_MAX       4  /* "59" + NUL */
+#define FACE_CLOCK_AP_MAX       4  /* "AM" + NUL */
+#define FACE_DATE_MAX          24  /* "Wed 30 Sep 2026" + slack */
+#define FACE_HIJRI_MAX         48  /* "19 Dhul Hijjah #F5B041 1448 AH#" */
+#define FACE_BADGE_MAX         12  /* "ELAPSED" + NUL */
+#define FACE_STATUS_MAX       112  /* recolor markup + "Maghrib iqamah in 00:12:05" */
+#define FACE_SUB_MAX          112  /* "Ends 16:44 (sunset) • then Maghrib 16:45" */
+#define FACE_TIME_MAX          16  /* "12:59 PM", "10h 05m", "-12.3°C" */
+#define FACE_CHIP_TEXT_MAX     40  /* "#93A6C4 TEMP# -12.3°C" + NUL */
+#define FACE_MEALS_MAX         96  /* recolor markup + "Sehri end 05:12 • Iftar 16:44" */
+#define FACE_FOOT_ST_MAX       28  /* "After midnight 100%" + NUL */
+#define FACE_MOON_PCT_MAX      24  /* "Moon: #F5B041 100%#" */
+#define FACE_MOON_NAME_MAX     24  /* "WANING CRESCENT" + NUL */
+#define FACE_MOON_DAY_MAX      24  /* "Day 29 of 29" + NUL */
+#define FACE_SUN_MAX           20  /* LV_SYMBOL_UP " 12:59 PM" + NUL */
+#define FACE_PLACE_MAX   SVC_CONFIG_NAME_MAX  /* svc_config location_name */
+#define FACE_SYMBOL_MAX         8  /* a LV_SYMBOL_* UTF-8 glyph + NUL */
+#define FACE_CARD_TEXT_MAX     24  /* "start #5F7398 12:59#" + NUL */
+#define FACE_DECK_FIT_MAX      16
+
+#define FACE_TIME_PLACEHOLDER  "--:--"
+#define FACE_HM_PLACEHOLDER    "--"
+#define FACE_DATE_PLACEHOLDER  "--- -- ----"
+#define FACE_HIJRI_PLACEHOLDER "--- --- ---- AH"
+#define FACE_STATUS_PLACEHOLDER "Waiting for prayer times"
+#define FACE_BADGE_PLACEHOLDER "--"
+#define FACE_MOON_PLACEHOLDER  "--"
+#define FACE_SEHRI_PLACEHOLDER "Sehri end --:--"
+#define FACE_IFTAR_PLACEHOLDER "Iftar --:--"
+
+_Static_assert(FACE_CLOCK_HM_MAX >= 9, "\"12:59\" is 5 + slack");
+_Static_assert(FACE_DATE_MAX >= 16, "\"Wed 30 Sep 2026\" is 15 + NUL");
+_Static_assert(FACE_HIJRI_MAX >= 24, "\"19 Dhul Hijjah 1448 AH\" is 22 + NUL");
+_Static_assert(FACE_PLACE_MAX >= 32, "a place name needs its own room");
+_Static_assert(FACE_STATUS_MAX >= 64, "the longest status sentence + markup");
+_Static_assert(FACE_SUB_MAX >= 64, "the longest sub-line + markup");
+_Static_assert(sizeof FACE_TIME_PLACEHOLDER <= FACE_TIME_MAX, "placeholder");
+_Static_assert(sizeof FACE_DATE_PLACEHOLDER <= FACE_DATE_MAX, "placeholder");
+_Static_assert(sizeof FACE_HIJRI_PLACEHOLDER <= FACE_HIJRI_MAX, "placeholder");
+_Static_assert(sizeof FACE_STATUS_PLACEHOLDER <= FACE_STATUS_MAX, "placeholder");
+_Static_assert(sizeof FACE_BADGE_PLACEHOLDER <= FACE_BADGE_MAX, "placeholder");
+_Static_assert(sizeof FACE_HM_PLACEHOLDER <= FACE_CLOCK_HM_MAX, "placeholder");
+
+/* --- Types ---------------------------------------------------------------- */
+
+/* The four states of the spec's status rule (tools/face1.html:1145-1177). */
+typedef enum {
+    FACE_ST_NONE = 0,    /* no clock or no usable snapshot: placeholder */
+    FACE_ST_ELAPSED,     /* a window is open with more than LEAD left */
+    FACE_ST_COUNTDOWN,   /* gap, or the last LEAD seconds of a window */
+    FACE_ST_ZAWAL,       /* inside the zawal guard: no prayer */
+    FACE_ST_IQAMAH,      /* a window is open and the jamat is pending */
+} face_status_mode_t;
+
+/* One adhan window or gap of the day (tools/face1.html:865-878). `end` and
+ * `next_at` are local seconds and may pass 86400 (Isha -> Islamic midnight,
+ * Fajr tomorrow). active / next are svc_config_prayer_t indices or -1. */
+typedef struct {
+    uint32_t    start;
+    uint32_t    end;
+    uint32_t    next_at;
+    int8_t      active;
+    int8_t      next;
+    const char *label;
+    const char *end_label;
+} face_seg_t;
+
+#define FACE_SEG_MAX 8
+
+/* The derived status: what the pill, the badge, the cards and the footer
+ * progress bar are written from. */
+typedef struct {
+    face_status_mode_t mode;
+    int8_t             subject;       /* prayer the status names, or -1 */
+    uint8_t            seg_idx;
+    uint32_t           seg_start;
+    uint32_t           seg_end;
+    uint32_t           seg_next_at;
+    int8_t             seg_active;
+    int8_t             seg_next;
+    const char        *seg_label;
+    const char        *seg_end_label;
+    uint32_t           seconds;       /* to the badge's target */
+    int8_t             pending_p;     /* prayer with a pending jamat, or -1 */
+} face_status_t;
+
+/* --- Widget handles ------------------------------------------------------- */
+
 static bool          s_built = false;
 static TaskHandle_t  s_owner = NULL;
 static lv_obj_t     *s_screen = NULL;
-static lv_obj_t     *s_clock = NULL;
-static lv_obj_t     *s_status = NULL;
+
+/* Header. */
+static lv_obj_t     *s_head = NULL;
+static lv_obj_t     *s_brand = NULL;
+static lv_obj_t     *s_place = NULL;
+static lv_obj_t     *s_zawal_pill = NULL;
+static lv_obj_t     *s_sun_up = NULL;
+static lv_obj_t     *s_sun_down = NULL;
 static lv_obj_t     *s_date_greg = NULL;
-static lv_obj_t     *s_date_hijri = NULL;
+static lv_coord_t    s_brand_w = 0;
+static lv_coord_t    s_date_w = 0;
+static lv_coord_t    s_sun_dn_w = 0;
+static lv_coord_t    s_sun_up_w = 0;
+static lv_coord_t    s_zawal_w = 0;      /* the pill: text + 2 * pad_hor */
+static lv_coord_t    s_place_slot_w = 0; /* brand right edge -> sunrise */
+static lv_coord_t    s_place_w = 0;      /* rendered place text width */
+static bool          s_place_shown = false;
+
+/* Arc strip: one object, drawn by face_arc_draw(). */
+static lv_obj_t     *s_arc = NULL;
+
+/* Clock block. */
+static lv_obj_t     *s_clock_hm = NULL;
+static lv_obj_t     *s_clock_ss = NULL;
+static lv_obj_t     *s_clock_ap = NULL;
+static lv_obj_t     *s_hijri = NULL;
+
+/* Moon block. */
+static lv_obj_t     *s_moon_dial = NULL;
+static lv_obj_t     *s_moon_l1 = NULL;
+static lv_obj_t     *s_moon_l2 = NULL;
+static lv_obj_t     *s_moon_l3 = NULL;
+
+/* Sensor row: chips on the left, pill + indicators on the right. */
+static lv_obj_t     *s_sens_row = NULL;
 static lv_obj_t     *s_chip_temp = NULL;
 static lv_obj_t     *s_chip_hum = NULL;
-/* Phase 2c-2: the next-prayer block in the middle band (left) and the status
- * indicators under the chips (right). The speaker is a label carrying one
- * LV_SYMBOL_* glyph; the night lamp is a drawn circle (no moon glyph exists in
- * the shipped fonts, and no new font is added for one). Both indicators are
- * created HIDDEN and only an update that carries a live feature un-hides them. */
-static lv_obj_t     *s_next_title = NULL;
-static lv_obj_t     *s_next_name = NULL;
-static lv_obj_t     *s_next_count = NULL;
+static lv_obj_t     *s_sens_right = NULL;
+static lv_obj_t     *s_pill = NULL;
+static lv_obj_t     *s_badge = NULL;
+static lv_obj_t     *s_status = NULL;
+static lv_obj_t     *s_sub = NULL;
 static lv_obj_t     *s_ind_audio = NULL;
 static lv_obj_t     *s_ind_lamp = NULL;
+
+/* Deck. */
+static lv_obj_t     *s_deck = NULL;
 static lv_obj_t     *s_card[SVC_CONFIG_PRAYER_COUNT];
 static lv_obj_t     *s_card_name[SVC_CONFIG_PRAYER_COUNT];
-static lv_obj_t     *s_card_time[SVC_CONFIG_PRAYER_COUNT];   /* adhan, or jamat */
-static lv_obj_t     *s_card_sub[SVC_CONFIG_PRAYER_COUNT];    /* adhan in IQAMAH */
+static lv_obj_t     *s_card_prim[SVC_CONFIG_PRAYER_COUNT];
+static lv_obj_t     *s_card_sec[SVC_CONFIG_PRAYER_COUNT];
 
-/* The text already on the glass. lv_label_set_text() reallocates and
- * invalidates the object even when the new string is identical (lv_label.c
- * has no compare-and-return), so the face compares first: a repeated value
- * costs nothing and the 1 Hz clock tick redraws once a second, not once per
- * poll (plan section 3's dirty-zone floor). Every write goes through
- * face_set_text(), which is the only place the compare lives. */
-static char s_clock_text[FACE_CLOCK_TEXT_MAX];
-static char s_status_text[FACE_STATUS_TEXT_MAX];
-static char s_greg_text[FACE_DATE_TEXT_MAX];
-static char s_hijri_text[FACE_DATE_TEXT_MAX];
-static char s_temp_text[FACE_TIME_TEXT_MAX];
-static char s_hum_text[FACE_TIME_TEXT_MAX];
-static char s_next_name_text[FACE_NEXT_NAME_MAX];
-static char s_next_count_text[FACE_TIME_TEXT_MAX];
-static char s_ind_audio_text[FACE_SYMBOL_TEXT_MAX];
-static char s_card_time_text[SVC_CONFIG_PRAYER_COUNT][FACE_TIME_TEXT_MAX];
-static char s_card_sub_text[SVC_CONFIG_PRAYER_COUNT][FACE_TIME_TEXT_MAX];
-static bool s_off_task_logged = false;
+/* Footer. */
+static lv_obj_t     *s_foot = NULL;
+static lv_obj_t     *s_meals = NULL;
+static lv_obj_t     *s_foot_st = NULL;
+static lv_obj_t     *s_bar = NULL;
 
-/* The indicator state already on the glass, so a poll that repeats it costs
- * nothing: the speaker compare lives in its text cache (face_update_chip), the
- * lamp dot has no label to compare so the pair is kept here. */
-static bool s_ind_lamp_have = false;
-static bool s_ind_lamp_on = false;
+/* --- Text caches: the text already on the glass --------------------------- */
 
-/* The layout. s_requested_mode is what ui_prayer_face_init() was given and
- * never changes; s_layout_mode is what is on the glass right now, which is the
- * requested mode except while an IQAMAH boot is degraded to ADHAN because the
- * snapshot set no jamat at all (face_layout_choose). Both update paths read
- * s_layout_mode only -- it is the answer, the request is the input. */
-static ui_face_mode_t s_requested_mode = UI_FACE_ADHAN;
-static ui_face_mode_t s_layout_mode = UI_FACE_ADHAN;
-static bool     s_iqamah_degraded_logged = false;
+static char s_hm_text[FACE_CLOCK_HM_MAX];
+static char s_ss_text[FACE_CLOCK_SS_MAX];
+static char s_ap_text[FACE_CLOCK_AP_MAX];
+static char s_greg_text[FACE_DATE_MAX];
+static char s_place_text[FACE_PLACE_MAX];
+static char s_hijri_text[FACE_HIJRI_MAX];
+static char s_sun_up_text[FACE_SUN_MAX];
+static char s_sun_down_text[FACE_SUN_MAX];
+static char s_badge_text[FACE_BADGE_MAX];
+static char s_status_text[FACE_STATUS_MAX];
+static char s_sub_text[FACE_SUB_MAX];
+static char s_meals_text[FACE_MEALS_MAX];
+static char s_foot_st_text[FACE_FOOT_ST_MAX];
+static char s_moon_l1_text[FACE_MOON_PCT_MAX];
+static char s_moon_l2_text[FACE_MOON_NAME_MAX];
+static char s_moon_l3_text[FACE_MOON_DAY_MAX];
+static char s_temp_text[FACE_CHIP_TEXT_MAX];
+static char s_hum_text[FACE_CHIP_TEXT_MAX];
+static char s_ind_audio_text[FACE_SYMBOL_MAX];
+static char s_card_prim_text[SVC_CONFIG_PRAYER_COUNT][FACE_CARD_TEXT_MAX];
+static char s_card_sec_text[SVC_CONFIG_PRAYER_COUNT][FACE_CARD_TEXT_MAX];
 
-/* One warning per boot per prayer for a jamat that fails the validity check
- * (face_jamat_valid), and one for a payload whose Hijri month name is empty
- * and falls back to the numeric date. */
-static bool     s_jamat_rejected_logged[SVC_CONFIG_PRAYER_COUNT];
-static bool     s_hijri_numeric_logged = false;
+/* --- Snapshot, clock and derived state ------------------------------------ */
 
-/* The snapshot the cards and the status line are currently drawn from, and
- * whether it can be used at all (see face_times_usable()). Kept so the status
- * line can be re-derived on every clock poll without reading the service
- * again -- the clock polls 5 times a second, the payload changes once a day. */
 static svc_prayer_engine_times_t s_times;
 static bool     s_times_ok = false;
-static bool     s_bad_payload_logged = false;
-
-/* The local time-of-day the clock label last showed, and the card highlight
- * already applied: both are cached so the state machine only touches LVGL when
- * the answer moved. */
 static uint32_t s_now_tod = 0;
 static bool     s_now_ok = false;
-static int      s_hl_active = -1;
-static int      s_hl_next = -1;
+static ui_face_mode_t s_requested_mode = UI_FACE_ADHAN;
+static ui_face_mode_t s_layout_mode = UI_FACE_ADHAN;
+static bool     s_jamat_ok[SVC_CONFIG_PRAYER_COUNT];
+static bool     s_lamp_have = false;
+static bool     s_lamp_on = false;
+static bool     s_temp_shown = false;
+static bool     s_hum_shown = false;
+
+/* Cached restyle answers: the pill state, the zawal pill and the five cards
+ * are only restyled when the answer moved (this runs on every clock poll). */
+static face_status_mode_t s_pill_mode = FACE_ST_NONE;
+static bool     s_pill_mode_set = false;
+static bool     s_zawal_shown = false;
+static uint8_t  s_card_state[SVC_CONFIG_PRAYER_COUNT];
+static bool     s_card_state_set = false;
+
+/* Moon cache: the local date the block was last computed for, and the shape
+ * the disc's draw callback reads (k = illuminated fraction, wax = lit on the
+ * right). */
+static uint32_t s_moon_ymd = 0;
+static float    s_moon_k = 0.0f;
+static bool     s_moon_wax = true;
+static bool     s_moon_valid = false;
+
+/* Arc geometry derived from the snapshot, read by the draw callback. */
+static bool     s_arc_ok = false;
+static bool     s_arc_zawal_ok = false;
+static uint32_t s_arc_fajr = 0;
+static uint32_t s_arc_isha = 0;
+static uint32_t s_arc_apex = 0;
+static uint32_t s_arc_sunrise = 0;
+static uint32_t s_arc_sunset = 0;
+static uint32_t s_arc_zawal = 0;
+static uint32_t s_arc_dhuhr = 0;
+
+/* One-shot log flags (one line per boot per condition). */
+static bool s_off_task_logged = false;
+static bool s_iqamah_degraded_logged = false;
+static bool s_hijri_numeric_logged = false;
+static bool s_bad_payload_logged = false;
+static bool s_jamat_rejected_logged[SVC_CONFIG_PRAYER_COUNT];
+
+/* The lead time of the spec's status rule (tools/face1.html:767: 30 min). */
+#ifndef FACE_STATUS_LEAD_SEC
+#define FACE_STATUS_LEAD_SEC 1800u
+#endif
+
+#define FACE_DAY_SEC        86400u
+#define FACE_TIME_MAX_SEC   (2u * FACE_DAY_SEC)  /* night times pass midnight */
+#define FACE_TEMP_MIN_C     (-40.0f)             /* the BME280's range  */
+#define FACE_TEMP_MAX_C      85.0f
+
+/* Card state bits, cached in s_card_state[]. */
+#define FACE_CARD_BIT_ACTIVE  0x01u
+#define FACE_CARD_BIT_NEXT    0x02u
+#define FACE_CARD_BIT_PAST    0x04u
+#define FACE_CARD_BIT_IQAMAH  0x08u
+#define FACE_CARD_BIT_IQSOON  0x10u
+#define FACE_CARD_BIT_JAMAT   0x20u  /* iqamah card with a valid jamat */
 
 /* Card order is svc_config_prayer_t's; the names are indexed by it. */
 _Static_assert(SVC_CONFIG_PRAYER_COUNT == 5,
@@ -331,54 +570,12 @@ _Static_assert(SVC_CONFIG_PRAYER_FAJR == 0 && SVC_CONFIG_PRAYER_DHUHR == 1 &&
 static const char *const s_prayer_name[SVC_CONFIG_PRAYER_COUNT] = {
     "Fajr", "Dhuhr", "Asr", "Maghrib", "Isha",
 };
-
-/* Lower-case prayer and window-end names for the jamat-rejection warnings, in
- * the same svc_config_prayer_t order, so the line reads as the sentence it is:
- * "fajr jamat 07:58 >= sunrise 07:52 - rejected (Qaza); showing adhan". The
- * end names are the ones face_adhan_and_end() assigns to each prayer. */
 static const char *const s_prayer_key[SVC_CONFIG_PRAYER_COUNT] = {
     "fajr", "dhuhr", "asr", "maghrib", "isha",
 };
 static const char *const s_window_end_key[SVC_CONFIG_PRAYER_COUNT] = {
     "sunrise", "asr", "maghrib", "isha", "midnight",
 };
-
-/* "12:59:59 PM" is 11 characters plus the NUL; the buffer is one macro so the
- * assert and the declaration cannot drift. */
-_Static_assert(FACE_CLOCK_TEXT_MAX >= 12,
-               "the clock line needs 11 characters and the terminator");
-_Static_assert(FACE_TIME_TEXT_MAX >= 9,
-               "\"12:59 PM\" is 8 characters and the terminator");
-_Static_assert(sizeof FACE_JAMAT_WORST_STR <= FACE_TIME_TEXT_MAX &&
-               sizeof FACE_ADHAN_WORST_STR <= FACE_TIME_TEXT_MAX,
-               "the worst-case time strings must fit the card buffer");
-_Static_assert(FACE_DATE_TEXT_MAX >= 23,
-               "\"17 Dhul Hijjah 1448 AH\" is 22 characters and the terminator");
-_Static_assert(FACE_NEXT_NAME_MAX >= 8,
-               "\"Maghrib\" is 7 characters and the terminator");
-_Static_assert(FACE_TIME_TEXT_MAX >= 8,
-               "\"10h 05m\" is 7 characters and the terminator");
-_Static_assert(sizeof FACE_NEXT_PLACEHOLDER <= FACE_NEXT_NAME_MAX &&
-               sizeof FACE_NEXT_PLACEHOLDER <= FACE_TIME_TEXT_MAX,
-               "the next-prayer placeholder must fit both of its buffers");
-_Static_assert(FACE_SYMBOL_TEXT_MAX >= 4,
-               "a LV_SYMBOL_* glyph is 3 UTF-8 bytes and the terminator");
-
-/* Placeholders: what the glass shows before the first valid value arrives.
- * Never a sentinel, never a zero that could be read as a measurement. */
-#define FACE_DATE_PLACEHOLDER   "--- -- --- ----"
-#define FACE_HIJRI_PLACEHOLDER  "--- --- ---- AH"
-#define FACE_CARD_PLACEHOLDER   "--:--"
-#define FACE_STATUS_PLACEHOLDER "Waiting for prayer times"
-
-_Static_assert(sizeof FACE_DATE_PLACEHOLDER <= FACE_DATE_TEXT_MAX,
-               "the Gregorian placeholder must fit its buffer");
-_Static_assert(sizeof FACE_HIJRI_PLACEHOLDER <= FACE_DATE_TEXT_MAX,
-               "the Hijri placeholder must fit its buffer");
-_Static_assert(sizeof FACE_CARD_PLACEHOLDER <= FACE_TIME_TEXT_MAX,
-               "the card placeholder must fit its buffer");
-_Static_assert(sizeof FACE_STATUS_PLACEHOLDER <= FACE_STATUS_TEXT_MAX,
-               "the status placeholder must fit its buffer");
 
 /* --- Helpers -------------------------------------------------------------- */
 
@@ -398,191 +595,9 @@ static bool face_on_owner_task(const char *fn)
     return false;
 }
 
-/* LVGL's heap is 32 KB (CONFIG_LV_MEM_SIZE_KILOBYTES) and a label or a card is
- * a few hundred bytes: exhausting it means something else already owns it. A
- * half-built screen would be worse than none -- the update functions index
- * s_card[] -- so the screen's children are deleted (immediately, not
- * lv_obj_del_delayed) and the face stays unbuilt. */
-static esp_err_t face_abort(lv_obj_t *scr, const char *what)
-{
-    ESP_LOGE(TAG, "not built: %s not created (LVGL heap exhausted, "
-                  "CONFIG_LV_MEM_SIZE_KILOBYTES=%d)",
-             what, (int)CONFIG_LV_MEM_SIZE_KILOBYTES);
-    lv_obj_clean(scr);
-    s_screen = NULL;
-    s_clock = NULL;
-    s_status = NULL;
-    s_date_greg = NULL;
-    s_date_hijri = NULL;
-    s_chip_temp = NULL;
-    s_chip_hum = NULL;
-    s_next_title = NULL;
-    s_next_name = NULL;
-    s_next_count = NULL;
-    s_ind_audio = NULL;
-    s_ind_lamp = NULL;
-    s_ind_lamp_have = false;
-    s_ind_lamp_on = false;
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        s_card[i] = NULL;
-        s_card_name[i] = NULL;
-        s_card_time[i] = NULL;
-        s_card_sub[i] = NULL;
-    }
-    return ESP_ERR_NO_MEM;
-}
-
-/* The screen's background, read back from LVGL instead of assumed. The theme
- * resolves a screen's style too (the light theme's `styles->scr`: a light grey
- * at LV_OPA_COVER, lv_theme_default.c:251-256), so the readback is what the
- * renderer will use -- the local property when one is set, the theme's behind
- * it. Logged once at init: nothing here changes at run time.
- *
- * The compare is on the packed colour (.full): at LV_COLOR_DEPTH=16 the style
- * holds RGB565, so lv_color_hex(0x0B101B).full is 0x0883 and lv_color_to32()
- * expands that to 0x081018 -- the same navy rounded to 5-6-5, not a mismatch.
- * Against lv_color_hex() of the same literal the compare is exact at any depth;
- * the 24-bit expansion is logged beside it so the line can be read without
- * doing that arithmetic.
- *
- * Readback OK on a light panel would mean the object styled is not the object
- * painted; face_log_screen_identity() below is the block that answers that. */
-static void face_log_screen_bg(lv_obj_t *scr)
-{
-    const lv_opa_t   opa  = lv_obj_get_style_bg_opa(scr, LV_PART_MAIN);
-    const lv_color_t col  = lv_obj_get_style_bg_color(scr, LV_PART_MAIN);
-    const lv_color_t want = lv_color_hex(FACE_COLOR_BG);
-    const bool ok = (opa == LV_OPA_COVER) && (col.full == want.full);
-
-    ESP_LOGI(TAG, "screen bg readback: bg_opa=%u (want %u), "
-                  "bg_color.full=0x%04X (want 0x%04X), lv_color_to32=0x%06lX "
-                  "(0x0B101B as RGB565) -> %s",
-             (unsigned)opa, (unsigned)LV_OPA_COVER,
-             (unsigned)col.full, (unsigned)want.full,
-             (unsigned long)(lv_color_to32(col) & 0xFFFFFFu),
-             ok ? "OK" : "MISMATCH");
-    if (!ok) {
-        ESP_LOGE(TAG, "the screen does not resolve to the navy: the glass will "
-                      "be what this readback says, not #0B101B");
-    }
-}
-
-/* Which object was styled, and is it the one the display paints? The screen is
- * the root of the tree, so its parent is NULL and every child's
- * lv_obj_get_screen() is the screen itself. Run at the end of init, when the
- * tree exists, so the child count is the real one. If face_log_screen_bg() read
- * back OK and the glass is still light, these lines decide whether `scr` is the
- * painted screen or a second screen nobody flushes. */
-static void face_log_screen_identity(lv_obj_t *scr, lv_disp_t *disp,
-                                     lv_obj_t *child)
-{
-    ESP_LOGI(TAG, "screen identity: scr=%p children=%u | disp=%p "
-                  "lv_disp_get_scr_act(disp)=%p lv_disp_get_default()=%p "
-                  "screen_of(%p)=%p",
-             (void *)scr, (unsigned)lv_obj_get_child_cnt(scr), (void *)disp,
-             (void *)lv_disp_get_scr_act(disp), (void *)lv_disp_get_default(),
-             (void *)child, (void *)lv_obj_get_screen(child));
-
-    unsigned depth = 0;
-    for (lv_obj_t *o = child; o != NULL && depth < 8; o = lv_obj_get_parent(o)) {
-        ESP_LOGI(TAG, "  parent chain[%u]: %p parent=%p%s", depth, (void *)o,
-                 (void *)lv_obj_get_parent(o),
-                 (o == scr) ? "  <- the styled screen" : "");
-        depth++;
-    }
-}
-
-/* --- Measured fit and heap: logged once at the end of init ----------------- */
-
-/* The Montserrat 16 card row is the tightest text on the face: the widest
- * 12-hour string (FACE_JAMAT_WORST_STR) at Montserrat 16 against the content
- * width of the NARROWEST card WHEN IT IS HIGHLIGHTED. Since Phase 2c-2 that
- * row is the PRIMARY time row in BOTH layouts (the jamat in IQAMAH, the adhan
- * in ADHAN), so the "jamat fit:" line is the binding measurement for the adhan
- * card too; "adhan fit:" is the Montserrat 14 row (the IQAMAH sub-row, the
- * same string at the same font face_log_fit() measured before 2c-2).
- * face_apply_highlight() gives the active / next card a 2 px border where the
- * tree was built with 1 px, so the highlighted content width is what
- * lv_obj_get_content_width() reports here (width - pad_left - pad_right - 2*1)
- * minus the 2 px the wider border takes: 78/79 -> 76/77 px on the 84/85 px
- * flex cards (FACE_CARD_PAD_H). The line is ESP_LOGI with the numbers the
- * bench record quotes, and an ESP_LOGW below FACE_FIT_MARGIN_MIN -- a margin
- * under 2 px means a wider glyph in a future font subset (or a pad change)
- * would clip on the glass, so it must read as a warning, not an info. Both
- * strings are measured with lv_txt_get_size(), the same call
- * lv_label_refr_text() makes, at the fonts the rows use. Read after
- * lv_obj_update_layout(): the flex grow widths do not exist until the layout
- * has run, and a card read before it would not have its final width. */
-static void face_log_fit(lv_obj_t *row)
-{
-    lv_obj_update_layout(row);
-
-    lv_coord_t narrowest = LV_COORD_MAX;
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (s_card[i] == NULL) {
-            continue;
-        }
-        const lv_coord_t hi = lv_obj_get_content_width(s_card[i]) - 2;
-        if (hi < narrowest) {
-            narrowest = hi;
-        }
-    }
-    if (narrowest == LV_COORD_MAX) {
-        return;
-    }
-
-    lv_point_t jamat;
-    lv_txt_get_size(&jamat, FACE_JAMAT_WORST_STR, &lv_font_montserrat_16, 0, 0,
-                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    lv_point_t adhan;
-    lv_txt_get_size(&adhan, FACE_ADHAN_WORST_STR, &lv_font_montserrat_14, 0, 0,
-                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-
-    const int jamat_margin = (int)narrowest - (int)jamat.x;
-    const int adhan_margin = (int)narrowest - (int)adhan.x;
-
-    ESP_LOGI(TAG, "jamat fit: worst %d px vs content %d px (margin %d)",
-             (int)jamat.x, (int)narrowest, jamat_margin);
-    if (jamat_margin < FACE_FIT_MARGIN_MIN) {
-        ESP_LOGW(TAG, "jamat fit: margin %d px < %d px: \"%s\" at Montserrat 16 "
-                      "will clip on the narrowest highlighted card (logged "
-                      "once at init)", jamat_margin, FACE_FIT_MARGIN_MIN,
-                 FACE_JAMAT_WORST_STR);
-    }
-    ESP_LOGI(TAG, "adhan fit: worst %d px vs content %d px (margin %d)",
-             (int)adhan.x, (int)narrowest, adhan_margin);
-    if (adhan_margin < FACE_FIT_MARGIN_MIN) {
-        ESP_LOGW(TAG, "adhan fit: margin %d px < %d px: \"%s\" at Montserrat 14 "
-                      "will clip on the narrowest highlighted card (logged "
-                      "once at init)", adhan_margin, FACE_FIT_MARGIN_MIN,
-                 FACE_ADHAN_WORST_STR);
-    }
-}
-
-/* Free bytes left in the LVGL heap (CONFIG_LV_MEM_SIZE_KILOBYTES) after the
- * tree is built. Logged once, free first: Phase 2c-2's hot swap briefly holds
- * two faces' widgets before the old screen's children are deleted, and this is
- * the headroom that swap has to fit in. Read here, at the end of init, so the
- * figure is the settled tree's, not one taken mid-build. */
-static void face_log_heap(void)
-{
-    lv_mem_monitor_t mon;
-    lv_mem_monitor(&mon);
-    ESP_LOGI(TAG, "lvgl heap: free %lu B of %lu B (biggest block %lu B, "
-                  "used %u%%, frag %u%%, %lu allocs)",
-             (unsigned long)mon.free_size, (unsigned long)mon.total_size,
-             (unsigned long)mon.free_biggest_size, (unsigned)mon.used_pct,
-             (unsigned)mon.frag_pct, (unsigned long)mon.used_cnt);
-}
-
-/* --- Text helpers --------------------------------------------------------- */
-
 /* Draw only when the text changed: lv_label_set_text() reallocates the label's
- * text and invalidates the object even when the new string is identical
- * (lv_label.c has no compare-and-return), so every write on this face goes
- * through here. The buffers are sized by the FACE_*_TEXT_MAX macros and asserted
- * against the formats that fill them, so a text that does not fit its cache is
- * a build error rather than a redraw on every poll. */
+ * text and invalidates the object even when the new string is identical, so
+ * every write on this face goes through here. */
 static void face_set_text(lv_obj_t *lbl, char *cache, size_t cache_sz,
                           const char *text)
 {
@@ -596,53 +611,90 @@ static void face_set_text(lv_obj_t *lbl, char *cache, size_t cache_sz,
     snprintf(cache, cache_sz, "%s", text);
 }
 
-/* --- Time helpers --------------------------------------------------------- */
-
-#define FACE_DAY_SEC        86400u
-#define FACE_TIME_MAX_SEC   (2u * FACE_DAY_SEC)   /* night times may pass midnight */
-
-/* The range a reading has to fall in before a chip is drawn: the BME280's
- * -40..85 C, the narrower of the two parts the HAL drives (SHT4x: -45..125 C).
- * Humidity is 0..100 %RH by definition. See ui_prayer_face_update_sensors(). */
-#define FACE_TEMP_MIN_C     (-40.0f)
-#define FACE_TEMP_MAX_C      85.0f
-
-/* UINT32_MAX is the payload's "unset" sentinel, and a night time can legitimately
- * run past midnight (isha and Islamic midnight reach 172799 s,
- * svc_prayer_engine.h:51-52), so "a usable time" is: not the sentinel and under
- * two days. Anything else is never rendered, never compared, never subtracted. */
+/* UINT32_MAX is the payload's "unset" sentinel, and a night time can
+ * legitimately run past midnight (isha and Islamic midnight reach 172799 s),
+ * so "a usable time" is: not the sentinel and under two days. Anything else
+ * is never rendered, never compared, never subtracted. */
 static bool face_time_set(uint32_t t)
 {
     return (t != UINT32_MAX) && (t < FACE_TIME_MAX_SEC);
 }
 
-/* 12-hour H:MM AM/PM from seconds since local midnight. The hour convention is
- * the clock's own (%I with the leading zero stripped, midnight and noon as 12),
- * so a card reads like the clock above it: no leading zero, a space before the
- * meridiem. Seconds are dropped: the engine ceils its instants
- * (hours_to_sec_start), so truncating shows the minute the adhan falls in. */
+/* --- Time formatting ------------------------------------------------------ */
+
+/* 12-hour H:MM (no meridiem), the form the spec's cards print ("10:45"). */
+static void face_format_hm12(uint32_t sec_of_day, char *out, size_t out_sz)
+{
+    const unsigned tod = (unsigned)(sec_of_day % FACE_DAY_SEC);
+    const unsigned h24 = tod / 3600u;
+    unsigned       h12 = h24 % 12u;
+    if (h12 == 0u) {
+        h12 = 12u;
+    }
+    snprintf(out, out_sz, "%u:%02u", h12, (tod % 3600u) / 60u);
+}
+
+/* 12-hour H:MM AM/PM from seconds since local midnight (the header's sunrise /
+ * sunset lines and the sub-line's times): the clock's own convention, no
+ * leading zero on the hour, a space before the meridiem. */
 static void face_format_hhmm12(uint32_t sec_of_day, char *out, size_t out_sz)
 {
     const unsigned tod = (unsigned)(sec_of_day % FACE_DAY_SEC);
     const unsigned h24 = tod / 3600u;
     unsigned       h12 = h24 % 12u;
-    if (h12 == 0) {
-        h12 = 12;
+    if (h12 == 0u) {
+        h12 = 12u;
     }
     snprintf(out, out_sz, "%u:%02u %s", h12, (tod % 3600u) / 60u,
              (h24 < 12u) ? "AM" : "PM");
 }
 
-/* 24-hour HH:MM from seconds since local midnight -- the form the jamat
- * rejection warnings print (face_jamat_valid): zero-padded and unambiguous
- * without a meridiem. Nothing on the glass uses it; both card layouts are
- * 12-hour like the clock. Night times past midnight show their wall-clock
- * hour, as face_format_hhmm12() does. */
+/* 24-hour HH:MM -- the form the jamat rejection warnings print. */
 static void face_format_hhmm24(uint32_t sec_of_day, char *out, size_t out_sz)
 {
     const unsigned tod = (unsigned)(sec_of_day % FACE_DAY_SEC);
     snprintf(out, out_sz, "%02u:%02u", tod / 3600u, (tod % 3600u) / 60u);
 }
+
+/* The spec's dur(sec) (tools/face1.html:893-894): "<1m", "12m", "1h 05m".
+ * Used by the zawal and elapsed sentences. Never negative. */
+static void face_format_dur(uint32_t sec, char *out, size_t out_sz)
+{
+    if (sec < 60u) {
+        snprintf(out, out_sz, "<1m");
+        return;
+    }
+    const unsigned mins = (unsigned)(sec / 60u);
+    if (mins < 60u) {
+        snprintf(out, out_sz, "%um", mins);
+    } else {
+        snprintf(out, out_sz, "%uh %02um", mins / 60u, mins % 60u);
+    }
+}
+
+/* The spec's durHMS(sec) (tools/face1.html:895-896): "HH:MM:SS". Used by the
+ * iqamah-pending and next-prayer countdowns. `out` must hold 12 bytes. */
+static void face_format_hms(uint32_t sec, char *out, size_t out_sz)
+{
+    const unsigned h = (unsigned)(sec / 3600u);
+    const unsigned m = (unsigned)((sec % 3600u) / 60u);
+    const unsigned s = (unsigned)(sec % 60u);
+    snprintf(out, out_sz, "%02u:%02u:%02u", h, m, s);
+}
+
+/* One decimal, in integer arithmetic: no float formatter is assumed (the
+ * build is picolibc), and a tenth of a degree is the reading's resolution.
+ * NaN never reaches here because ui_prayer_face_update_sensors() rejects it. */
+static void face_format_temp(float c, char *out, size_t out_sz)
+{
+    const int t10 = (int)(c * 10.0f + ((c >= 0.0f) ? 0.5f : -0.5f));
+    const int mag = (t10 < 0) ? -t10 : t10;
+
+    snprintf(out, out_sz, "%s%d.%d\u00B0C", (t10 < 0) ? "-" : "", mag / 10,
+             mag % 10);
+}
+
+/* --- The adhan windows and the jamat validity rule ------------------------ */
 
 /* The latest a Fajr jamat may start, measured back from sunrise: the fard
  * must finish before the sun rises, because a Fajr jamat at or after sunrise
@@ -654,14 +706,13 @@ static void face_format_hhmm24(uint32_t sec_of_day, char *out, size_t out_sz)
 #endif
 
 /* The adhan times and the window ends of the held snapshot, in
- * svc_config_prayer_t order, in ONE place so the status machine, the layout
+ * svc_config_prayer_t order, in ONE place so the status machine, the deck
  * choice and the jamat validation cannot disagree about where a window ends:
  *
  *   Fajr: sunrise, Dhuhr: asr, Asr: maghrib, Maghrib: isha, Isha: midnight_sec
  *
  * (midnight_sec is the Islamic midnight the engine computes; Isha's window is
- * [isha, midnight_sec), NOT the next day's Fajr.) These are the ends the
- * ADHAN layout's status machine has used since Phase 2b. */
+ * [isha, midnight_sec), NOT the next day's Fajr.) */
 static void face_adhan_and_end(uint32_t *adhan, uint32_t *end)
 {
     adhan[SVC_CONFIG_PRAYER_FAJR]    = s_times.fajr_sec;
@@ -683,14 +734,12 @@ static void face_adhan_and_end(uint32_t *adhan, uint32_t *end)
  *   valid := jamat set && jamat >= adhan(p) && jamat < window_end(p)
  *   Fajr   := also jamat <= sunrise - FAJR_JAMAT_MARGIN_SEC
  *
- * window_end() is the end the ADHAN layout's status machine uses
- * (face_adhan_and_end). An unset sentinel and an invalid value are treated
- * IDENTICALLY: never an anchor, never a countdown target, never rendered --
- * the card shows the adhan in its primary row instead. A jamat is never
- * clamped or adjusted here: a value outside its window is a configuration
- * error and is reported once per boot per prayer with both times in 24-hour
- * HH:MM. The caller has checked s_times_ok, so adhan and end are real times
- * and end > adhan. */
+ * An unset sentinel and an invalid value are treated IDENTICALLY: never an
+ * anchor, never a countdown target, never rendered -- the iqamah card shows
+ * "--" in the primary row instead. A jamat is never clamped or adjusted here:
+ * a value outside its window is a configuration error and is reported once
+ * per boot per prayer with both times in 24-hour HH:MM. The caller has
+ * checked s_times_ok, so adhan and end are real times and end > adhan. */
 static bool face_jamat_valid(unsigned p, const uint32_t *adhan,
                              const uint32_t *end)
 {
@@ -715,313 +764,33 @@ static bool face_jamat_valid(unsigned p, const uint32_t *adhan,
         face_format_hhmm24(a, ab, sizeof ab);
         face_format_hhmm24(e, eb, sizeof eb);
         if (jamat < a) {
-            ESP_LOGW(TAG, "%s jamat %s < adhan %s - rejected; showing adhan",
+            ESP_LOGW(TAG, "%s jamat %s < adhan %s - rejected; showing \"--\"",
                      s_prayer_key[p], jb, ab);
         } else if (jamat >= e) {
             if (p == (unsigned)SVC_CONFIG_PRAYER_FAJR) {
                 ESP_LOGW(TAG, "fajr jamat %s >= sunrise %s - rejected "
-                              "(Qaza); showing adhan", jb, eb);
+                              "(Qaza); showing \"--\"", jb, eb);
             } else {
-                ESP_LOGW(TAG, "%s jamat %s >= %s %s - rejected; showing "
-                              "adhan", s_prayer_key[p], jb,
-                         s_window_end_key[p], eb);
+                ESP_LOGW(TAG, "%s jamat %s >= %s %s - rejected; showing \"--\"",
+                         s_prayer_key[p], jb, s_window_end_key[p], eb);
             }
         } else {
             ESP_LOGW(TAG, "fajr jamat %s within %u min of sunrise %s - "
-                          "rejected (Qaza); showing adhan", jb,
+                          "rejected (Qaza); showing \"--\"", jb,
                      (unsigned)(FAJR_JAMAT_MARGIN_SEC / 60u), eb);
         }
     }
     return ok;
 }
 
-/* One decimal, in integer arithmetic: no float formatter is assumed (the build
- * is picolibc with no CONFIG_LIBC_NEWLIB, and the legacy face never printed a
- * float either), and a tenth of a degree is the reading's own resolution. The
- * sign is taken off the magnitude so -0.4 prints "-0.4" and not "0.4"; NaN never
- * reaches here because ui_prayer_face_update_sensors() rejects it. */
-static void face_format_temp(float c, char *out, size_t out_sz)
-{
-    const int t10 = (int)(c * 10.0f + ((c >= 0.0f) ? 0.5f : -0.5f));
-    const int mag = (t10 < 0) ? -t10 : t10;
-
-    snprintf(out, out_sz, "%s%d.%d\u00B0C", (t10 < 0) ? "-" : "", mag / 10,
-             mag % 10);
-}
-
-/* --- The solar state machine ---------------------------------------------- */
-
-/* The bare remaining time for the next-prayer block ("25m", "1h 59m",
- * "1d 23h"): round UP to the minute, one second of slack mapped to one minute
- * so a countdown that has not arrived never prints "0m", and no "Next <name>
- * in" prefix -- the block prints the name on its own row. This is the ONLY
- * countdown on the face (Phase 2c-2 moved it here from the status line). No
- * time arithmetic of its own: the seconds come from face_next_target(). */
-static void face_format_remaining(uint32_t diff_sec, char *out, size_t out_sz)
-{
-    const uint32_t secs = (diff_sec == 0u) ? 1u : diff_sec;
-    const unsigned mins = (unsigned)((secs + 59u) / 60u);
-
-    if (mins < 60u) {
-        snprintf(out, out_sz, "%um", mins);
-    } else if (mins < 1440u) {
-        snprintf(out, out_sz, "%uh %02um", mins / 60u, mins % 60u);
-    } else {
-        snprintf(out, out_sz, "%ud %uh", mins / 1440u, (mins % 1440u) / 60u);
-    }
-}
-
-/* The next anchor strictly after `now`, and the seconds to it. Anchors are in
- * svc_config_prayer_t order; one whose anchor_ok[] is false (an unset or
- * invalid jamat, in UI_FACE_IQAMAH) is skipped. Once every set anchor of today
- * has passed the search wraps to the first set anchor + 24 h -- today's Fajr
- * in the adhan layout, and in the iqamah layout the first prayer with a valid
- * jamat, which is the earliest valid anchor tomorrow. Returns -1 only when NO
- * anchor is set at all, which the degrade in face_layout_choose() keeps the
- * IQAMAH layout from reaching; the check stays so no caller ever indexes -1. */
-static int face_next_target(const uint32_t *anchor, const bool *anchor_ok,
-                            uint32_t now, uint32_t *diff_out)
-{
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (anchor_ok[i] && anchor[i] > now) {
-            *diff_out = anchor[i] - now;
-            return (int)i;
-        }
-    }
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (anchor_ok[i]) {
-            *diff_out = (anchor[i] + FACE_DAY_SEC) - now;
-            return (int)i;
-        }
-    }
-    *diff_out = 0;
-    return -1;
-}
-
-/* The status line, the card highlight and the next-prayer block's target, from
- * the snapshot and the local time-of-day. Five windows, in
- * svc_config_prayer_t order, opening at the layout's anchor -- the adhan in
- * UI_FACE_ADHAN, the jamat in UI_FACE_IQAMAH -- and ending at the next
- * prayer's adhan:
- *
- *   Fajr    [anchor_fajr,    sunrise_sec)   -- Fajr ends at sunrise
- *   Dhuhr   [anchor_dhuhr,   asr_sec)
- *   Asr     [anchor_asr,     maghrib_sec)
- *   Maghrib [anchor_maghrib, isha_sec)
- *   Isha    [anchor_isha,    midnight_sec)  -- Isha ends at Islamic midnight
- *
- * In UI_FACE_IQAMAH a prayer whose jamat is unset (jamat_sec == UINT32_MAX, or
- * a value face_time_set() rejects) or fails face_jamat_valid() -- outside
- * [adhan, window_end), or a Fajr jamat inside FAJR_JAMAT_MARGIN_SEC of sunrise
- * -- has no anchor: it is skipped -- never active, never a countdown target --
- * and the next target moves to the next prayer that has a valid one. A face
- * with no valid jamat at all is degraded to the ADHAN layout by
- * face_layout_choose(), so nothing usable is drawn and described as the adhan
- * face instead of empty jamat cards.
- *
- * What the STATUS LINE renders is the current state only (Phase 2c-2): inside
- * a window the elapsed time ("Dhuhr <dot> 15m elapsed"), through the window's
- * last 30 minutes too; inside the zawal band the zawal notice; in a gap -- no
- * window running -- NOTHING (the empty string; the label stays so nothing
- * moves); before the first usable snapshot the placeholder. The countdown to
- * the next anchor belongs to the next-prayer block alone, which is why a gap
- * no longer prints the same number twice on the glass. The answers this
- * function still hands out are the running window, the next target and the
- * seconds to it: the gold card, the cyan card and the block all read those.
- *
- * The zawal band [zawal_start_sec, dhuhr_sec) suspends all of it in both
- * layouts: the band is the sun's, and its upper bound stays the Dhuhr ADHAN so
- * an unset jamat cannot switch the guard off. Before Fajr and after Islamic
- * midnight the next anchor is the first set one -- Fajr in the adhan layout,
- * the first prayer with a valid jamat in the iqamah layout -- today's, or
- * today's + 24 h once it has passed, the same wrap the legacy face uses
- * (ui_producer.c:732-737), because the payload carries no tomorrow field.
- *
- * Two payload fields are used as the engine defines them, never recomputed:
- *   - midnight_sec IS the Islamic midnight: sunset + (fajr + 24 h - sunset) / 2,
- *     floored at Isha (PrayerTimes.cpp:379-391), expressed relative to the
- *     wrapped sunset so it may exceed 86400.
- *   - zawal_start_sec is the legal start of the band: the astronomical transit
- *     minus the configured zawal_buffer_min (svc_prayer_engine_service.c:408-418).
- *     The band ends where the Dhuhr adhan begins.
- *
- * The compare is local time-of-day, the value the clock label is formatted from.
- * The epoch-only rule (docs/prayer-times-model.md) is about FIRING an adhan --
- * svc_scheduler, once per prayer per day -- and does not apply to a label that is
- * re-derived from the clock on every poll: the worst a repeated DST hour can do
- * here is show the same window twice, on a clock that shows the repeated hour.
- */
-static void face_status_compute(int *active_out, int *next_out,
-                                uint32_t *next_diff_out,
-                                char *out, size_t out_sz)
-{
-    *active_out = -1;
-    *next_out = -1;
-    *next_diff_out = 0;
-
-    if (!s_times_ok || !s_now_ok) {
-        snprintf(out, out_sz, FACE_STATUS_PLACEHOLDER);
-        return;
-    }
-
-    const svc_prayer_engine_times_t *t = &s_times;
-    uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
-    uint32_t end[SVC_CONFIG_PRAYER_COUNT];
-    face_adhan_and_end(adhan, end);
-    const bool iqamah = (s_layout_mode == UI_FACE_IQAMAH);
-    const uint32_t now = s_now_tod;
-
-    /* The anchor each window and countdown is measured from: the adhan in the
-       adhan layout, the jamat in the iqamah layout. A prayer whose jamat is
-       unset or fails face_jamat_valid() has no anchor there -- never active,
-       never a target. The window ENDS are the same in both layouts and in both
-       are the ones face_adhan_and_end() names (next prayer's adhan, sunrise
-       after Fajr, midnight_sec after Isha), so the ADHAN layout's windows are
-       exactly Phase 2b's: Isha runs [isha, midnight_sec), never to Fajr+24h. */
-    uint32_t anchor[SVC_CONFIG_PRAYER_COUNT];
-    bool     anchor_ok[SVC_CONFIG_PRAYER_COUNT];
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        anchor[i]    = iqamah ? t->jamat_sec[i] : adhan[i];
-        anchor_ok[i] = iqamah ? face_jamat_valid(i, adhan, end) : true;
-    }
-
-    /* Zawal first: it sits inside the Dhuhr window's approach and must not be
-       reported as the running Dhuhr window. The band is the sun's: it is
-       bounded by the Dhuhr ADHAN in both layouts, so an unset jamat cannot
-       switch the guard off. An unset zawal_start_sec leaves the guard off
-       rather than inventing a band. */
-    if (face_time_set(t->zawal_start_sec) &&
-        t->zawal_start_sec < adhan[SVC_CONFIG_PRAYER_DHUHR] &&
-        now >= t->zawal_start_sec && now < adhan[SVC_CONFIG_PRAYER_DHUHR]) {
-        uint32_t diff = 0;
-        snprintf(out, out_sz, "Zawal \u2022 no prayer");
-        *next_out = face_next_target(anchor, anchor_ok, now, &diff);
-        *next_diff_out = diff;
-        return;
-    }
-
-    int active = -1;
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (anchor_ok[i] && now >= anchor[i] && now < end[i]) {
-            active = (int)i;
-            break;
-        }
-    }
-
-    uint32_t  diff = 0;
-    const int next = face_next_target(anchor, anchor_ok, now, &diff);
-
-    if (active >= 0) {
-        const unsigned ai = (unsigned)active;
-        *active_out = active;
-        *next_out = next;
-        *next_diff_out = diff;
-
-        /* Current state only, through the window's last 30 minutes too: the
-           countdown to the next anchor is the next-prayer block's row since
-           Phase 2c-2 and is not repeated on this line. */
-        const unsigned mins = (unsigned)((now - anchor[ai]) / 60u);
-        if (mins < 60u) {
-            snprintf(out, out_sz, "%s \u2022 %um elapsed",
-                     s_prayer_name[ai], mins);
-        } else {
-            snprintf(out, out_sz, "%s \u2022 %uh %02um elapsed",
-                     s_prayer_name[ai], mins / 60u, mins % 60u);
-        }
-        return;
-    }
-
-    /* Gap: the next anchor is the first set one that has not started yet, or
-       (through the wrap in face_next_target) the first set one tomorrow. No
-       window is running, so there is no current state to render and the line
-       goes EMPTY -- the label object stays, so nothing moves. The target and
-       its seconds still go out: the cyan card and the next-prayer block read
-       them, and the block is the only place the countdown is printed. */
-    if (next < 0) {
-        snprintf(out, out_sz, FACE_STATUS_PLACEHOLDER);
-        return;
-    }
-    *next_out = next;
-    *next_diff_out = diff;
-    out[0] = '\0';
-}
-
-/* Card highlight: the window that is running is gold, the prayer the status line
- * points at is cyan, neither is the base 1 px edge. Both at once is the normal
- * case inside a window, and the pair is tracked so a redraw happens only when the
- * state actually moved -- this runs on every clock poll. */
-static void face_apply_highlight(int active, int next)
-{
-    if (active == s_hl_active && next == s_hl_next) {
-        return;
-    }
-    s_hl_active = active;
-    s_hl_next = next;
-
-    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        uint32_t   edge  = FACE_COLOR_CARD_EDGE;
-        uint32_t   name  = FACE_COLOR_TEXT;
-        int        width = 1;
-
-        if ((int)i == active) {
-            edge  = FACE_COLOR_ACCENT;
-            name  = FACE_COLOR_ACCENT;
-            width = 2;
-        } else if ((int)i == next) {
-            edge  = FACE_COLOR_NEXT;
-            name  = FACE_COLOR_NEXT;
-            width = 2;
-        }
-        lv_obj_set_style_border_color(s_card[i], lv_color_hex(edge), LV_PART_MAIN);
-        lv_obj_set_style_border_width(s_card[i], width, LV_PART_MAIN);
-        lv_obj_set_style_text_color(s_card_name[i], lv_color_hex(name), LV_PART_MAIN);
-    }
-}
-
-/* Re-derive the status line, the highlight and the next-prayer block from what
- * the face holds. Called from both update paths: the clock supplies the time,
- * the payload supplies the rest, and either one arriving can change the
- * answer. The block's three rows are the answer the cyan card already uses --
- * the target face_next_target() picked and the seconds to it -- and the block
- * is the ONLY countdown on the face (Phase 2c-2: the status line renders the
- * current state only and is empty in a gap), so the block adds no time maths
- * of its own, and the same compare-and-return (face_set_text) keeps it off the
- * glass until it moves. */
-static void face_refresh_status(void)
-{
-    int      active = -1;
-    int      next   = -1;
-    uint32_t diff   = 0;
-    char     buf[FACE_STATUS_TEXT_MAX];
-
-    face_status_compute(&active, &next, &diff, buf, sizeof buf);
-    face_set_text(s_status, s_status_text, sizeof s_status_text, buf);
-    face_apply_highlight(active, next);
-
-    /* s_now_ok/s_times_ok gate the block as they gate the status line: with no
-       clock or no usable snapshot the answer is a placeholder, never a
-       sentinel rendered as a time. */
-    const bool next_ok = s_times_ok && s_now_ok && (next >= 0);
-    face_set_text(s_next_name, s_next_name_text, sizeof s_next_name_text,
-                  next_ok ? s_prayer_name[next] : FACE_NEXT_PLACEHOLDER);
-    char cbuf[FACE_TIME_TEXT_MAX];
-    if (next_ok) {
-        face_format_remaining(diff, cbuf, sizeof cbuf);
-    } else {
-        snprintf(cbuf, sizeof cbuf, FACE_NEXT_PLACEHOLDER);
-    }
-    face_set_text(s_next_count, s_next_count_text, sizeof s_next_count_text,
-                  cbuf);
-}
-
-/* Which layout is actually drawn. The requested mode wins, except that an
+/* Which deck is actually drawn. The requested mode wins, except that an
  * IQAMAH request with a USABLE snapshot that has no VALID jamat for any prayer
- * (face_jamat_valid: unset and invalid count the same) degrades to the ADHAN
- * layout -- five jamat cards that can show nothing but the adhan would say
- * nothing the adhan face does not, and the status machine would have no anchor
- * at all -- with one warning per boot. Before the first snapshot, and for an
- * unusable one, the requested layout stands on its placeholders (no warning
- * here: a missing payload is already reported once by update_prayers). */
+ * (face_jamat_valid: unset and invalid count the same) degrades to the
+ * start-only deck -- five jamat cards that can show nothing but "--" would say
+ * nothing the start-only deck does not -- with one warning per boot. Before
+ * the first snapshot, and for an unusable one, the requested layout stands on
+ * its placeholders. An ADHAN request never upgrades (ui_face_mode.h: the deck
+ * is a boot-time choice). */
 static ui_face_mode_t face_layout_choose(void)
 {
     if (s_requested_mode != UI_FACE_IQAMAH) {
@@ -1045,110 +814,1178 @@ static ui_face_mode_t face_layout_choose(void)
     return UI_FACE_ADHAN;
 }
 
-/* Restyle the five cards for `mode`. The widgets are the same in both layouts
- * -- name, primary time, secondary (adhan) line -- and since Phase 2c-2 the
- * primary row is Montserrat 16 in BOTH (the jamat in IQAMAH, the adhan in
- * ADHAN): what moves is the ROW GEOMETRY -- the adhan layout centres the name +
- * time block in the card (s_adhan_name_y / s_adhan_time_y, derived at init from
- * the real font line heights by face_card_adhan_rows()), the iqamah layout
- * keeps its own rows (name 2, jamat 20) -- and the secondary's visibility.
- * Called from init (to start in the requested layout) and from update_prayers
- * when a snapshot makes the effective layout differ (the degrade above and its
- * reverse). Label text is refreshed afterwards by face_apply_times(), which
- * compares against what is already cached. */
+/* --- The status machine: the spec's segments and rule --------------------- */
+
+/* The spec's eight segments (tools/face1.html:865-878). Built from the five
+ * adhan windows and the Islamic midnight: a night time past 86400 keeps its
+ * value (Isha ends at midnight_sec, which the engine may place past 24:00),
+ * and the next Fajr of the Isha / after-midnight segments is today's Fajr
+ * + 24 h (the payload carries no tomorrow field -- the same wrap the previous
+ * face used). Empty segments (end <= start) are dropped, exactly as the
+ * spec's buildSegments() does. */
+static unsigned face_segments(face_seg_t *out)
+{
+    const uint32_t fajr = s_times.fajr_sec;
+    const uint32_t sunrise = s_times.sunrise_sec;
+    const uint32_t dhuhr = s_times.dhuhr_sec;
+    const uint32_t asr = s_times.asr_sec;
+    const uint32_t maghrib = s_times.maghrib_sec;
+    const uint32_t isha = s_times.isha_sec;
+    const uint32_t midnight = s_times.midnight_sec;
+    const uint32_t next_fajr = fajr + FACE_DAY_SEC;
+
+    const face_seg_t raw[FACE_SEG_MAX] = {
+        {0u,      fajr,    fajr,      -1,
+         SVC_CONFIG_PRAYER_FAJR,     "Late night",           "Fajr"},
+        {fajr,    sunrise, dhuhr,     SVC_CONFIG_PRAYER_FAJR,
+         SVC_CONFIG_PRAYER_DHUHR,    "Fajr",                 "sunrise"},
+        {sunrise, dhuhr,   dhuhr,     -1,
+         SVC_CONFIG_PRAYER_DHUHR,    "Morning \u2022 Duha", "Dhuhr"},
+        {dhuhr,   asr,     asr,       SVC_CONFIG_PRAYER_DHUHR,
+         SVC_CONFIG_PRAYER_ASR,      "Dhuhr",                "Asr"},
+        {asr,     maghrib, maghrib,   SVC_CONFIG_PRAYER_ASR,
+         SVC_CONFIG_PRAYER_MAGHRIB,  "Asr",                  "Maghrib"},
+        {maghrib, isha,    isha,      SVC_CONFIG_PRAYER_MAGHRIB,
+         SVC_CONFIG_PRAYER_ISHA,     "Maghrib",              "Isha"},
+        {isha,    midnight, next_fajr, SVC_CONFIG_PRAYER_ISHA,
+         SVC_CONFIG_PRAYER_FAJR,     "Isha",                 "Islamic midnight"},
+        {midnight, FACE_DAY_SEC, next_fajr, -1,
+         SVC_CONFIG_PRAYER_FAJR,     "After midnight",       "Fajr"},
+    };
+    unsigned n = 0;
+    for (unsigned i = 0; i < FACE_SEG_MAX; i++) {
+        if (raw[i].end > raw[i].start) {
+            out[n++] = raw[i];
+        }
+    }
+    return n;
+}
+
+/* The spec's locate(t) (tools/face1.html:879): the first segment holding
+ * `now`, or the last one when none does. */
+static const face_seg_t *face_seg_locate(const face_seg_t *segs, unsigned n,
+                                         uint32_t now)
+{
+    for (unsigned i = 0; i < n; i++) {
+        if (now >= segs[i].start && now < segs[i].end) {
+            return &segs[i];
+        }
+    }
+    return &segs[n - 1u];
+}
+
+/* Whether `now` is inside the zawal guard: [zawal_start_sec, dhuhr_sec), the
+ * engine's own band (svc_prayer_engine_service.c:408-418). An unset
+ * zawal_start_sec leaves the guard off rather than inventing a band. */
+static bool face_in_zawal(uint32_t now)
+{
+    return face_time_set(s_times.zawal_start_sec) &&
+           s_times.zawal_start_sec < s_times.dhuhr_sec &&
+           now >= s_times.zawal_start_sec && now < s_times.dhuhr_sec;
+}
+
+/* The spec's pendingIqamah(t) (tools/face1.html:882-884): the first prayer
+ * whose window is open (at its adhan) and whose VALID jamat has not arrived.
+ * The unset / invalid jamat rule is face_jamat_valid()'s. */
+static int face_pending_iqamah(uint32_t now, const uint32_t *adhan,
+                               const uint32_t *end, uint32_t *left_out)
+{
+    for (unsigned p = 0; p < (unsigned)SVC_CONFIG_PRAYER_COUNT; p++) {
+        if (!face_jamat_valid(p, adhan, end)) {
+            continue;
+        }
+        const uint32_t j = s_times.jamat_sec[p];
+        if (now >= adhan[p] && now < j) {
+            *left_out = j - now;
+            return (int)p;
+        }
+    }
+    return -1;
+}
+
+/* The spec's status rule (tools/face1.html:1061-1065, :1163-1177,
+ * :1221-1244), in the spec's order: zawal -> iqamah pending -> elapsed ->
+ * countdown. Writes the badge text, the recoloured status sentence, the
+ * sub-line and the face_status_t the pill, cards and footer read. Colours are
+ * the spec's (#FF8FC0 warn, #F5B041 gold, #93A6C4 muted, #F8FAFC paper) as
+ * LVGL recolor commands (#RRGGBB text#). */
+static void face_status_compute(face_status_t *st,
+                                char *text, size_t text_sz,
+                                char *sub, size_t sub_sz,
+                                char *badge, size_t badge_sz)
+{
+    memset(st, 0, sizeof *st);
+    st->subject = -1;
+    st->seg_active = -1;
+    st->seg_next = -1;
+    st->pending_p = -1;
+    st->seg_label = "";
+    st->seg_end_label = "";
+    snprintf(badge, badge_sz, FACE_BADGE_PLACEHOLDER);
+
+    if (!s_times_ok || !s_now_ok) {
+        st->mode = FACE_ST_NONE;
+        snprintf(text, text_sz, "%s", FACE_STATUS_PLACEHOLDER);
+        sub[0] = '\0';
+        return;
+    }
+
+    const uint32_t now = s_now_tod;
+    face_seg_t segs[FACE_SEG_MAX];
+    const unsigned n = face_segments(segs);
+    if (n == 0u) {
+        st->mode = FACE_ST_NONE;
+        snprintf(text, text_sz, "%s", FACE_STATUS_PLACEHOLDER);
+        sub[0] = '\0';
+        return;
+    }
+    const face_seg_t *seg = face_seg_locate(segs, n, now);
+
+    st->seg_idx       = (uint8_t)(seg - segs);
+    st->seg_start     = seg->start;
+    st->seg_end       = seg->end;
+    st->seg_next_at   = seg->next_at;
+    st->seg_active    = seg->active;
+    st->seg_next      = seg->next;
+    st->seg_label     = seg->label;
+    st->seg_end_label = seg->end_label;
+
+    char t_end[16], t_next[16];
+    face_format_hhmm12(seg->end, t_end, sizeof t_end);
+    face_format_hhmm12(seg->next_at, t_next, sizeof t_next);
+
+    /* 1. Zawal guard: nothing is offered at the apex, so the normal status
+     *    is suspended until the band clears. */
+    if (face_in_zawal(now)) {
+        st->mode = FACE_ST_ZAWAL;
+        st->seconds = s_times.dhuhr_sec - now;
+        char d[32], td[16], tz[16];
+        face_format_dur(st->seconds, d, sizeof d);
+        face_format_hhmm12(s_times.dhuhr_sec, td, sizeof td);
+        face_format_hhmm12(s_times.zawal_start_sec, tz, sizeof tz);
+        snprintf(badge, badge_sz, "ZAWAL");
+        snprintf(text, text_sz, "#%06X No prayer# #%06X for# #%06X %s#",
+                 (unsigned)FACE_COLOR_WARN, (unsigned)FACE_COLOR_MUTED,
+                 (unsigned)FACE_COLOR_PAPER, d);
+        snprintf(sub, sub_sz, "Dhuhr %s \u2022 zawal guard from %s", td, tz);
+        return;
+    }
+
+    /* 2. Iqamah pending: the window is open and congregation has not
+     *    started -- the iqamah leads the status. */
+    uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
+    uint32_t end[SVC_CONFIG_PRAYER_COUNT];
+    face_adhan_and_end(adhan, end);
+    uint32_t iq_left = 0;
+    const int pend = face_pending_iqamah(now, adhan, end, &iq_left);
+    if (pend >= 0) {
+        st->mode = FACE_ST_IQAMAH;
+        st->subject = (int8_t)pend;
+        st->pending_p = (int8_t)pend;
+        st->seconds = iq_left;
+        char d[32], ts[16], tj[16];
+        face_format_hms(iq_left, d, sizeof d);
+        face_format_hhmm12(adhan[pend], ts, sizeof ts);
+        face_format_hhmm12(s_times.jamat_sec[pend], tj, sizeof tj);
+        snprintf(badge, badge_sz, "IQAMAH");
+        snprintf(text, text_sz, "#%06X %s# #%06X iqamah in# #%06X %s#",
+                 (unsigned)FACE_COLOR_GOLD, s_prayer_name[pend],
+                 (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_PAPER, d);
+        snprintf(sub, sub_sz, "Started %s \u2022 congregation %s", ts, tj);
+        return;
+    }
+
+    /* 3. Window open with more than LEAD left: count up. */
+    if (seg->active >= 0 && (seg->end - now) > FACE_STATUS_LEAD_SEC) {
+        st->mode = FACE_ST_ELAPSED;
+        st->subject = seg->active;
+        st->seconds = now - seg->start;
+        char d[40];
+        if (st->seconds < 60u) {
+            snprintf(d, sizeof d, "just started");
+        } else {
+            char dd[32];
+            face_format_dur(st->seconds, dd, sizeof dd);
+            snprintf(d, sizeof d, "%s elapsed", dd);
+        }
+        snprintf(badge, badge_sz, "ELAPSED");
+        snprintf(text, text_sz, "#%06X %s# #%06X \u2022# #%06X %s#",
+                 (unsigned)FACE_COLOR_GOLD, s_prayer_name[seg->active],
+                 (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_PAPER, d);
+        snprintf(sub, sub_sz, "Ends %s (%s) \u2022 then %s %s", t_end,
+                 seg->end_label, s_prayer_name[seg->next], t_next);
+        return;
+    }
+
+    /* 4. Otherwise count down: a gap always, a window in its last LEAD
+     *    seconds. */
+    st->mode = FACE_ST_COUNTDOWN;
+    st->subject = seg->next;
+    st->seconds = (seg->next_at > now) ? (seg->next_at - now) : 0u;
+    char ds[32];
+    if (st->seconds < 60u) {
+        snprintf(ds, sizeof ds, "now");
+    } else {
+        face_format_hms(st->seconds, ds, sizeof ds);
+    }
+    snprintf(badge, badge_sz, "NEXT");
+    snprintf(text, text_sz, "#%06X Next# #%06X %s# #%06X in# #%06X %s#",
+             (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_GOLD,
+             s_prayer_name[seg->next], (unsigned)FACE_COLOR_MUTED,
+             (unsigned)FACE_COLOR_PAPER, ds);
+    if (seg->active >= 0) {
+        snprintf(sub, sub_sz, "%s at %s \u2022 %s until %s",
+                 s_prayer_name[seg->next], t_next,
+                 s_prayer_name[seg->active], seg->end_label);
+    } else {
+        snprintf(sub, sub_sz, "%s at %s \u2022 %s",
+                 s_prayer_name[seg->next], t_next, seg->label);
+    }
+}
+
+/* --- The solar arc strip: geometry, gradient, draw callback --------------- */
+
+/* Derive the arc span and anchors from the snapshot. Fajr at t=0, Isha at
+ * t=1, apex at zawal_start_sec (deviation 5: the snapshot has no bare
+ * transit). */
+static void face_arc_prepare(void)
+{
+    s_arc_ok = s_times_ok && face_time_set(s_times.fajr_sec) &&
+               face_time_set(s_times.sunrise_sec) &&
+               face_time_set(s_times.sunset_sec) &&
+               face_time_set(s_times.isha_sec) &&
+               (s_times.isha_sec > s_times.fajr_sec);
+    s_arc_zawal_ok = s_arc_ok && face_time_set(s_times.zawal_start_sec) &&
+                     face_time_set(s_times.dhuhr_sec) &&
+                     s_times.zawal_start_sec > s_times.fajr_sec &&
+                     s_times.dhuhr_sec > s_times.zawal_start_sec &&
+                     s_times.dhuhr_sec < s_times.isha_sec;
+    if (!s_arc_ok) {
+        return;
+    }
+    s_arc_fajr = s_times.fajr_sec;
+    s_arc_isha = s_times.isha_sec;
+    s_arc_sunrise = s_times.sunrise_sec;
+    s_arc_sunset = s_times.sunset_sec;
+    s_arc_dhuhr = s_times.dhuhr_sec;
+    s_arc_zawal = s_times.zawal_start_sec;
+    s_arc_apex = (face_time_set(s_times.zawal_start_sec) &&
+                  s_times.zawal_start_sec > s_arc_fajr &&
+                  s_times.zawal_start_sec < s_arc_isha)
+                     ? s_times.zawal_start_sec
+                     : (uint32_t)(s_arc_fajr + (s_arc_isha - s_arc_fajr) / 2u);
+}
+
+/* The spec's arcT(t) (tools/face1.html:947): clamp((t - fajr) / (isha -
+ * fajr), 0, 1). */
+static float face_arc_t(uint32_t sec)
+{
+    const float span = (float)(s_arc_isha - s_arc_fajr);
+    float t = ((float)sec - (float)s_arc_fajr) / span;
+    if (t < 0.0f) {
+        t = 0.0f;
+    }
+    if (t > 1.0f) {
+        t = 1.0f;
+    }
+    return t;
+}
+
+/* The spec's arcPoint(t) (tools/face1.html:948-953): x = 24 + 432 t; the
+ * apex at zawal (clamped 0.05..0.95 of the span); a sine rise before it and a
+ * cosine fall after it, 40 px above the baseline. */
+static void face_arc_point(float t, lv_coord_t *x_out, lv_coord_t *y_out)
+{
+    float tz = (float)(s_arc_apex - s_arc_fajr) /
+               (float)(s_arc_isha - s_arc_fajr);
+    if (tz < 0.05f) {
+        tz = 0.05f;
+    }
+    if (tz > 0.95f) {
+        tz = 0.95f;
+    }
+    const float px = (float)FACE_ARC_X0 +
+                     (float)(FACE_ARC_X1 - FACE_ARC_X0) * t;
+    float py;
+    if (t <= tz) {
+        py = (float)FACE_ARC_BASE -
+             (float)FACE_ARC_AMP * sinf(1.5707963f * (t / tz));
+    } else {
+        py = (float)FACE_ARC_BASE -
+             (float)FACE_ARC_AMP *
+                 cosf(1.5707963f * ((t - tz) / (1.0f - tz)));
+    }
+    *x_out = (lv_coord_t)(px + 0.5f);
+    *y_out = (lv_coord_t)(py + 0.5f);
+}
+
+/* The arc's linearGradient (#arcG, tools/face1.html:441-445): five stops
+ * from pale twilight through dawn and gold to magenta and back to pale. */
+static lv_color_t face_arc_grad(float t, lv_opa_t *opa_out)
+{
+    static const float    stop_t[5] = {0.0f, 0.18f, 0.50f, 0.82f, 1.0f};
+    static const uint32_t stop_c[5] = {
+        FACE_COLOR_TWILIGHT, FACE_COLOR_SUNSET_STOP, FACE_COLOR_GOLD,
+        FACE_COLOR_MAGENTA,  FACE_COLOR_TWILIGHT,
+    };
+    static const uint8_t  stop_o[5] = {140u, 255u, 255u, 255u, 140u};
+
+    unsigned i = 0;
+    while (i < 3u && t > stop_t[i + 1u]) {
+        i++;
+    }
+    const float k = (t - stop_t[i]) / (stop_t[i + 1u] - stop_t[i]);
+    const uint32_t a = stop_c[i];
+    const uint32_t b = stop_c[i + 1u];
+    const float r = (float)((a >> 16) & 0xFFu) +
+                    k * ((float)((b >> 16) & 0xFFu) -
+                         (float)((a >> 16) & 0xFFu));
+    const float g = (float)((a >> 8) & 0xFFu) +
+                    k * ((float)((b >> 8) & 0xFFu) -
+                         (float)((a >> 8) & 0xFFu));
+    const float bl = (float)(a & 0xFFu) +
+                     k * ((float)(b & 0xFFu) - (float)(a & 0xFFu));
+    *opa_out = (lv_opa_t)((float)stop_o[i] +
+                          k * ((float)stop_o[i + 1u] - (float)stop_o[i]) +
+                          0.5f);
+    return lv_color_make((uint8_t)(r + 0.5f), (uint8_t)(g + 0.5f),
+                         (uint8_t)(bl + 0.5f));
+}
+
+static void face_arc_line(lv_draw_ctx_t *ctx, const lv_point_t *p1,
+                          const lv_point_t *p2, lv_color_t color,
+                          lv_coord_t width, lv_opa_t opa, lv_coord_t dash_w,
+                          lv_coord_t dash_gap)
+{
+    lv_draw_line_dsc_t d;
+    lv_draw_line_dsc_init(&d);
+    d.color = color;
+    d.width = width;
+    d.opa = opa;
+    d.dash_width = dash_w;
+    d.dash_gap = dash_gap;
+    d.round_start = 0;
+    d.round_end = 0;
+    lv_draw_line(ctx, &d, p1, p2);
+}
+
+/* A polyline between two arc parameters, in strip-local coordinates offset by
+ * (ox, oy). `dash` 0 = solid, 3 = the SVG's "3 3". */
+static void face_arc_polyline(lv_draw_ctx_t *ctx, lv_coord_t ox, lv_coord_t oy,
+                              float t0, float t1, unsigned steps,
+                              lv_color_t color, lv_coord_t width, lv_opa_t opa,
+                              lv_coord_t dash)
+{
+    lv_coord_t x, y;
+    face_arc_point(t0, &x, &y);
+    lv_point_t prev;
+    prev.x = ox + x;
+    prev.y = oy + y;
+    for (unsigned i = 1; i <= steps; i++) {
+        const float t = t0 + (t1 - t0) * ((float)i / (float)steps);
+        face_arc_point(t, &x, &y);
+        lv_point_t cur;
+        cur.x = ox + x;
+        cur.y = oy + y;
+        face_arc_line(ctx, &prev, &cur, color, width, opa, dash, dash);
+        prev = cur;
+    }
+}
+
+/* One caption drawn straight by the callback (no widget per caption: the
+ * LVGL heap is 32 KB). `align` centres or left-aligns inside the box. */
+static void face_arc_caption(lv_draw_ctx_t *ctx, lv_coord_t x1, lv_coord_t y1,
+                             lv_coord_t x2, lv_coord_t y2, const char *txt,
+                             lv_text_align_t align, uint32_t color)
+{
+    lv_draw_label_dsc_t d;
+    lv_draw_label_dsc_init(&d);
+    d.font = FACE_FONT_TINY;
+    d.color = lv_color_hex(color);
+    d.align = align;
+    lv_area_t a;
+    a.x1 = x1;
+    a.y1 = y1;
+    a.x2 = x2;
+    a.y2 = y2;
+    lv_draw_label(ctx, &d, &a, txt, NULL);
+}
+
+/* A tick caption centred on its tick, clamped inside the panel (the spec
+ * clamps to [26, 454] on a 6 px font; here the clamp is the measured width
+ * plus a 4 px margin). The spec's baseline is y=62: the M8 base_line is 2 from
+ * the bottom of its 10 px line box, so the box top is 52 + 2 = 54. */
+static void face_arc_tick_label(lv_draw_ctx_t *ctx, lv_coord_t ox,
+                                lv_coord_t oy, lv_coord_t x, const char *txt,
+                                uint32_t color)
+{
+    lv_point_t sz;
+    lv_txt_get_size(&sz, txt, FACE_FONT_TINY, 0, 0, LV_COORD_MAX,
+                    LV_TEXT_FLAG_NONE);
+    lv_coord_t cx = x + ox;
+    if (cx < sz.x / 2 + 4) {
+        cx = sz.x / 2 + 4;
+    }
+    if (cx > FACE_PANEL_W - sz.x / 2 - 4) {
+        cx = FACE_PANEL_W - sz.x / 2 - 4;
+    }
+    face_arc_caption(ctx, cx - sz.x / 2 - 2, oy + FACE_ARC_BASE + 2,
+                     cx + sz.x / 2 + 2, oy + FACE_ARC_BASE + 12, txt,
+                     LV_TEXT_ALIGN_CENTER, color);
+}
+
+/* A filled circle with an optional border (the sun glow, the sun dot, the
+ * tick dots). */
+static void face_arc_disc(lv_draw_ctx_t *ctx, lv_coord_t cx, lv_coord_t cy,
+                          lv_coord_t r, lv_color_t bg, lv_opa_t opa,
+                          lv_color_t border, lv_coord_t border_w)
+{
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.radius = LV_RADIUS_CIRCLE;
+    d.bg_color = bg;
+    d.bg_opa = opa;
+    d.border_color = border;
+    d.border_width = border_w;
+    d.border_opa = (border_w > 0) ? LV_OPA_COVER : LV_OPA_TRANSP;
+    lv_area_t a;
+    a.x1 = cx - r;
+    a.y1 = cy - r;
+    a.x2 = cx + r;
+    a.y2 = cy + r;
+    lv_draw_rect(ctx, &d, &a);
+}
+
+/* Whether `now` is on the visible part of the arc: [Fajr, Isha]. */
+static bool face_sun_visible(uint32_t now)
+{
+    return s_arc_ok && now >= s_arc_fajr && now <= s_arc_isha;
+}
+
+/* The arc strip's LV_EVENT_DRAW_MAIN: everything the spec draws inside the
+ * 480x66 SVG (tools/face1.html:439-464), in paint order. */
+static void face_arc_draw(lv_event_t *e)
+{
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+    lv_obj_t *obj = lv_event_get_target(e);
+    lv_area_t coords;
+    lv_obj_get_coords(obj, &coords);
+    const lv_coord_t ox = coords.x1;
+    const lv_coord_t oy = coords.y1;
+
+    /* The horizon line: x 12..468 at y=52, 1 px #26355A. */
+    {
+        lv_point_t a, b;
+        a.x = ox + 12;
+        a.y = oy + FACE_ARC_BASE;
+        b.x = ox + FACE_PANEL_W - 12;
+        b.y = oy + FACE_ARC_BASE;
+        face_arc_line(ctx, &a, &b, lv_color_hex(FACE_COLOR_LINE), 1,
+                      LV_OPA_COVER, 0, 0);
+    }
+
+    if (!s_arc_ok) {
+        face_arc_caption(ctx, ox + 20, oy + 30, ox + FACE_PANEL_W - 20,
+                         oy + 40, "NIGHT \u2022 SUN BELOW HORIZON",
+                         LV_TEXT_ALIGN_CENTER, FACE_COLOR_SLATE);
+        return;
+    }
+
+    /* Zawal guard band (#zawalBand): y 9..52, magenta, behind the arc. The
+     * SVG's diagonal hatch is not expressible here: a translucent tint with a
+     * 1 px magenta outline (deviation 4). */
+    if (s_arc_zawal_ok) {
+        lv_coord_t xa, ya, xb, yb;
+        face_arc_point(face_arc_t(s_arc_zawal), &xa, &ya);
+        face_arc_point(face_arc_t(s_arc_dhuhr), &xb, &yb);
+        (void)ya;
+        (void)yb;
+        lv_coord_t w = xb - xa;
+        if (w < 4) {
+            w = 4;
+        }
+        lv_draw_rect_dsc_t d;
+        lv_draw_rect_dsc_init(&d);
+        d.radius = 2;
+        d.bg_color = lv_color_hex(FACE_COLOR_MAGENTA);
+        d.bg_opa = 40;
+        d.border_color = lv_color_hex(FACE_COLOR_MAGENTA);
+        d.border_width = 1;
+        d.border_opa = 110;
+        lv_area_t a;
+        a.x1 = ox + xa;
+        a.y1 = oy + FACE_ARC_BAND_Y;
+        a.x2 = ox + xa + w - 1;
+        a.y2 = oy + FACE_ARC_BAND_Y + FACE_ARC_BAND_H - 1;
+        lv_draw_rect(ctx, &d, &a);
+    }
+
+    /* #arcBase: the full Fajr -> Isha arc, 2 px, the five-stop gradient. */
+    {
+        lv_coord_t x, y;
+        face_arc_point(0.0f, &x, &y);
+        lv_point_t prev;
+        prev.x = ox + x;
+        prev.y = oy + y;
+        for (unsigned i = 1; i <= FACE_ARC_STEPS; i++) {
+            const float t = (float)i / (float)FACE_ARC_STEPS;
+            face_arc_point(t, &x, &y);
+            lv_point_t cur;
+            cur.x = ox + x;
+            cur.y = oy + y;
+            lv_opa_t opa;
+            const lv_color_t col =
+                face_arc_grad(t - 0.5f / (float)FACE_ARC_STEPS, &opa);
+            face_arc_line(ctx, &prev, &cur, col, 2, opa, 0, 0);
+            prev = cur;
+        }
+    }
+
+    /* #arcTwiL / #arcTwiR: Fajr -> sunrise and sunset -> Isha, pale, 2 px,
+     * "3 3" dashes at .7 opacity. */
+    face_arc_polyline(ctx, ox, oy, 0.0f, face_arc_t(s_arc_sunrise), 16,
+                      lv_color_hex(FACE_COLOR_TWILIGHT), 2, 178, 3);
+    face_arc_polyline(ctx, ox, oy, face_arc_t(s_arc_sunset), 1.0f, 16,
+                      lv_color_hex(FACE_COLOR_TWILIGHT), 2, 178, 3);
+
+    /* #arcDone: the part of the arc the sun has passed, white at .45. */
+    const bool vis = face_sun_visible(s_now_tod);
+    if (vis) {
+        face_arc_polyline(ctx, ox, oy, 0.0f, face_arc_t(s_now_tod), 20,
+                          lv_color_hex(FACE_COLOR_PAPER), 2, 115, 0);
+    }
+
+    /* The four ticks: drop line, dot, caption. */
+    {
+        const struct {
+            uint32_t    at;
+            const char *label;
+            uint32_t    color;
+        } ticks[4] = {
+            {s_arc_fajr,    "FAJR",    FACE_COLOR_TWILIGHT},
+            {s_arc_sunrise, "SUNRISE", FACE_COLOR_SUNSET_STOP},
+            {s_arc_sunset,  "SUNSET",  FACE_COLOR_MAGENTA},
+            {s_arc_isha,    "ISHA",    FACE_COLOR_TWILIGHT},
+        };
+        for (unsigned i = 0; i < 4u; i++) {
+            lv_coord_t x, y;
+            face_arc_point(face_arc_t(ticks[i].at), &x, &y);
+            lv_point_t a, b;
+            a.x = ox + x;
+            a.y = oy + y + 4;
+            b.x = ox + x;
+            b.y = oy + FACE_ARC_BASE;
+            face_arc_line(ctx, &a, &b, lv_color_hex(FACE_COLOR_LINE2), 1,
+                          LV_OPA_COVER, 2, 2);
+            face_arc_disc(ctx, ox + x, oy + y, 2, lv_color_hex(FACE_COLOR_BG),
+                          LV_OPA_COVER, lv_color_hex(ticks[i].color), 1);
+            face_arc_tick_label(ctx, ox, oy, x, ticks[i].label,
+                                ticks[i].color);
+        }
+    }
+
+    /* #zawalLab: the permanent caption at the top centre, #FF8FC0. */
+    face_arc_caption(ctx, ox, oy, ox + FACE_PANEL_W - 1, oy + 11,
+                     "ZAWAL \u2022 NO PRAYER", LV_TEXT_ALIGN_CENTER,
+                     FACE_COLOR_WARN);
+
+    if (vis) {
+        lv_coord_t sx, sy;
+        face_arc_point(face_arc_t(s_now_tod), &sx, &sy);
+        const bool below = (s_now_tod < s_arc_sunrise) ||
+                           (s_now_tod > s_arc_sunset);
+        /* #sunGlow (r=14, pale in twilight, warm in daylight) and #sunDot
+         * (r=5, white in twilight, #FFF3D0 in daylight). */
+        face_arc_disc(ctx, ox + sx, oy + sy, 14,
+                      lv_color_hex(below ? FACE_COLOR_TWILIGHT
+                                         : FACE_COLOR_GOLD),
+                      (lv_opa_t)(below ? 48 : 96), lv_color_hex(FACE_COLOR_BG),
+                      0);
+        face_arc_disc(ctx, ox + sx, oy + sy, 5,
+                      lv_color_hex(below ? 0xFFFFFFu : FACE_COLOR_SUN_WARM),
+                      LV_OPA_COVER,
+                      lv_color_hex(below ? FACE_COLOR_TWILIGHT
+                                         : FACE_COLOR_GOLD), 2);
+        if (below) {
+            /* #twiLab: "TWILIGHT" beside the sun, clamped like the spec
+             * (x 10..410, y 11..50). */
+            lv_coord_t tx = sx + 9;
+            lv_coord_t ty = sy - 8;
+            if (tx < 10) {
+                tx = 10;
+            }
+            if (tx > 410) {
+                tx = 410;
+            }
+            if (ty < 11) {
+                ty = 11;
+            }
+            if (ty > 50) {
+                ty = 50;
+            }
+            face_arc_caption(ctx, ox + tx, oy + ty, ox + tx + 56,
+                             oy + ty + 10, "TWILIGHT", LV_TEXT_ALIGN_LEFT,
+                             FACE_COLOR_TWILIGHT);
+        }
+    } else {
+        /* #nightLab: centred at x=240, y=34 (the box 30..40 for M8). */
+        face_arc_caption(ctx, ox + 20, oy + 30, ox + FACE_PANEL_W - 20,
+                         oy + 40, "NIGHT \u2022 SUN BELOW HORIZON",
+                         LV_TEXT_ALIGN_CENTER, FACE_COLOR_SLATE);
+    }
+}
+
+/* --- The moon block ------------------------------------------------------- */
+
+/* The moon disc's LV_EVENT_DRAW_MAIN (tools/face1.html:478-484), the same
+ * custom-draw pattern as the sun arc: one object, no canvas, no mask.
+ *
+ * Paint order: the SVG's dark disc (#16203A, 1 px #2C3C60 rim), then the lit
+ * region #E8F0FF row by row.
+ *
+ * TERMINATOR MATH. The spec's moonPath(k, wax) is two elliptical arcs: the
+ * outer limb on the lit side (radius r) and the terminator, a half-ellipse of
+ * vertical radius r and horizontal semi-axis a = |2k - 1| * r, whose sweep
+ * flag flips at k = 0.5. |2k - 1| is |cos(theta)|: theta = 2 pi age / syn is
+ * the phase angle and k = (1 - cos theta) / 2. In closed form, for scanline
+ * dy (u = dy / r):
+ *
+ *   limb(dy)     = r * sqrt(1 - u^2)              the lit side's outer edge
+ *   xoff(dy)     = sgn * a * sqrt(1 - u^2)        the terminator, from cx
+ *   sgn          = +1 while k <= 0.5 (the ellipse bulges TOWARDS the lit side,
+ *                  so the lit region is the thin crescent between the two)
+ *                  -1 while k > 0.5  (it bulges AWAY: gibbous, lit region is
+ *                  the limb plus that bulge)
+ *   k = 0.5 -> a = 0 -> xoff = 0: the straight diameter (first/last quarter)
+ *   k = 1   -> a = r, sgn = -1 -> xoff = -limb: the full row, a full disc
+ *
+ * SIDE RULE: waxing (age < syn / 2) is lit on the RIGHT, waning on the LEFT;
+ * the waning disc is the waxing one mirrored about the vertical axis.
+ *
+ *   waxing   lit span = [cx + xoff(dy) , cx + limb(dy)]
+ *   waning   lit span = [cx - limb(dy) , cx - xoff(dy)]
+ *
+ * A whole lit circle with a background-coloured ellipse punched out of it --
+ * the obvious reading of "filled disc + terminator ellipse" -- is NOT this
+ * shape: it leaves a lit sliver on BOTH limbs at every phase. Drawing the lit
+ * span per row is exact for crescent, quarter, gibbous and full, costs
+ * 2 * FACE_MOON_R + 1 = 43 one-pixel lv_draw_rect calls on the stack and
+ * allocates nothing. It runs only when the object is invalidated, and
+ * face_moon_update() invalidates it only when the local date moves. */
+static void face_moon_draw(lv_event_t *e)
+{
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+    lv_obj_t *obj = lv_event_get_target(e);
+    lv_area_t coords;
+    lv_obj_get_coords(obj, &coords);
+    const lv_coord_t cx = coords.x1 + FACE_MOON_C;
+    const lv_coord_t cy = coords.y1 + FACE_MOON_C;
+
+    /* The disc: dark fill with the 1 px rim (reuses the arc's disc helper). */
+    face_arc_disc(ctx, cx, cy, FACE_MOON_R,
+                  lv_color_hex(FACE_COLOR_MOON_DARK), LV_OPA_COVER,
+                  lv_color_hex(FACE_COLOR_MOON_EDGE), 1);
+
+    if (!s_moon_valid) {
+        return;  /* before the first date: the dark disc alone, no lit part */
+    }
+
+    const double r = (double)FACE_MOON_R;
+    const double a = fabs(2.0 * (double)s_moon_k - 1.0) * r;
+    const double sgn = (s_moon_k > 0.5f) ? -1.0 : 1.0;
+
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.radius = 0;
+    d.bg_color = lv_color_hex(FACE_COLOR_MOON_LIT);
+    d.bg_opa = LV_OPA_COVER;
+    d.border_width = 0;
+
+    for (lv_coord_t dy = -FACE_MOON_R; dy <= FACE_MOON_R; dy++) {
+        const double u = (double)dy / r;
+        const double f = sqrt(1.0 - u * u);   /* both axes share this factor */
+        const lv_coord_t limb = (lv_coord_t)floor(r * f);
+        const lv_coord_t off = (lv_coord_t)lround(sgn * a * f);
+        lv_coord_t x1, x2;
+        if (s_moon_wax) {
+            x1 = cx + off;
+            x2 = cx + limb;
+        } else {
+            x1 = cx - limb;
+            x2 = cx - off;
+        }
+        if (x1 < cx - FACE_MOON_R) {
+            x1 = cx - FACE_MOON_R;
+        }
+        if (x2 > cx + FACE_MOON_R) {
+            x2 = cx + FACE_MOON_R;
+        }
+        if (x2 <= x1) {
+            continue;  /* new moon (and the clamped rim): nothing to light */
+        }
+        lv_area_t row;
+        row.x1 = x1;
+        row.y1 = cy + dy;
+        row.x2 = x2;
+        row.y2 = cy + dy;
+        lv_draw_rect(ctx, &d, &row);
+    }
+}
+
+/* The spec's moonInfo(iso) (tools/face1.html:938-942): synodic age from a
+ * Julian day number, illuminated fraction k = (1 - cos(2 pi age / syn)) / 2,
+ * waxing while age < syn / 2, eight phase names, "Day <n> of 29". The spec's
+ * julian() is the JD at 0h UT; the integer JDN here is the JD at noon UT --
+ * half a day of phase, invisible on a percentage and a day counter. Static
+ * (not a service): this is a dial, not an astronomy claim; the Hijri date
+ * still comes from the snapshot. Recomputed only when the local date moves. */
+static void face_moon_update(int year, int month, int day)
+{
+    if (year < 1900 || year > 2200 || month < 1 || month > 12 ||
+        day < 1 || day > 31) {
+        return;
+    }
+    const uint32_t ymd = (uint32_t)year * 10000u + (uint32_t)month * 100u +
+                         (uint32_t)day;
+    if (ymd == s_moon_ymd) {
+        return;
+    }
+    s_moon_ymd = ymd;
+
+    static const char *const names[8] = {
+        "NEW MOON", "WAXING CRESCENT", "FIRST QUARTER", "WAXING GIBBOUS",
+        "FULL MOON", "WANING GIBBOUS", "LAST QUARTER", "WANING CRESCENT",
+    };
+    const int a = (14 - month) / 12;
+    const int yy = year + 4800 - a;
+    const int mm = month + 12 * a - 3;
+    const long jdn = (long)day + (153L * (long)mm + 2L) / 5L + 365L * (long)yy +
+                     (long)yy / 4L - (long)yy / 100L + (long)yy / 400L -
+                     32045L;
+    const double syn = 29.530588853;
+    double age = fmod((double)jdn - 2451550.1, syn);
+    if (age < 0.0) {
+        age += syn;
+    }
+    const double k = (1.0 - cos(2.0 * 3.14159265358979 * age / syn)) / 2.0;
+    const int pct = (int)(k * 100.0 + 0.5);
+    const unsigned idx = (unsigned)((age / syn) * 8.0 + 0.5) % 8u;
+    const int mday = (int)age + 1;
+
+    /* The disc's shape, for face_moon_draw(): the illuminated fraction and the
+     * spec's side rule (waxing = lit on the right, age < syn / 2). */
+    s_moon_k = (float)k;
+    s_moon_wax = (age < syn / 2.0);
+    s_moon_valid = true;
+
+    char buf[FACE_MOON_PCT_MAX];
+    snprintf(buf, sizeof buf, "Moon: #%06X %d%%#",
+             (unsigned)FACE_COLOR_GOLD, pct);
+    face_set_text(s_moon_l1, s_moon_l1_text, sizeof s_moon_l1_text, buf);
+    face_set_text(s_moon_l2, s_moon_l2_text, sizeof s_moon_l2_text,
+                  names[idx]);
+    snprintf(buf, sizeof buf, "Day %d of 29", mday);
+    face_set_text(s_moon_l3, s_moon_l3_text, sizeof s_moon_l3_text, buf);
+    /* No widget state to set: the disc is drawn by its own callback, so one
+     * invalidation repaints it with the new k / wax. */
+    if (s_moon_dial != NULL) {
+        lv_obj_invalidate(s_moon_dial);
+    }
+}
+
+/* --- The clock block ------------------------------------------------------ */
+
+/* Place the three clock labels for the strings just written: HH:MM at the
+ * left of the row, then the seconds and the meridiem each after the previous
+ * text with the spec's gaps, on the HH:MM baseline. Widths are measured with
+ * lv_txt_get_size() -- the same call lv_label_refr_text() makes -- so the
+ * seconds never overlap the minutes when the hour widens ("9:05" -> "10:05")
+ * and the baseline is derived from the font tables, not eyeballed. */
+static void face_clock_place(void)
+{
+    lv_point_t sz_hm, sz_ss;
+    lv_txt_get_size(&sz_hm, s_hm_text, FACE_FONT_CLOCK, 0, 0, LV_COORD_MAX,
+                    LV_TEXT_FLAG_NONE);
+    lv_txt_get_size(&sz_ss, s_ss_text, FACE_FONT_SEC, 0, 0, LV_COORD_MAX,
+                    LV_TEXT_FLAG_NONE);
+    const lv_coord_t ss_x = (lv_coord_t)(FACE_CLOCK_X + sz_hm.x +
+                                         FACE_CLOCK_SS_GAP);
+    const lv_coord_t ap_x = (lv_coord_t)(ss_x + sz_ss.x +
+                                         FACE_CLOCK_AP_GAP);
+    lv_obj_align(s_clock_hm, LV_ALIGN_TOP_LEFT, FACE_CLOCK_X,
+                 FACE_CLOCK_HM_Y);
+    lv_obj_align(s_clock_ss, LV_ALIGN_TOP_LEFT, ss_x,
+                 FACE_CLOCK_HM_Y + FACE_CLOCK_SS_DY);
+    lv_obj_align(s_clock_ap, LV_ALIGN_TOP_LEFT, ap_x,
+                 FACE_CLOCK_HM_Y + FACE_CLOCK_AP_DY);
+}
+
+/* The clock's own formatting (tools/face1.html:899-901): 12-hour hour
+ * without a leading zero, %02u minutes, %02u seconds, AM/PM. strftime is
+ * used -- not a printf of the struct tm fields -- because the C library's
+ * own formatter is the one that knows the ranges (%I is the 12-hour hour,
+ * %p the locale's AM/PM) and it keeps -Wformat-truncation quiet. */
+static bool face_clock_format(const struct tm *local, char *hm, size_t hm_sz,
+                              char *ss, size_t ss_sz, char *ap, size_t ap_sz)
+{
+    if (strftime(hm, hm_sz, "%I:%M", local) == 0 ||
+        strftime(ss, ss_sz, "%S", local) == 0 ||
+        strftime(ap, ap_sz, "%p", local) == 0) {
+        return false;
+    }
+    if (hm[0] == '0') {          /* "%I" zero-pads; the spec does not */
+        memmove(hm, hm + 1, strlen(hm));
+    }
+    return true;
+}
+
+/* --- Applying the derived state to the widgets ---------------------------- */
+
+/* The status pill's state colours (.p-status.elapsed / .countdown / .zawal /
+ * .iqamah and the badge's), from the spec's rgba() values blended over the
+ * navy (see the FACE_COLOR_PILL_* table). Restyled only when the state moved. */
+static void face_apply_pill(face_status_mode_t mode)
+{
+    if (s_pill_mode_set && mode == s_pill_mode) {
+        return;
+    }
+    s_pill_mode = mode;
+    s_pill_mode_set = true;
+
+    uint32_t bg = FACE_COLOR_PILL_BG;
+    uint32_t edge = FACE_COLOR_LINE;
+    uint32_t bbg = FACE_COLOR_BADGE_BG;
+    uint32_t bfg = FACE_COLOR_MUTED;
+    switch (mode) {
+    case FACE_ST_ELAPSED:
+        bg = FACE_COLOR_PILL_ELAPSED_BG;
+        edge = FACE_COLOR_PILL_ELAPSED_EDGE;
+        bbg = FACE_COLOR_BADGE_ELAPSED_BG;
+        bfg = FACE_COLOR_GREEN;
+        break;
+    case FACE_ST_COUNTDOWN:
+        bg = FACE_COLOR_PILL_COUNT_BG;
+        edge = FACE_COLOR_PILL_COUNT_EDGE;
+        bbg = FACE_COLOR_BADGE_COUNT_BG;
+        bfg = FACE_COLOR_GOLD;
+        break;
+    case FACE_ST_ZAWAL:
+        bg = FACE_COLOR_PILL_ZAWAL_BG;
+        edge = FACE_COLOR_PILL_ZAWAL_EDGE;
+        bbg = FACE_COLOR_BADGE_ZAWAL_BG;
+        bfg = FACE_COLOR_WARN;
+        break;
+    case FACE_ST_IQAMAH:
+        bg = FACE_COLOR_PILL_IQAMAH_BG;
+        edge = FACE_COLOR_PILL_IQAMAH_EDGE;
+        bbg = FACE_COLOR_BADGE_IQAMAH_BG;
+        bfg = FACE_COLOR_CYAN;
+        break;
+    default:
+        break;
+    }
+    lv_obj_set_style_bg_color(s_pill, lv_color_hex(bg), LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_pill, lv_color_hex(edge), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_badge, lv_color_hex(bbg), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_badge, lv_color_hex(bfg), LV_PART_MAIN);
+}
+
+/* The Zawal pill sits after the header's left group (.p-head gap 7), which is
+ * the brand and -- when a location is configured -- the place name. Clamped so
+ * its right edge never crosses the slot's end (7 px before the measured
+ * sunrise label): a long place name cannot push the pill over the sun times. */
+static void face_header_pill_place(void)
+{
+    if (s_zawal_pill == NULL) {
+        return;
+    }
+    const lv_coord_t place_x = FACE_PAD_X + s_brand_w + FACE_HEAD_GAP;
+    lv_coord_t x = place_x;
+    if (s_place_shown && s_place_w > 0) {
+        x += s_place_w + FACE_HEAD_GAP;
+    }
+    const lv_coord_t limit = place_x + s_place_slot_w;
+    if (x + s_zawal_w > limit) {
+        x = limit - s_zawal_w;
+    }
+    if (x < place_x) {
+        x = place_x;
+    }
+    lv_obj_align(s_zawal_pill, LV_ALIGN_TOP_LEFT, x, 5);
+}
+
+/* Show or hide the header's Zawal pill (.p-zawal, shown only while the
+ * zawal guard is open). */
+static void face_apply_zawal_pill(bool show)
+{
+    if (s_zawal_pill == NULL || show == s_zawal_shown) {
+        return;
+    }
+    s_zawal_shown = show;
+    if (show) {
+        face_header_pill_place();
+        lv_obj_clear_flag(s_zawal_pill, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_zawal_pill, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* The five cards, from the derived status (tools/face1.html:1308-1324):
+ *   active  the running prayer (gold -> amber gradient, dark text)
+ *   next    the segment's next prayer (gold edge, gold name)
+ *   past    the window has ended (dimmed)
+ *   iqsoon  a pending jamat's card (cyan edge)
+ * In the start-only deck the secondary label carries the state word
+ * (now / next / done / later). Restyled only when a card's bits moved. */
+static void face_apply_cards(const face_status_t *st)
+{
+    uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
+    uint32_t end[SVC_CONFIG_PRAYER_COUNT];
+    face_adhan_and_end(adhan, end);
+    const bool zawal = (st->mode == FACE_ST_ZAWAL);
+    const bool none = (st->mode == FACE_ST_NONE);
+    const bool iqamah = (s_layout_mode == UI_FACE_IQAMAH);
+
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        const bool active = !none && !zawal && (st->seg_active == (int)i);
+        const bool nextp  = !none && !zawal && (st->seg_next == (int)i) &&
+                            !active;
+        const bool past   = !none && s_now_ok && s_times_ok &&
+                            (s_now_tod >= end[i]);
+        const bool iqsoon = (st->mode == FACE_ST_IQAMAH) &&
+                            (st->pending_p == (int)i);
+
+        uint8_t bits = 0;
+        if (active) {
+            bits |= FACE_CARD_BIT_ACTIVE;
+        }
+        if (nextp) {
+            bits |= FACE_CARD_BIT_NEXT;
+        }
+        if (past && !active) {
+            bits |= FACE_CARD_BIT_PAST;
+        }
+        if (iqamah) {
+            bits |= FACE_CARD_BIT_IQAMAH;
+        }
+        if (iqsoon) {
+            bits |= FACE_CARD_BIT_IQSOON;
+        }
+        if (iqamah && s_jamat_ok[i]) {
+            bits |= FACE_CARD_BIT_JAMAT;
+        }
+        if (s_card_state_set && s_card_state[i] == bits) {
+            continue;
+        }
+        s_card_state[i] = bits;
+
+        uint32_t bg = FACE_COLOR_CARD_BG;
+        uint32_t grad = FACE_COLOR_CARD_BG;
+        uint32_t edge = FACE_COLOR_LINE;
+        uint32_t name_col = FACE_COLOR_MUTED;
+        uint32_t prim_col = FACE_COLOR_PAPER;
+        uint32_t sec_col = FACE_COLOR_SLATE;
+        lv_coord_t bw = FACE_CARD_BORDER_REST;
+        bool is_grad = false;
+
+        if (active) {
+            bg = FACE_COLOR_GOLD;
+            grad = FACE_COLOR_AMBER;
+            edge = FACE_COLOR_GOLD;
+            name_col = FACE_COLOR_DARK_TEXT;
+            prim_col = FACE_COLOR_DARK_TEXT;
+            sec_col = FACE_COLOR_DARK_TEXT;
+            is_grad = true;
+        } else if (nextp) {
+            bg = FACE_COLOR_CARD_NEXT_BG;
+            edge = FACE_COLOR_GOLD;
+            name_col = FACE_COLOR_GOLD;
+            bw = FACE_CARD_BORDER_HI;
+        } else if (past) {
+            name_col = FACE_COLOR_SLATE;
+            prim_col = FACE_COLOR_MUTED;
+            sec_col = FACE_COLOR_SLATE;
+        }
+        if (iqamah) {
+            /* The jamat is the primary row: cyan when set, slate when unset
+             * or rejected (the spec's .iq .v.unset). */
+            prim_col = active ? FACE_COLOR_DARK_TEXT
+                              : (s_jamat_ok[i] ? FACE_COLOR_CYAN
+                                               : FACE_COLOR_SLATE);
+            sec_col = active ? FACE_COLOR_DARK_TEXT : FACE_COLOR_MUTED;
+        }
+        if (iqsoon && !active) {
+            edge = FACE_COLOR_CYAN;
+            bw = FACE_CARD_BORDER_HI;
+        }
+
+        lv_obj_set_style_bg_color(s_card[i], lv_color_hex(bg), LV_PART_MAIN);
+        lv_obj_set_style_bg_grad_color(s_card[i], lv_color_hex(grad),
+                                       LV_PART_MAIN);
+        lv_obj_set_style_bg_grad_dir(s_card[i],
+                                     is_grad ? LV_GRAD_DIR_VER
+                                             : LV_GRAD_DIR_NONE,
+                                     LV_PART_MAIN);
+        lv_obj_set_style_border_color(s_card[i], lv_color_hex(edge),
+                                      LV_PART_MAIN);
+        lv_obj_set_style_border_width(s_card[i], bw, LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_card_name[i], lv_color_hex(name_col),
+                                    LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_card_prim[i], lv_color_hex(prim_col),
+                                    LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_card_sec[i], lv_color_hex(sec_col),
+                                    LV_PART_MAIN);
+
+        if (!iqamah) {
+            const char *word;
+            if (none) {
+                word = FACE_BADGE_PLACEHOLDER;
+            } else if (active) {
+                word = "now";
+            } else if (nextp) {
+                word = "next";
+            } else if (past) {
+                word = "done";
+            } else {
+                word = "later";
+            }
+            face_set_text(s_card_sec[i], s_card_sec_text[i],
+                          sizeof s_card_sec_text[i], word);
+        }
+    }
+    s_card_state_set = true;
+}
+
+/* Restyle the deck for `mode`: the deck height (54 start-only / 62 iqamah,
+ * tools/face1.html:958-961), the primary label's font (M24 / M16), the
+ * secondary label's font (M8 state word / M14 start row) and the three row
+ * offsets inside a card. The card text caches are cleared so the next
+ * face_apply_times() / face_apply_cards() writes through, and the card-state
+ * cache is cleared so every card is restyled. Called from init (an iqamah
+ * boot) and from update_prayers when the degrade flips the deck. */
 static void face_apply_layout_mode(ui_face_mode_t mode)
 {
     if (mode == s_layout_mode) {
         return;
     }
     s_layout_mode = mode;
-    const bool iqamah = (mode == UI_FACE_IQAMAH);
+    const bool iq = (mode == UI_FACE_IQAMAH);
+
+    lv_obj_set_height(s_deck, iq ? FACE_DECK_H_IQ : FACE_DECK_H_START);
 
     for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        if (s_card_name[i] == NULL || s_card_time[i] == NULL ||
-            s_card_sub[i] == NULL) {
-            continue;
-        }
+        lv_obj_set_style_text_font(s_card_prim[i],
+                                   iq ? FACE_FONT_TIME : FACE_FONT_CARD,
+                                   LV_PART_MAIN);
+        lv_obj_set_style_text_font(s_card_sec[i],
+                                   iq ? FACE_FONT_BODY : FACE_FONT_TINY,
+                                   LV_PART_MAIN);
         lv_obj_align(s_card_name[i], LV_ALIGN_TOP_MID, 0,
-                     iqamah ? FACE_CARD_NAME_Y_IQAMAH : s_adhan_name_y);
-        lv_obj_align(s_card_time[i], LV_ALIGN_TOP_MID, 0,
-                     iqamah ? FACE_CARD_JAMAT_Y : s_adhan_time_y);
-        if (iqamah) {
-            lv_obj_clear_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
-        }
+                     iq ? FACE_CARD_NAME_Y_IQ : FACE_CARD_NAME_Y_START);
+        lv_obj_align(s_card_prim[i], LV_ALIGN_TOP_MID, 0,
+                     iq ? FACE_CARD_PRIM_Y_IQ : FACE_CARD_PRIM_Y_START);
+        lv_obj_align(s_card_sec[i], LV_ALIGN_TOP_MID, 0,
+                     iq ? FACE_CARD_SEC_Y_IQ : FACE_CARD_SEC_Y_START);
+        s_card_prim_text[i][0] = '\0';
+        s_card_sec_text[i][0] = '\0';
     }
+    s_card_state_set = false;
 }
 
-/* The cards and the Hijri date, from the held snapshot. A sentinel anywhere
- * leaves that label on "--:--": the payload's UINT32_MAX is never rendered as a
- * time. Both layouts print 12-hour H:MM AM/PM, the clock's own convention:
- * UI_FACE_ADHAN the adhan (Montserrat 16, centred with the name), UI_FACE_IQAMAH
- * the jamat (Montserrat 16) over the adhan (Montserrat 14, dim). A jamat that is
- * unset or fails face_jamat_valid() is treated the same way -- never drawn,
- * never an anchor -- and the card falls back to the adhan in its primary row
- * with the secondary row hidden, so a rejected jamat can never read as a prayer
- * time. */
+/* Write the snapshot's own values onto the widgets: the card times, the
+ * header's sunrise / sunset lines, the footer's Sehri end / Iftar, the Hijri
+ * line, and the arc geometry. Nothing is re-derived here: a sentinel or an
+ * empty window leaves the "--" / placeholder text. */
 static void face_apply_times(void)
 {
     uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
     uint32_t end[SVC_CONFIG_PRAYER_COUNT];
     face_adhan_and_end(adhan, end);
-    const bool iqamah = (s_layout_mode == UI_FACE_IQAMAH);
+    const bool iq = (s_layout_mode == UI_FACE_IQAMAH);
 
     for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        char buf[FACE_TIME_TEXT_MAX];
+        s_jamat_ok[i] = iq && s_times_ok && face_jamat_valid(i, adhan, end);
 
-        const bool jamat_ok = iqamah && s_times_ok &&
-                              face_jamat_valid(i, adhan, end);
-        const uint32_t primary = jamat_ok ? s_times.jamat_sec[i] : adhan[i];
-        if (s_times_ok && face_time_set(primary)) {
-            face_format_hhmm12(primary, buf, sizeof buf);
-        } else {
-            snprintf(buf, sizeof buf, FACE_CARD_PLACEHOLDER);
-        }
-        face_set_text(s_card_time[i], s_card_time_text[i],
-                      sizeof s_card_time_text[i], buf);
-
-        /* The small adhan line: in UI_FACE_IQAMAH it is shown only under a
-           valid jamat (a fallback card already shows the adhan in its primary
-           row, so the duplicate row is hidden). The text is kept in step with
-           the snapshot even while hidden: a degrade and its reverse then show
-           the current time at once, and the compare makes a hidden write cost
-           nothing. */
-        if (s_times_ok && face_time_set(adhan[i])) {
-            face_format_hhmm12(adhan[i], buf, sizeof buf);
-        } else {
-            snprintf(buf, sizeof buf, FACE_CARD_PLACEHOLDER);
-        }
-        face_set_text(s_card_sub[i], s_card_sub_text[i],
-                      sizeof s_card_sub_text[i], buf);
-        if (iqamah) {
-            if (jamat_ok) {
-                lv_obj_clear_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+        char buf[FACE_CARD_TEXT_MAX];
+        if (iq) {
+            /* Iqamah deck: the jamat is the primary row ("--" when unset or
+             * rejected), the adhan the "start <t>" row beneath it. */
+            if (s_jamat_ok[i]) {
+                face_format_hm12(s_times.jamat_sec[i], buf, sizeof buf);
             } else {
-                lv_obj_add_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
+                snprintf(buf, sizeof buf, FACE_HM_PLACEHOLDER);
             }
+            face_set_text(s_card_prim[i], s_card_prim_text[i],
+                          sizeof s_card_prim_text[i], buf);
+            if (s_times_ok && face_time_set(adhan[i])) {
+                char t[16];
+                face_format_hm12(adhan[i], t, sizeof t);
+                snprintf(buf, sizeof buf, "start %s", t);
+            } else {
+                snprintf(buf, sizeof buf, "start %s", FACE_HM_PLACEHOLDER);
+            }
+            face_set_text(s_card_sec[i], s_card_sec_text[i],
+                          sizeof s_card_sec_text[i], buf);
+        } else {
+            /* Start-only deck: the adhan is the big row; the secondary label
+             * is the state word, written by face_apply_cards(). */
+            if (s_times_ok && face_time_set(adhan[i])) {
+                face_format_hm12(adhan[i], buf, sizeof buf);
+            } else {
+                snprintf(buf, sizeof buf, FACE_HM_PLACEHOLDER);
+            }
+            face_set_text(s_card_prim[i], s_card_prim_text[i],
+                          sizeof s_card_prim_text[i], buf);
         }
     }
 
-    /* Hijri date: "<day> <short month> <year> AH" from the payload's own
-       fields -- the service fills them with svc_config_get_hijri_date() (offset
-       and calculation method applied, svc_prayer_engine_service.c:440-461) and
-       hijri_month_name_short() (svc_config/src/hijri_calendar.h) supplies
-       "Jumada I", "Dhul Hijjah", so the face carries no calendar table and
-       re-derives nothing. The name is copied into a NUL-terminated local first
-       so a payload that ever arrived without its terminator cannot run past the
-       16-byte field. An EMPTY name falls back to the numeric form
-       "<day>/<month>/<year> AH" and is logged once -- never a name-less
-       "17  1448 AH". A day/month outside its range, or year 0, leaves the
-       placeholder rather than a partial date. hbuf is sized for the worst case
-       of three unsigned ints and an unbounded name (10+1+15+1+10+3 = 40 bytes),
-       so -Wformat-truncation stays quiet; the real string is at most 22
-       characters ("17 Dhul Hijjah 1448 AH") and the numeric fallback at most 12
-       ("30/12/1448 AH"), both inside FACE_DATE_TEXT_MAX (asserted at its
-       declaration). */
+    /* Header: sunrise up, sunset down, 12-hour (tools/face1.html:1208-1210). */
+    char sbuf[32];
+    if (s_times_ok && face_time_set(s_times.sunrise_sec)) {
+        char t[16];
+        face_format_hhmm12(s_times.sunrise_sec, t, sizeof t);
+        snprintf(sbuf, sizeof sbuf, LV_SYMBOL_UP " %s", t);
+    } else {
+        snprintf(sbuf, sizeof sbuf, LV_SYMBOL_UP " %s", FACE_TIME_PLACEHOLDER);
+    }
+    face_set_text(s_sun_up, s_sun_up_text, sizeof s_sun_up_text, sbuf);
+    if (s_times_ok && face_time_set(s_times.sunset_sec)) {
+        char t[16];
+        face_format_hhmm12(s_times.sunset_sec, t, sizeof t);
+        snprintf(sbuf, sizeof sbuf, LV_SYMBOL_DOWN " %s", t);
+    } else {
+        snprintf(sbuf, sizeof sbuf, LV_SYMBOL_DOWN " %s",
+                 FACE_TIME_PLACEHOLDER);
+    }
+    face_set_text(s_sun_down, s_sun_down_text, sizeof s_sun_down_text, sbuf);
+
+    /* Footer: Sehri end (cyan) and Iftar = sunset (amber)
+     * (tools/face1.html:197-200, :1275). */
+    char sehri[16];
+    char iftar[16];
+    if (s_times_ok && face_time_set(s_times.sehri_end_sec)) {
+        face_format_hhmm12(s_times.sehri_end_sec, sehri, sizeof sehri);
+    } else {
+        snprintf(sehri, sizeof sehri, FACE_TIME_PLACEHOLDER);
+    }
+    if (s_times_ok && face_time_set(s_times.sunset_sec)) {
+        face_format_hhmm12(s_times.sunset_sec, iftar, sizeof iftar);
+    } else {
+        snprintf(iftar, sizeof iftar, FACE_TIME_PLACEHOLDER);
+    }
+    char mbuf[FACE_MEALS_MAX];
+    snprintf(mbuf, sizeof mbuf,
+             "Sehri end #%06X %s#  #%06X \u2022#  Iftar #%06X %s#",
+             (unsigned)FACE_COLOR_CYAN, sehri, (unsigned)FACE_COLOR_LINE2,
+             (unsigned)FACE_COLOR_AMBER, iftar);
+    face_set_text(s_meals, s_meals_text, sizeof s_meals_text, mbuf);
+
+    /* Hijri line under the clock: "<day> <month> <year> AH" with the year and
+     * "AH" in gold (tools/face1.html:471-474, :1217). The month is the
+     * snapshot's own name: the short form (it fits the 16-byte field whole --
+     * "Jumada II", "Dhul Hijjah"), falling back to the full name, then to the
+     * numeric form (logged once). Never a name-less date, never a partial
+     * one. */
     char hbuf[64];
     if (s_times_ok && s_times.hijri_year != 0 && s_times.hijri_day >= 1 &&
         s_times.hijri_day <= 30 && s_times.hijri_month >= 1 &&
@@ -1156,15 +1993,23 @@ static void face_apply_times(void)
         char month[sizeof s_times.hijri_month_name_short];
         memcpy(month, s_times.hijri_month_name_short, sizeof month);
         month[sizeof month - 1] = '\0';
+        if (month[0] == '\0') {
+            char mfull[sizeof s_times.hijri_month_name];
+            memcpy(mfull, s_times.hijri_month_name, sizeof mfull);
+            mfull[sizeof mfull - 1] = '\0';
+            memcpy(month, mfull, sizeof month);
+        }
         if (month[0] != '\0') {
-            snprintf(hbuf, sizeof hbuf, "%u %s %u AH",
+            snprintf(hbuf, sizeof hbuf, "%u %s #%06X %u AH#",
                      (unsigned)s_times.hijri_day, month,
+                     (unsigned)FACE_COLOR_GOLD,
                      (unsigned)s_times.hijri_year);
         } else {
-            snprintf(hbuf, sizeof hbuf, "%u/%u/%u AH",
+            snprintf(hbuf, sizeof hbuf, "%u/%u/%u #%06X AH#",
                      (unsigned)s_times.hijri_day,
                      (unsigned)s_times.hijri_month,
-                     (unsigned)s_times.hijri_year);
+                     (unsigned)s_times.hijri_year,
+                     (unsigned)FACE_COLOR_GOLD);
             if (!s_hijri_numeric_logged) {
                 s_hijri_numeric_logged = true;
                 ESP_LOGW(TAG, "hijri month name empty: showing numeric date "
@@ -1174,99 +2019,275 @@ static void face_apply_times(void)
     } else {
         snprintf(hbuf, sizeof hbuf, FACE_HIJRI_PLACEHOLDER);
     }
-    face_set_text(s_date_hijri, s_hijri_text, sizeof s_hijri_text, hbuf);
+    face_set_text(s_hijri, s_hijri_text, sizeof s_hijri_text, hbuf);
+
+    face_arc_prepare();
+    if (s_arc != NULL) {
+        lv_obj_invalidate(s_arc);
+    }
 }
 
-/* Show or hide one sensor chip. Hidden is the resting state for "no reading":
- * the chip is created hidden and only un-hidden by a value that passed the range
- * test, so an absent sensor draws nothing rather than a "0.0" or a "--". The
- * cache is cleared on every transition, so the first reading after a hidden
- * period is always drawn. */
-static void face_update_chip(lv_obj_t *chip, char *cache, size_t cache_sz,
-                             bool show, const char *text)
+/* Re-derive the status pill, badge, sub-line, card states, header Zawal pill
+ * and footer progress from what the face holds. Called from both update
+ * paths: the clock supplies the time, the payload supplies the rest, and
+ * either one arriving can change the answer. */
+static void face_refresh(void)
 {
-    if (chip == NULL) {
-        return;
-    }
-    const bool hidden = lv_obj_has_flag(chip, LV_OBJ_FLAG_HIDDEN);
+    face_status_t st;
+    char text[FACE_STATUS_MAX];
+    char sub[FACE_SUB_MAX];
+    char badge[FACE_BADGE_MAX];
 
-    if (!show) {
-        if (!hidden) {
-            lv_obj_add_flag(chip, LV_OBJ_FLAG_HIDDEN);
+    face_status_compute(&st, text, sizeof text, sub, sizeof sub, badge,
+                        sizeof badge);
+
+    face_set_text(s_badge, s_badge_text, sizeof s_badge_text, badge);
+    face_set_text(s_status, s_status_text, sizeof s_status_text, text);
+    face_set_text(s_sub, s_sub_text, sizeof s_sub_text, sub);
+    face_apply_pill(st.mode);
+    face_apply_zawal_pill(st.mode == FACE_ST_ZAWAL);
+    face_apply_cards(&st);
+
+    /* Footer: the running segment's progress and "<segment> <pct>%"
+     * (tools/face1.html:1276-1278). */
+    char fst[FACE_FOOT_ST_MAX];
+    if (st.mode != FACE_ST_NONE && s_now_ok && st.seg_end > st.seg_start) {
+        const uint32_t span = st.seg_end - st.seg_start;
+        uint32_t rel = (s_now_tod > st.seg_start)
+                           ? (s_now_tod - st.seg_start)
+                           : 0u;
+        if (rel > span) {
+            rel = span;
         }
-        cache[0] = '\0';
-        return;
+        const unsigned permille = (unsigned)((rel * 1000u) / span);
+        lv_bar_set_value(s_bar, (int16_t)permille, LV_ANIM_OFF);
+        snprintf(fst, sizeof fst, "%s %u%%", st.seg_label, permille / 10u);
+    } else {
+        lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
+        snprintf(fst, sizeof fst, "%s", FACE_BADGE_PLACEHOLDER);
     }
-    if (hidden) {
-        lv_obj_clear_flag(chip, LV_OBJ_FLAG_HIDDEN);
-        cache[0] = '\0';
+    face_set_text(s_foot_st, s_foot_st_text, sizeof s_foot_st_text, fst);
+
+    if (s_arc != NULL) {
+        lv_obj_invalidate(s_arc);
     }
-    face_set_text(chip, cache, cache_sz, text);
 }
 
-/* Derive the ADHAN layout's two card rows from the REAL font line heights and
- * the resting card geometry (the block beside FACE_CARD_ROW_GAP has the
- * arithmetic): lv_font_get_line_height() is lv_font_t.line_height, 16 px for
- * Montserrat 14 and 18 px for Montserrat 16 on this tree, so the name row lands
- * at 16 and the time row at 36 inside the 70 px content box -- 16 px above the
- * block and 16 px below it at rest. Called once at the top of init; the two
- * answers are kept for face_apply_layout_mode(), which re-aligns the cards
- * whenever an IQAMAH boot degrades to ADHAN or returns. */
-static void face_card_adhan_rows(void)
-{
-    const lv_coord_t lh_name = lv_font_get_line_height(&lv_font_montserrat_14);
-    const lv_coord_t lh_time = lv_font_get_line_height(&lv_font_montserrat_16);
-    const lv_coord_t inner   = (lv_coord_t)(FACE_CARD_ROW_H - 2 * FACE_CARD_PAD_V - 2);
-    const lv_coord_t block   = (lv_coord_t)(lh_name + FACE_CARD_ROW_GAP + lh_time);
-    lv_coord_t       top     = (lv_coord_t)((inner - block) / 2);
+/* --- Widget construction helpers ------------------------------------------ */
 
-    if (top < 0) {
-        top = 0;   /* a future font that outgrows the card: never above the box */
+/* A label with the face's own typography: the given font and colour, no pad,
+ * no background, no shadow (the theme's label defaults are not relied on). */
+static lv_obj_t *face_make_label(lv_obj_t *parent, const lv_font_t *font,
+                                 uint32_t color, const char *text)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    if (l == NULL) {
+        return NULL;
     }
-    s_adhan_name_y = top;
-    s_adhan_time_y = (lv_coord_t)(top + lh_name + FACE_CARD_ROW_GAP);
+    lv_obj_set_style_text_font(l, font, LV_PART_MAIN);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(l, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(l, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(l, 0, LV_PART_MAIN);
+    lv_label_set_text(l, (text != NULL) ? text : "");
+    return l;
 }
 
-/* The night-lamp indicator (a drawn dot -- no moon glyph exists in the shipped
- * Montserrat subsets and no new font is added for one): HIDDEN when the lamp is
- * not configured on this board or svc_led has not started (have_lamp false --
- * "do not render an off state for a feature that does not exist"), a dim 2 px
- * outline when the lamp is configured and dark, filled gold when svc_led says
- * commanded_on. The caller passes the state; nothing here reads a service. The
- * pair is cached so a repeating 1 s poll restyles nothing. */
-static void face_update_lamp(bool have_lamp, bool lamp_on)
+/* A plain transparent box: no background, border, radius, shadow or pad, not
+ * scrollable. The caller styles what it needs on top. */
+static lv_obj_t *face_make_box(lv_obj_t *parent, lv_coord_t w, lv_coord_t h)
 {
-    if (s_ind_lamp == NULL) {
+    lv_obj_t *b = lv_obj_create(parent);
+    if (b == NULL) {
+        return NULL;
+    }
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(b, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(b, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(b, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(b, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    return b;
+}
+
+/* The header's fixed slots, measured once with the shipped font data: the
+ * brand ("ChronoLink" at M8), the Zawal pill (text + its 5 px horizontal pad
+ * each side), the Gregorian date (worst case "Wed 30 Sep 2026" at M10) and the
+ * two sun lines (symbol + "12:59 PM"), so the date never nudges the sun times
+ * when its text changes and the right-hand three never overlap. The left
+ * group's width (brand + gap + place slot + gap + pill) is whatever the right
+ * group leaves: see the slot arithmetic in ui_prayer_face_init(). */
+static void face_header_measure(void)
+{
+    lv_point_t p;
+
+    lv_txt_get_size(&p, "ChronoLink", FACE_FONT_TINY, 0, 0, LV_COORD_MAX,
+                    LV_TEXT_FLAG_NONE);
+    s_brand_w = p.x;
+    lv_txt_get_size(&p, "Zawal \u2022 no prayer", FACE_FONT_TINY, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    s_zawal_w = p.x + 2 * 5;   /* .p-zawal padding: 1px 5px */
+    lv_txt_get_size(&p, "Wed 30 Sep 2026", FACE_FONT_SMALL, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    s_date_w = p.x;
+    lv_txt_get_size(&p, LV_SYMBOL_DOWN " 12:59 PM", FACE_FONT_SMALL, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    s_sun_dn_w = p.x;
+    lv_txt_get_size(&p, LV_SYMBOL_UP " 12:59 PM", FACE_FONT_SMALL, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    s_sun_up_w = p.x;
+}
+
+/* A half-built tree is worse than none: the update functions index the
+ * handles, so the screen's children are deleted (immediately) and the face
+ * stays unbuilt. */
+static esp_err_t face_abort(lv_obj_t *scr, const char *what)
+{
+    ESP_LOGE(TAG, "not built: %s not created (LVGL heap exhausted, "
+                  "CONFIG_LV_MEM_SIZE_KILOBYTES=%d)",
+             what, (int)CONFIG_LV_MEM_SIZE_KILOBYTES);
+    lv_obj_clean(scr);
+    s_screen = NULL;
+    s_head = NULL;
+    s_brand = NULL;
+    s_place = NULL;
+    s_zawal_pill = NULL;
+    s_sun_up = NULL;
+    s_sun_down = NULL;
+    s_date_greg = NULL;
+    s_arc = NULL;
+    s_clock_hm = NULL;
+    s_clock_ss = NULL;
+    s_clock_ap = NULL;
+    s_hijri = NULL;
+    s_moon_dial = NULL;
+    s_moon_l1 = NULL;
+    s_moon_l2 = NULL;
+    s_moon_l3 = NULL;
+    s_sens_row = NULL;
+    s_chip_temp = NULL;
+    s_chip_hum = NULL;
+    s_sens_right = NULL;
+    s_pill = NULL;
+    s_badge = NULL;
+    s_status = NULL;
+    s_sub = NULL;
+    s_ind_audio = NULL;
+    s_ind_lamp = NULL;
+    s_deck = NULL;
+    s_meals = NULL;
+    s_foot_st = NULL;
+    s_bar = NULL;
+    s_foot = NULL;
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        s_card[i] = NULL;
+        s_card_name[i] = NULL;
+        s_card_prim[i] = NULL;
+        s_card_sec[i] = NULL;
+    }
+    return ESP_ERR_NO_MEM;
+}
+
+/* The screen's background, read back from LVGL instead of assumed (the light
+ * theme paints the screen itself, lv_theme_default.c:251-256, so a
+ * translucent screen would show grey through the navy). Logged once. */
+static void face_log_screen_bg(lv_obj_t *scr)
+{
+    const lv_opa_t   opa  = lv_obj_get_style_bg_opa(scr, LV_PART_MAIN);
+    const lv_color_t col  = lv_obj_get_style_bg_color(scr, LV_PART_MAIN);
+    const lv_color_t want = lv_color_hex(FACE_COLOR_BG);
+    const bool ok = (opa == LV_OPA_COVER) && (col.full == want.full);
+
+    ESP_LOGI(TAG, "screen bg readback: bg_opa=%u (want %u), "
+                  "bg_color.full=0x%04X (want 0x%04X), lv_color_to32=0x%06lX "
+                  "-> %s",
+             (unsigned)opa, (unsigned)LV_OPA_COVER,
+             (unsigned)col.full, (unsigned)want.full,
+             (unsigned long)(lv_color_to32(col) & 0xFFFFFFu),
+             ok ? "OK" : "MISMATCH");
+    if (!ok) {
+        ESP_LOGE(TAG, "the screen does not resolve to the navy: the glass will "
+                      "be what this readback says, not #0B101B");
+    }
+}
+
+/* Free bytes left in the LVGL heap after the tree is built, logged once. */
+static void face_log_heap(void)
+{
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    ESP_LOGI(TAG, "lvgl heap: free %lu B of %lu B (biggest block %lu B, "
+                  "used %u%%, frag %u%%, %lu allocs)",
+             (unsigned long)mon.free_size, (unsigned long)mon.total_size,
+             (unsigned long)mon.free_biggest_size, (unsigned)mon.used_pct,
+             (unsigned)mon.frag_pct, (unsigned long)mon.used_cnt);
+}
+
+/* Which object was styled, and is it the one the display paints? Run at the
+ * end of init, when the tree exists. */
+static void face_log_screen_identity(lv_obj_t *scr, lv_disp_t *disp,
+                                     lv_obj_t *child)
+{
+    ESP_LOGI(TAG, "screen identity: scr=%p children=%u | disp=%p "
+                  "lv_disp_get_scr_act(disp)=%p lv_disp_get_default()=%p "
+                  "screen_of(%p)=%p",
+             (void *)scr, (unsigned)lv_obj_get_child_cnt(scr), (void *)disp,
+             (void *)lv_disp_get_scr_act(disp), (void *)lv_disp_get_default(),
+             (void *)child, (void *)lv_obj_get_screen(child));
+}
+
+/* The card fit against the real (laid-out) card widths: the worst string each
+ * row can print against the content width of the NARROWEST card WHEN IT IS
+ * HIGHLIGHTED (a 2 px border where the resting card has 1 px, so the content
+ * width loses 2 px). Measured with lv_txt_get_size(), the call
+ * lv_label_refr_text() makes, at the fonts the rows use; ESP_LOGW below the
+ * 2 px margin (a wider glyph or a pad change would clip on the glass). Read
+ * after lv_obj_update_layout(): the flex grow widths do not exist before it.
+ *   Montserrat 24 "12:48"        = 59 px  (start-only big row)
+ *   Montserrat 16 "12:48"        = 40 px  (iqamah jamat row)
+ *   Montserrat 14 "start 12:48"  = 71 px  (iqamah start row, widest at 14)
+ * against 83/84 px of content (87/88 px card - 2 * 1 px border - 2 px for the
+ * highlighted border). */
+static void face_log_fit(void)
+{
+    lv_obj_update_layout(s_deck);
+
+    lv_coord_t narrowest = LV_COORD_MAX;
+    for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
+        if (s_card[i] == NULL) {
+            continue;
+        }
+        const lv_coord_t hi = lv_obj_get_content_width(s_card[i]) - 2;
+        if (hi < narrowest) {
+            narrowest = hi;
+        }
+    }
+    if (narrowest == LV_COORD_MAX) {
         return;
     }
-    if (!have_lamp) {
-        if (!lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN)) {
-            lv_obj_add_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
+
+    const struct {
+        const char      *what;
+        const lv_font_t *font;
+        const char      *str;
+    } rows[3] = {
+        {"card start-only", FACE_FONT_CARD, "12:48"},
+        {"card iqamah jamat", FACE_FONT_TIME, "12:48"},
+        {"card iqamah start row", FACE_FONT_BODY, "start 12:48"},
+    };
+    for (unsigned r = 0; r < 3u; r++) {
+        lv_point_t sz;
+        lv_txt_get_size(&sz, rows[r].str, rows[r].font, 0, 0, LV_COORD_MAX,
+                        LV_TEXT_FLAG_NONE);
+        const int margin = (int)narrowest - (int)sz.x;
+        ESP_LOGI(TAG, "%s fit: worst %d px vs content %d px (margin %d)",
+                 rows[r].what, (int)sz.x, (int)narrowest, margin);
+        if (margin < 2) {
+            ESP_LOGW(TAG, "%s fit: margin %d px < 2 px: \"%s\" will clip on "
+                          "the narrowest highlighted card (logged once at "
+                          "init)", rows[r].what, margin, rows[r].str);
         }
-        s_ind_lamp_have = false;
-        s_ind_lamp_on = false;
-        return;
-    }
-    if (!s_ind_lamp_have || s_ind_lamp_on != lamp_on) {
-        if (lamp_on) {
-            lv_obj_set_style_bg_opa(s_ind_lamp, LV_OPA_COVER, LV_PART_MAIN);
-            lv_obj_set_style_bg_color(s_ind_lamp,
-                                      lv_color_hex(FACE_COLOR_ACCENT),
-                                      LV_PART_MAIN);
-            lv_obj_set_style_border_color(s_ind_lamp,
-                                          lv_color_hex(FACE_COLOR_ACCENT),
-                                          LV_PART_MAIN);
-        } else {
-            lv_obj_set_style_bg_opa(s_ind_lamp, LV_OPA_TRANSP, LV_PART_MAIN);
-            lv_obj_set_style_border_color(s_ind_lamp,
-                                          lv_color_hex(FACE_COLOR_DIM),
-                                          LV_PART_MAIN);
-        }
-        s_ind_lamp_have = true;
-        s_ind_lamp_on = lamp_on;
-    }
-    if (lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_clear_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1294,18 +2315,12 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* The ADHAN layout's card rows, before anything is aligned with them: the
-       name + time block is centred in the card's content box from the real
-       font line heights (face_card_adhan_rows). */
-    face_card_adhan_rows();
+    /* The header's fixed slots, before anything is aligned with them. */
+    face_header_measure();
 
-    /* The screen is the root of the tree, so the default theme's lv_obj
-       defaults would offset every child placed from here: padding first, then
-       the navy, no border, no radius, no scrollbar. bg_color, then bg_opa,
-       then border_width, all on LV_PART_MAIN: the light theme paints the
-       screen itself (styles->scr, lv_theme_default.c:251-256) in a light grey
-       at LV_OPA_COVER, and a bg_opa below COVER would let that grey through
-       the navy. The readback below is the proof, not the intent. */
+    /* The screen is the root of the tree: navy at LV_OPA_COVER (the light
+     * theme paints the screen itself, so a transparent one would be grey),
+     * no border, radius, pad or shadow, not scrollable. */
     lv_obj_set_style_bg_color(scr, lv_color_hex(FACE_COLOR_BG), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(scr, 0, LV_PART_MAIN);
@@ -1315,339 +2330,568 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     face_log_screen_bg(scr);
 
-    /* --- Clock: the largest thing on the panel, top left ---------------- */
-    s_clock = lv_label_create(scr);
-    if (s_clock == NULL) {
-        return face_abort(scr, "clock label");
+    /* --- Header strip: y=0, 22 px, gold .22 bottom rule (.p-head) -------- */
+    s_head = face_make_box(scr, FACE_PANEL_W, FACE_HEAD_H);
+    if (s_head == NULL) {
+        return face_abort(scr, "header strip");
     }
-    lv_obj_set_style_text_font(s_clock, &lv_font_montserrat_40, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_clock, lv_color_hex(FACE_COLOR_CLOCK), LV_PART_MAIN);
-    lv_label_set_text(s_clock, "--:--:--");
-    lv_obj_align(s_clock, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_CLOCK_Y);
-    snprintf(s_clock_text, sizeof s_clock_text, "--:--:--");
+    lv_obj_align(s_head, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_style_border_side(s_head, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_head, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_head, lv_color_hex(FACE_COLOR_HEAD_RULE),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_border_opa(s_head, LV_OPA_COVER, LV_PART_MAIN);
 
-    /* --- Status line: under the clock, gold ----------------------------- */
-    s_status = lv_label_create(scr);
-    if (s_status == NULL) {
-        return face_abort(scr, "status label");
+    s_brand = face_make_label(s_head, FACE_FONT_TINY, FACE_COLOR_GOLD,
+                              "ChronoLink");
+    if (s_brand == NULL) {
+        return face_abort(scr, "header brand");
     }
-    lv_obj_set_style_text_font(s_status, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_status, lv_color_hex(FACE_COLOR_ACCENT), LV_PART_MAIN);
-    lv_label_set_text(s_status, FACE_STATUS_PLACEHOLDER);
-    lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_STATUS_Y);
-    snprintf(s_status_text, sizeof s_status_text, FACE_STATUS_PLACEHOLDER);
+    /* Centre the M8 line (10 px) in the 21 px content box below the rule. */
+    lv_obj_align(s_brand, LV_ALIGN_TOP_LEFT, FACE_PAD_X, 6);
 
-    /* --- Dates: Gregorian over Hijri, right-aligned in the header -------- */
-    s_date_greg = lv_label_create(scr);
+    /* .p-loc: the place name, immediately after the brand (.p-head gap 7), in
+     * the spec's muted colour at the header's own M8. Its slot runs from the
+     * brand's right edge to 7 px before the measured sunrise label:
+     *
+     *   sun_up_x  = 480 - (11 pad + date_w + 8 + sun_dn_w + 7 + sun_up_w)
+     *   place_x   = 11 + brand_w + 7
+     *   slot_w    = sun_up_x - 7 - place_x
+     *
+     * With the shipped Montserrat 8/10 (adv_w sums from the font data, not
+     * guessed): brand "ChronoLink" 47.4, date "Wed 30 Sep 2026" 88.2, sun
+     * "<LV_SYMBOL_UP/DOWN> 12:59 PM" 54.6 each -> sun_up_x = 480 - (11 + 88 +
+     * 8 + 55 + 7 + 55) = 256, place_x = 11 + 47 + 7 = 65 and the slot is
+     * 256 - 7 - 65 = 184 px. The exact lv_txt_get_size() figures (kerning
+     * included) are what the code uses and are logged at init (`place=<w>/<slot>`
+     * in the "solar prayer panel built" line). The label is created EMPTY and
+     * HIDDEN: ui_prayer_face_update_place() shows it with svc_config's
+     * location_name VERBATIM (no case fold, no trimming) and a longer string
+     * clips at the slot (LV_LABEL_LONG_CLIP). An unset location leaves the
+     * label hidden -- never a blank or "--". */
+    const lv_coord_t sun_up_x =
+        FACE_PANEL_W - (FACE_PAD_X + s_date_w + FACE_HEAD_DATE_GAP +
+                        s_sun_dn_w + FACE_SUN_GAP + s_sun_up_w);
+    const lv_coord_t place_x = FACE_PAD_X + s_brand_w + FACE_HEAD_GAP;
+    s_place_slot_w = sun_up_x - FACE_HEAD_GAP - place_x;
+    if (s_place_slot_w < 0) {
+        s_place_slot_w = 0;
+    }
+    s_place = face_make_label(s_head, FACE_FONT_TINY, FACE_COLOR_MUTED, "");
+    if (s_place == NULL) {
+        return face_abort(scr, "header place");
+    }
+    lv_label_set_long_mode(s_place, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(s_place, s_place_slot_w);
+    lv_obj_align(s_place, LV_ALIGN_TOP_LEFT, place_x, 6);
+    lv_obj_add_flag(s_place, LV_OBJ_FLAG_HIDDEN);
+    s_place_shown = false;
+    s_place_w = 0;
+    s_place_text[0] = '\0';
+
+    /* .p-zawal: the magenta pill, created HIDDEN, shown only by
+     * face_apply_zawal_pill() while the zawal guard is open. It follows the
+     * brand + place group (face_header_pill_place()). */
+    s_zawal_pill = face_make_label(s_head, FACE_FONT_TINY, 0x2A0714u,
+                                   "Zawal \u2022 no prayer");
+    if (s_zawal_pill == NULL) {
+        return face_abort(scr, "zawal pill");
+    }
+    lv_obj_set_style_bg_color(s_zawal_pill, lv_color_hex(FACE_COLOR_MAGENTA),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_zawal_pill, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_zawal_pill, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(s_zawal_pill, 5, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(s_zawal_pill, 1, LV_PART_MAIN);
+    lv_obj_add_flag(s_zawal_pill, LV_OBJ_FLAG_HIDDEN);
+    s_zawal_shown = false;
+    face_header_pill_place();
+
+    /* Right-hand slots, right-aligned: the Gregorian date, then sunset and
+     * sunrise to its left, each in the slot measured by face_header_measure()
+     * so the three never collide. */
+    s_date_greg = face_make_label(s_head, FACE_FONT_SMALL, FACE_COLOR_PAPER,
+                                  FACE_DATE_PLACEHOLDER);
     if (s_date_greg == NULL) {
         return face_abort(scr, "Gregorian date label");
     }
-    lv_obj_set_style_text_font(s_date_greg, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_date_greg, lv_color_hex(FACE_COLOR_CLOCK), LV_PART_MAIN);
-    lv_label_set_text(s_date_greg, FACE_DATE_PLACEHOLDER);
-    lv_obj_align(s_date_greg, LV_ALIGN_TOP_RIGHT, -FACE_PAD_X, FACE_DATE_Y);
-    snprintf(s_greg_text, sizeof s_greg_text, FACE_DATE_PLACEHOLDER);
+    lv_obj_align(s_date_greg, LV_ALIGN_TOP_RIGHT, -FACE_PAD_X, 5);
 
-    s_date_hijri = lv_label_create(scr);
-    if (s_date_hijri == NULL) {
+    s_sun_down = face_make_label(s_head, FACE_FONT_SMALL, FACE_COLOR_AMBER,
+                                 LV_SYMBOL_DOWN " " FACE_TIME_PLACEHOLDER);
+    if (s_sun_down == NULL) {
+        return face_abort(scr, "sunset label");
+    }
+    lv_obj_align(s_sun_down, LV_ALIGN_TOP_RIGHT,
+                 -(FACE_PAD_X + s_date_w + FACE_HEAD_DATE_GAP), 5);
+
+    s_sun_up = face_make_label(s_head, FACE_FONT_SMALL, FACE_COLOR_TWILIGHT,
+                               LV_SYMBOL_UP " " FACE_TIME_PLACEHOLDER);
+    if (s_sun_up == NULL) {
+        return face_abort(scr, "sunrise label");
+    }
+    lv_obj_align(s_sun_up, LV_ALIGN_TOP_RIGHT,
+                 -(FACE_PAD_X + s_date_w + FACE_HEAD_DATE_GAP + s_sun_dn_w +
+                   FACE_SUN_GAP), 5);
+
+    /* --- Solar arc strip: y=22, 480x66, ONE custom-drawn object ---------- */
+    s_arc = face_make_box(scr, FACE_PANEL_W, FACE_ARC_H);
+    if (s_arc == NULL) {
+        return face_abort(scr, "solar arc strip");
+    }
+    lv_obj_align(s_arc, LV_ALIGN_TOP_LEFT, 0, FACE_ARC_TOP);
+    lv_obj_clear_flag(s_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_arc, face_arc_draw, LV_EVENT_DRAW_MAIN, NULL);
+
+    /* --- Clock block: y=88, 84 px ---------------------------------------- */
+    s_clock_hm = face_make_label(scr, FACE_FONT_CLOCK, FACE_COLOR_PAPER,
+                                 "--:--");
+    if (s_clock_hm == NULL) {
+        return face_abort(scr, "clock label");
+    }
+    s_clock_ss = face_make_label(scr, FACE_FONT_SEC, FACE_COLOR_GOLD, "--");
+    if (s_clock_ss == NULL) {
+        return face_abort(scr, "seconds label");
+    }
+    s_clock_ap = face_make_label(scr, FACE_FONT_BODY, FACE_COLOR_MUTED, "AM");
+    if (s_clock_ap == NULL) {
+        return face_abort(scr, "meridiem label");
+    }
+    snprintf(s_hm_text, sizeof s_hm_text, "--:--");
+    snprintf(s_ss_text, sizeof s_ss_text, "--");
+    snprintf(s_ap_text, sizeof s_ap_text, "AM");
+    face_clock_place();
+
+    /* Hijri line directly under the clock (tools/face1.html:471-474): its own
+     * line, the year and "AH" in gold -- the spec's headline. The label is
+     * clipped at the moon block's left edge so a long month name cannot run
+     * under the dial. */
+    s_hijri = face_make_label(scr, FACE_FONT_HIJRI, FACE_COLOR_PAPER,
+                              FACE_HIJRI_PLACEHOLDER);
+    if (s_hijri == NULL) {
         return face_abort(scr, "Hijri date label");
     }
-    lv_obj_set_style_text_font(s_date_hijri, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_date_hijri, lv_color_hex(FACE_COLOR_DIM), LV_PART_MAIN);
-    lv_label_set_text(s_date_hijri, FACE_HIJRI_PLACEHOLDER);
-    lv_obj_align(s_date_hijri, LV_ALIGN_TOP_RIGHT, -FACE_PAD_X, FACE_HIJRI_Y);
+    lv_label_set_recolor(s_hijri, true);
+    lv_obj_set_width(s_hijri, FACE_MOON_X - FACE_CLOCK_X - 6);
+    lv_label_set_long_mode(s_hijri, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_hijri, LV_ALIGN_TOP_LEFT, FACE_CLOCK_X,
+                 FACE_CLOCK_HM_Y + FACE_HIJRI_DY);
     snprintf(s_hijri_text, sizeof s_hijri_text, FACE_HIJRI_PLACEHOLDER);
 
-    /* --- Sensor chips: right-aligned, HIDDEN until a valid reading ------- */
-    s_chip_temp = lv_label_create(scr);
+    /* --- Moon block: 154 px on the right of the clock row ---------------- */
+    /* The disc is ONE plain transparent box painted by face_moon_draw() on
+     * LV_EVENT_DRAW_MAIN -- the same custom-draw pattern as the solar arc
+     * strip. No lv_arc (the ring read as a sliver at high illumination), no
+     * lv_canvas, no image, no new font: the callback draws the dark disc with
+     * its rim and then the lit region. 50x50 at the strip's own position, so
+     * the strip height and the three text lines do not move. */
+    s_moon_dial = face_make_box(scr, FACE_MOON_SIZE, FACE_MOON_SIZE);
+    if (s_moon_dial == NULL) {
+        return face_abort(scr, "moon dial");
+    }
+    lv_obj_align(s_moon_dial, LV_ALIGN_TOP_LEFT, FACE_MOON_X, FACE_MOON_TOP);
+    lv_obj_clear_flag(s_moon_dial, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_moon_dial, face_moon_draw, LV_EVENT_DRAW_MAIN, NULL);
+
+    s_moon_l1 = face_make_label(scr, FACE_FONT_MED, FACE_COLOR_PAPER,
+                                "Moon: --");
+    if (s_moon_l1 == NULL) {
+        return face_abort(scr, "moon percent label");
+    }
+    lv_label_set_recolor(s_moon_l1, true);
+    lv_obj_set_width(s_moon_l1, FACE_MOON_TEXT_W);
+    lv_label_set_long_mode(s_moon_l1, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_moon_l1, LV_ALIGN_TOP_LEFT, FACE_MOON_TEXT_X,
+                 FACE_MOON_TOP + FACE_MOON_L1_DY);
+
+    s_moon_l2 = face_make_label(scr, FACE_FONT_TINY, FACE_COLOR_MUTED, "--");
+    if (s_moon_l2 == NULL) {
+        return face_abort(scr, "moon phase label");
+    }
+    lv_obj_set_width(s_moon_l2, FACE_MOON_TEXT_W);
+    lv_label_set_long_mode(s_moon_l2, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_moon_l2, LV_ALIGN_TOP_LEFT, FACE_MOON_TEXT_X,
+                 FACE_MOON_TOP + FACE_MOON_L2_DY);
+
+    s_moon_l3 = face_make_label(scr, FACE_FONT_TINY, FACE_COLOR_SLATE, "--");
+    if (s_moon_l3 == NULL) {
+        return face_abort(scr, "moon day label");
+    }
+    lv_obj_set_width(s_moon_l3, FACE_MOON_TEXT_W);
+    lv_label_set_long_mode(s_moon_l3, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_moon_l3, LV_ALIGN_TOP_LEFT, FACE_MOON_TEXT_X,
+                 FACE_MOON_TOP + FACE_MOON_L3_DY);
+
+    /* --- Sensor row: y=172, 22 px (.p-sensrow) ---------------------------- */
+    s_sens_row = face_make_box(scr, FACE_CONTENT_W, FACE_SENS_H);
+    if (s_sens_row == NULL) {
+        return face_abort(scr, "sensor row");
+    }
+    lv_obj_align(s_sens_row, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_SENS_TOP);
+
+    /* The chips: created HIDDEN -- a chip is only shown by a reading that
+     * passed the range test (never a fake "0.0"). Recolor carries the key in
+     * slate and the value in the chip's colour. */
+    s_chip_temp = face_make_label(s_sens_row, FACE_FONT_SMALL, FACE_COLOR_CYAN,
+                                  "#93A6C4 TEMP#");
     if (s_chip_temp == NULL) {
         return face_abort(scr, "temperature chip");
     }
-    lv_obj_set_style_text_font(s_chip_temp, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_chip_temp, lv_color_hex(FACE_COLOR_CLOCK), LV_PART_MAIN);
-    lv_obj_align(s_chip_temp, LV_ALIGN_TOP_RIGHT, -FACE_PAD_X, FACE_CHIP_TEMP_Y);
+    lv_label_set_recolor(s_chip_temp, true);
+    lv_obj_set_style_bg_color(s_chip_temp,
+                              lv_color_hex(FACE_COLOR_CHIP_TEMP_BG),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_chip_temp, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_chip_temp, FACE_CHIP_RADIUS, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(s_chip_temp, FACE_CHIP_PAD_H, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(s_chip_temp, FACE_CHIP_PAD_V, LV_PART_MAIN);
+    lv_obj_align(s_chip_temp, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_add_flag(s_chip_temp, LV_OBJ_FLAG_HIDDEN);
     s_temp_text[0] = '\0';
 
-    s_chip_hum = lv_label_create(scr);
+    s_chip_hum = face_make_label(s_sens_row, FACE_FONT_SMALL, FACE_COLOR_GREEN,
+                                 "#93A6C4 HUM#");
     if (s_chip_hum == NULL) {
         return face_abort(scr, "humidity chip");
     }
-    lv_obj_set_style_text_font(s_chip_hum, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_chip_hum, lv_color_hex(FACE_COLOR_CLOCK), LV_PART_MAIN);
-    lv_obj_align(s_chip_hum, LV_ALIGN_TOP_RIGHT, -FACE_PAD_X, FACE_CHIP_HUM_Y);
+    lv_label_set_recolor(s_chip_hum, true);
+    lv_obj_set_style_bg_color(s_chip_hum, lv_color_hex(FACE_COLOR_CHIP_HUM_BG),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_chip_hum, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_chip_hum, FACE_CHIP_RADIUS, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(s_chip_hum, FACE_CHIP_PAD_H, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(s_chip_hum, FACE_CHIP_PAD_V, LV_PART_MAIN);
+    lv_obj_align(s_chip_hum, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_add_flag(s_chip_hum, LV_OBJ_FLAG_HIDDEN);
     s_hum_text[0] = '\0';
+    s_temp_shown = false;
+    s_hum_shown = false;
 
-    /* --- Next-prayer block: left of the middle band (Phase 2c-2) ---------
-       Three rows: the static "NEXT" caption (Montserrat 14, dim), the target
-       prayer's name (Montserrat 20, white) and the bare remaining time
-       (Montserrat 40, gold). The target and the seconds are the ones the
-       status machine already computed with face_next_target() (face_refresh_
-       status writes them); with no clock or no usable snapshot every row keeps
-       its "--" placeholder -- a sentinel is never rendered as a time. */
-    s_next_title = lv_label_create(scr);
-    if (s_next_title == NULL) {
-        return face_abort(scr, "NEXT caption");
+    /* Right-hand group, content-sized and right-aligned: the status pill,
+     * then the speaker glyph and the lamp dot (both HIDDEN until their source
+     * reports). Flex END so the group hugs the right edge; hidden children
+     * take no space. */
+    s_sens_right = face_make_box(s_sens_row, LV_SIZE_CONTENT, FACE_SENS_H);
+    if (s_sens_right == NULL) {
+        return face_abort(scr, "status group");
     }
-    lv_obj_set_style_text_font(s_next_title, &lv_font_montserrat_14, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_next_title, lv_color_hex(FACE_COLOR_DIM), LV_PART_MAIN);
-    lv_label_set_text(s_next_title, FACE_NEXT_TITLE);
-    lv_obj_align(s_next_title, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_NEXT_TITLE_Y);
+    lv_obj_align(s_sens_right, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_flex_flow(s_sens_right, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_sens_right, FACE_SENS_GAP, LV_PART_MAIN);
+    lv_obj_set_flex_align(s_sens_right, LV_FLEX_ALIGN_END,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    s_next_name = lv_label_create(scr);
-    if (s_next_name == NULL) {
-        return face_abort(scr, "next prayer name label");
+    /* The pill: a flex box with the badge and the status sentence
+     * (.p-status). Its colours move with the state (face_apply_pill). */
+    s_pill = face_make_box(s_sens_right, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    if (s_pill == NULL) {
+        return face_abort(scr, "status pill");
     }
-    lv_obj_set_style_text_font(s_next_name, &lv_font_montserrat_20, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_next_name, lv_color_hex(FACE_COLOR_TEXT), LV_PART_MAIN);
-    lv_label_set_text(s_next_name, FACE_NEXT_PLACEHOLDER);
-    lv_obj_align(s_next_name, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_NEXT_NAME_Y);
-    snprintf(s_next_name_text, sizeof s_next_name_text, FACE_NEXT_PLACEHOLDER);
+    lv_obj_set_style_bg_color(s_pill, lv_color_hex(FACE_COLOR_PILL_BG),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_pill, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_pill, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_pill, lv_color_hex(FACE_COLOR_LINE),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_border_opa(s_pill, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_pill, FACE_PILL_RADIUS, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(s_pill, FACE_PILL_PAD_H, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(s_pill, FACE_PILL_PAD_V, LV_PART_MAIN);
+    lv_obj_set_flex_flow(s_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_pill, FACE_SENS_GAP, LV_PART_MAIN);
+    lv_obj_set_flex_align(s_pill, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
 
-    s_next_count = lv_label_create(scr);
-    if (s_next_count == NULL) {
-        return face_abort(scr, "next prayer countdown label");
+    s_badge = face_make_label(s_pill, FACE_FONT_TINY, FACE_COLOR_MUTED,
+                              FACE_BADGE_PLACEHOLDER);
+    if (s_badge == NULL) {
+        return face_abort(scr, "status badge");
     }
-    lv_obj_set_style_text_font(s_next_count, &lv_font_montserrat_40, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_next_count, lv_color_hex(FACE_COLOR_ACCENT), LV_PART_MAIN);
-    lv_label_set_text(s_next_count, FACE_NEXT_PLACEHOLDER);
-    lv_obj_align(s_next_count, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_NEXT_COUNT_Y);
-    snprintf(s_next_count_text, sizeof s_next_count_text, FACE_NEXT_PLACEHOLDER);
-    /* The countdown is the longest string in the band at the largest font: one
-       line and a visible cut at the object edge if a future locale needs more
-       room, never the label default's wrap into the card row. No width is set,
-       so the label sizes to its text and cannot clip today. */
-    lv_label_set_long_mode(s_next_count, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_bg_color(s_badge, lv_color_hex(FACE_COLOR_BADGE_BG),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_badge, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_badge, FACE_BADGE_RADIUS, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(s_badge, FACE_BADGE_PAD_H, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(s_badge, FACE_BADGE_PAD_V, LV_PART_MAIN);
+    snprintf(s_badge_text, sizeof s_badge_text, FACE_BADGE_PLACEHOLDER);
 
-    /* --- Status indicators: under the chips, right-aligned (Phase 2c-2) ---
-       Speaker: the adhan mute state (LV_SYMBOL_MUTE vs LV_SYMBOL_VOLUME_MAX,
-       Montserrat 16 -- both glyphs are in the FontAwesome5 subset of the
-       shipped Montserrat data). Night lamp: a drawn dot, gold when the lamp is
-       commanded on, a dim outline when the lamp is configured and dark. Both
-       are created HIDDEN: an indicator whose feature is absent or not yet
-       reported draws NOTHING, never an "off" state for hardware that is not
-       there. */
-    s_ind_audio = lv_label_create(scr);
+    s_status = face_make_label(s_pill, FACE_FONT_MED, FACE_COLOR_PAPER,
+                               FACE_STATUS_PLACEHOLDER);
+    if (s_status == NULL) {
+        return face_abort(scr, "status sentence");
+    }
+    lv_label_set_recolor(s_status, true);
+    snprintf(s_status_text, sizeof s_status_text, FACE_STATUS_PLACEHOLDER);
+
+    /* The speaker glyph and the lamp dot: HIDDEN is the resting state, so a
+     * board without the feature (or a service not yet started) draws nothing.
+     * They sit after the pill inside the right-hand flex group. */
+    s_ind_audio = face_make_label(s_sens_right, FACE_FONT_SYMBOL,
+                                  FACE_COLOR_MUTED, "");
     if (s_ind_audio == NULL) {
         return face_abort(scr, "speaker indicator");
     }
-    lv_obj_set_style_text_font(s_ind_audio, &lv_font_montserrat_16, LV_PART_MAIN);
-    lv_obj_set_style_text_color(s_ind_audio, lv_color_hex(FACE_COLOR_DIM), LV_PART_MAIN);
-    lv_label_set_text(s_ind_audio, "");
-    lv_obj_align(s_ind_audio, LV_ALIGN_TOP_RIGHT, -FACE_PAD_X, FACE_IND_Y);
     lv_obj_add_flag(s_ind_audio, LV_OBJ_FLAG_HIDDEN);
     s_ind_audio_text[0] = '\0';
 
-    s_ind_lamp = lv_obj_create(scr);
+    s_ind_lamp = face_make_box(s_sens_right, FACE_IND_LAMP_D, FACE_IND_LAMP_D);
     if (s_ind_lamp == NULL) {
         return face_abort(scr, "night-lamp indicator");
     }
-    lv_obj_set_size(s_ind_lamp, FACE_IND_LAMP_D, FACE_IND_LAMP_D);
-    /* Right-aligned in its own fixed slot to the left of the speaker's slot so
-       the dot does not move when the glyph changes width (8 px mute, 18 px
-       volume-max), and centred in the Montserrat 16 line box beside it from the
-       real line height: FACE_IND_Y + (18 - 12) / 2 = 155. */
-    const lv_coord_t ind_lamp_y =
-        (lv_coord_t)(FACE_IND_Y +
-                     (lv_font_get_line_height(&lv_font_montserrat_16) -
-                      FACE_IND_LAMP_D) / 2);
-    lv_obj_align(s_ind_lamp, LV_ALIGN_TOP_RIGHT,
-                 -(FACE_PAD_X + FACE_IND_SPEAKER_SLOT + FACE_IND_GAP),
-                 ind_lamp_y);
     lv_obj_set_style_radius(s_ind_lamp, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_border_width(s_ind_lamp, 2, LV_PART_MAIN);
     lv_obj_set_style_border_opa(s_ind_lamp, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(s_ind_lamp, lv_color_hex(FACE_COLOR_DIM), LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_ind_lamp, lv_color_hex(FACE_COLOR_SLATE),
+                                  LV_PART_MAIN);
     lv_obj_set_style_bg_opa(s_ind_lamp, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_ind_lamp, lv_color_hex(FACE_COLOR_ACCENT), LV_PART_MAIN);
-    lv_obj_set_style_shadow_width(s_ind_lamp, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(s_ind_lamp, 0, LV_PART_MAIN);
-    lv_obj_clear_flag(s_ind_lamp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_ind_lamp, lv_color_hex(FACE_COLOR_GOLD),
+                              LV_PART_MAIN);
     lv_obj_add_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
-    s_ind_lamp_have = false;
-    s_ind_lamp_on = false;
+    s_lamp_have = false;
+    s_lamp_on = false;
 
-    /* --- Card row: five equal-width cards along the bottom -------------- */
-    lv_obj_t *row = lv_obj_create(scr);
-    if (row == NULL) {
-        return face_abort(scr, "card row");
+    /* --- Detail line: y=194, 14 px (.p-sub) ------------------------------- */
+    s_sub = face_make_label(scr, FACE_FONT_SMALL, FACE_COLOR_SLATE, "");
+    if (s_sub == NULL) {
+        return face_abort(scr, "detail line");
     }
-    lv_obj_set_size(row, lv_pct(100), FACE_CARD_ROW_H);
-    lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -FACE_CARD_ROW_BOTTOM);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_border_width(row, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(row, 0, LV_PART_MAIN);
-    lv_obj_set_style_shadow_width(row, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_hor(row, FACE_PAD_X, LV_PART_MAIN);
-    lv_obj_set_style_pad_ver(row, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_column(row, FACE_CARD_GAP, LV_PART_MAIN);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    /* Flex, not percentages: LV_FLEX_GROW splits what the row has left after
-       the padding and the gaps, so the five cards stay equal at any width. */
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_width(s_sub, FACE_CONTENT_W);
+    lv_label_set_long_mode(s_sub, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_sub, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_SUB_TOP);
+    s_sub_text[0] = '\0';
+
+    /* --- Deck: top 214, 458 px wide, five equal cards (.p-cards) ---------- */
+    s_deck = face_make_box(scr, FACE_CONTENT_W, FACE_DECK_H_START);
+    if (s_deck == NULL) {
+        return face_abort(scr, "deck");
+    }
+    lv_obj_align(s_deck, LV_ALIGN_TOP_LEFT, FACE_PAD_X, FACE_DECK_TOP);
+    lv_obj_set_flex_flow(s_deck, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(s_deck, FACE_CARD_GAP, LV_PART_MAIN);
+    lv_obj_set_flex_align(s_deck, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
 
     for (unsigned i = 0; i < (unsigned)SVC_CONFIG_PRAYER_COUNT; i++) {
-        lv_obj_t *card = lv_obj_create(row);
+        lv_obj_t *card = lv_obj_create(s_deck);
         if (card == NULL) {
             return face_abort(scr, "prayer card");
         }
         lv_obj_set_height(card, lv_pct(100));
         lv_obj_set_flex_grow(card, 1);
-        /* bg_color, bg_opa, border_color, border_width, radius -- and the same
-           LV_OPA_COVER reasoning as the screen: a card that let the theme show
-           through would be grey, not #1F2C46. */
-        lv_obj_set_style_bg_color(card, lv_color_hex(FACE_COLOR_CARD_BG), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(card, lv_color_hex(FACE_COLOR_CARD_BG),
+                                  LV_PART_MAIN);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_color(card, lv_color_hex(FACE_COLOR_CARD_EDGE),
+        lv_obj_set_style_bg_grad_dir(card, LV_GRAD_DIR_NONE, LV_PART_MAIN);
+        lv_obj_set_style_bg_grad_color(card, lv_color_hex(FACE_COLOR_CARD_BG),
+                                       LV_PART_MAIN);
+        lv_obj_set_style_border_color(card, lv_color_hex(FACE_COLOR_LINE),
                                       LV_PART_MAIN);
         lv_obj_set_style_border_opa(card, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_width(card, 1, LV_PART_MAIN);
-        lv_obj_set_style_radius(card, 10, LV_PART_MAIN);
+        lv_obj_set_style_border_width(card, FACE_CARD_BORDER_REST,
+                                      LV_PART_MAIN);
+        lv_obj_set_style_radius(card, FACE_CARD_RADIUS, LV_PART_MAIN);
         lv_obj_set_style_shadow_width(card, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_hor(card, FACE_CARD_PAD_H, LV_PART_MAIN);
-        lv_obj_set_style_pad_ver(card, FACE_CARD_PAD_V, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(card, 0, LV_PART_MAIN);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         s_card[i] = card;
 
-        /* The name, and under it the adhan time. The name is kept: the
-           highlight in face_apply_highlight() recolours it. */
-        s_card_name[i] = lv_label_create(card);
+        /* The name (M8, muted; gold when next, dark on the active card). */
+        s_card_name[i] = face_make_label(card, FACE_FONT_TINY,
+                                         FACE_COLOR_MUTED, s_prayer_name[i]);
         if (s_card_name[i] == NULL) {
             return face_abort(scr, "card name label");
         }
-        lv_obj_set_style_text_font(s_card_name[i], &lv_font_montserrat_14, LV_PART_MAIN);
-        lv_obj_set_style_text_color(s_card_name[i], lv_color_hex(FACE_COLOR_TEXT), LV_PART_MAIN);
-        lv_label_set_text(s_card_name[i], s_prayer_name[i]);
-        /* ADHAN layout row (derived, not literal): the name row of the centred
-           name + time block (face_card_adhan_rows). The iqamah layout moves it
-           to FACE_CARD_NAME_Y_IQAMAH in face_apply_layout_mode. */
-        lv_obj_align(s_card_name[i], LV_ALIGN_TOP_MID, 0, s_adhan_name_y);
+        lv_obj_align(s_card_name[i], LV_ALIGN_TOP_MID, 0,
+                     FACE_CARD_NAME_Y_START);
 
-        /* The primary time row: Montserrat 16 in BOTH layouts since Phase
-           2c-2 (the jamat in IQAMAH, the adhan in ADHAN). The measured content
-           width of a card is 76-79 px (FACE_CARD_PAD_H above) and the worst
-           12-hour string at 14 px ("10:48 AM") is only 63 px, so the row was
-           promoted: the largest size that fits is 16 (74 px worst case,
-           "10:00 AM"), which is why this row is Montserrat 16 everywhere and
-           the 14 px face remains on the name and the IQAMAH sub-row. */
-        s_card_time[i] = lv_label_create(card);
-        if (s_card_time[i] == NULL) {
+        /* The primary row: the adhan at M24 in the start-only deck, the jamat
+         * at M16 in the iqamah deck (face_apply_layout_mode moves the font,
+         * the row and the text). pad_all 0 and CLIP so an overshoot is a cut
+         * on the glass, never a wrapped second line inside the card. */
+        s_card_prim[i] = face_make_label(card, FACE_FONT_CARD,
+                                         FACE_COLOR_PAPER, FACE_HM_PLACEHOLDER);
+        if (s_card_prim[i] == NULL) {
             return face_abort(scr, "card time label");
         }
-        lv_obj_set_style_text_font(s_card_time[i], &lv_font_montserrat_16, LV_PART_MAIN);
-        lv_obj_set_style_text_color(s_card_time[i], lv_color_hex(FACE_COLOR_TEXT), LV_PART_MAIN);
-        /* pad_all 0 and CLIP, set here and on the adhan sub below, both
-           explicit rather than left to the theme and to the label default.
-           The label constructor sets LV_LABEL_LONG_WRAP (lv_label.c:717): if
-           the label's width is ever constrained, a 1 px overshoot folds the
-           time onto a second line inside the 70 px card, straight into the
-           adhan row. LV_LABEL_LONG_DOT is not the answer either: it acts only
-           once the text is taller than its box (it lets that wrap happen) and
-           then writes '.' over the tail -- a truncated time shown as a time.
-           CLIP keeps exactly one line and cuts at the object edge, a
-           bench-visible defect rather than a misread time; face_log_fit() at
-           the end of init measures the 74 px worst case against the narrowest
-           highlighted card's content width and warns below 2 px. pad_all 0
-           keeps the measured text width equal to the box the card gives it: a
-           theme padding would move the text off the measured geometry without
-           moving the measurement. */
-        lv_obj_set_style_pad_all(s_card_time[i], 0, LV_PART_MAIN);
-        lv_label_set_long_mode(s_card_time[i], LV_LABEL_LONG_CLIP);
-        lv_label_set_text(s_card_time[i], FACE_CARD_PLACEHOLDER);
-        /* ADHAN layout row (derived): the time row of the centred block. An
-           iqamah boot moves it to FACE_CARD_JAMAT_Y (20) in
-           face_apply_layout_mode. */
-        lv_obj_align(s_card_time[i], LV_ALIGN_TOP_MID, 0, s_adhan_time_y);
-        snprintf(s_card_time_text[i], sizeof s_card_time_text[i],
-                 FACE_CARD_PLACEHOLDER);
+        lv_obj_set_style_pad_all(s_card_prim[i], 0, LV_PART_MAIN);
+        lv_label_set_long_mode(s_card_prim[i], LV_LABEL_LONG_CLIP);
+        lv_obj_align(s_card_prim[i], LV_ALIGN_TOP_MID, 0,
+                     FACE_CARD_PRIM_Y_START);
+        snprintf(s_card_prim_text[i], sizeof s_card_prim_text[i],
+                 FACE_HM_PLACEHOLDER);
 
-        /* The secondary row: the adhan under the jamat in the iqamah layout.
-           Created HIDDEN because the tree is built in the adhan geometry and
-           restyled at the end of init when the requested mode is iqamah; the
-           text is kept in step either way (face_apply_times). Dimmer than the
-           jamat so the hierarchy reads at a glance. */
-        s_card_sub[i] = lv_label_create(card);
-        if (s_card_sub[i] == NULL) {
-            return face_abort(scr, "card adhan label");
+        /* The secondary row: the state word at M8 in the start-only deck, the
+         * "start <t>" row at M14 in the iqamah deck. */
+        s_card_sec[i] = face_make_label(card, FACE_FONT_TINY,
+                                        FACE_COLOR_SLATE,
+                                        FACE_BADGE_PLACEHOLDER);
+        if (s_card_sec[i] == NULL) {
+            return face_abort(scr, "card secondary label");
         }
-        lv_obj_set_style_text_font(s_card_sub[i], &lv_font_montserrat_14, LV_PART_MAIN);
-        lv_obj_set_style_text_color(s_card_sub[i], lv_color_hex(FACE_COLOR_DIM), LV_PART_MAIN);
-        /* Same pad_all 0 / CLIP as the primary row above: the adhan's worst
-           string at 14 px ("10:48 AM") is 63 px against the same 76 px
-           highlighted content width, and the WRAP default is the same second
-           line into the card edge. Logged as "adhan fit" by face_log_fit(). */
-        lv_obj_set_style_pad_all(s_card_sub[i], 0, LV_PART_MAIN);
-        lv_label_set_long_mode(s_card_sub[i], LV_LABEL_LONG_CLIP);
-        lv_label_set_text(s_card_sub[i], FACE_CARD_PLACEHOLDER);
-        lv_obj_align(s_card_sub[i], LV_ALIGN_TOP_MID, 0, FACE_CARD_ADHAN_Y);
-        lv_obj_add_flag(s_card_sub[i], LV_OBJ_FLAG_HIDDEN);
-        snprintf(s_card_sub_text[i], sizeof s_card_sub_text[i],
-                 FACE_CARD_PLACEHOLDER);
+        lv_obj_set_style_pad_all(s_card_sec[i], 0, LV_PART_MAIN);
+        lv_label_set_long_mode(s_card_sec[i], LV_LABEL_LONG_CLIP);
+        lv_obj_align(s_card_sec[i], LV_ALIGN_TOP_MID, 0,
+                     FACE_CARD_SEC_Y_START);
+        snprintf(s_card_sec_text[i], sizeof s_card_sec_text[i],
+                 FACE_BADGE_PLACEHOLDER);
     }
+    s_card_state_set = false;
 
-    /* Start in the layout this boot asked for. The tree above was built in the
-       adhan geometry, which an adhan boot keeps untouched, so the call is a
-       no-op for it; an iqamah boot restyles the five cards here. The
-       face_apply_times() call that follows syncs the per-card rows with the
-       empty snapshot: before the first snapshot no jamat is valid, so in
-       IQAMAH the secondary rows stay hidden (a placeholder pair of "--:--"
-       rows would say nothing) until a snapshot brings a valid jamat. It writes
-       nothing (every cache already holds its placeholder). */
+    /* --- Footer: y=288, 32 px (.p-foot) ----------------------------------- */
+    s_foot = face_make_box(scr, FACE_PANEL_W, FACE_FOOT_H);
+    if (s_foot == NULL) {
+        return face_abort(scr, "footer");
+    }
+    lv_obj_align(s_foot, LV_ALIGN_TOP_LEFT, 0, FACE_FOOT_TOP);
+    lv_obj_set_style_bg_color(s_foot, lv_color_hex(FACE_COLOR_FOOT_BG),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_foot, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_side(s_foot, LV_BORDER_SIDE_TOP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_foot, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_foot, lv_color_hex(FACE_COLOR_LINE),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_border_opa(s_foot, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(s_foot, FACE_PAD_X, LV_PART_MAIN);
+
+    s_meals = face_make_label(s_foot, FACE_FONT_SMALL, FACE_COLOR_SLATE, "");
+    if (s_meals == NULL) {
+        return face_abort(scr, "footer meals");
+    }
+    lv_label_set_recolor(s_meals, true);
+    lv_obj_align(s_meals, LV_ALIGN_TOP_LEFT, 0, FACE_FOOT_MEALS_Y);
+    s_meals_text[0] = '\0';
+
+    s_foot_st = face_make_label(s_foot, FACE_FONT_SMALL, FACE_COLOR_MUTED,
+                                FACE_BADGE_PLACEHOLDER);
+    if (s_foot_st == NULL) {
+        return face_abort(scr, "footer status");
+    }
+    lv_obj_align(s_foot_st, LV_ALIGN_TOP_RIGHT, 0, FACE_FOOT_MEALS_Y);
+    snprintf(s_foot_st_text, sizeof s_foot_st_text, FACE_BADGE_PLACEHOLDER);
+
+    s_bar = lv_bar_create(s_foot);
+    if (s_bar == NULL) {
+        return face_abort(scr, "footer progress bar");
+    }
+    lv_obj_set_size(s_bar, FACE_CONTENT_W, FACE_FOOT_BAR_H);
+    lv_obj_align(s_bar, LV_ALIGN_TOP_LEFT, 0, FACE_FOOT_BAR_Y);
+    lv_bar_set_range(s_bar, 0, 1000);
+    lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_pad_all(s_bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(FACE_COLOR_PROG_BG),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(FACE_COLOR_TWILIGHT),
+                              LV_PART_INDICATOR);
+    lv_obj_set_style_bg_grad_color(s_bar, lv_color_hex(FACE_COLOR_GOLD),
+                                   LV_PART_INDICATOR);
+    lv_obj_set_style_bg_grad_dir(s_bar, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+
+    /* Start in the deck this boot asked for (the tree above is the start-only
+     * geometry; an iqamah boot restyles the five cards here), then write the
+     * empty snapshot (placeholders, no jamat valid) and the placeholder
+     * status. */
     face_apply_layout_mode(mode);
     face_apply_times();
+    face_refresh();
 
     s_screen = scr;
     s_owner = xTaskGetCurrentTaskHandle();
     s_built = true;
-    /* The task-handle record is what makes the update functions safe: from
-       here on a caller that is not lvgl_task is refused instead of writing
-       into the tree (see face_on_owner_task). */
-    face_log_screen_identity(scr, disp, s_clock);
-    /* Which sensors this board advertises, so a bench log says why the chips
-       stay hidden: the ES3C40P rig has no sensor fitted (PDL_HAS_SENSOR_* are
-       all 0 in pdl_pins_es3c40p.h) and sensor_get_*() therefore answers false
-       for ever -- hiding is the correct render, not a fault. */
-    ESP_LOGI(TAG, "prayer face built: clock 40 px, status 20 px, %d cards, "
-                  "Gregorian + Hijri dates, next-prayer block; sensor chips, "
-                  "speaker and lamp indicators hidden until their source "
-                  "reports (board: SHT4x=%d, BME280=%d, I2S DOUT=%d, "
-                  "WS2812B DIN=%d)",
-             (int)SVC_CONFIG_PRAYER_COUNT, (int)PDL_HAS_SENSOR_SHT4X,
-             (int)PDL_HAS_SENSOR_BME280, (int)PDL_PIN_I2S_DOUT,
-             (int)PDL_PIN_WS2812B_DIN);
-    /* Which indicator rows this board can ever draw, and at which y: the same
-       bench-log role the sensor line above has for the chips. The pin values
-       are the board header's (pdl_pins.h): either at -1 means the feature is
-       not fitted and lvgl_port.c never reports it, so the indicator stays
-       hidden for ever -- by design, not a fault. */
-    ESP_LOGI(TAG, "status indicators: speaker y=%d slot=%d (I2S DOUT pin %d), "
-                  "lamp y=%d d=%d right offset=%d (WS2812B DIN pin %d); next "
-                  "block y=%d/%d/%d",
-             (int)FACE_IND_Y, (int)FACE_IND_SPEAKER_SLOT, (int)PDL_PIN_I2S_DOUT,
-             (int)ind_lamp_y, (int)FACE_IND_LAMP_D,
-             (int)(FACE_PAD_X + FACE_IND_SPEAKER_SLOT + FACE_IND_GAP),
-             (int)PDL_PIN_WS2812B_DIN, (int)FACE_NEXT_TITLE_Y,
-             (int)FACE_NEXT_NAME_Y, (int)FACE_NEXT_COUNT_Y);
-    /* The layout actually drawn. On an iqamah boot the first usable snapshot
-       with no jamat at all degrades it to adhan and logs why
-       (face_layout_choose); this line is the pair to ui_face's "face mode:"
-       line in ui_face_mode_load(). */
+
+    face_log_screen_identity(scr, disp, s_clock_hm);
+    ESP_LOGI(TAG, "solar prayer panel built: header %d, arc %d..%d, clock %d "
+                  "px (spec 44), Hijri %d px, moon %d px, deck %d/%d px, "
+                  "footer %d; header slots brand=%d date=%d sun=%d+%d "
+                  "place=%d/%d pill=%d; board: "
+                  "SHT4x=%d, BME280=%d, I2S DOUT=%d, WS2812B DIN=%d",
+             (int)FACE_HEAD_H, (int)FACE_ARC_TOP, (int)(FACE_ARC_TOP + FACE_ARC_H),
+             (int)40, (int)14, (int)FACE_MOON_SIZE, (int)FACE_DECK_H_START,
+             (int)FACE_DECK_H_IQ, (int)FACE_FOOT_H, (int)s_brand_w,
+             (int)s_date_w, (int)s_sun_up_w, (int)s_sun_dn_w,
+             (int)s_place_w, (int)s_place_slot_w, (int)s_zawal_w,
+             (int)PDL_HAS_SENSOR_SHT4X, (int)PDL_HAS_SENSOR_BME280,
+             (int)PDL_PIN_I2S_DOUT, (int)PDL_PIN_WS2812B_DIN);
     ESP_LOGI(TAG, "face layout: requested %s, drawn %s",
              ui_face_mode_name(s_requested_mode),
              ui_face_mode_name(s_layout_mode));
-    /* The two measured lines: the card fit against the real (laid-out) card
-       widths, and the LVGL heap the tree leaves free for 2c-2's hot swap.
-       Both after the tree exists -- the fit read needs the flex widths and the
-       heap read the settled allocations -- and both logged once. */
-    face_log_fit(row);
+    face_log_fit();
     face_log_heap();
     return ESP_OK;
 }
 
 /* --- Updates (called from the LVGL task only) ----------------------------- */
+
+/* Show or hide one label chip (a sensor chip or the speaker glyph). Hidden is
+ * the resting state for "no reading": created hidden, un-hidden only by a
+ * value that passed the range test. The cache is cleared on every transition
+ * so the first reading after a hidden period is always drawn. */
+static void face_update_chip(lv_obj_t *chip, char *cache, size_t cache_sz,
+                             bool show, const char *text)
+{
+    if (chip == NULL) {
+        return;
+    }
+    const bool hidden = lv_obj_has_flag(chip, LV_OBJ_FLAG_HIDDEN);
+
+    if (!show) {
+        if (!hidden) {
+            lv_obj_add_flag(chip, LV_OBJ_FLAG_HIDDEN);
+        }
+        cache[0] = '\0';
+        return;
+    }
+    if (hidden) {
+        lv_obj_clear_flag(chip, LV_OBJ_FLAG_HIDDEN);
+        cache[0] = '\0';
+    }
+    face_set_text(chip, cache, cache_sz, text);
+}
+
+/* The night-lamp indicator (a drawn dot -- no moon glyph is in the shipped
+ * Montserrat subsets): HIDDEN when the lamp is not configured on this board
+ * or svc_led has not started (have_lamp false -- "do not render an off state
+ * for a feature that does not exist"), a dim outline when the lamp is
+ * configured and dark, filled gold when svc_led says commanded_on. The caller
+ * passes the state; nothing here reads a service. The pair is cached so a
+ * repeating 1 s poll restyles nothing. */
+static void face_update_lamp(bool have_lamp, bool lamp_on)
+{
+    if (s_ind_lamp == NULL) {
+        return;
+    }
+    if (!have_lamp) {
+        if (!lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
+        }
+        s_lamp_have = false;
+        s_lamp_on = false;
+        return;
+    }
+    if (!s_lamp_have || s_lamp_on != lamp_on) {
+        if (lamp_on) {
+            lv_obj_set_style_bg_opa(s_ind_lamp, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(s_ind_lamp, lv_color_hex(FACE_COLOR_GOLD),
+                                      LV_PART_MAIN);
+            lv_obj_set_style_border_color(s_ind_lamp,
+                                          lv_color_hex(FACE_COLOR_GOLD),
+                                          LV_PART_MAIN);
+        } else {
+            lv_obj_set_style_bg_opa(s_ind_lamp, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_color(s_ind_lamp,
+                                          lv_color_hex(FACE_COLOR_SLATE),
+                                          LV_PART_MAIN);
+        }
+        s_lamp_have = true;
+        s_lamp_on = lamp_on;
+    }
+    if (lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_clear_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
+    }
+}
 
 esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
 {
@@ -1665,46 +2909,35 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
         return ESP_FAIL;
     }
 
-    /* 12-hour with seconds: the legacy face's hour convention
-       (ui_producer.c:1735-1741: hour % 12 with midnight/noon as 12, then
-       AM/PM) plus the seconds a wall panel wants. Two deliberate differences
-       from that line: no leading zero on the hour, and a space before the
-       meridiem ("9:05:00 AM" here, "9:05AM" there). localtime_r, not gmtime_r
-       -- svc_time installs the POSIX TZ, so the C library applies the local
-       offset and DST, the one place that knows them. */
-
-    /* The C library's own formatter rather than a printf of tm_min/tm_sec:
-       they are ints with no range the compiler can see, so "%02d" of either is
-       a -Wformat-truncation warning (up to 11 digits into a 16-byte line) even
-       though the values are 0..59 by definition. %I is the 12-hour hour, %M
-       the minute, %S the second, %p the locale's AM/PM. Returns 0 if the
-       result does not fit. */
-    char buf[sizeof s_clock_text];
-    if (strftime(buf, sizeof buf, "%I:%M:%S %p", &local) == 0) {
-        ESP_LOGE(TAG, "strftime could not format epoch %lu",
+    /* The three clock labels, 12-hour, seconds on the HH:MM baseline. */
+    char hm[FACE_CLOCK_HM_MAX];
+    char ss[FACE_CLOCK_SS_MAX];
+    char ap[FACE_CLOCK_AP_MAX];
+    if (!face_clock_format(&local, hm, sizeof hm, ss, sizeof ss, ap,
+                           sizeof ap)) {
+        ESP_LOGE(TAG, "strftime could not format the clock for epoch %lu",
                  (unsigned long)epoch_sec);
         return ESP_FAIL;
     }
-    /* "%I" zero-pads ("09:05:00 AM"); the legacy face does not ("9:05"). The
-       move shifts the text left over its own terminator: strlen() counts the
-       terminator's offset, so index 1..strlen() covers the NUL. */
-    if (buf[0] == '0') {
-        memmove(buf, buf + 1, strlen(buf));
+    const bool moved = (strcmp(s_hm_text, hm) != 0) ||
+                       (strcmp(s_ss_text, ss) != 0) ||
+                       (strcmp(s_ap_text, ap) != 0);
+    face_set_text(s_clock_hm, s_hm_text, sizeof s_hm_text, hm);
+    face_set_text(s_clock_ss, s_ss_text, sizeof s_ss_text, ss);
+    face_set_text(s_clock_ap, s_ap_text, sizeof s_ap_text, ap);
+    if (moved) {
+        face_clock_place();
     }
 
-    face_set_text(s_clock, s_clock_text, sizeof s_clock_text, buf);
-
-    /* The local time-of-day the state machine compares the prayer windows
-       against, taken from the same broken-down value the clock was just
-       formatted from, so the status line and the clock can never disagree about
-       what time it is. */
-    s_now_tod = (uint32_t)local.tm_hour * 3600u + (uint32_t)local.tm_min * 60u +
-                (uint32_t)local.tm_sec;
+    /* The local time-of-day the status machine compares the windows against,
+     * from the same broken-down value the clock was formatted from, so the
+     * status and the clock can never disagree about what time it is. */
+    s_now_tod = (uint32_t)local.tm_hour * 3600u +
+                (uint32_t)local.tm_min * 60u + (uint32_t)local.tm_sec;
     s_now_ok = true;
 
-    /* The Gregorian date, the string the legacy face prints
-       (ui_producer.c:1754: "%a %d %b %Y"), in the header's right column. */
-    char dbuf[FACE_DATE_TEXT_MAX];
+    /* The Gregorian date, the header's right-hand slot ("%a %d %b %Y"). */
+    char dbuf[FACE_DATE_MAX];
     if (strftime(dbuf, sizeof dbuf, "%a %d %b %Y", &local) == 0) {
         ESP_LOGE(TAG, "strftime could not format the date for epoch %lu",
                  (unsigned long)epoch_sec);
@@ -1712,9 +2945,13 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
         face_set_text(s_date_greg, s_greg_text, sizeof s_greg_text, dbuf);
     }
 
+    /* The moon block follows the local date; it recomputes only on a change. */
+    face_moon_update(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+
     /* Either the time or the payload arriving can change the answer, so the
-       status line and the highlight are re-derived here, on every poll. */
-    face_refresh_status();
+     * status, the cards, the Zawal pill and the arc are re-derived here, on
+     * every poll. */
+    face_refresh();
     return ESP_OK;
 }
 
@@ -1730,14 +2967,14 @@ esp_err_t ui_prayer_face_update_prayers(const svc_prayer_engine_times_t *times)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Keep the snapshot: the status line is re-derived from it on every clock
-       poll (5 a second) and the payload changes once a day. */
+    /* Keep the snapshot: the status and the arc are re-derived from it on
+     * every clock poll (5 a second) and the payload changes once a day. */
     s_times = *times;
 
-    /* Usable = every adhan time and every window end is a real number, and each
-       window ends after it starts. A sentinel anywhere means the payload cannot
-       drive the cards or the state machine: the cards go to "--:--", the status
-       line back to its placeholder, and the sentinel is never rendered. */
+    /* Usable = every adhan time and every window end is a real number, and
+     * each window ends after it starts. A sentinel anywhere means the payload
+     * cannot drive the cards, the arc or the state machine: the labels stay on
+     * their placeholders and the sentinel is never rendered. */
     const uint32_t starts[SVC_CONFIG_PRAYER_COUNT] = {
         s_times.fajr_sec, s_times.dhuhr_sec, s_times.asr_sec,
         s_times.maghrib_sec, s_times.isha_sec,
@@ -1756,19 +2993,18 @@ esp_err_t ui_prayer_face_update_prayers(const svc_prayer_engine_times_t *times)
     if (!ok && !s_bad_payload_logged) {
         s_bad_payload_logged = true;
         ESP_LOGW(TAG, "prayer snapshot unusable (valid=%d, a time unset or a "
-                      "window empty): cards stay on %s (logged once)",
-                 (int)s_times.valid, FACE_CARD_PLACEHOLDER);
+                      "window empty): labels stay on their placeholders "
+                      "(logged once)", (int)s_times.valid);
     }
 
-    /* The layout follows the snapshot: an iqamah boot degrades to adhan when
-       no jamat is valid -- unset or rejected by face_jamat_valid() alike
-       (face_layout_choose, one warning) -- and comes back when a later
-       snapshot carries a valid jamat. Before face_apply_times() and
-       face_refresh_status(), which both read s_layout_mode. */
+    /* The deck follows the snapshot: an iqamah boot degrades to the start-only
+     * deck when no jamat is valid (face_layout_choose, one warning) and comes
+     * back when a later snapshot carries a valid jamat. Before face_apply_times
+     * and face_refresh, which both read s_layout_mode. */
     face_apply_layout_mode(face_layout_choose());
 
     face_apply_times();
-    face_refresh_status();
+    face_refresh();
     return ESP_OK;
 }
 
@@ -1782,39 +3018,60 @@ esp_err_t ui_prayer_face_update_sensors(bool have_temp_c, float temp_c,
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* A reading the part cannot produce is not a reading. The range is the
-       narrower of the two parts the HAL drives (BME280: -40..85 C; SHT4x:
-       -45..125 C, 0..100 %RH; the SHT4x driver clamps humidity itself,
-       hal_sensor_sht4x.c:56-57). NaN fails both comparisons, so it is rejected
-       here too. sensor_get_*() answers false with *out left at 0.0f, which is
-       why the bool -- not the value -- decides whether a chip is drawn: a chip
-       reading "0.0 C" would be a lie about the room. */
-    if (have_temp_c && !(temp_c >= FACE_TEMP_MIN_C && temp_c <= FACE_TEMP_MAX_C)) {
+    /* A reading the part cannot produce is not a reading (BME280: -40..85 C;
+     * SHT4x: -45..125 C, 0..100 %RH). NaN fails both comparisons. The bool --
+     * not the value -- decides whether a chip is drawn: a chip reading "0.0 C"
+     * would be a lie about the room. */
+    if (have_temp_c &&
+        !(temp_c >= FACE_TEMP_MIN_C && temp_c <= FACE_TEMP_MAX_C)) {
         have_temp_c = false;
     }
     if (have_humidity && !(humidity_pct >= 0.0f && humidity_pct <= 100.0f)) {
         have_humidity = false;
     }
 
-    char buf[FACE_TIME_TEXT_MAX];
+    char buf[FACE_TIME_MAX];
+    char text[FACE_CHIP_TEXT_MAX];
 
     if (have_temp_c) {
         face_format_temp(temp_c, buf, sizeof buf);
-        face_update_chip(s_chip_temp, s_temp_text, sizeof s_temp_text, true, buf);
+        snprintf(text, sizeof text, "#%06X TEMP# %s",
+                 (unsigned)FACE_COLOR_SLATE, buf);
+        face_update_chip(s_chip_temp, s_temp_text, sizeof s_temp_text, true,
+                         text);
     } else {
-        face_update_chip(s_chip_temp, s_temp_text, sizeof s_temp_text, false, "");
+        face_update_chip(s_chip_temp, s_temp_text, sizeof s_temp_text, false,
+                         "");
     }
 
     if (have_humidity) {
-        /* Whole percent: the reading's useful resolution and the format the
-           legacy face's contract used for the same quantity. */
-        snprintf(buf, sizeof buf, "%u%% RH",
-                 (unsigned)(humidity_pct + 0.5f));
-        face_update_chip(s_chip_hum, s_hum_text, sizeof s_hum_text, true, buf);
+        snprintf(buf, sizeof buf, "%u%%", (unsigned)(humidity_pct + 0.5f));
+        snprintf(text, sizeof text, "#%06X HUM# %s",
+                 (unsigned)FACE_COLOR_SLATE, buf);
+        face_update_chip(s_chip_hum, s_hum_text, sizeof s_hum_text, true,
+                         text);
     } else {
         face_update_chip(s_chip_hum, s_hum_text, sizeof s_hum_text, false, "");
     }
 
+    /* Reflow on a visibility change: the temperature chip at the left edge,
+     * the humidity chip after it with the spec's 6 px gap when both are shown
+     * (tools/face1.html:588: "absent sensors remove their chip"). */
+    if (have_temp_c != s_temp_shown || have_humidity != s_hum_shown) {
+        if (have_temp_c) {
+            lv_obj_align(s_chip_temp, LV_ALIGN_LEFT_MID, 0, 0);
+            if (have_humidity) {
+                lv_obj_align_to(s_chip_hum, s_chip_temp,
+                                LV_ALIGN_OUT_RIGHT_MID, FACE_CHIP_GAP, 0);
+            } else {
+                lv_obj_align(s_chip_hum, LV_ALIGN_LEFT_MID, 0, 0);
+            }
+        } else {
+            lv_obj_align(s_chip_hum, LV_ALIGN_LEFT_MID, 0, 0);
+        }
+        s_temp_shown = have_temp_c;
+        s_hum_shown = have_humidity;
+    }
     return ESP_OK;
 }
 
@@ -1828,21 +3085,70 @@ esp_err_t ui_prayer_face_update_indicators(bool have_audio, bool audio_muted,
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* The speaker: the glyph -- LV_SYMBOL_MUTE when the adhan is OFF, else
-       LV_SYMBOL_VOLUME_MAX -- through the same show/hide + compare helper the
-       sensor chips use, so a repeated poll invalidates nothing. `have_audio`
-       is false when the board has no I2S output pin or svc_config has not
-       started: the label is then HIDDEN, never an "off" speaker for audio the
-       board does not have. The glyphs are UTF-8, which is what the Montserrat
-       fonts carry them in. */
+    /* The speaker: LV_SYMBOL_MUTE when the adhan is OFF, else
+     * LV_SYMBOL_VOLUME_MAX, through the same show/hide + compare helper the
+     * sensor chips use. `have_audio` false hides the glyph: never an "off"
+     * speaker for audio the board does not have. */
     face_update_chip(s_ind_audio, s_ind_audio_text, sizeof s_ind_audio_text,
                      have_audio,
                      audio_muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX);
 
     /* The night lamp: a drawn dot, hidden when the lamp is not configured or
-       svc_led has not started (see face_update_lamp). */
+     * svc_led has not started (see face_update_lamp). */
     face_update_lamp(have_lamp, lamp_on);
 
+    return ESP_OK;
+}
+
+esp_err_t ui_prayer_face_update_place(const char *place)
+{
+    if (!s_built) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!face_on_owner_task(__func__)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_place == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* NULL or "" = no location configured: the label is HIDDEN -- never a
+     * blank and never "--". Anything else is rendered VERBATIM: no trimming,
+     * no case folding, no city-only split (the spec does
+     * `place.name.split(',')[0]` and lets the header CSS uppercase it; a view
+     * does neither to a string it was handed). The copy is bounded only by
+     * the label's own buffer, which is SVC_CONFIG_NAME_MAX -- the field's
+     * exact capacity, so a configured name is never cut here; the slot clips
+     * whatever is wider than it (~184 px with the shipped fonts). */
+    if (place == NULL || place[0] == '\0') {
+        if (s_place_shown) {
+            s_place_shown = false;
+            s_place_w = 0;
+            s_place_text[0] = '\0';
+            lv_obj_add_flag(s_place, LV_OBJ_FLAG_HIDDEN);
+            face_header_pill_place();
+        }
+        return ESP_OK;
+    }
+
+    char buf[FACE_PLACE_MAX];
+    snprintf(buf, sizeof buf, "%s", place);
+    if (s_place_shown && strcmp(s_place_text, buf) == 0) {
+        return ESP_OK;
+    }
+
+    face_set_text(s_place, s_place_text, sizeof s_place_text, buf);
+
+    /* The pill follows the rendered width: measured with lv_txt_get_size() at
+     * the label's own font, clamped to the slot (a clipped name ends where the
+     * clip ends). */
+    lv_point_t sz;
+    lv_txt_get_size(&sz, buf, FACE_FONT_TINY, 0, 0, LV_COORD_MAX,
+                    LV_TEXT_FLAG_NONE);
+    s_place_w = (sz.x > s_place_slot_w) ? s_place_slot_w : sz.x;
+    s_place_shown = true;
+    lv_obj_clear_flag(s_place, LV_OBJ_FLAG_HIDDEN);
+    face_header_pill_place();
     return ESP_OK;
 }
 
@@ -1855,7 +3161,4 @@ esp_err_t ui_prayer_face_update_indicators(bool have_audio, bool audio_muted,
  * linked: the V4 image stays the pre-LVGL image byte for byte. */
 
 #endif /* PDL_UI_BACKEND_LVGL */
-
-
-
 
