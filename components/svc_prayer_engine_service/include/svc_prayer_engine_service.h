@@ -97,9 +97,13 @@ typedef struct {
        cfg's hijri_offset_days + hijri_calc_method. hijri_month_name is
        the full English form (e.g. "Jumada al-Ula") for the web UI;
        hijri_month_name_short is "Jumada I". The legacy clock face draws
-       DD/MM/YYYY from hijri_day/month/year; the LVGL prayer face
-       (ui_lvgl, rig only, Phase 2c-1) draws "<day> <hijri_month_name_short>
-       <year> AH" and is the only reader of the short name. All fields are
+       DD/MM/YYYY from hijri_day/month/year. The LVGL prayer face (ui_lvgl,
+       rig only) does NOT draw these fields: since Phase 2c-4 its Hijri line
+       is converted in lvgl_port.c with svc_config_get_hijri_date() (the civil
+       day and the civil day + 1, rolled at astronomical sunset), so
+       hijri_month_name_short currently has no firmware reader -- svc_http
+       serves only the full name. The hijri_* fields stay for the API and for
+       the face's offset-0 consistency check. All fields are
        zero when the date cannot be computed. During Ramadan
        (hijri_month == 9), these fields are the natural Ramadan day
        counter — no separate field is needed. */

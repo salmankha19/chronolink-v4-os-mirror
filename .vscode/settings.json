@@ -1,0 +1,13 @@
+﻿{
+  "files.eol": "\n",
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "C_Cpp.errorSquiggles": "disabled",
+  "files.watcherExclude": {
+    "**/.pio/**": true,
+    "**/managed_components/**": true,
+    "**/.git/objects/**": true
+  },
+  "search.exclude": {
+    "**/.pio": true
+  }
+}

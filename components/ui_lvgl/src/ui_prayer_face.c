@@ -16,7 +16,7 @@
  *                               style pad_column = N, flex_grow 1 on the cards
  *   margin-left:auto            LV_FLEX_ALIGN_SPACE_BETWEEN, or an explicit
  *                               LV_ALIGN_RIGHT_MID on the right-hand group
- *   align-items:baseline        the base_line arithmetic in face_clock_place()
+ *   align-items:baseline        the base_line arithmetic in face_clock_layout()
  *                               (LVGL v8 has NO LV_ALIGN_BASELINE)
  *   rgba(...) on a background   alpha blended ONCE here into a literal
  *                               FACE_COLOR_* (LVGL v8 object backgrounds are
@@ -46,8 +46,10 @@
  *     spec shows the city only (".pLoc = place.name.split(',')[0]") and the
  *     CSS uppercases the header, neither of which a view may do to the
  *     string. The Zawal pill follows the brand + place group.
- *  2. The "tabular hijri . sighting +0 d" micro-line is omitted: the snapshot
- *     carries the Hijri date with the offset already applied, not the offset.
+ *  2. The "tabular hijri . sighting +0 d" micro-line is omitted. The offset is
+ *     known here (ui_prayer_face_set_hijri_offset()), but only as the gate of
+ *     the offset-0 consistency check: it is already baked into the two
+ *     variants the Hijri line is rendered from (deviation 10).
  *  3. The moon disc omits the spec's outer glow (a CSS drop-shadow) and its
  *     three faint crater circles.
  *  4. The zawal band is a translucent magenta box + outline, not the SVG
@@ -63,6 +65,29 @@
  *     over the navy; the gold .22 rule is kept), and the footer progress bar
  *     is a two-stop twilight -> gold gradient (lv_bar carries two stops, not
  *     the spec's three).
+ *  9. The clock's three columns and the status pill's two labels are FIXED
+ *     SLOTS, each as wide as the widest string it can hold, measured once at
+ *     init (face_clock_measure(), face_pill_measure()). The spec's flex rows
+ *     are content-sized, which on this glass means the seconds and the
+ *     meridiem slide sideways whenever the hour changes width (the M40 hour
+ *     field runs 54 px for "1:11" up to 105 px for "10:00": 51 px of travel)
+ *     and the pill resizes with every state word and countdown. Fixed slots
+ *     cost trailing air inside the pill; they buy a clock and a pill that
+ *     never move.
+ * 10. The Hijri line is drawn from two precomputed days pushed by lvgl_port.c
+ *     (ui_prayer_face_update_hijri()) instead of the prayer snapshot's own
+ *     hijri_* fields: the Islamic day turns at sunset, not at the civil
+ *     midnight those fields are computed for. See the header's note on the
+ *     consistency check.
+ * 11. The status word lives ONLY in the coloured badge; the sentence beside it
+ *     drops the duplicated word. The spec prints the state twice: badge "NEXT"
+ *     beside "Next %s in %s" (:1065, :1242), badge "IQAMAH" beside "%s iqamah
+ *     in %s" (:1063, :1231) and badge "ELAPSED" beside "<prayer> • 12m
+ *     elapsed" (:904, :1234). Here the four sentences are "Maghrib in
+ *     00:00:00" (NEXT and IQAMAH), "Maghrib • 12h 59m" / "Maghrib • just
+ *     started" (ELAPSED) and "No prayer for 59m" (ZAWAL, unchanged -- the spec
+ *     does not repeat "zawal" there either); the sub-minute countdown is
+ *     "<prayer> now", not "<prayer> in now".
  *
  * Threading: everything in here runs on lvgl_task, the single owner of the
  * widget tree (plan section 5). LVGL is not thread-safe, so the event-bus
@@ -197,7 +222,23 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
  *   HH:MM   M40 line 44, base 8 -> baseline at top + 36
  *   SS      M20 line 22, base 4 -> baseline at top + 18 -> top + 18
  *   AM/PM   M14 line 16, base 3 -> baseline at top + 13 -> top + 23
- * The stack (44 + 5 + 16 = 65 px) is centred in the 84 px row: HM top = 90. */
+ * The stack (44 + 5 + 16 = 65 px) is centred in the 84 px row: HM top = 90.
+ *
+ * The three columns are FIXED SLOTS, measured once at init from the widest
+ * string each can hold (face_clock_measure(), placed by face_clock_layout()):
+ * HH:MM at the row's left edge, then the seconds and the meridiem each after
+ * the previous SLOT plus the spec's gap. Fixed slots, not content-sized
+ * labels: the spec's flex row lets the seconds slide sideways every time
+ * "9:05" becomes "10:05" (the M40 digits are 27 px for '0' and 15 px for '1',
+ * and the formatter prints a single-digit hour without a leading zero, so the
+ * hour field travels 51 px -- the widest legal string "10:00" at 105 px, the
+ * narrowest "1:11" at 54 px), which reads as the clock wobbling. The air
+ * between the HH:MM text and the seconds therefore varies by that same 51 px,
+ * while the seconds and the meridiem never move: the text is left-aligned
+ * inside `width = slot` with LV_LABEL_LONG_CLIP, and no update re-measures or
+ * re-aligns. Slot widths with the shipped Montserrat (kerning on): HH:MM
+ * 105, seconds 27, meridiem 23 -- 11 + 105 + 5 + 27 + 6 + 23 = 177 px, clear
+ * of the moon block at 315 by 138 px. */
 #define FACE_CLOCK_X           FACE_PAD_X
 #define FACE_CLOCK_HM_Y       (FACE_CLOCK_TOP + 2)
 #define FACE_CLOCK_SS_DY       18  /* 36 - (22 - 4) */
@@ -248,18 +289,38 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
 #define FACE_CARD_PRIM_Y_IQ     18
 #define FACE_CARD_SEC_Y_IQ      38
 
-/* Sensor row internals: chip padding 3/7, radius 5 (.chip); pill padding 3/8,
- * radius 6 (.p-status); badge padding 2/5, radius 4 (.p-badge); column gaps
- * 6 px (.p-sensrow gap, .p-status gap); lamp dot 12 px. */
+/* Sensor row internals: chip padding 3/7, radius 5 (.chip); pill padding 2/8,
+ * radius 6 (.p-status); badge padding 2/6, radius 4 (.p-badge -- the spec's
+ * 2/5 raised to 6 after the badge's left edge read as cut on glass: the badge
+ * has NO border (spec .p-badge has none), so its box edge is the background
+ * fill and the glyphs need more air than 5 px to sit clear of it; the pill's
+ * own 8 px left pad keeps that edge clear of the pill's border so both draw
+ * whole); column gaps 6 px (.p-sensrow gap, .p-status gap); lamp dot 12 px.
+ *
+ * Box model, both slots: badge_w = text_w + 2 * FACE_BADGE_PAD_H + 2 *
+ * FACE_BADGE_BORDER_W (border 0), pill_w = 2 * FACE_PILL_BORDER_W + 2 *
+ * FACE_PILL_PAD_H + badge_w + gap + sentence_w. Every term is in the sum --
+ * nothing is left to the flex engine to discover, which is what keeps the
+ * pill at one size for the whole boot (deviation 9).
+ * The pill's vertical padding is 2, not the spec's 3: the row is 22 px
+ * (.p-sensrow height), the pill's content is the status label at Montserrat 12
+ * (line height 15, the badge is 10 + 2*2 = 14) and the pill carries a 1 px
+ * border, so 3 would make it 15 + 6 + 2 = 23 px -- 1 px taller than the row it
+ * sits in, over the detail line below. 2 gives 21 px, 1 px inside the row
+ * (0.5 px each side, and the row's own flex centring rounds that). The spec's
+ * 7 px badge font has an 8 px line box (8 + 4 + 2 = 14), which is why 3 fits
+ * there and not here (deviation 7). */
 #define FACE_CHIP_PAD_H          7
 #define FACE_CHIP_PAD_V          3
 #define FACE_CHIP_RADIUS         5
 #define FACE_CHIP_GAP            6
 #define FACE_PILL_PAD_H          8
-#define FACE_PILL_PAD_V          3
+#define FACE_PILL_PAD_V          2
 #define FACE_PILL_RADIUS         6
-#define FACE_BADGE_PAD_H         5
+#define FACE_PILL_BORDER_W       1
+#define FACE_BADGE_PAD_H         6
 #define FACE_BADGE_PAD_V         2
+#define FACE_BADGE_BORDER_W      0  /* .p-badge has no border: the fill is the box */
 #define FACE_BADGE_RADIUS        4
 #define FACE_SENS_GAP            6
 #define FACE_IND_LAMP_D         12
@@ -326,7 +387,7 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
 #define FACE_DATE_MAX          24  /* "Wed 30 Sep 2026" + slack */
 #define FACE_HIJRI_MAX         48  /* "19 Dhul Hijjah #F5B041 1448 AH#" */
 #define FACE_BADGE_MAX         12  /* "ELAPSED" + NUL */
-#define FACE_STATUS_MAX       112  /* recolor markup + "Maghrib iqamah in 00:12:05" */
+#define FACE_STATUS_MAX       112  /* recolor markup + "Maghrib in 00:12:05" */
 #define FACE_SUB_MAX          112  /* "Ends 16:44 (sunset) • then Maghrib 16:45" */
 #define FACE_TIME_MAX          16  /* "12:59 PM", "10h 05m", "-12.3°C" */
 #define FACE_CHIP_TEXT_MAX     40  /* "#93A6C4 TEMP# -12.3°C" + NUL */
@@ -433,11 +494,38 @@ static bool          s_place_shown = false;
 /* Arc strip: one object, drawn by face_arc_draw(). */
 static lv_obj_t     *s_arc = NULL;
 
-/* Clock block. */
+/* Clock block. The three columns are fixed slots (face_clock_measure() fills
+ * these, face_clock_layout() uses them as the labels' widths and as the x
+ * advance); s_clock_*_slot is the width, never less than the placeholder. */
 static lv_obj_t     *s_clock_hm = NULL;
 static lv_obj_t     *s_clock_ss = NULL;
 static lv_obj_t     *s_clock_ap = NULL;
+static lv_coord_t    s_clock_hm_slot = 0;
+static lv_coord_t    s_clock_ss_slot = 0;
+static lv_coord_t    s_clock_ap_slot = 0;
+static lv_coord_t    s_clock_hm_min = 0;   /* narrowest HH:MM: the log's travel */
+static lv_coord_t    s_clock_ss_min = 0;
+static lv_coord_t    s_clock_end_x = 0;    /* right edge of the meridiem slot */
 static lv_obj_t     *s_hijri = NULL;
+
+/* Hijri line (deviation 10). lvgl_port.c pushes the TWO precomputed Islamic
+ * days of the local date; each is rendered here once per push into
+ * s_hijri_str[] (0 = the day of the civil date, 1 = the day that begins at
+ * sunset) and the clock only picks between those two strings. s_hijri_shown is
+ * the variant on the glass (-1 before the first push).
+ *
+ * s_hijri_fb_ymd / s_hijri_civil_turned are the civil-date FALLBACK's state,
+ * used only when the snapshot carries no usable sunset: s_hijri_fb_ymd is the
+ * local date the clock had last printed when the pair was pushed, and
+ * s_hijri_civil_turned latches the one turn when the clock leaves that date. */
+static ui_prayer_face_hijri_t s_hijri_day[2];
+static char     s_hijri_str[2][FACE_HIJRI_MAX];
+static bool     s_hijri_pair_set = false;
+static uint32_t s_hijri_fb_ymd = 0;
+static bool     s_hijri_civil_turned = false;
+static int      s_hijri_shown = -1;
+static int8_t   s_hijri_offset = 0;        /* display only: the skew check's gate */
+static bool     s_hijri_offset_set = false;
 
 /* Moon block. */
 static lv_obj_t     *s_moon_dial = NULL;
@@ -456,6 +544,9 @@ static lv_obj_t     *s_status = NULL;
 static lv_obj_t     *s_sub = NULL;
 static lv_obj_t     *s_ind_audio = NULL;
 static lv_obj_t     *s_ind_lamp = NULL;
+static lv_coord_t    s_badge_slot_w = 0;  /* widest badge + 2 * pad_hor + 2 * border */
+static lv_coord_t    s_status_slot_w = 0; /* widest status sentence, markup off */
+static lv_coord_t    s_pill_w = 0;        /* 2*border + 2*pad_hor + badge + gap + status */
 
 /* Deck. */
 static lv_obj_t     *s_deck = NULL;
@@ -500,6 +591,7 @@ static svc_prayer_engine_times_t s_times;
 static bool     s_times_ok = false;
 static uint32_t s_now_tod = 0;
 static bool     s_now_ok = false;
+static uint32_t s_now_ymd = 0;   /* the local date the clock last printed, 0 = none */
 static ui_face_mode_t s_requested_mode = UI_FACE_ADHAN;
 static ui_face_mode_t s_layout_mode = UI_FACE_ADHAN;
 static bool     s_jamat_ok[SVC_CONFIG_PRAYER_COUNT];
@@ -540,6 +632,11 @@ static bool s_off_task_logged = false;
 static bool s_iqamah_degraded_logged = false;
 static bool s_hijri_numeric_logged = false;
 static bool s_bad_payload_logged = false;
+static bool s_iftar_logged = false;
+static bool s_hijri_src_logged = false;
+static bool s_hijri_skew_logged = false;
+static bool s_hijri_nosun_logged = false;
+static bool s_hijri_clamp_logged = false;
 static bool s_jamat_rejected_logged[SVC_CONFIG_PRAYER_COUNT];
 
 /* The lead time of the spec's status rule (tools/face1.html:767: 30 min). */
@@ -972,7 +1069,8 @@ static void face_status_compute(face_status_t *st,
     }
 
     /* 2. Iqamah pending: the window is open and congregation has not
-     *    started -- the iqamah leads the status. */
+     *    started. The badge carries IQAMAH, so the sentence drops the word
+     *    (deviation 11): "<prayer> in <hh:mm:ss>". */
     uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
     uint32_t end[SVC_CONFIG_PRAYER_COUNT];
     face_adhan_and_end(adhan, end);
@@ -988,14 +1086,16 @@ static void face_status_compute(face_status_t *st,
         face_format_hhmm12(adhan[pend], ts, sizeof ts);
         face_format_hhmm12(s_times.jamat_sec[pend], tj, sizeof tj);
         snprintf(badge, badge_sz, "IQAMAH");
-        snprintf(text, text_sz, "#%06X %s# #%06X iqamah in# #%06X %s#",
+        snprintf(text, text_sz, "#%06X %s# #%06X in# #%06X %s#",
                  (unsigned)FACE_COLOR_GOLD, s_prayer_name[pend],
                  (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_PAPER, d);
         snprintf(sub, sub_sz, "Started %s \u2022 congregation %s", ts, tj);
         return;
     }
 
-    /* 3. Window open with more than LEAD left: count up. */
+    /* 3. Window open with more than LEAD left: count up. The badge carries
+     *    ELAPSED, so the sentence drops the word (deviation 11):
+     *    "<prayer> • <dur>" / "<prayer> • just started". */
     if (seg->active >= 0 && (seg->end - now) > FACE_STATUS_LEAD_SEC) {
         st->mode = FACE_ST_ELAPSED;
         st->subject = seg->active;
@@ -1004,9 +1104,7 @@ static void face_status_compute(face_status_t *st,
         if (st->seconds < 60u) {
             snprintf(d, sizeof d, "just started");
         } else {
-            char dd[32];
-            face_format_dur(st->seconds, dd, sizeof dd);
-            snprintf(d, sizeof d, "%s elapsed", dd);
+            face_format_dur(st->seconds, d, sizeof d);
         }
         snprintf(badge, badge_sz, "ELAPSED");
         snprintf(text, text_sz, "#%06X %s# #%06X \u2022# #%06X %s#",
@@ -1018,21 +1116,24 @@ static void face_status_compute(face_status_t *st,
     }
 
     /* 4. Otherwise count down: a gap always, a window in its last LEAD
-     *    seconds. */
+     *    seconds. The badge carries NEXT, so the sentence drops the word
+     *    (deviation 11): "<prayer> in <hh:mm:ss>" and, under a minute,
+     *    "<prayer> now" -- no "in" before "now". */
     st->mode = FACE_ST_COUNTDOWN;
     st->subject = seg->next;
     st->seconds = (seg->next_at > now) ? (seg->next_at - now) : 0u;
-    char ds[32];
-    if (st->seconds < 60u) {
-        snprintf(ds, sizeof ds, "now");
-    } else {
-        face_format_hms(st->seconds, ds, sizeof ds);
-    }
     snprintf(badge, badge_sz, "NEXT");
-    snprintf(text, text_sz, "#%06X Next# #%06X %s# #%06X in# #%06X %s#",
-             (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_GOLD,
-             s_prayer_name[seg->next], (unsigned)FACE_COLOR_MUTED,
-             (unsigned)FACE_COLOR_PAPER, ds);
+    if (st->seconds < 60u) {
+        snprintf(text, text_sz, "#%06X %s# #%06X now#",
+                 (unsigned)FACE_COLOR_GOLD, s_prayer_name[seg->next],
+                 (unsigned)FACE_COLOR_PAPER);
+    } else {
+        char ds[32];
+        face_format_hms(st->seconds, ds, sizeof ds);
+        snprintf(text, text_sz, "#%06X %s# #%06X in# #%06X %s#",
+                 (unsigned)FACE_COLOR_GOLD, s_prayer_name[seg->next],
+                 (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_PAPER, ds);
+    }
     if (seg->active >= 0) {
         snprintf(sub, sub_sz, "%s at %s \u2022 %s until %s",
                  s_prayer_name[seg->next], t_next,
@@ -1595,29 +1696,128 @@ static void face_moon_update(int year, int month, int day)
 
 /* --- The clock block ------------------------------------------------------ */
 
-/* Place the three clock labels for the strings just written: HH:MM at the
- * left of the row, then the seconds and the meridiem each after the previous
- * text with the spec's gaps, on the HH:MM baseline. Widths are measured with
- * lv_txt_get_size() -- the same call lv_label_refr_text() makes -- so the
- * seconds never overlap the minutes when the hour widens ("9:05" -> "10:05")
- * and the baseline is derived from the font tables, not eyeballed. */
-static void face_clock_place(void)
+/* Measure the clock's three fixed slots, once, before the labels exist: the
+ * widest string each column can hold at its own font, over the WHOLE range the
+ * formatter can produce -- every hour 1..12 with every minute 00..59 for
+ * HH:MM (720 strings; no assumption about which digit is widest), every second
+ * 00..59 (60) and both meridiems. No slot is ever narrower than the
+ * placeholder the label starts on. The narrowest of each is kept only for the
+ * init log, where it shows how far the text travels inside its slot.
+ * Measured with lv_txt_get_size() -- the call lv_label_refr_text() makes, with
+ * the same flags (none: the clock labels carry no recolor markup). */
+static void face_clock_measure(void)
 {
-    lv_point_t sz_hm, sz_ss;
-    lv_txt_get_size(&sz_hm, s_hm_text, FACE_FONT_CLOCK, 0, 0, LV_COORD_MAX,
+    lv_point_t p;
+
+    lv_coord_t hm_max = 0;
+    lv_coord_t hm_min = LV_COORD_MAX;
+    for (unsigned h = 1; h <= 12; h++) {
+        for (unsigned m = 0; m < 60; m++) {
+            char s[8];
+            snprintf(s, sizeof s, "%u:%02u", h, m);
+            lv_txt_get_size(&p, s, FACE_FONT_CLOCK, 0, 0, LV_COORD_MAX,
+                            LV_TEXT_FLAG_NONE);
+            if (p.x > hm_max) {
+                hm_max = p.x;
+            }
+            if (p.x < hm_min) {
+                hm_min = p.x;
+            }
+        }
+    }
+    lv_txt_get_size(&p, FACE_TIME_PLACEHOLDER, FACE_FONT_CLOCK, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    if (p.x > hm_max) {
+        hm_max = p.x;
+    }
+    s_clock_hm_min = hm_min;
+    s_clock_hm_slot = hm_max;
+
+    lv_coord_t ss_max = 0;
+    lv_coord_t ss_min = LV_COORD_MAX;
+    for (unsigned sec = 0; sec < 60; sec++) {
+        char s[4];
+        snprintf(s, sizeof s, "%02u", sec);
+        lv_txt_get_size(&p, s, FACE_FONT_SEC, 0, 0, LV_COORD_MAX,
+                        LV_TEXT_FLAG_NONE);
+        if (p.x > ss_max) {
+            ss_max = p.x;
+        }
+        if (p.x < ss_min) {
+            ss_min = p.x;
+        }
+    }
+    s_clock_ss_min = ss_min;
+    s_clock_ss_slot = ss_max;
+
+    lv_txt_get_size(&p, "AM", FACE_FONT_BODY, 0, 0, LV_COORD_MAX,
                     LV_TEXT_FLAG_NONE);
-    lv_txt_get_size(&sz_ss, s_ss_text, FACE_FONT_SEC, 0, 0, LV_COORD_MAX,
+    s_clock_ap_slot = p.x;
+    lv_txt_get_size(&p, "PM", FACE_FONT_BODY, 0, 0, LV_COORD_MAX,
                     LV_TEXT_FLAG_NONE);
-    const lv_coord_t ss_x = (lv_coord_t)(FACE_CLOCK_X + sz_hm.x +
-                                         FACE_CLOCK_SS_GAP);
-    const lv_coord_t ap_x = (lv_coord_t)(ss_x + sz_ss.x +
-                                         FACE_CLOCK_AP_GAP);
-    lv_obj_align(s_clock_hm, LV_ALIGN_TOP_LEFT, FACE_CLOCK_X,
-                 FACE_CLOCK_HM_Y);
+    if (p.x > s_clock_ap_slot) {
+        s_clock_ap_slot = p.x;
+    }
+}
+
+/* Place the three clock labels, ONCE, at init: HH:MM at the row's left edge,
+ * the seconds after the HH:MM SLOT plus .p-clock's 5 px gap, the meridiem
+ * after the seconds SLOT plus .p-clock's 6 px gap, each on the HH:MM baseline
+ * (FACE_CLOCK_*_DY, from the font tables).
+ *
+ * Each label is given its slot as its WIDTH (a style: lv_obj_refr_size() takes
+ * the style width whenever it is not LV_SIZE_CONTENT, lv_obj_pos.c:99-100) and
+ * its own line height as its HEIGHT, with LV_LABEL_LONG_CLIP and text_align
+ * LEFT. CLIP is what keeps the text on one line: it sets the label's `expand`
+ * flag (lv_label.c:205-206), so the string is measured unwrapped instead of
+ * being wrapped at the slot width; it does NOT widen the object -- the box is
+ * the slot, and the object's own draw clip is its coords (lv_refr.c:140-145),
+ * so a glyph past the slot's right edge is simply not painted. The text starts
+ * at the slot's left edge whatever its width (align LEFT). Both dimensions are
+ * explicit for a second reason: lv_obj_refresh_self_size() returns early only
+ * when width AND height are set (lv_obj_pos.c:621-623), so a SIZE_CONTENT
+ * height would mark the screen dirty for re-layout on every text change --
+ * once a second, forever, for a clock whose geometry never moves.
+ *
+ * Nothing re-measures or re-aligns after this: the 5 Hz clock poll writes text
+ * only (face_set_text()). */
+static void face_clock_layout(void)
+{
+    const lv_coord_t hm_x = FACE_CLOCK_X;
+    const lv_coord_t ss_x = hm_x + s_clock_hm_slot + FACE_CLOCK_SS_GAP;
+    const lv_coord_t ap_x = ss_x + s_clock_ss_slot + FACE_CLOCK_AP_GAP;
+
+    lv_obj_set_style_text_align(s_clock_hm, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
+    lv_obj_set_size(s_clock_hm, s_clock_hm_slot, FACE_FONT_CLOCK->line_height);
+    lv_label_set_long_mode(s_clock_hm, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_clock_hm, LV_ALIGN_TOP_LEFT, hm_x, FACE_CLOCK_HM_Y);
+
+    lv_obj_set_style_text_align(s_clock_ss, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
+    lv_obj_set_size(s_clock_ss, s_clock_ss_slot, FACE_FONT_SEC->line_height);
+    lv_label_set_long_mode(s_clock_ss, LV_LABEL_LONG_CLIP);
     lv_obj_align(s_clock_ss, LV_ALIGN_TOP_LEFT, ss_x,
                  FACE_CLOCK_HM_Y + FACE_CLOCK_SS_DY);
+
+    lv_obj_set_style_text_align(s_clock_ap, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
+    lv_obj_set_size(s_clock_ap, s_clock_ap_slot, FACE_FONT_BODY->line_height);
+    lv_label_set_long_mode(s_clock_ap, LV_LABEL_LONG_CLIP);
     lv_obj_align(s_clock_ap, LV_ALIGN_TOP_LEFT, ap_x,
                  FACE_CLOCK_HM_Y + FACE_CLOCK_AP_DY);
+
+    s_clock_end_x = ap_x + s_clock_ap_slot;
+    ESP_LOGI(TAG, "clock plan: slots HH:MM %d (narrowest %d, travel %d), "
+                  "SS %d (narrowest %d), AP %d -> x %d..%d, %d px clear of the "
+                  "moon block at x=%d",
+             (int)s_clock_hm_slot, (int)s_clock_hm_min,
+             (int)(s_clock_hm_slot - s_clock_hm_min), (int)s_clock_ss_slot,
+             (int)s_clock_ss_min, (int)s_clock_ap_slot, (int)hm_x,
+             (int)s_clock_end_x, (int)(FACE_MOON_X - s_clock_end_x),
+             (int)FACE_MOON_X);
+    if (s_clock_end_x > FACE_MOON_X - 6) {
+        ESP_LOGW(TAG, "clock slots end at x=%d, the moon block starts at %d: "
+                      "the meridiem slot would touch the moon block",
+                 (int)s_clock_end_x, (int)FACE_MOON_X);
+    }
 }
 
 /* The clock's own formatting (tools/face1.html:899-901): 12-hour hour
@@ -1892,10 +2092,171 @@ static void face_apply_layout_mode(ui_face_mode_t mode)
     s_card_state_set = false;
 }
 
+/* --- Hijri line (deviation 10) -------------------------------------------- */
+
+/* Render ONE precomputed Islamic day as "<day> <month> <year> AH" with the
+ * year and "AH" in gold, or the placeholder when the variant is not valid or a
+ * field is out of range -- never a partial date. The month is the service's
+ * short name when non-empty ("Jumada II", "Dhul Hijjah" both fit the 16-byte
+ * field whole), the full name when the short one is empty, and the numeric
+ * "19/6/1448 AH" when both are (logged once). The offset is ALREADY in these
+ * fields (svc_config_get_hijri_date applies hijri_offset_days on the JDN side,
+ * once); nothing here re-applies it. */
+static void face_hijri_render(const ui_prayer_face_hijri_t *h, char *out,
+                              size_t out_sz)
+{
+    if (h == NULL || !h->valid || h->year == 0 || h->day < 1 || h->day > 30 ||
+        h->month < 1 || h->month > 12) {
+        snprintf(out, out_sz, FACE_HIJRI_PLACEHOLDER);
+        return;
+    }
+    char month[sizeof h->month_short];
+    memcpy(month, h->month_short, sizeof month);
+    month[sizeof month - 1] = '\0';
+    if (month[0] == '\0') {
+        char mfull[sizeof h->month_full];
+        memcpy(mfull, h->month_full, sizeof mfull);
+        mfull[sizeof mfull - 1] = '\0';
+        memcpy(month, mfull, sizeof month);
+    }
+    if (month[0] != '\0') {
+        snprintf(out, out_sz, "%u %s #%06X %u AH#", (unsigned)h->day, month,
+                 (unsigned)FACE_COLOR_GOLD, (unsigned)h->year);
+        return;
+    }
+    snprintf(out, out_sz, "%u/%u/%u #%06X AH#", (unsigned)h->day,
+             (unsigned)h->month, (unsigned)h->year,
+             (unsigned)FACE_COLOR_GOLD);
+    if (!s_hijri_numeric_logged) {
+        s_hijri_numeric_logged = true;
+        ESP_LOGW(TAG, "hijri month name empty: showing numeric date \"%s\" "
+                      "(logged once)", out);
+    }
+}
+
+/* Which of the two pushed variants the clock selects: 0 = the Islamic day of
+ * the civil date (before sunset), 1 = the day that begins at sunset. ONE
+ * compare against the snapshot's ASTRONOMICAL sunset and the local
+ * time-of-day -- no conversion, no date math, no allocation: this runs on the
+ * 5 Hz clock path.
+ *
+ * With no usable sunset (no snapshot yet, a polar day, a sentinel) the face
+ * cannot know the boundary and turns on the CIVIL date instead: the pair was
+ * pushed while the clock printed s_hijri_fb_ymd, so leaving that date (the
+ * clock is now on a later one) is the turn -- latched in
+ * s_hijri_civil_turned so the label turns ONCE, not back and forth, and so a
+ * pair pushed a beat before the clock itself crossed midnight (the push reads
+ * svc_time, the clock last printed 200 ms ago) still settles on the civil-day
+ * variant at the next push. Logged once. */
+static int face_hijri_pick(bool *has_sun)
+{
+    const bool sun = s_times_ok && face_time_set(s_times.sunset_sec) &&
+                     s_times.sunset_sec < FACE_DAY_SEC;
+    if (has_sun != NULL) {
+        *has_sun = sun;
+    }
+    if (sun) {
+        return (s_now_tod >= s_times.sunset_sec) ? 1 : 0;
+    }
+    if (!s_hijri_nosun_logged) {
+        s_hijri_nosun_logged = true;
+        ESP_LOGW(TAG, "no usable sunset_sec in the snapshot: the Hijri line "
+                      "turns on the CIVIL date, not at sunset (logged once)");
+    }
+    if (!s_hijri_civil_turned && s_now_ymd != 0 && s_hijri_fb_ymd != 0 &&
+        s_now_ymd > s_hijri_fb_ymd) {
+        s_hijri_civil_turned = true;
+    }
+    return s_hijri_civil_turned ? 1 : 0;
+}
+
+/* Put the selected variant on the glass. face_set_text() is the write, so an
+ * unchanged string costs one strcmp and an invalidate only on a real change:
+ * the 5 Hz poll does nothing until the boundary is crossed. s_hijri_pair_set
+ * false means no pair has been pushed yet -- the placeholder written at init
+ * stands. */
+static void face_hijri_apply(void)
+{
+    if (!s_hijri_pair_set || s_hijri == NULL) {
+        return;
+    }
+    bool has_sun = false;
+    const int v = face_hijri_pick(&has_sun);
+    face_set_text(s_hijri, s_hijri_text, sizeof s_hijri_text, s_hijri_str[v]);
+    if (v == s_hijri_shown) {
+        return;
+    }
+    if (!s_hijri_src_logged) {
+        s_hijri_src_logged = true;
+        if (has_sun) {
+            ESP_LOGI(TAG, "hijri line \"%s\": %s variant of the pushed pair "
+                          "(offset %+d, sunset_sec %lu, tod %lu)",
+                     s_hijri_str[v], v ? "after-sunset" : "civil-date",
+                     (int)s_hijri_offset, (unsigned long)s_times.sunset_sec,
+                     (unsigned long)s_now_tod);
+        } else {
+            ESP_LOGI(TAG, "hijri line \"%s\": %s variant of the pushed pair "
+                          "(offset %+d, NO usable sunset_sec: turned on the "
+                          "civil date, tod %lu)",
+                     s_hijri_str[v], v ? "after-sunset" : "civil-date",
+                     (int)s_hijri_offset, (unsigned long)s_now_tod);
+        }
+    } else if (s_hijri_shown >= 0) {
+        if (has_sun) {
+            ESP_LOGI(TAG, "hijri line rolls %s -> %s at tod %lu (sunset %lu): "
+                          "\"%s\"",
+                     s_hijri_shown ? "after-sunset" : "civil-date",
+                     v ? "after-sunset" : "civil-date",
+                     (unsigned long)s_now_tod,
+                     (unsigned long)s_times.sunset_sec, s_hijri_str[v]);
+        } else {
+            ESP_LOGI(TAG, "hijri line turns %s -> %s at the civil date change "
+                          "(no usable sunset_sec): \"%s\"",
+                     s_hijri_shown ? "after-sunset" : "civil-date",
+                     v ? "after-sunset" : "civil-date", s_hijri_str[v]);
+        }
+    }
+    s_hijri_shown = v;
+}
+
+/* The consistency check ui_prayer_face_update_prayers() documents: at offset 0
+ * the snapshot's own hijri_* fields and the first pushed variant are the same
+ * conversion of the same local date, so a disagreement is a stale snapshot or
+ * a date that has moved -- logged once, and the pushed variant stays on the
+ * glass. At a non-zero offset the two sides differ legitimately (the snapshot
+ * bakes the offset in, and it can lag a svc_config edit), so nothing is
+ * checked. A side with no date at all (untrusted RTC, first snapshot) is not a
+ * disagreement. */
+static void face_hijri_check_skew(void)
+{
+    if (s_hijri_skew_logged || !s_hijri_pair_set || !s_times_ok ||
+        !s_hijri_offset_set || s_hijri_offset != 0) {
+        return;
+    }
+    const ui_prayer_face_hijri_t *a = &s_hijri_day[0];
+    if (!a->valid || s_times.hijri_year == 0) {
+        return;
+    }
+    if (a->year == s_times.hijri_year && a->month == s_times.hijri_month &&
+        a->day == s_times.hijri_day) {
+        return;
+    }
+    s_hijri_skew_logged = true;
+    ESP_LOGW(TAG, "hijri skew at offset 0: snapshot %u/%u/%u != pushed "
+                  "%u/%u/%u (same local date, same conversion) -- the snapshot "
+                  "is stale; the pushed variant stays on the glass (logged "
+                  "once)", (unsigned)s_times.hijri_year,
+             (unsigned)s_times.hijri_month, (unsigned)s_times.hijri_day,
+             (unsigned)a->year, (unsigned)a->month, (unsigned)a->day);
+}
+
 /* Write the snapshot's own values onto the widgets: the card times, the
- * header's sunrise / sunset lines, the footer's Sehri end / Iftar, the Hijri
- * line, and the arc geometry. Nothing is re-derived here: a sentinel or an
- * empty window leaves the "--" / placeholder text. */
+ * header's sunrise / sunset lines, the footer's Sehri end / Iftar, and the arc
+ * geometry. Nothing is re-derived here: a sentinel or an empty window leaves
+ * the "--" / placeholder text. The Hijri line is NOT written here -- it comes
+ * from ui_prayer_face_update_hijri() (see face_hijri_apply()); the snapshot
+ * only supplies the sunset boundary the line rolls on and the hijri_* fields
+ * the offset-0 consistency check reads. */
 static void face_apply_times(void)
 {
     uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
@@ -1959,8 +2320,22 @@ static void face_apply_times(void)
     }
     face_set_text(s_sun_down, s_sun_down_text, sizeof s_sun_down_text, sbuf);
 
-    /* Footer: Sehri end (cyan) and Iftar = sunset (amber)
-     * (tools/face1.html:197-200, :1275). */
+    /* Footer: Sehri end (cyan) and Iftar = the ASTRONOMICAL sunset (amber)
+     * (tools/face1.html:197-200, :1275). The source is s_times.sunset_sec and
+     * not the two other candidates in the snapshot:
+     *   - maghrib_sec is the ADHAN prayer (the engine's maghrib with the
+     *     committee rule / maghrib_angle and the adhan offset, and any
+     *     uploaded timetable's maghrib). maghrib_adjust_min and maghrib_angle
+     *     never touch sunset_sec, so using it would print the mosque's minute
+     *     as the fast's end -- not the religious boundary;
+     *   - iftar_sec is a timetable OVERRIDE of the same instant (merge_adhan
+     *     over raw sunset), i.e. a custom mosque schedule, not the astronomy;
+     *   - sunset_sec is the raw engine sunset with no merge and no offset: the
+     *     same instant the header's sun-down glyph prints (above), so the
+     *     header and the footer can never disagree about when the sun sets.
+     * docs/prayer-times-model.md: Iftar is the astronomical sunset, no
+     * adhan_offset. Logged once per snapshot with all three, so a bench log
+     * shows which field the footer used and where the prayer differs. */
     char sehri[16];
     char iftar[16];
     if (s_times_ok && face_time_set(s_times.sehri_end_sec)) {
@@ -1973,6 +2348,18 @@ static void face_apply_times(void)
     } else {
         snprintf(iftar, sizeof iftar, FACE_TIME_PLACEHOLDER);
     }
+    if (!s_iftar_logged && s_times_ok) {
+        s_iftar_logged = true;
+        ESP_LOGI(TAG, "iftar footer: sunset_sec=%lu (\"%s\", astronomical) "
+                      "iftar_sec=%lu%s maghrib_sec=%lu%s",
+                 (unsigned long)s_times.sunset_sec, iftar,
+                 (unsigned long)s_times.iftar_sec,
+                 (s_times.iftar_sec == s_times.sunset_sec) ? " =sunset"
+                                                           : " (override)",
+                 (unsigned long)s_times.maghrib_sec,
+                 (s_times.maghrib_sec == s_times.sunset_sec) ? " =sunset"
+                                                             : " (adhan)");
+    }
     char mbuf[FACE_MEALS_MAX];
     snprintf(mbuf, sizeof mbuf,
              "Sehri end #%06X %s#  #%06X \u2022#  Iftar #%06X %s#",
@@ -1980,46 +2367,12 @@ static void face_apply_times(void)
              (unsigned)FACE_COLOR_AMBER, iftar);
     face_set_text(s_meals, s_meals_text, sizeof s_meals_text, mbuf);
 
-    /* Hijri line under the clock: "<day> <month> <year> AH" with the year and
-     * "AH" in gold (tools/face1.html:471-474, :1217). The month is the
-     * snapshot's own name: the short form (it fits the 16-byte field whole --
-     * "Jumada II", "Dhul Hijjah"), falling back to the full name, then to the
-     * numeric form (logged once). Never a name-less date, never a partial
-     * one. */
-    char hbuf[64];
-    if (s_times_ok && s_times.hijri_year != 0 && s_times.hijri_day >= 1 &&
-        s_times.hijri_day <= 30 && s_times.hijri_month >= 1 &&
-        s_times.hijri_month <= 12) {
-        char month[sizeof s_times.hijri_month_name_short];
-        memcpy(month, s_times.hijri_month_name_short, sizeof month);
-        month[sizeof month - 1] = '\0';
-        if (month[0] == '\0') {
-            char mfull[sizeof s_times.hijri_month_name];
-            memcpy(mfull, s_times.hijri_month_name, sizeof mfull);
-            mfull[sizeof mfull - 1] = '\0';
-            memcpy(month, mfull, sizeof month);
-        }
-        if (month[0] != '\0') {
-            snprintf(hbuf, sizeof hbuf, "%u %s #%06X %u AH#",
-                     (unsigned)s_times.hijri_day, month,
-                     (unsigned)FACE_COLOR_GOLD,
-                     (unsigned)s_times.hijri_year);
-        } else {
-            snprintf(hbuf, sizeof hbuf, "%u/%u/%u #%06X AH#",
-                     (unsigned)s_times.hijri_day,
-                     (unsigned)s_times.hijri_month,
-                     (unsigned)s_times.hijri_year,
-                     (unsigned)FACE_COLOR_GOLD);
-            if (!s_hijri_numeric_logged) {
-                s_hijri_numeric_logged = true;
-                ESP_LOGW(TAG, "hijri month name empty: showing numeric date "
-                              "%s (logged once)", hbuf);
-            }
-        }
-    } else {
-        snprintf(hbuf, sizeof hbuf, FACE_HIJRI_PLACEHOLDER);
-    }
-    face_set_text(s_hijri, s_hijri_text, sizeof s_hijri_text, hbuf);
+    /* The Hijri line is NOT written here: the snapshot's hijri_* fields are
+     * computed for the civil midnight, and the Islamic day turns at sunset
+     * (deviation 10). It comes from ui_prayer_face_update_hijri(), and the
+     * snapshot's own fields are only the offset-0 consistency check's second
+     * opinion (face_hijri_check_skew()). The sunset just copied above is the
+     * boundary the line rolls on, so the caller re-selects the variant. */
 
     face_arc_prepare();
     if (s_arc != NULL) {
@@ -2139,9 +2492,137 @@ static void face_header_measure(void)
     s_sun_up_w = p.x;
 }
 
+/* The sensor row's fixed slots, measured once with the shipped font data: the
+ * badge (the widest state word, "ELAPSED", plus its 2 x 6 px pad and its 0 px
+ * border: badge_w = text_w + 2 * pad_h + 2 * border) and the status sentence
+ * (the widest sentence the rules in face_status_compute() can produce -- the
+ * four wording forms, ELAPSED having two, plus the placeholder -- at
+ * Montserrat 12, recolor markup parsed exactly as the draw does --
+ * LV_TEXT_FLAG_RECOLOR). Since the sentence no longer repeats the badge word
+ * (deviation 11) the widest string is the idle placeholder rather than a
+ * state sentence, but the slot is still one fixed width. With both fixed, the
+ * pill has one width and one height for the whole boot: the state changing
+ * from "ELAPSED • 00:00:41" to "IQAMAH in 00:00:07" no longer resizes it and
+ * slides the speaker and the lamp dot sideways (deviation 9). Then the pill's
+ * own size is arithmetic on those two, the pill is checked against the room
+ * it has beside the speaker, and the WORST CASE row is checked against
+ * FACE_CONTENT_W, so a wider font or a longer prayer name is a warning at
+ * boot rather than a collision on the glass. */
+static void face_pill_measure(void)
+{
+    static const char *const badges[] = {
+        FACE_BADGE_PLACEHOLDER, "NEXT", "ZAWAL", "IQAMAH", "ELAPSED",
+    };
+    /* The widest sentence per rule, built with the longest prayer name and the
+     * widest digits: M12's '0' is its widest digit and the countdowns print a
+     * zero-padded HH:MM:SS, so "00:00:00" is the widest hms() and "12h 59m"
+     * the widest dur(); the zawal sentence's duration is under an hour
+     * (svc_config_set_zawal_buffer() caps zawal_buffer_min at 30, so "59m"
+     * covers it). NEXT and IQAMAH draw the same sentence now that the badge
+     * carries the state word, so they share one entry; the countdown's
+     * "<prayer> now" (79 px) is shorter than "<prayer> in 00:00:00" (121 px)
+     * and needs none. */
+    static const char *const statuses[] = {
+        FACE_STATUS_PLACEHOLDER,
+        "#F5B041 Maghrib# #93A6C4 in# #F8FAFC 00:00:00#",
+        "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC just started#",
+        "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC 12h 59m#",
+        "#FF8FC0 No prayer# #93A6C4 for# #F8FAFC 59m#",
+    };
+    lv_point_t p;
+    lv_coord_t badge_max = 0;
+    for (unsigned i = 0; i < sizeof badges / sizeof badges[0]; i++) {
+        lv_txt_get_size(&p, badges[i], FACE_FONT_TINY, 0, 0, LV_COORD_MAX,
+                        LV_TEXT_FLAG_NONE);
+        if (p.x > badge_max) {
+            badge_max = p.x;
+        }
+    }
+    s_badge_slot_w = badge_max + 2 * FACE_BADGE_PAD_H + 2 * FACE_BADGE_BORDER_W;
+
+    lv_coord_t status_max = 0;
+    for (unsigned i = 0; i < sizeof statuses / sizeof statuses[0]; i++) {
+        lv_txt_get_size(&p, statuses[i], FACE_FONT_MED, 0, 0, LV_COORD_MAX,
+                        LV_TEXT_FLAG_RECOLOR);
+        if (p.x > status_max) {
+            status_max = p.x;
+        }
+    }
+    s_status_slot_w = status_max;
+    /* pill_w = pad + badge_w + gap + sentence_w + pad, with the pill's own
+     * border at both ends. The pill's 8 px left pad is what keeps the badge's
+     * box edge (its fill, no border) clear of the pill's 1 px border -- both
+     * draw whole. */
+    s_pill_w = 2 * FACE_PILL_BORDER_W + 2 * FACE_PILL_PAD_H + s_badge_slot_w +
+               FACE_SENS_GAP + s_status_slot_w;
+
+    /* The row's worst case: both chips at their widest reading, the pill on
+     * its widest sentence, the speaker on its wider glyph, the lamp dot. */
+    lv_txt_get_size(&p, "#93A6C4 TEMP# -40.0\u00B0C", FACE_FONT_SMALL, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_RECOLOR);
+    const lv_coord_t chip_t = p.x + 2 * FACE_CHIP_PAD_H;
+    lv_txt_get_size(&p, "#93A6C4 HUM# 100%", FACE_FONT_SMALL, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_RECOLOR);
+    const lv_coord_t chip_h = p.x + 2 * FACE_CHIP_PAD_H;
+    lv_txt_get_size(&p, LV_SYMBOL_VOLUME_MAX, FACE_FONT_SYMBOL, 0, 0,
+                    LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_coord_t spk_w = p.x;
+    lv_txt_get_size(&p, LV_SYMBOL_MUTE, FACE_FONT_SYMBOL, 0, 0, LV_COORD_MAX,
+                    LV_TEXT_FLAG_NONE);
+    if (p.x > spk_w) {
+        spk_w = p.x;
+    }
+
+    /* The pill's right edge is pinned FACE_SENS_GAP (6 px) before the speaker
+     * glyph by the flex END group, so -- with the group right-aligned -- the
+     * pill's right edge can never pass speaker x - 6. What the pill's width
+     * bounds is its LEFT edge: it must fit in the row beside the speaker
+     * (pill_w <= FACE_CONTENT_W - gap - speaker). The badge and the sentence
+     * are fixed slots and are never clipped to make room: if the sum ever
+     * exceeds the limit it is a boot warning, not a silent trim. */
+    const lv_coord_t pill_limit = FACE_CONTENT_W - FACE_SENS_GAP - spk_w;
+    if (s_pill_w > pill_limit) {
+        ESP_LOGW(TAG, "sensor row: pill %d px over its %d px limit (right edge "
+                      "is speaker x - %d): badge slot %d + sentence slot %d "
+                      "will not fit unclipped", (int)(s_pill_w - pill_limit),
+                 (int)pill_limit, (int)FACE_SENS_GAP, (int)s_badge_slot_w,
+                 (int)s_status_slot_w);
+    }
+
+    const int worst = (int)chip_t + FACE_SENS_GAP + (int)chip_h +
+                      FACE_SENS_GAP + (int)s_pill_w + FACE_SENS_GAP +
+                      (int)spk_w + FACE_SENS_GAP + FACE_IND_LAMP_D;
+    const int pill_h = (int)FACE_FONT_MED->line_height + 2 * FACE_PILL_PAD_V +
+                       2 * FACE_PILL_BORDER_W;
+    ESP_LOGI(TAG, "sensor row plan: badge slot %d, status slot %d -> pill "
+                  "%d x %d in a %d px row; worst row %d of %d px "
+                  "(chips %d+%d, pill %d, speaker %d, lamp %d)",
+             (int)s_badge_slot_w, (int)s_status_slot_w, (int)s_pill_w, pill_h,
+             (int)FACE_SENS_H, worst, (int)FACE_CONTENT_W, (int)chip_t,
+             (int)chip_h, (int)s_pill_w, (int)spk_w, (int)FACE_IND_LAMP_D);
+    if (worst > (int)FACE_CONTENT_W) {
+        ESP_LOGW(TAG, "sensor row: the worst case is %d px in a %d px row "
+                      "(%d px over): the pill meets the chips while both are "
+                      "shown", worst, (int)FACE_CONTENT_W,
+                 worst - (int)FACE_CONTENT_W);
+    }
+    if (pill_h > (int)FACE_SENS_H) {
+        ESP_LOGW(TAG, "status pill: %d px tall in a %d px row", pill_h,
+                 (int)FACE_SENS_H);
+    }
+}
+
 /* A half-built tree is worse than none: the update functions index the
  * handles, so the screen's children are deleted (immediately) and the face
- * stays unbuilt. */
+ * stays unbuilt.
+ *
+ * Only the widget handles are cleared. The value / cache statics (s_times_ok,
+ * s_now_ymd, s_hijri_shown, the clock and pill slot widths, the slot texts and
+ * the once-flags) keep their initialisers: there is no second init path --
+ * ui_prayer_face_init() refuses a face that is already built, and a failed
+ * build leaves the face dark for the rest of the boot (lvgl_build_face() runs
+ * once). Resetting the newer statics here and not the ~30 older ones would
+ * suggest this is a full reset, which it is not. */
 static esp_err_t face_abort(lv_obj_t *scr, const char *what)
 {
     ESP_LOGE(TAG, "not built: %s not created (LVGL heap exhausted, "
@@ -2317,6 +2798,10 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
 
     /* The header's fixed slots, before anything is aligned with them. */
     face_header_measure();
+    /* The clock's and the sensor row's fixed slots, likewise measured from the
+     * fonts before a single label exists (deviation 9). */
+    face_clock_measure();
+    face_pill_measure();
 
     /* The screen is the root of the tree: navy at LV_OPA_COVER (the light
      * theme paints the screen itself, so a transparent one would be grey),
@@ -2460,7 +2945,8 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     snprintf(s_hm_text, sizeof s_hm_text, "--:--");
     snprintf(s_ss_text, sizeof s_ss_text, "--");
     snprintf(s_ap_text, sizeof s_ap_text, "AM");
-    face_clock_place();
+    /* The three columns get their fixed slots here and never move again. */
+    face_clock_layout();
 
     /* Hijri line directly under the clock (tools/face1.html:471-474): its own
      * line, the year and "AH" in gold -- the spec's headline. The label is
@@ -2582,15 +3068,18 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     /* The pill: a flex box with the badge and the status sentence
-     * (.p-status). Its colours move with the state (face_apply_pill). */
-    s_pill = face_make_box(s_sens_right, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+     * (.p-status). Its colours move with the state (face_apply_pill); its SIZE
+     * does not: the pill is exactly as wide as its two fixed slots
+     * (face_pill_measure()), so the group's right-hand neighbours -- the
+     * speaker glyph and the lamp dot -- hold one x for the whole boot. */
+    s_pill = face_make_box(s_sens_right, s_pill_w, LV_SIZE_CONTENT);
     if (s_pill == NULL) {
         return face_abort(scr, "status pill");
     }
     lv_obj_set_style_bg_color(s_pill, lv_color_hex(FACE_COLOR_PILL_BG),
                               LV_PART_MAIN);
     lv_obj_set_style_bg_opa(s_pill, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_pill, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_pill, FACE_PILL_BORDER_W, LV_PART_MAIN);
     lv_obj_set_style_border_color(s_pill, lv_color_hex(FACE_COLOR_LINE),
                                   LV_PART_MAIN);
     lv_obj_set_style_border_opa(s_pill, LV_OPA_COVER, LV_PART_MAIN);
@@ -2613,6 +3102,18 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     lv_obj_set_style_radius(s_badge, FACE_BADGE_RADIUS, LV_PART_MAIN);
     lv_obj_set_style_pad_hor(s_badge, FACE_BADGE_PAD_H, LV_PART_MAIN);
     lv_obj_set_style_pad_ver(s_badge, FACE_BADGE_PAD_V, LV_PART_MAIN);
+    /* Fixed slot, text centred in it: "NEXT" and "ELAPSED" are drawn in the
+     * same 51 px slot (39 px of text + 2 x 6 pad + 2 x 0 border), so the
+     * status sentence never shifts when the badge word changes. CLIP (no wrap,
+     * no scroll) and the slot is the widest word; the height is explicit for
+     * the same reason as the clock labels -- a SIZE_CONTENT height re-lays-out
+     * the pill on every badge change. The badge carries no border (.p-badge
+     * has none), so its box is the background fill and the 6 px pad is what
+     * keeps the glyphs off that edge. */
+    lv_obj_set_size(s_badge, s_badge_slot_w,
+                    FACE_FONT_TINY->line_height + 2 * FACE_BADGE_PAD_V);
+    lv_label_set_long_mode(s_badge, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(s_badge, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     snprintf(s_badge_text, sizeof s_badge_text, FACE_BADGE_PLACEHOLDER);
 
     s_status = face_make_label(s_pill, FACE_FONT_MED, FACE_COLOR_PAPER,
@@ -2621,6 +3122,15 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
         return face_abort(scr, "status sentence");
     }
     lv_label_set_recolor(s_status, true);
+    /* Fixed slot, text left-aligned in it: the sentence is drawn from the
+     * badge's right edge and the air a short sentence leaves collects at the
+     * pill's right end, never between the two labels. The width is the widest
+     * of the five strings face_pill_measure() builds, the height one line:
+     * this label is rewritten once a second (the countdown), so it must not
+     * re-lay-out the pill per tick. */
+    lv_obj_set_size(s_status, s_status_slot_w, FACE_FONT_MED->line_height);
+    lv_label_set_long_mode(s_status, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(s_status, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
     snprintf(s_status_text, sizeof s_status_text, FACE_STATUS_PLACEHOLDER);
 
     /* The speaker glyph and the lamp dot: HIDDEN is the resting state, so a
@@ -2919,15 +3429,15 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
                  (unsigned long)epoch_sec);
         return ESP_FAIL;
     }
-    const bool moved = (strcmp(s_hm_text, hm) != 0) ||
-                       (strcmp(s_ss_text, ss) != 0) ||
-                       (strcmp(s_ap_text, ap) != 0);
+    /* Text only. The three labels were given their fixed slots at init
+     * (face_clock_layout()) and are never aligned or re-measured again, so
+     * "9:05" becoming "10:05" cannot move the seconds or the meridiem: the
+     * slot absorbs the 51 px the hour field can travel. face_set_text() skips
+     * the write when the string is unchanged, so the seconds label is written
+     * once a second and the HH:MM label only when the minute turns. */
     face_set_text(s_clock_hm, s_hm_text, sizeof s_hm_text, hm);
     face_set_text(s_clock_ss, s_ss_text, sizeof s_ss_text, ss);
     face_set_text(s_clock_ap, s_ap_text, sizeof s_ap_text, ap);
-    if (moved) {
-        face_clock_place();
-    }
 
     /* The local time-of-day the status machine compares the windows against,
      * from the same broken-down value the clock was formatted from, so the
@@ -2935,6 +3445,12 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
     s_now_tod = (uint32_t)local.tm_hour * 3600u +
                 (uint32_t)local.tm_min * 60u + (uint32_t)local.tm_sec;
     s_now_ok = true;
+
+    /* The local date the clock just printed, as yyyymmdd (the moon block's own
+     * key, and the reference the Hijri line's civil-date fallback compares a
+     * pushed pair against). */
+    s_now_ymd = (uint32_t)(local.tm_year + 1900) * 10000u +
+                (uint32_t)(local.tm_mon + 1) * 100u + (uint32_t)local.tm_mday;
 
     /* The Gregorian date, the header's right-hand slot ("%a %d %b %Y"). */
     char dbuf[FACE_DATE_MAX];
@@ -2948,10 +3464,108 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
     /* The moon block follows the local date; it recomputes only on a change. */
     face_moon_update(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
 
+    /* The Hijri line follows the ASTRONOMICAL sunset, not the civil midnight:
+     * two cached strings, one compare against sunset_sec, one strcmp on the
+     * label -- the roll lands within one 200 ms poll of the boundary (see
+     * face_hijri_pick()). This is the only per-poll Hijri work. */
+    face_hijri_apply();
+
     /* Either the time or the payload arriving can change the answer, so the
      * status, the cards, the Zawal pill and the arc are re-derived here, on
      * every poll. */
     face_refresh();
+    return ESP_OK;
+}
+
+esp_err_t ui_prayer_face_update_hijri(const ui_prayer_face_hijri_t *today,
+                                      const ui_prayer_face_hijri_t *after_sunset)
+{
+    if (today == NULL || after_sunset == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_built) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!face_on_owner_task(__func__)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* The fallback's reference is the date the clock printed when the pair
+     * arrived, and a push always starts a fresh civil day: the turn is not yet
+     * taken. (The pair can be identical to the last one -- the port re-pushes
+     * on a date or offset change -- so this runs before the equality exit.) */
+    s_hijri_fb_ymd = s_now_ymd;
+    s_hijri_civil_turned = false;
+
+    /* The port pushes on a date / offset / method change, not on a timer, so
+     * the same pair is common (a svc_config poll that saw no change still
+     * passes the same two days): render only when one of the twelve fields
+     * differs. A struct memcmp would compare padding. */
+    if (s_hijri_pair_set && s_hijri_day[0].valid == today->valid &&
+        s_hijri_day[1].valid == after_sunset->valid &&
+        s_hijri_day[0].year == today->year &&
+        s_hijri_day[1].year == after_sunset->year &&
+        s_hijri_day[0].month == today->month &&
+        s_hijri_day[1].month == after_sunset->month &&
+        s_hijri_day[0].day == today->day &&
+        s_hijri_day[1].day == after_sunset->day &&
+        memcmp(s_hijri_day[0].month_short, today->month_short,
+               sizeof today->month_short) == 0 &&
+        memcmp(s_hijri_day[1].month_short, after_sunset->month_short,
+               sizeof after_sunset->month_short) == 0 &&
+        memcmp(s_hijri_day[0].month_full, today->month_full,
+               sizeof today->month_full) == 0 &&
+        memcmp(s_hijri_day[1].month_full, after_sunset->month_full,
+               sizeof after_sunset->month_full) == 0) {
+        return ESP_OK;
+    }
+
+    s_hijri_day[0] = *today;
+    s_hijri_day[1] = *after_sunset;
+    face_hijri_render(&s_hijri_day[0], s_hijri_str[0], sizeof s_hijri_str[0]);
+    face_hijri_render(&s_hijri_day[1], s_hijri_str[1], sizeof s_hijri_str[1]);
+    s_hijri_pair_set = true;
+    s_hijri_shown = -1;
+    ESP_LOGI(TAG, "hijri pair: civil-date \"%s\", after-sunset \"%s\" "
+                  "(offset %+d, clock date %lu)", s_hijri_str[0],
+             s_hijri_str[1], (int)s_hijri_offset,
+             (unsigned long)s_now_ymd);
+
+    /* The two sides of the offset-0 check, then the variant on the glass (the
+     * sunset may already have passed today: a boot after maghrib starts on the
+     * after-sunset day, not the civil one). */
+    face_hijri_check_skew();
+    face_hijri_apply();
+    return ESP_OK;
+}
+
+esp_err_t ui_prayer_face_set_hijri_offset(int8_t offset_days)
+{
+    if (!s_built) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!face_on_owner_task(__func__)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* The range svc_config_set_hijri_offset() enforces (-3..+3): a value from
+     * anywhere else is clamped here and logged once, never silently kept. */
+    if (offset_days < -3 || offset_days > 3) {
+        const int8_t clamped = (offset_days < -3) ? -3 : 3;
+        if (!s_hijri_clamp_logged) {
+            s_hijri_clamp_logged = true;
+            ESP_LOGW(TAG, "hijri offset %+d outside -3..+3: clamped to %+d "
+                          "(logged once)", (int)offset_days, (int)clamped);
+        }
+        offset_days = clamped;
+    }
+    if (s_hijri_offset_set && s_hijri_offset == offset_days) {
+        return ESP_OK;
+    }
+    s_hijri_offset = offset_days;
+    s_hijri_offset_set = true;
+    ESP_LOGI(TAG, "hijri sighting offset %+d (display only: the pushed pair "
+                  "already carries it)", (int)s_hijri_offset);
     return ESP_OK;
 }
 
@@ -3005,6 +3619,12 @@ esp_err_t ui_prayer_face_update_prayers(const svc_prayer_engine_times_t *times)
 
     face_apply_times();
     face_refresh();
+
+    /* The sunset the Hijri line rolls on arrives with the snapshot, and the
+     * snapshot's own hijri_* fields are the offset-0 consistency check's
+     * second opinion: both are evaluated here, once per snapshot. */
+    face_hijri_check_skew();
+    face_hijri_apply();
     return ESP_OK;
 }
 
