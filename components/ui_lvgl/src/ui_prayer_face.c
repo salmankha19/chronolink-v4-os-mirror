@@ -79,6 +79,15 @@
  *     hijri_* fields: the Islamic day turns at sunset, not at the civil
  *     midnight those fields are computed for. See the header's note on the
  *     consistency check.
+ * 11. The status word lives ONLY in the coloured badge; the sentence beside it
+ *     drops the duplicated word. The spec prints the state twice: badge "NEXT"
+ *     beside "Next %s in %s" (:1065, :1242), badge "IQAMAH" beside "%s iqamah
+ *     in %s" (:1063, :1231) and badge "ELAPSED" beside "<prayer> • 12m
+ *     elapsed" (:904, :1234). Here the four sentences are "Maghrib in
+ *     00:00:00" (NEXT and IQAMAH), "Maghrib • 12h 59m" / "Maghrib • just
+ *     started" (ELAPSED) and "No prayer for 59m" (ZAWAL, unchanged -- the spec
+ *     does not repeat "zawal" there either); the sub-minute countdown is
+ *     "<prayer> now", not "<prayer> in now".
  *
  * Threading: everything in here runs on lvgl_task, the single owner of the
  * widget tree (plan section 5). LVGL is not thread-safe, so the event-bus
@@ -281,9 +290,18 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
 #define FACE_CARD_SEC_Y_IQ      38
 
 /* Sensor row internals: chip padding 3/7, radius 5 (.chip); pill padding 2/8,
- * radius 6 (.p-status); badge padding 2/5, radius 4 (.p-badge); column gaps
- * 6 px (.p-sensrow gap, .p-status gap); lamp dot 12 px.
+ * radius 6 (.p-status); badge padding 2/6, radius 4 (.p-badge -- the spec's
+ * 2/5 raised to 6 after the badge's left edge read as cut on glass: the badge
+ * has NO border (spec .p-badge has none), so its box edge is the background
+ * fill and the glyphs need more air than 5 px to sit clear of it; the pill's
+ * own 8 px left pad keeps that edge clear of the pill's border so both draw
+ * whole); column gaps 6 px (.p-sensrow gap, .p-status gap); lamp dot 12 px.
  *
+ * Box model, both slots: badge_w = text_w + 2 * FACE_BADGE_PAD_H + 2 *
+ * FACE_BADGE_BORDER_W (border 0), pill_w = 2 * FACE_PILL_BORDER_W + 2 *
+ * FACE_PILL_PAD_H + badge_w + gap + sentence_w. Every term is in the sum --
+ * nothing is left to the flex engine to discover, which is what keeps the
+ * pill at one size for the whole boot (deviation 9).
  * The pill's vertical padding is 2, not the spec's 3: the row is 22 px
  * (.p-sensrow height), the pill's content is the status label at Montserrat 12
  * (line height 15, the badge is 10 + 2*2 = 14) and the pill carries a 1 px
@@ -300,8 +318,9 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
 #define FACE_PILL_PAD_V          2
 #define FACE_PILL_RADIUS         6
 #define FACE_PILL_BORDER_W       1
-#define FACE_BADGE_PAD_H         5
+#define FACE_BADGE_PAD_H         6
 #define FACE_BADGE_PAD_V         2
+#define FACE_BADGE_BORDER_W      0  /* .p-badge has no border: the fill is the box */
 #define FACE_BADGE_RADIUS        4
 #define FACE_SENS_GAP            6
 #define FACE_IND_LAMP_D         12
@@ -368,7 +387,7 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
 #define FACE_DATE_MAX          24  /* "Wed 30 Sep 2026" + slack */
 #define FACE_HIJRI_MAX         48  /* "19 Dhul Hijjah #F5B041 1448 AH#" */
 #define FACE_BADGE_MAX         12  /* "ELAPSED" + NUL */
-#define FACE_STATUS_MAX       112  /* recolor markup + "Maghrib iqamah in 00:12:05" */
+#define FACE_STATUS_MAX       112  /* recolor markup + "Maghrib in 00:12:05" */
 #define FACE_SUB_MAX          112  /* "Ends 16:44 (sunset) • then Maghrib 16:45" */
 #define FACE_TIME_MAX          16  /* "12:59 PM", "10h 05m", "-12.3°C" */
 #define FACE_CHIP_TEXT_MAX     40  /* "#93A6C4 TEMP# -12.3°C" + NUL */
@@ -525,7 +544,7 @@ static lv_obj_t     *s_status = NULL;
 static lv_obj_t     *s_sub = NULL;
 static lv_obj_t     *s_ind_audio = NULL;
 static lv_obj_t     *s_ind_lamp = NULL;
-static lv_coord_t    s_badge_slot_w = 0;  /* widest badge + 2 * pad_hor */
+static lv_coord_t    s_badge_slot_w = 0;  /* widest badge + 2 * pad_hor + 2 * border */
 static lv_coord_t    s_status_slot_w = 0; /* widest status sentence, markup off */
 static lv_coord_t    s_pill_w = 0;        /* 2*border + 2*pad_hor + badge + gap + status */
 
@@ -1050,7 +1069,8 @@ static void face_status_compute(face_status_t *st,
     }
 
     /* 2. Iqamah pending: the window is open and congregation has not
-     *    started -- the iqamah leads the status. */
+     *    started. The badge carries IQAMAH, so the sentence drops the word
+     *    (deviation 11): "<prayer> in <hh:mm:ss>". */
     uint32_t adhan[SVC_CONFIG_PRAYER_COUNT];
     uint32_t end[SVC_CONFIG_PRAYER_COUNT];
     face_adhan_and_end(adhan, end);
@@ -1066,14 +1086,16 @@ static void face_status_compute(face_status_t *st,
         face_format_hhmm12(adhan[pend], ts, sizeof ts);
         face_format_hhmm12(s_times.jamat_sec[pend], tj, sizeof tj);
         snprintf(badge, badge_sz, "IQAMAH");
-        snprintf(text, text_sz, "#%06X %s# #%06X iqamah in# #%06X %s#",
+        snprintf(text, text_sz, "#%06X %s# #%06X in# #%06X %s#",
                  (unsigned)FACE_COLOR_GOLD, s_prayer_name[pend],
                  (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_PAPER, d);
         snprintf(sub, sub_sz, "Started %s \u2022 congregation %s", ts, tj);
         return;
     }
 
-    /* 3. Window open with more than LEAD left: count up. */
+    /* 3. Window open with more than LEAD left: count up. The badge carries
+     *    ELAPSED, so the sentence drops the word (deviation 11):
+     *    "<prayer> • <dur>" / "<prayer> • just started". */
     if (seg->active >= 0 && (seg->end - now) > FACE_STATUS_LEAD_SEC) {
         st->mode = FACE_ST_ELAPSED;
         st->subject = seg->active;
@@ -1082,9 +1104,7 @@ static void face_status_compute(face_status_t *st,
         if (st->seconds < 60u) {
             snprintf(d, sizeof d, "just started");
         } else {
-            char dd[32];
-            face_format_dur(st->seconds, dd, sizeof dd);
-            snprintf(d, sizeof d, "%s elapsed", dd);
+            face_format_dur(st->seconds, d, sizeof d);
         }
         snprintf(badge, badge_sz, "ELAPSED");
         snprintf(text, text_sz, "#%06X %s# #%06X \u2022# #%06X %s#",
@@ -1096,21 +1116,24 @@ static void face_status_compute(face_status_t *st,
     }
 
     /* 4. Otherwise count down: a gap always, a window in its last LEAD
-     *    seconds. */
+     *    seconds. The badge carries NEXT, so the sentence drops the word
+     *    (deviation 11): "<prayer> in <hh:mm:ss>" and, under a minute,
+     *    "<prayer> now" -- no "in" before "now". */
     st->mode = FACE_ST_COUNTDOWN;
     st->subject = seg->next;
     st->seconds = (seg->next_at > now) ? (seg->next_at - now) : 0u;
-    char ds[32];
-    if (st->seconds < 60u) {
-        snprintf(ds, sizeof ds, "now");
-    } else {
-        face_format_hms(st->seconds, ds, sizeof ds);
-    }
     snprintf(badge, badge_sz, "NEXT");
-    snprintf(text, text_sz, "#%06X Next# #%06X %s# #%06X in# #%06X %s#",
-             (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_GOLD,
-             s_prayer_name[seg->next], (unsigned)FACE_COLOR_MUTED,
-             (unsigned)FACE_COLOR_PAPER, ds);
+    if (st->seconds < 60u) {
+        snprintf(text, text_sz, "#%06X %s# #%06X now#",
+                 (unsigned)FACE_COLOR_GOLD, s_prayer_name[seg->next],
+                 (unsigned)FACE_COLOR_PAPER);
+    } else {
+        char ds[32];
+        face_format_hms(st->seconds, ds, sizeof ds);
+        snprintf(text, text_sz, "#%06X %s# #%06X in# #%06X %s#",
+                 (unsigned)FACE_COLOR_GOLD, s_prayer_name[seg->next],
+                 (unsigned)FACE_COLOR_MUTED, (unsigned)FACE_COLOR_PAPER, ds);
+    }
     if (seg->active >= 0) {
         snprintf(sub, sub_sz, "%s at %s \u2022 %s until %s",
                  s_prayer_name[seg->next], t_next,
@@ -2470,17 +2493,21 @@ static void face_header_measure(void)
 }
 
 /* The sensor row's fixed slots, measured once with the shipped font data: the
- * badge (the widest state word, "ELAPSED", plus its 2 * 5 px pad) and the
- * status sentence (the widest sentence the rules in face_status_compute() can
- * produce -- five sentences, ELAPSED having two, plus the placeholder -- at
+ * badge (the widest state word, "ELAPSED", plus its 2 x 6 px pad and its 0 px
+ * border: badge_w = text_w + 2 * pad_h + 2 * border) and the status sentence
+ * (the widest sentence the rules in face_status_compute() can produce -- the
+ * four wording forms, ELAPSED having two, plus the placeholder -- at
  * Montserrat 12, recolor markup parsed exactly as the draw does --
- * LV_TEXT_FLAG_RECOLOR). With both fixed, the pill
- * has one width and one height for the whole boot: the state changing from
- * "NEXT ... 00:00:41" to "IQAMAH ... 00:00:07" no longer resizes it and slides
- * the speaker and the lamp dot sideways (deviation 9). Then the pill's own size
- * is arithmetic on those two and the WORST CASE row is checked against
- * FACE_CONTENT_W, so a wider font or a longer prayer name is a warning at boot
- * rather than a collision on the glass. */
+ * LV_TEXT_FLAG_RECOLOR). Since the sentence no longer repeats the badge word
+ * (deviation 11) the widest string is the idle placeholder rather than a
+ * state sentence, but the slot is still one fixed width. With both fixed, the
+ * pill has one width and one height for the whole boot: the state changing
+ * from "ELAPSED • 00:00:41" to "IQAMAH in 00:00:07" no longer resizes it and
+ * slides the speaker and the lamp dot sideways (deviation 9). Then the pill's
+ * own size is arithmetic on those two, the pill is checked against the room
+ * it has beside the speaker, and the WORST CASE row is checked against
+ * FACE_CONTENT_W, so a wider font or a longer prayer name is a warning at
+ * boot rather than a collision on the glass. */
 static void face_pill_measure(void)
 {
     static const char *const badges[] = {
@@ -2491,14 +2518,16 @@ static void face_pill_measure(void)
      * zero-padded HH:MM:SS, so "00:00:00" is the widest hms() and "12h 59m"
      * the widest dur(); the zawal sentence's duration is under an hour
      * (svc_config_set_zawal_buffer() caps zawal_buffer_min at 30, so "59m"
-     * covers it). */
+     * covers it). NEXT and IQAMAH draw the same sentence now that the badge
+     * carries the state word, so they share one entry; the countdown's
+     * "<prayer> now" (79 px) is shorter than "<prayer> in 00:00:00" (121 px)
+     * and needs none. */
     static const char *const statuses[] = {
         FACE_STATUS_PLACEHOLDER,
-        "#F5B041 Maghrib# #93A6C4 iqamah in# #F8FAFC 00:00:00#",
+        "#F5B041 Maghrib# #93A6C4 in# #F8FAFC 00:00:00#",
         "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC just started#",
-        "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC 12h 59m elapsed#",
+        "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC 12h 59m#",
         "#FF8FC0 No prayer# #93A6C4 for# #F8FAFC 59m#",
-        "#93A6C4 Next# #F5B041 Maghrib# #93A6C4 in# #F8FAFC 00:00:00#",
     };
     lv_point_t p;
     lv_coord_t badge_max = 0;
@@ -2509,7 +2538,7 @@ static void face_pill_measure(void)
             badge_max = p.x;
         }
     }
-    s_badge_slot_w = badge_max + 2 * FACE_BADGE_PAD_H;
+    s_badge_slot_w = badge_max + 2 * FACE_BADGE_PAD_H + 2 * FACE_BADGE_BORDER_W;
 
     lv_coord_t status_max = 0;
     for (unsigned i = 0; i < sizeof statuses / sizeof statuses[0]; i++) {
@@ -2520,6 +2549,10 @@ static void face_pill_measure(void)
         }
     }
     s_status_slot_w = status_max;
+    /* pill_w = pad + badge_w + gap + sentence_w + pad, with the pill's own
+     * border at both ends. The pill's 8 px left pad is what keeps the badge's
+     * box edge (its fill, no border) clear of the pill's 1 px border -- both
+     * draw whole. */
     s_pill_w = 2 * FACE_PILL_BORDER_W + 2 * FACE_PILL_PAD_H + s_badge_slot_w +
                FACE_SENS_GAP + s_status_slot_w;
 
@@ -2538,6 +2571,22 @@ static void face_pill_measure(void)
                     LV_TEXT_FLAG_NONE);
     if (p.x > spk_w) {
         spk_w = p.x;
+    }
+
+    /* The pill's right edge is pinned FACE_SENS_GAP (6 px) before the speaker
+     * glyph by the flex END group, so -- with the group right-aligned -- the
+     * pill's right edge can never pass speaker x - 6. What the pill's width
+     * bounds is its LEFT edge: it must fit in the row beside the speaker
+     * (pill_w <= FACE_CONTENT_W - gap - speaker). The badge and the sentence
+     * are fixed slots and are never clipped to make room: if the sum ever
+     * exceeds the limit it is a boot warning, not a silent trim. */
+    const lv_coord_t pill_limit = FACE_CONTENT_W - FACE_SENS_GAP - spk_w;
+    if (s_pill_w > pill_limit) {
+        ESP_LOGW(TAG, "sensor row: pill %d px over its %d px limit (right edge "
+                      "is speaker x - %d): badge slot %d + sentence slot %d "
+                      "will not fit unclipped", (int)(s_pill_w - pill_limit),
+                 (int)pill_limit, (int)FACE_SENS_GAP, (int)s_badge_slot_w,
+                 (int)s_status_slot_w);
     }
 
     const int worst = (int)chip_t + FACE_SENS_GAP + (int)chip_h +
@@ -3054,11 +3103,13 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     lv_obj_set_style_pad_hor(s_badge, FACE_BADGE_PAD_H, LV_PART_MAIN);
     lv_obj_set_style_pad_ver(s_badge, FACE_BADGE_PAD_V, LV_PART_MAIN);
     /* Fixed slot, text centred in it: "NEXT" and "ELAPSED" are drawn in the
-     * same 49 px slot (39 px of text + 2 x 5 pad), so the status sentence never
-     * shifts when the badge word changes. CLIP (no wrap, no scroll) and the
-     * slot is the widest word; the height is explicit for the same reason as
-     * the clock labels -- a SIZE_CONTENT height re-lays-out the pill on every
-     * badge change. */
+     * same 51 px slot (39 px of text + 2 x 6 pad + 2 x 0 border), so the
+     * status sentence never shifts when the badge word changes. CLIP (no wrap,
+     * no scroll) and the slot is the widest word; the height is explicit for
+     * the same reason as the clock labels -- a SIZE_CONTENT height re-lays-out
+     * the pill on every badge change. The badge carries no border (.p-badge
+     * has none), so its box is the background fill and the 6 px pad is what
+     * keeps the glyphs off that edge. */
     lv_obj_set_size(s_badge, s_badge_slot_w,
                     FACE_FONT_TINY->line_height + 2 * FACE_BADGE_PAD_V);
     lv_label_set_long_mode(s_badge, LV_LABEL_LONG_CLIP);
@@ -3074,8 +3125,8 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     /* Fixed slot, text left-aligned in it: the sentence is drawn from the
      * badge's right edge and the air a short sentence leaves collects at the
      * pill's right end, never between the two labels. The width is the widest
-     * of the six strings face_pill_measure() builds, the height one line: this
-     * label is rewritten once a second (the countdown), so it must not
+     * of the five strings face_pill_measure() builds, the height one line:
+     * this label is rewritten once a second (the countdown), so it must not
      * re-lay-out the pill per tick. */
     lv_obj_set_size(s_status, s_status_slot_w, FACE_FONT_MED->line_height);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_CLIP);

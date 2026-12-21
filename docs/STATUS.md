@@ -3779,27 +3779,50 @@ authority; this section is the **record**.
     ever reach the moon block. The deviation header's earlier "36 px" figure
     (105 - 69, i.e. measured against `"11:11"`) is corrected to **51 px** in
     the header and in the clock-block comment.
-  - **Fixed slots, status pill (deviation 9).** Badge slot = the widest badge
-    word (`"ELAPSED"` 39 px at M8) + 2 x 5 px pad = **49 px**; status slot =
-    the widest of the six strings `face_pill_measure()` builds (the five
-    sentences `face_status_compute()` can produce -- ELAPSED has two -- plus
-    the placeholder) at M12 with the recolor markup parsed
-    (`LV_TEXT_FLAG_RECOLOR`): `"#F5B041
-    Maghrib# #93A6C4 iqamah in# #F8FAFC 00:00:00#"` = **170 px** (the other
-    five: 146 / 128 / 158 / 110 / 153). Pill = 2 x 1 border + 2 x 8 pad + 49 +
-    6 gap + 170 = **243 x 21 px** (M12 line height 15 + 2 x 2 pad + 2 x 1
-    border) inside the 22 px `FACE_SENS_H` row. `FACE_PILL_PAD_V` 3 -> 2,
-    `FACE_PILL_BORDER_W` 1. The pill keeps `LV_SIZE_CONTENT` height but both
-    children are explicitly sized (badge 49 x M8 line 10 + 2 x 2 pad, status
-    170 x M12 line 15), so the pill's height is constant too and the speaker
-    glyph and the lamp dot hold one x for the whole boot. Badge text is
-    centred, the status text left-aligned, so the air a short sentence leaves
-    collects at the pill's right end, never between the labels. One init log:
-    `sensor row plan: badge slot %d, status slot %d -> pill %d x %d in a %d px
-    row; worst row %d of %d px (chips %d+%d, pill %d, speaker %d, lamp %d)` --
-    worst case 85 + 6 + 69 + 6 + 243 + 6 + 18 + 6 + 12 = **451 of 458 px**
-    (7 px spare), with an `ESP_LOGW` when the row or the pill height
-    overflows.
+  - **Fixed slots, status pill (deviations 9 and 11).** Badge slot = the
+    widest badge word (`"ELAPSED"` 39 px at M8) + 2 x 6 px pad + 2 x 0 border
+    = **51 px**; status slot = the widest of the five strings
+    `face_pill_measure()` builds (the four sentences `face_status_compute()`
+    can produce -- ELAPSED has two forms, and NEXT and IQAMAH now draw the
+    same one -- plus the placeholder) at M12 with the recolor markup parsed
+    (`LV_TEXT_FLAG_RECOLOR`): the idle placeholder `"Waiting for prayer
+    times"` = **146 px**; the state sentences measure `"#F5B041 Maghrib#
+    #93A6C4 in# #F8FAFC 00:00:00#"` 121, `"... • just started#"` 128,
+    `"... • 12h 59m#"` 109, `"#FF8FC0 No prayer# #93A6C4 for# #F8FAFC 59m#"`
+    110 (and the sub-minute countdown `"#F5B041 Maghrib# #F8FAFC now#"` 79 --
+    `"<prayer> now"`, no `in`). Pill = 2 x 1
+    border + 2 x 8 pad + 51 + 6 gap + 146 = **221 x 21 px** (M12 line height
+    15 + 2 x 2 pad + 2 x 1 border) inside the 22 px `FACE_SENS_H` row.
+    `FACE_PILL_PAD_V` 3 -> 2, `FACE_PILL_BORDER_W` 1. The pill keeps
+    `LV_SIZE_CONTENT` height but both children are explicitly sized (badge 51
+    x M8 line 10 + 2 x 2 pad, status 146 x M12 line 15), so the pill's height
+    is constant too and the speaker glyph and the lamp dot hold one x for the
+    whole boot. Badge text is centred, the status text left-aligned, so the
+    air a short sentence leaves collects at the pill's right end, never
+    between the labels. One init log: `sensor row plan: badge slot %d, status
+    slot %d -> pill %d x %d in a %d px row; worst row %d of %d px (chips
+    %d+%d, pill %d, speaker %d, lamp %d)` -- worst case 85 + 6 + 69 + 6 + 221
+    + 6 + 18 + 6 + 12 = **429 of 458 px** (29 px spare), with an `ESP_LOGW`
+    when the row overflows, when the pill is taller than the row, or when the
+    pill's width passes `FACE_CONTENT_W - 6 - speaker` (the clamp that keeps
+    its right edge at speaker x - 6; the fixed slots are never clipped to
+    make room).
+    - **Amendment (2026-12-21, from the glass):** the first on-glass run showed
+      the sentence whole and unclipped but the **badge's left edge reading as
+      cut**, and the owner ruled that the status word belongs only in the
+      badge. Two changes: (a) deviation 11 -- the sentence drops the word the
+      badge already carries, so the four sentences are `"Maghrib in
+      00:00:00"` (NEXT and IQAMAH), `"Maghrib • 12h 59m"` / `"Maghrib • just
+      started"` (ELAPSED) and `"No prayer for 59m"` (ZAWAL, unchanged); the
+      spec's `"Next %s in %s"` (:1065/:1242), `"%s iqamah in %s"`
+      (:1063/:1231) and `"<dur> elapsed"` (:904/:1234) are not reproduced.
+      (b) `FACE_BADGE_PAD_H` 5 -> 6 with the badge's border term spelled out
+      (`FACE_BADGE_BORDER_W` 0 -- `.p-badge` has no border, the fill is the
+      box), so `badge_w = 39 + 12 + 0 = 51` and the pill's 8 px left pad keeps
+      that box edge clear of the pill's own 1 px border. Measured with the
+      same LVGL font tables (advance + kern replica validated 11/11 against
+      the compiled harness): badge 51, status 146, pill 221 x 21, worst row
+      429/458.
   - **Footer Iftar is the astronomical sunset.** `face_apply_times()` writes
     the footer from `s_times.sunset_sec`, not `maghrib_sec` (the adhan prayer:
     committee rule / `maghrib_angle` / adhan offset / an uploaded timetable's
@@ -3888,9 +3911,11 @@ authority; this section is the **record**.
       15,364 B, used 53%, 380 allocations (-248 B vs the pre-branch run).
     - **Clock plan (init log):** slots HH:MM **105** / SS **27** / AP **23**,
       x **11..177**, **138 px** clear of the moon block at x=315.
-    - **Sensor row plan (init log):** pill **243 x 21** in the 22 px
-      `FACE_SENS_H` row; badge slot **49**, status slot **170**; worst row
-      **451 of 458 px**.
+    - **Sensor row plan (init log, first run):** pill **243 x 21** in the
+      22 px `FACE_SENS_H` row; badge slot **49**, status slot **170**; worst
+      row **451 of 458 px**. Superseded the same day by the badge/sentence
+      fix: badge **51**, status **146**, pill **221 x 21**, worst row **429**
+      -- see the amendment above (the init log prints these on the next run).
     - **Iftar source (footer log):** `iftar_sec` = `sunset_sec` = **57420**
       (3:57 PM astronomical); `maghrib_sec` **57600** (4:00 PM) -- the 180 s
       committee margin stays on the card only, as designed.
@@ -3899,8 +3924,13 @@ authority; this section is the **record**.
       `svc_config_get_hijri_date()` already carries it); the civil-date
       fallback logs once when `sunset_sec` is unusable.
     - **Card fit margins:** 24 / 43 / 11 px, unchanged.
-    - **On glass:** the NEXT pill is whole and unclipped, place
-      `"Horsham, UK"`, moon 93% waxing gibbous lit on the right, Hijri
+    - **On glass:** the NEXT pill is whole and the sentence is unclipped, but
+      the **badge's left edge read as cut** -- badge internal padding raised
+      5 -> 6 px each side and its border term made explicit
+      (`FACE_BADGE_BORDER_W` 0), so the badge box is now 51 px (39 text + 12
+      pad) and the pill 221 x 21, worst row 429/458; the sentence also drops
+      the word the badge carries (deviation 11). Rest of the face as planned:
+      place `"Horsham, UK"`, moon 93% waxing gibbous lit on the right, Hijri
       `11 Rajab` at 00:46 local.
     - **Pending observation (not a failure):** the ELAPSED pill's bottom edge,
       the 12:59 -> 1:00 hour transition (the 51 px travel inside the HH:MM

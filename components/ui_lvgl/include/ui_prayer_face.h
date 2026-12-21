@@ -199,13 +199,17 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode);
  * date changed, and swaps the Hijri line to its after-sunset variant at the
  * snapshot's astronomical `sunset_sec` (see `ui_prayer_face_update_hijri()`).
  *
- * The status rule is the spec's (tools/face1.html:1061-1065, :1221-1244):
+ * The status rule is the spec's (tools/face1.html:1061-1065, :1221-1244); the
+ * state word lives only in the badge, so the sentence beside it drops the
+ * duplicated word (a deliberate deviation from the spec's "Next %s in %s",
+ * "%s iqamah in %s" and "<dur> elapsed" -- see the deviation list in
+ * ui_prayer_face.c, item 11):
  *
  *   zawal guard open     badge ZAWAL,   "No prayer for <dur>"
- *   iqamah pending       badge IQAMAH,  "<P> iqamah in <HH:MM:SS>"
- *   window open, more    badge ELAPSED, "<P> \u2022 <dur> elapsed" (under
- *   than LEAD left                       60 s: "just started")
- *   otherwise            badge NEXT,    "Next <P> in <HH:MM:SS>" ("in now"
+ *   iqamah pending       badge IQAMAH,  "<P> in <HH:MM:SS>"
+ *   window open, more    badge ELAPSED, "<P> \u2022 <dur>" (under 60 s:
+ *   than LEAD left                       "<P> \u2022 just started")
+ *   otherwise            badge NEXT,    "<P> in <HH:MM:SS>" ("<P> now"
  *                                        under 60 s)
  *
  * with LEAD = FACE_STATUS_LEAD_SEC (1800 s, the spec's default). The windows
