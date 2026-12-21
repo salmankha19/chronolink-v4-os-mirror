@@ -722,11 +722,13 @@ computation failed for that date).
 
 **Hijri date** (`hijri`): the Islamic calendar date for the target day,
 computed from `hijri_offset_days` and `hijri_calc_method` in `svc_config`.
-`month_name` is the full English name. The clock face uses numeric
-`DD/MM/YYYY` (`18/05/1447`) — uniform 10 characters, language-agnostic,
-Latin digits; the web UI uses the full English form + " AH"
-(`18 Jumada al-Ula 1447 AH`) from the API's `month_name`. Not present when
-`valid` is false. During Ramadan
+`month_name` is the full English name. The LVGL clock face draws
+`<day> <short month> <year> AH` (`17 Jumada I 1448 AH`, the year and "AH" in
+gold) from the converted pair it is handed (Phase 2c-3 / 2c-4); when the
+service's short name is empty it falls back to the numeric
+`d/m/y AH` (`17/6/1448 AH`) and logs once. The web UI uses the full English
+form + " AH" (`18 Jumada al-Ula 1447 AH`) from the API's `month_name`. Not
+present when `valid` is false. During Ramadan
 (`hijri.month == 9`), the entry is the natural Ramadan day counter — the
 UI reads `hijri.day` directly. `svc_config_get_hijri_date()` is the public
 wrapper; `hijri_calendar.{c,h}` stays private to `svc_config` so the table
@@ -735,14 +737,19 @@ and the arithmetic are not duplicated.
 **Hijri date boundary:** the `hijri` object maps the *civil Gregorian date*
 to Hijri — it advances at local midnight, not at Maghrib. This matches the
 convention used by IslamicFinder, Muslim Pro, Google Calendar, and printed
-calendar converters. The Islamic theological day begins at Maghrib; a
-sunset-adjusted display is a documented future option (see §11).
+calendar converters. The Islamic theological day begins at Maghrib: the LVGL
+clock face (`components/ui_lvgl`) therefore renders a **display-only**
+sunset-rolled Hijri line (Phase 2c-4, `fix/solar-panel-polish`) — it converts
+the local date and the local date + 1 and swaps between them at the
+astronomical `sunset_sec`. The API object and `is_ramadan` are unchanged and
+stay on the civil-date mapping; the full sunset-adjusted variant remains the
+deferred option in §11.
 
 **Format specification:**
 
 | Consumer | Format | Example | Rationale |
 |---|---|---|---|
-| Clock face (panel) | `DD/MM/YYYY` — day-first, zero-padded, Latin digits (`U+0030..U+0039`) | `18/05/1447` | Uniform 10 chars; language-agnostic; no non-English month bitmaps needed |
+| Clock face (panel, LVGL) | `<day> <short month> <year> AH` (year and "AH" in gold); numeric `d/m/y AH` when the month names are empty | `17 Jumada I 1448 AH` / `17/6/1448 AH` | Latin digits only, the short English month comes from the service's 16-byte `month_short` field; no non-English month bitmaps needed |
 | Web UI | `<day> <full-month-name> <year> AH` | `18 Jumada al-Ula 1447 AH` | Natural for reading; browser font stack shapes Arabic/Urdu correctly |
 
 The two forms derive from the **same three numeric fields** (`hijri_day`,
@@ -839,7 +846,7 @@ Each is straightforward to add later without changing 5.1a's schema
 | **Multi-day lookahead** (2+ days) | Small | One more `svc_prayer_engine_calculate()` per day; recompute cost grows |
 | **Third season** (Ramadan as a season) | Medium | Season becomes array; NVS migration |
 | **Non-English text on the physical panel** (Arabic/Urdu month names, UI labels) | Medium (deferred) | Numeric `18/05/1447` is language-agnostic and needs no bitmaps; a word-form panel in Arabic/Urdu needs ~50 KB per language of pre-rendered month bitmaps plus RTL layout. The web UI doesn't need this — the browser shapes correctly. |
-| **Sunset-adjusted Hijri date** (Islamic day boundary at Maghrib instead of civil midnight) | Small-medium (deferred) | Display-only variant: advance the Hijri string at Maghrib via `EVENT_PRAYER_TIME_REACHED` with `prayer_id == 3` (~30 lines). Full variant also switches `is_ramadan` per-prayer so Isha on the eve of Ramadan uses the +120 interval (~100 lines + test changes on 2 days/year). Not needed while civil-date mapping matches what users see on their phones; revisit if a masjid specifically requires the display to advance at Maghrib. |
+| **Sunset-adjusted Hijri date** (Islamic day boundary at Maghrib instead of civil midnight) | Small-medium (partly done) | **Display-only variant: implemented on the LVGL clock face in Phase 2c-4** (`fix/solar-panel-polish`): `lvgl_port.c` converts the local date and the local date + 1 and `ui_prayer_face.c` swaps between the two precomputed strings at the astronomical `sunset_sec` (no `EVENT_PRAYER_TIME_REACHED` dependency, no service change). Full variant still deferred: it also switches `is_ramadan` per-prayer so Isha on the eve of Ramadan uses the +120 interval (~100 lines + test changes on 2 days/year); the API object and `is_ramadan` stay civil-midnight. |
 
 None of these are in 5.1a. Each has an entry here so a future PR can
 reference this document rather than re-deriving the model.

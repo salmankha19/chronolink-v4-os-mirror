@@ -37,10 +37,21 @@
  * `lvgl_port.c` feeds all of it; nothing here calls a service. The clock, the
  * date and the time-of-day come from `ui_prayer_face_update_time()`; the
  * prayer snapshot (adhan, jamat, sunrise, sunset, zawal guard, Islamic
- * midnight, sehri end, Hijri date) from `ui_prayer_face_update_prayers()`;
- * the sensor readings from `ui_prayer_face_update_sensors()`; the speaker and
+ * midnight, sehri end) from `ui_prayer_face_update_prayers()`; the two
+ * precomputed Islamic days of the day (and the rig's sighting offset) from
+ * `ui_prayer_face_update_hijri()` / `ui_prayer_face_set_hijri_offset()`; the
+ * sensor readings from `ui_prayer_face_update_sensors()`; the speaker and
  * night-lamp state from `ui_prayer_face_update_indicators()`; the header's
  * place name from `ui_prayer_face_update_place()`.
+ *
+ * The Hijri line is the one field the face does NOT read from the prayer
+ * snapshot. The Islamic day turns at SUNSET, not at the civil midnight the
+ * engine's `hijri_*` fields are computed for, so the port hands over both
+ * variants for the current local date -- the Islamic day of the civil date and
+ * the one that begins at sunset -- and the face selects between them on the
+ * snapshot's `sunset_sec` alone (no conversion, no allocation, no date math on
+ * the 5 Hz clock path). The port owns the conversion because it owns the
+ * `svc_config` snapshot the offset lives in; the face stays a renderer.
  *
  * The implementation is compiled only when the selected board header
  * (pdl_pins.h -> pdl_pins_<board>.h) defines PDL_UI_BACKEND_LVGL, exactly as
@@ -165,8 +176,10 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode);
  *
  * Formats `epoch_sec` in local time (the POSIX TZ `svc_time` installs) into
  * the three clock labels -- HH:MM without a leading zero (`%I:%M`, "9:05"),
- * SS (`%S`, "05") and the meridiem (`%p`, "AM"/"PM") -- and positions the
- * seconds and the meridiem so their text baselines sit on the HH:MM baseline:
+ * SS (`%S`, "05") and the meridiem (`%p`, "AM"/"PM"). Their geometry is FIXED
+ * at init (`ui_prayer_face_init()`): three slots, each as wide as the widest
+ * string it can hold, left-aligned inside them, with the seconds and the
+ * meridiem on the HH:MM baseline:
  *
  *   baseline_y = hm_top + (line_height - base_line)   of the HH:MM font
  *   ss_top     = baseline_y - (line_height - base_line) of the seconds font
@@ -174,14 +187,17 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode);
  *
  * (Montserrat 40: 44 - 8 = 36; 20: 22 - 4 = 18 -> +18; 14: 16 - 3 = 13 ->
  * +23. LVGL v8 has no LV_ALIGN_BASELINE, which the spec's C hand-off names;
- * this is the same lock computed from the font tables.)
+ * this is the same lock computed from the font tables.) This call therefore
+ * writes TEXT ONLY and never moves a label: the seconds and the meridiem hold
+ * one x for the whole boot, so "9:05" turning into "10:05" cannot nudge them.
  *
  * It also writes the Gregorian date (`%a %d %b %Y`, the header's right-hand
  * slot), re-derives the status pill, its badge, the sub-line, the card states
  * and highlights, the footer progress bar and the sun dot on the arc from the
  * local time-of-day and the snapshot last given to
- * `ui_prayer_face_update_prayers()`, and refreshes the moon block when the
- * local date changed.
+ * `ui_prayer_face_update_prayers()`, refreshes the moon block when the local
+ * date changed, and swaps the Hijri line to its after-sunset variant at the
+ * snapshot's astronomical `sunset_sec` (see `ui_prayer_face_update_hijri()`).
  *
  * The status rule is the spec's (tools/face1.html:1061-1065, :1221-1244):
  *
@@ -219,13 +235,10 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec);
  *  - the jamat (`jamat_sec[]`) into the iqamah card's primary row where it is
  *    VALID (see `ui_prayer_face_init()`); an unset (`UINT32_MAX`) or invalid
  *    jamat is drawn as "--" and is never an anchor or a countdown target;
- *  - the Hijri line from `hijri_day`, `hijri_month_name_short` (falling back
- *    to `hijri_month_name`) and `hijri_year` (`19 Dhul Hijjah 1448 AH`
- *    with the year and "AH" in gold; an EMPTY name falls back to the numeric
- *    `19/6/1448 AH` and is logged once; a day/month/year out of range leaves
- *    the placeholder "--- --- ---- AH" rather than a partial date);
  *  - the footer's "Sehri end <sehri_end_sec>" (or "--:--" when
- *    `sehri_end_sec` is unset) and "Iftar <sunset_sec>";
+ *    `sehri_end_sec` is unset) and "Iftar <sunset_sec>" -- the ASTRONOMICAL
+ *    sunset, which is the religious boundary (maghrib_sec carries the mosque's
+ *    adhan offset and is never the iftar reference);
  *  - the arc's span (Fajr -> Isha), apex (zawal) and zawal guard band;
  *  - the deck layout (start-only or iqamah, see `ui_prayer_face_init()`) and
  *    the status / card states via the same derivation as
@@ -235,6 +248,15 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec);
  * payload's `UINT32_MAX` sentinel, an empty window (`end <= start`) or
  * `valid == false` keep the face on its placeholders -- a sentinel is never
  * rendered and never does arithmetic. Must be called from the LVGL task.
+ *
+ * The snapshot's `hijri_year/month/day` and month names are NOT drawn: the
+ * Hijri line comes from `ui_prayer_face_update_hijri()`, which carries both
+ * the civil-day and the after-sunset Islamic day. They are kept and used for
+ * one thing -- a consistency check: at offset 0 the snapshot's Hijri fields and
+ * the port's first variant are the same conversion of the same local date, so
+ * a disagreement means the two sides hold different dates (a stale snapshot, a
+ * date that moved); it is logged once and the pushed variant stays on the
+ * glass. `sunset_sec` is also the boundary the face rolls the Hijri line on.
  *
  * @param times Snapshot to draw (from `svc_prayer_engine_service_get_times()`).
  * @return ESP_OK when the snapshot was applied; ESP_ERR_INVALID_ARG for NULL;
@@ -341,6 +363,107 @@ esp_err_t ui_prayer_face_update_indicators(bool have_audio, bool audio_muted,
  *         built or the caller is not the LVGL task.
  */
 esp_err_t ui_prayer_face_update_place(const char *place);
+
+/**
+ * @brief One precomputed Islamic day for the Hijri line.
+ *
+ * Built by `lvgl_port.c` with `svc_config_get_hijri_date()`; the face renders
+ * it and never converts a date. The rig's sighting offset
+ * (`svc_config_t::hijri_offset_days`, -3..+3) is applied inside that
+ * conversion, once, on the JDN side (`hijri_calendar.c:152`, `jd +=
+ * offset_days`), so it is already in `day` here and must not be re-applied by
+ * anyone downstream.
+ *
+ * `month_short` / `month_full` are the service's own 16-byte fields: the short
+ * form is drawn when it fits the field whole ("Jumada II", "Dhul Hijjah"), the
+ * full form when the short one is empty, and the numeric date when both are.
+ */
+typedef struct {
+    bool     valid;            /* false (or a field out of range) -> placeholder */
+    uint16_t year;             /* 1448 */
+    uint8_t  month;            /* 1..12 */
+    uint8_t  day;              /* 1..30 */
+    char     month_short[16];  /* "Dhul Hijjah" */
+    char     month_full[16];   /* "Jumaada al-Thaani" -- used when short is "" */
+} ui_prayer_face_hijri_t;
+
+/**
+ * @brief Write the two precomputed Islamic days of the local date.
+ *
+ * The Hijri line rolls at SUNSET, not at the civil midnight the prayer
+ * snapshot's `hijri_*` fields are computed for: the Islamic day begins at
+ * ghurub. `lvgl_port.c` therefore hands over BOTH days for the current local
+ * date, converted with `svc_config_get_hijri_date()` on the rig's current
+ * `hijri_offset_days` and `hijri_calc_method`:
+ *
+ *   @p today         the Islamic day of the civil date (before sunset)
+ *   @p after_sunset  the Islamic day that begins at sunset (the civil date
+ *                    + 1, through the same conversion)
+ *
+ * The strings are rendered and cached here, once per push. From then on the
+ * face selects the variant: `today` while the local time-of-day is below the
+ * snapshot's astronomical `sunset_sec`, `after_sunset` from that second on
+ * (see `ui_prayer_face_update_prayers()` for the boundary). The swap at sunset
+ * is a pointer compare and one `lv_label_set_text()` of a cached string -- no
+ * conversion, no formatting pass, no allocation -- and it is driven by the
+ * 5 Hz clock poll, so it lands within one poll of the boundary.
+ *
+ * `sunset_sec` is the ASTRONOMICAL sunset, the same instant the footer's Iftar
+ * shows and the same one the Islamic day turns at; the mosque's maghrib
+ * (adhan offset) is not the boundary. With no usable `sunset_sec` in the
+ * snapshot the face cannot know the boundary and rolls on the civil date
+ * instead: the pair pushed for a date it has since left is already past its own
+ * sunset, so the label still turns exactly once a day (logged once).
+ *
+ * The moon block (disc, illumination, "Day n of 29") is astronomical and does
+ * NOT follow these variants: it is keyed to the local date in
+ * `ui_prayer_face_update_time()` and stays independent of the sighting offset.
+ *
+ * Each variant is rendered as "<day> <month> <year> AH" with the year and "AH"
+ * in gold; an empty month name falls back to the numeric "19/6/1448 AH" and is
+ * logged once; a variant that is `false` or out of range renders the
+ * placeholder "--- --- ---- AH" rather than a partial date. An invalid
+ * (@p today or @p after_sunset false) call is how the port shows "no trusted
+ * date" (an untrusted RTC) -- the label goes back to the placeholder instead of
+ * keeping a stale date.
+ *
+ * Must be called from the LVGL task. `lvgl_port.c` calls it on the existing
+ * 10 s `svc_config_get()` poll, and only when the local date, the offset or
+ * the method moved.
+ *
+ * @param today        The Islamic day of the civil date (not NULL).
+ * @param after_sunset The Islamic day beginning at sunset (not NULL).
+ * @return ESP_OK when applied; ESP_ERR_INVALID_ARG for a NULL pointer;
+ *         ESP_ERR_INVALID_STATE when the face is not built or the caller is not
+ *         the LVGL task.
+ */
+esp_err_t ui_prayer_face_update_hijri(const ui_prayer_face_hijri_t *today,
+                                      const ui_prayer_face_hijri_t *after_sunset);
+
+/**
+ * @brief Record the rig's Hijri sighting offset (display only).
+ *
+ * The offset is already baked into the two variants
+ * `ui_prayer_face_update_hijri()` receives, so the face never applies it to a
+ * date. It is held for one purpose: the consistency check between the prayer
+ * snapshot's own `hijri_*` fields and the first variant. At offset 0 both sides
+ * convert the same local date the same way, so a disagreement is a real one (a
+ * stale snapshot or a date that moved) and is logged once; at a non-zero offset
+ * they can disagree legitimately while a `svc_config` edit has not yet reached
+ * the prayer service, so the check is skipped.
+ *
+ * `lvgl_port.c` calls this on every 10 s `svc_config_get()` poll with
+ * `cfg.hijri_offset_days`; an unchanged value is a no-op (no redraw, no log).
+ * Values outside -3..+3 (the range `svc_config_set_hijri_offset()` enforces)
+ * are clamped here and logged once.
+ *
+ * Must be called from the LVGL task.
+ *
+ * @param offset_days The offset in days (`svc_config_t::hijri_offset_days`).
+ * @return ESP_OK when applied; ESP_ERR_INVALID_STATE when the face is not built
+ *         or the caller is not the LVGL task.
+ */
+esp_err_t ui_prayer_face_set_hijri_offset(int8_t offset_days);
 
 #ifdef __cplusplus
 }

@@ -37,6 +37,8 @@
 
 #if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
 
+#include <string.h>                  /* memcpy / memset in lvgl_feed_hijri */
+#include <time.h>                    /* timegm / gmtime_r: the Hijri date + 1 */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
@@ -49,7 +51,8 @@
 #include "lvgl.h"
 #include "event_bus.h"
 #include "sensor_api.h"              /* HIL: sensor_get_temperature/humidity */
-#include "svc_config.h"              /* adhan_mode: the speaker indicator (2c-2) */
+#include "svc_config.h"              /* svc_config_get(): adhan_mode, place name,
+                                        the Hijri pair (2c-4) */
 #include "svc_led.h"                 /* svc_led_get_state(): the lamp indicator */
 #include "svc_prayer_engine_service.h"
 #include "svc_time.h"
@@ -448,6 +451,155 @@ static void lvgl_feed_sensors(bool face_ok, bool *warned_once)
     }
 }
 
+/* --- Hijri line (deviation 10, FIX 5b) ------------------------------------ */
+
+/* The Hijri line is the one face field that does NOT come from the prayer
+ * snapshot: the Islamic day turns at SUNSET, and the snapshot's hijri_* fields
+ * are the conversion of the CIVIL date. This task therefore hands the face the
+ * two Islamic days of the local date, converted here with
+ * svc_config_get_hijri_date() on the snapshot's own hijri_offset_days and
+ * hijri_calc_method:
+ *
+ *   today         the Islamic day of the local civil date
+ *   after_sunset  the Islamic day of the local civil date + 1
+ *
+ * The face selects between them on the snapshot's astronomical sunset_sec and
+ * swaps a cached string at that second (ui_prayer_face_update_hijri()).
+ *
+ * The offset is applied ONCE, inside svc_config_get_hijri_date()
+ * (hijri_calendar.c: jd += offset_days), on both days; neither the face nor
+ * this function adds it again. It is also pushed on its own
+ * (ui_prayer_face_set_hijri_offset()) because the face holds it for the
+ * offset-0 consistency check against the snapshot's own hijri_* fields.
+ *
+ * Edge-triggered, not timer-driven: the conversions and the renders run only
+ * when the local date, hijri_offset_days or hijri_calc_method differs from the
+ * last push. A 10 s poll that saw nothing move costs three comparisons on the
+ * caller's snapshot and nothing else.
+ *
+ * The "+1 day" is a timegm()/gmtime_r() round trip on the LOCAL y/m/d carried
+ * as UTC NOON: noon is 12 h from either midnight, so +86 400 s cannot land on
+ * the wrong side of a day boundary, and timegm() applies no POSIX TZ or DST
+ * rule (the same reason svc_time_get_epoch() builds its epoch with timegm()).
+ *
+ * Trust is the clock feed's test: svc_time marks a snapshot valid even for an
+ * RTC that lost power (`rtc_untrusted` sits beside `valid`, svc_time.c), so
+ * both are checked. With no trustworthy date the face is handed an invalid
+ * pair and the label goes back to the placeholder instead of keeping a stale
+ * date; the first tick with a real date replaces it. A failed read (lock
+ * timeout) keeps the pair already on the glass and is retried next tick. */
+static void lvgl_feed_hijri(const svc_config_t *cfg, bool *warned_once)
+{
+    /* What the face was last handed: the clock's local date as yyyymmdd, the
+       two config fields that move the conversion, and whether that push was a
+       real date or the placeholder. The edge trigger. */
+    static bool     pushed        = false;
+    static bool     pushed_real   = false;
+    static uint32_t pushed_ymd    = 0;
+    static int8_t   pushed_offset = 0;
+    static uint8_t  pushed_method = 0;
+
+    if (cfg == NULL) {
+        return;
+    }
+
+    svc_time_snapshot_t snap;
+    const bool trust = (svc_time_get_snapshot(&snap) == ESP_OK) && snap.valid &&
+                       !snap.rtc_untrusted;
+    if (!trust) {
+        if (pushed && !pushed_real) {
+            return;   /* the placeholder is already on the glass */
+        }
+        ui_prayer_face_hijri_t none;
+        memset(&none, 0, sizeof none);
+        const esp_err_t err = ui_prayer_face_update_hijri(&none, &none);
+        if (err != ESP_OK) {
+            if (!*warned_once) {
+                *warned_once = true;
+                ESP_LOGW(TAG, "ui_prayer_face_update_hijri() failed: %s "
+                              "(logged once)", esp_err_to_name(err));
+            }
+            return;   /* not latched: retried on the next 10 s tick */
+        }
+        pushed = true;
+        pushed_real = false;
+        return;
+    }
+
+    const uint32_t ymd = (uint32_t)snap.local.year * 10000u +
+                         (uint32_t)snap.local.month * 100u +
+                         (uint32_t)snap.local.day;
+    if (pushed && pushed_real && pushed_ymd == ymd &&
+        pushed_offset == cfg->hijri_offset_days &&
+        pushed_method == cfg->hijri_calc_method) {
+        return;   /* date, offset and method unchanged: nothing to convert */
+    }
+
+    /* The display-only copy of the offset goes first: the face's offset-0 check
+       runs inside the update below and has to see the current value. */
+    const esp_err_t oerr =
+        ui_prayer_face_set_hijri_offset(cfg->hijri_offset_days);
+    if (oerr != ESP_OK && !*warned_once) {
+        *warned_once = true;
+        ESP_LOGW(TAG, "ui_prayer_face_set_hijri_offset() failed: %s "
+                      "(logged once)", esp_err_to_name(oerr));
+    }
+
+    /* The civil date + 1: the date whose Islamic day begins at this one's
+       sunset. */
+    struct tm t;
+    memset(&t, 0, sizeof t);
+    t.tm_year  = (int)snap.local.year - 1900;
+    t.tm_mon   = (int)snap.local.month - 1;
+    t.tm_mday  = (int)snap.local.day;
+    t.tm_hour  = 12;   /* UTC noon: 12 h away from either midnight */
+    t.tm_isdst = 0;
+    const time_t noon = timegm(&t);
+    const time_t next = noon + 86400;
+    struct tm nx;
+    if (noon == (time_t)-1 || gmtime_r(&next, &nx) == NULL) {
+        return;   /* not latched: retried on the next 10 s tick */
+    }
+
+    ui_prayer_face_hijri_t pair[2];
+    memset(pair, 0, sizeof pair);
+    int hy = 0, hm = 0, hd = 0;
+    if (svc_config_get_hijri_date(cfg, (int)snap.local.year,
+                                  (int)snap.local.month, (int)snap.local.day,
+                                  &hy, &hm, &hd, pair[0].month_full,
+                                  pair[0].month_short)) {
+        pair[0].valid = true;
+        pair[0].year  = (uint16_t)hy;
+        pair[0].month = (uint8_t)hm;
+        pair[0].day   = (uint8_t)hd;
+    }
+    if (svc_config_get_hijri_date(cfg, nx.tm_year + 1900, nx.tm_mon + 1,
+                                  nx.tm_mday, &hy, &hm, &hd,
+                                  pair[1].month_full, pair[1].month_short)) {
+        pair[1].valid = true;
+        pair[1].year  = (uint16_t)hy;
+        pair[1].month = (uint8_t)hm;
+        pair[1].day   = (uint8_t)hd;
+    }
+    /* A refused conversion leaves that variant zeroed, i.e. invalid, so the
+       face draws the placeholder for it and never a partial date. The range
+       rules are svc_config's; nothing is second-guessed here. */
+    const esp_err_t err = ui_prayer_face_update_hijri(&pair[0], &pair[1]);
+    if (err != ESP_OK) {
+        if (!*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "ui_prayer_face_update_hijri() failed: %s "
+                          "(logged once)", esp_err_to_name(err));
+        }
+        return;   /* not latched: retried on the next 10 s tick */
+    }
+    pushed = true;
+    pushed_real = true;
+    pushed_ymd = ymd;
+    pushed_offset = cfg->hijri_offset_days;
+    pushed_method = cfg->hijri_calc_method;
+}
+
 /* --- Status indicators (Phase 2c-2) --------------------------------------- */
 
 /* The speaker glyph (adhan mute state) and the night-lamp dot are read ON THIS
@@ -473,7 +625,10 @@ static void lvgl_feed_sensors(bool face_ok, bool *warned_once)
  *                       snapshot's `location_name` feeds the header's place
  *                       label (ui_prayer_face_update_place(), verbatim) on the
  *                       same read and cadence: a name edited on the portal
- *                       shows within 10 s.
+ *                       shows within 10 s. The same snapshot also feeds the
+ *                       Hijri pair (lvgl_feed_hijri(), above): `hijri_offset_days`
+ *                       and `hijri_calc_method` are saved from the same portal,
+ *                       so a save reaches the Hijri line within 10 s too.
  *
  * Both getters answer ESP_ERR_INVALID_STATE before their service starts --
  * main.c starts svc_led at step 9, AFTER this port at step 5, so the first lamp
@@ -486,9 +641,11 @@ static void lvgl_feed_sensors(bool face_ok, bool *warned_once)
  * pdl_pins_<board>.h), never a runtime if: a board with no I2S output
  * (PDL_PIN_I2S_DOUT < 0) or no WS2812B (PDL_PIN_WS2812B_DIN < 0) reports the
  * feature absent for ever, so the face keeps that indicator hidden instead of
- * drawing an "off" state for hardware the board does not have. The
- * svc_config_t snapshot is function-static on purpose: it is several hundred
- * bytes and this task's stack is 8 KB, and only lvgl_task runs this. */
+ * drawing an "off" state for hardware the board does not have. The config poll
+ * itself is NOT gated: the place label and the Hijri pair are on every LVGL
+ * board. The svc_config_t snapshot is function-static on purpose: it is
+ * several hundred bytes and this task's stack is 8 KB, and only lvgl_task runs
+ * this. */
 #define LVGL_LAMP_POLL_MS       1000
 #define LVGL_AUDIO_CFG_POLL_MS 10000
 _Static_assert(pdMS_TO_TICKS(LVGL_LAMP_POLL_MS) > 0 &&
@@ -500,12 +657,6 @@ _Static_assert(LVGL_AUDIO_CFG_POLL_MS >= LVGL_LAMP_POLL_MS,
 
 static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
 {
-#if (PDL_PIN_I2S_DOUT < 0) && (PDL_PIN_WS2812B_DIN < 0)
-    /* No indicator source on this board: the face keeps both hidden for ever
-       and this task never calls either getter. */
-    (void)face_ok;
-    (void)warned_once;
-#else
     /* Last reported state, kept across calls so a pass that refreshes only one
        source hands the face the other source's previous answer instead of a
        zeroed "absent". The face caches per indicator, so re-sending an
@@ -522,29 +673,32 @@ static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
     const TickType_t now_tick = xTaskGetTickCount();
     bool due = false;
 
-#if (PDL_PIN_I2S_DOUT >= 0)
+    /* The config snapshot: the ONLY svc_config read on this task, and the 10 s
+       tick that carries all three config-driven face fields -- the adhan
+       glyph's mute state, the header's place name and the Hijri pair (a saved
+       offset or method moves the conversion). It is NOT gated on a pin: the
+       place name and the Hijri line exist on every LVGL board, I2S or not, so
+       only the mute state is gated below. */
     {
-        static bool       audio_polled = false;
-        static TickType_t audio_tick   = 0;
+        static bool       cfg_polled = false;
+        static TickType_t cfg_tick   = 0;
 
-        if (!audio_polled ||
-            (now_tick - audio_tick) >= pdMS_TO_TICKS(LVGL_AUDIO_CFG_POLL_MS)) {
-            audio_polled = true;
-            audio_tick = now_tick;
+        if (!cfg_polled ||
+            (now_tick - cfg_tick) >= pdMS_TO_TICKS(LVGL_AUDIO_CFG_POLL_MS)) {
+            cfg_polled = true;
+            cfg_tick = now_tick;
             /* lvgl_task-only, so no lock is needed for the buffer;
                svc_config_get itself takes the service lock (1 s timeout) for
-               its copy. A failed read leaves the previous answer in place. */
+               its copy. A failed read leaves the previous answers in place. */
             static svc_config_t cfg;
             if (svc_config_get(&cfg) == ESP_OK) {
+#if (PDL_PIN_I2S_DOUT >= 0)
                 have_audio  = true;
                 audio_muted = (cfg.adhan_mode == SVC_CONFIG_ADHAN_OFF);
+#endif
                 /* The header's place name: svc_config's location_name,
                    VERBATIM (empty when unset -> the face hides the label).
-                   Same task, same snapshot, same 10 s cadence. The read sits
-                   inside the I2S gate, and the face only exists on boards
-                   whose header sets PDL_UI_BACKEND_LVGL -- the rig, which
-                   defines PDL_PIN_I2S_DOUT (6), so the gate is always open
-                   where ui_prayer_face.c is compiled. */
+                   Same task, same snapshot, same 10 s cadence. */
                 const esp_err_t perr =
                     ui_prayer_face_update_place(cfg.location_name);
                 if (perr != ESP_OK && !*warned_once) {
@@ -552,11 +706,15 @@ static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
                     ESP_LOGW(TAG, "ui_prayer_face_update_place() failed: %s "
                                   "(logged once)", esp_err_to_name(perr));
                 }
+                /* The two Islamic days of the local date: see
+                   lvgl_feed_hijri(). Edge-triggered on the date, the offset
+                   and the method, so a poll that saw nothing move converts
+                   and renders nothing. */
+                lvgl_feed_hijri(&cfg, warned_once);
             }
             due = true;
         }
     }
-#endif
 
 #if (PDL_PIN_WS2812B_DIN >= 0)
     {
@@ -592,7 +750,6 @@ static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
         ESP_LOGW(TAG, "ui_prayer_face_update_indicators() failed: %s "
                       "(logged once)", esp_err_to_name(err));
     }
-#endif
 }
 
 /* --- Task ----------------------------------------------------------------- */
