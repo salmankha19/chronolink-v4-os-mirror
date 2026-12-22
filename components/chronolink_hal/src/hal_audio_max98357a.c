@@ -64,6 +64,53 @@ static bool s_amp_enabled = false;
 static bool s_amp_gpio_ready = false;
 #endif
 
+/* Software volume ceiling, in Q15. The MAX98357A has no digital volume
+   control: its gain is fixed by the SD_MODE strap (JP1: 12 dB shunt fitted on
+   the V4 PCB) and the part's own spread, so the only honest volume control is
+   digital attenuation BELOW that ceiling. The ceiling is the highest
+   multiplier that keeps the speaker inside its linear range, derived from the
+   fitted gain and the rail limit (docs/audio-adhan-design.md section 3.1):
+
+     rail limit at the speaker     10.0 dBV   (3.2 W into 4 ohm ~ 11 dBV, margin)
+     MAX98357A 0 dBFS output        2.1 dBV   (VDD 5 V, 4 ohm, datasheet EC table)
+     fitted maximum gain           12.6 dB    (12 dB strap + 0.6 dB top of the
+                                              EC-table gain window)
+     ---------------------------------------------------------------------
+     0 dBFS into the speaker       14.7 dBV   -> 4.7 dB OVER the rail limit
+     ceiling                       -4.7 dBFS  -> 10^(-4.7/20) = 0.5821
+                                              -> floor(0.5821 * 32768) = 19074
+
+   15 dB strap (JP1 2-3): 2.1 + 15.6 = 17.7 dBV -> -7.7 dBFS -> 0.4121
+   -> floor(0.4121 * 32768) = 13503.
+
+   floor(), not round(): the ceiling is a hard limit, so the rounding error
+   has to fall on the quiet side.
+
+   PDL_AUDIO_GAIN_DB (pdl_pins_v4.h, 12) is the board-header fact the strap is
+   described in, so the ceiling cannot drift from the fitted resistor: a board
+   that changes JP1 and not that symbol fails to build instead of silently
+   clipping. A board with no amplifier strap at all (the ES3C40P rig,
+   PDL_PIN_AUDIO_SD_MODE = -1) has no gain to derive a ceiling from -- which is
+   why this block, the state and both volume entry points sit behind the same
+   guard as the SD_MODE state above, and the rig keeps the honest
+   HAL_ERR_DEV stub. */
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+#if PDL_AUDIO_GAIN_DB == 12
+#define AUDIO_VOLUME_MAX_Q15  19074     /* -4.7 dBFS, 12 dB strap        */
+#elif PDL_AUDIO_GAIN_DB == 15
+#define AUDIO_VOLUME_MAX_Q15  13503     /* -7.7 dBFS, 15 dB strap        */
+#else
+#error "PDL_AUDIO_GAIN_DB has no volume ceiling: add its row here and in docs/audio-adhan-design.md section 3.1"
+#endif
+
+/* Current multiplier, 0..AUDIO_VOLUME_MAX_Q15. Written by
+   HAL_Audio_SetVolume(), read by HAL_Audio_ApplyVolume(). Always <= the
+   ceiling, so the shifted product can never leave int16_t range.
+   Initialised to the ceiling so a caller that never sets a volume still gets
+   the safe level, and re-armed by HAL_Audio_Init() on every playback. */
+static int32_t s_volume_q15 = AUDIO_VOLUME_MAX_Q15;
+#endif
+
 /* Drive SD_MODE and maintain s_amp_enabled. See hal_audio.h for the full
    contract; this is the only place that writes the pin after board init. */
 hal_status_t HAL_Audio_AmpSetEnabled(bool en)
@@ -217,6 +264,13 @@ hal_status_t HAL_Audio_Init(void)
     }
 
     s_inited = true;
+    #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+        /* Every playback starts at the board ceiling (volume 100). svc_audio
+           calls HAL_Audio_SetVolume() right after this, so the default is for
+           a caller that never sets one -- and it means a volume left over from
+           the previous adhan cannot survive the Deinit/Init pair. */
+        s_volume_q15 = AUDIO_VOLUME_MAX_Q15;
+    #endif
     ESP_LOGI(TAG, "MAX98357A I2S ready");
     return HAL_OK;
 }
@@ -347,19 +401,76 @@ hal_status_t HAL_Audio_Stop(void)
 
 hal_status_t HAL_Audio_SetVolume(uint8_t vol)
 {
-    /* MAX98357A has no digital volume control. Gain is set by a
-     * resistor on the GAIN pin, decided at PCB design time.
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+    /* Digital attenuation below the board's analog ceiling, NOT a gain
+       control: the MAX98357A's own gain is fixed by the SD_MODE strap and this
+       call cannot change it. What it changes is the Q15 multiplier
+       HAL_Audio_ApplyVolume() will use for the next buffer. The ceiling is
+       AUDIO_VOLUME_MAX_Q15 above (docs/audio-adhan-design.md section 3.1).
+
+       vol is CLAMPED, not rejected: 100 means "as loud as the board may safely
+       go", so a larger value cannot mean louder. State only -- no I2S call and
+       no dependency on s_inited, so it is valid before or after
+       HAL_Audio_Init() and cannot fail on this board. */
+    uint32_t pct = (vol > 100) ? 100u : (uint32_t)vol;
+
+    s_volume_q15 = (int32_t)((pct * (uint32_t)AUDIO_VOLUME_MAX_Q15) / 100u);
+    ESP_LOGI(TAG, "software volume %u %% -> Q15 %d of ceiling %d",
+             (unsigned)pct, (int)s_volume_q15, (int)AUDIO_VOLUME_MAX_Q15);
+    return HAL_OK;
+#else
+    /* No amplifier on this board (PDL_PIN_AUDIO_SD_MODE = -1), so there is no
+     * fitted gain to derive a ceiling from and nothing to attenuate below.
      *
-     * Constitution section 12 (honest-stub rule): returning HAL_OK
-     * from a function that does nothing is forbidden. An earlier
-     * version returned HAL_OK here; callers that checked the result
-     * would conclude volume had been set. Return HAL_ERR_DEV so the
-     * failure is visible.
+     * Constitution section 12 (honest-stub rule): returning HAL_OK from a
+     * function that does nothing is forbidden -- a caller that checked the
+     * result would conclude volume had been set. Return HAL_ERR_DEV so the
+     * failure is visible; svc_audio treats it as "no volume path" and plays
+     * unattenuated.
      *
-     * If a future revision adds PWM control of a variable-gain stage
-     * (or replaces the amp with a digitally controlled one), this
-     * function becomes real. Until then, it is a stub. */
-    ESP_LOGW(TAG, "Volume control not supported on MAX98357A (use analog gain pin)");
+     * If a future revision fits an amplifier on the rig (or replaces the amp
+     * with a digitally controlled one), this function becomes real. Until
+     * then, it is a stub. */
+    ESP_LOGW(TAG, "Volume control not supported on this board (pin %d): no "
+                  "amplifier gain to derive a ceiling from",
+             (int)PDL_PIN_AUDIO_SD_MODE);
     (void)vol;
     return HAL_ERR_DEV;
+#endif
+}
+
+hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples)
+{
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+    size_t i;
+
+    if (!pcm) {
+        return HAL_ERR_DEV;
+    }
+
+    /* In place: the caller's PCM buffer (svc_audio's ctx->mono / ctx->pcm) is
+       the only storage involved, so no buffer is added anywhere and the
+       resident-RAM figures do not move.
+
+       s_volume_q15 <= AUDIO_VOLUME_MAX_Q15 < 32768, so the shifted product can
+       never leave int16_t range: no clamp and no branch per sample. The +16384
+       term is the round-half-up of the Q15 shift: without it every small
+       negative sample would round towards zero's neighbour, and with it a
+       sample and its negation differ by at most one count. */
+    for (i = 0; i < samples; i++) {
+        pcm[i] = (int16_t)(((int32_t)pcm[i] * s_volume_q15 + 16384) >> 15);
+    }
+    return HAL_OK;
+#else
+    /* Nothing to attenuate below: this board has no amplifier strap
+       (PDL_PIN_AUDIO_SD_MODE = -1) and therefore no derived ceiling. The buffer
+       is left EXACTLY as passed -- an honest HAL_ERR_DEV, never a half-applied
+       scale.
+
+       No log here: svc_audio calls this once per decoded frame (~38/s) and
+       logs the false return itself, once per playback. */
+    (void)pcm;
+    (void)samples;
+    return HAL_ERR_DEV;
+#endif
 }

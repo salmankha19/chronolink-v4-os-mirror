@@ -183,6 +183,41 @@ WS2812B night-lamp data line on this board, not SD_MODE.
 - A board with no control pin (`PDL_PIN_AUDIO_SD_MODE < 0`) gets
   `HAL_ERR_DEV` from the setter rather than a silent `HAL_OK`: the strap would
   decide the state, not the request.
+### Audio software volume (Q15 ceiling)
+
+The MAX98357A has no digital volume control: its gain is fixed by the SD_MODE
+divider (12 dB strap on the shipped V4 PCB, JP1 1-2; 15 dB on JP1 2-3) and by
+the part's own gain window. The only honest control is digital attenuation
+**below** a ceiling derived from that strap, so the ceiling lives with the
+driver, not with `svc_audio`.
+
+| Item | Value |
+|---|---|
+| API | `hal_audio.h`: `HAL_Audio_SetVolume(uint8_t)` (state only), `HAL_Audio_ApplyVolume(int16_t *, size_t)` (in place) |
+| HIL | `audio_api.h`: `audio_set_volume()`, `audio_apply_volume()`; `svc_audio` is the only caller |
+| Ceiling | `AUDIO_VOLUME_MAX_Q15` in `hal_audio_max98357a.c`, from `PDL_AUDIO_GAIN_DB` (12 dB -> **19074** / -4.7 dBFS; 15 dB -> **13503** / -7.7 dBFS). A strap with no row is `#error` |
+| Mapping | `q15 = (min(percent, 100) * AUDIO_VOLUME_MAX_Q15) / 100`; 0 % is exactly zero, 100 % is the ceiling, never digital full scale |
+| Multiply | `((int32_t)sample * q15 + 16384) >> 15`; the `+16384` keeps `s` and `-s` within one count, and `q15 < 32768` means no clamp and no branch per sample |
+| Storage | none: the caller's buffer is scaled in place, so the resident-RAM figures do not move |
+| Re-arm | `HAL_Audio_Init()` restores the multiplier to the ceiling, so a playback never inherits the previous one's level |
+| Guards | `#if PDL_PIN_AUDIO_SD_MODE >= 0` -- the same guard as the SD_MODE state, so the ES3C40P rig has neither variables nor code for it |
+
+- The ceiling is `floor(x * 32768)`, not `round`: it is a hard limit, so the
+  rounding error falls on the quiet side. Derivation (10.0 dBV rail limit at
+  the speaker, MAX98357A 0 dBFS = 2.1 dBV, + 0.6 dB top of the EC-table gain
+  window) is in `docs/audio-adhan-design.md` section 3.1.
+- `HAL_Audio_SetVolume()` never fails on a board with an amplifier: it only
+  stores a multiplier (no I2S call, no dependency on `s_inited`), so it is
+  valid before or after `HAL_Audio_Init()`. Values above 100 are clamped, not
+  rejected -- 100 already means "as loud as this board may safely go".
+- A board with no amplifier strap (`PDL_PIN_AUDIO_SD_MODE < 0`, the ES3C40P
+  rig) has no gain to derive a ceiling from: both entry points return
+  `HAL_ERR_DEV` and `HAL_Audio_ApplyVolume()` leaves the buffer byte-identical
+  -- never a half-applied scale and never a silent `HAL_OK`.
+- Host-tested in `hal_audio_host_tests/` (73 checks): the real driver compiled
+  three times (12 dB, 15 dB, rig) -- ceiling, Init re-arm, percent mapping,
+  clamp above 100, the multiply against a double oracle on edges and 3000
+  random samples, negative symmetry, guard samples, null/zero-length arguments.
 
 ### Night lamp WS2812B (GPIO1)
 
@@ -380,7 +415,7 @@ registered.
 | Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. `HAL_GFX_Blit()` / `HAL_GFX_BlitRect()` send an unclipped bitmap as **one** `HAL_Display_BlitRect()` (one address window, native RGB565, no RGB888 round trip); a horizontally clipped bitmap, a `src_x != 0` sub-rectangle, or any bitmap on a backend whose ops table has no `blit_rect` (presence resolved once in `HAL_GFX_Init()` via `HAL_Display_HasBlitRect()`, and never counted as a failure) falls back to the per-row `BlitRow` path -- see "Rect blit" below. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`, but only when `bool HAL_GFX_EverDrawn()` says this incarnation of the panel has drawn at least once (set by any routed success, cleared by `HAL_GFX_ClearFailureState()`, which a re-init calls -- the init's own full-screen clear is backend-internal and does **not** set it, so the bit is re-armed by the repaint that the generation bump forces, not by the re-init) -- a backend that has never drawn is a capability/build problem a re-init cannot fix, so it is declined with one `W` line instead of an endless cycle, and a re-init that succeeds is one shot per successful-draw epoch (if no draw follows, the next 8-failure run is declined; the ladder stays unbounded only while the re-init itself fails). Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
-| Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Volume is a no-op (the amp has analog gain only) |
+| Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Software volume, not a gain control: `HAL_Audio_SetVolume(0..100)` stores a Q15 multiplier below a per-board ceiling derived from `PDL_AUDIO_GAIN_DB` (12 dB strap -> 19074 / -4.7 dBFS, 15 dB -> 13503 / -7.7 dBFS; a strap with no row fails the build), `HAL_Audio_ApplyVolume()` scales a mono buffer **in place** as `((int32_t)s * q15 + 16384) >> 15`, and 100 % is the ceiling, never digital full scale (`HAL_Audio_Init()` re-arms the multiplier to the ceiling) -- see "Audio software volume (Q15 ceiling)" above |
 | Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
 | Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO5). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
 | Backlight | `hal_backlight.h` | LCD backlight PWM on `PDL_PIN_DISPLAY_BL` (GPIO8). LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE` (the only mode on the ESP32-S3), 5000 Hz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no output inversion, interrupt left disabled. `HAL_Backlight_SetBrightness(percent)` clamps 0..100 and maps to duty 0..1023 via `ledc_set_duty()` + `ledc_update_duty()`; `HAL_Backlight_Off()` is 0 %. Init is idempotent, leaves duty 0 (off) and takes GPIO8 over from the plain-high output `pdl_board_init()` left it at. **Not** initialised by `HAL_Init()`; no Deinit (single resource held for the uptime) |

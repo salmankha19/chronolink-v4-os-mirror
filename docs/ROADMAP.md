@@ -123,7 +123,9 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   (adhan tier only), decodes `/storage/adhan.mp3` and feeds
   `audio_play_pcm()` in chunks. `adhan_mode` (OFF / FULL / SHORT) and
   `adhan_volume` are read live from `svc_config` on every playback;
-  volume is applied as software PCM scaling because the MAX98357A has no
+  volume is software PCM attenuation below a per-board ceiling derived from
+  the fitted amplifier strap (`AUDIO_VOLUME_MAX_Q15` in the audio HAL since
+  2026-12-22; 19074 at 12 dB, 13503 at 15 dB), because the MAX98357A has no
   digital gain.
 - Decoder: `chmorgan/esp-libhelix-mp3` ^1.0.3, declared in
   `components/svc_audio/idf_component.yml` and fetched by the ESP component

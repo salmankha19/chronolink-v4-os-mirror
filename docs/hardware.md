@@ -225,13 +225,16 @@ hardware and does not depend on `slot_mask` -- and today it costs nothing,
 because the S3 TX peripheral drives **both** slots with the same mono sample
 (paragraph above), so (L/2 + R/2) reproduces it at full level. **Conditional:**
 summed mode would cost 6 dB only if `slot_mask` were ever set explicitly to a
-single slot. `svc_audio`'s 0.70 (-3.1 dB) software ceiling is a separate
-matter, under recomputation in `docs/audio-adhan-design.md` §3.1.
+single slot. The software ceiling is a separate matter and now a board fact:
+`AUDIO_VOLUME_MAX_Q15` in the audio HAL is derived from `PDL_AUDIO_GAIN_DB`
+(Q15 **19074** / -4.7 dBFS at 12 dB, **13503** / -7.7 dBFS at 15 dB; a strap
+with no row is an `#error`) -- see `docs/audio-adhan-design.md` §3.1 and the
+"Audio software volume" section of `docs/hal.md`.
 
 **Gain strap.** Gain is set by **JP1** (`SolderJumper_3_Bridged12`), not by
 firmware: the default strap (1-2 bridged) is **12 dB**; moving the blob to 2-3
 gives 15 dB. `PDL_AUDIO_GAIN_DB` in `pdl_pins_v4.h` records the fitted default
-and has no reader yet.
+and is read by the audio HAL, which turns it into that software ceiling.
 
 ### 2.1 Firmware SD_MODE control (implemented)
 

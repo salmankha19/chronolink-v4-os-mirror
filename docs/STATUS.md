@@ -686,8 +686,11 @@ is hardware verification only — see "Open verification" in that ledger.
   `svc_config` (one snapshot per playback; volume is sampled once and
   never re-read mid-playback), decodes `/storage/adhan.mp3`
   (44.1 kHz) with libhelix-mp3 (fixed-point, heap-resident state),
-  downmixes stereo to mono, applies software volume scaling (0 = muted,
-  100 = 0.70 of full scale; design AMEND-1) and feeds
+  downmixes stereo to mono, calls `audio_set_volume()` once per playback and
+  `audio_apply_volume()` per decoded buffer (since 2026-12-22 the Q15
+  attenuation lives in the HAL: 0 = muted, 100 = the board's ceiling derived
+  from the amplifier strap, **not** digital full scale -- see the audio-HAL
+  entry below) and feeds
   `audio_play_pcm()`. Modes: OFF (nothing touched), FULL (whole file),
   SHORT (`SVC_AUDIO_SHORT_DURATION_S` = 10 s of the same asset, counted
   in decoded samples; reaching the cap is a normal completion).
@@ -3940,6 +3943,56 @@ authority; this section is the **record**.
       the 12:59 -> 1:00 hour transition (the 51 px travel inside the HH:MM
       slot) and the 15:57 sunset roll were not yet seen on the glass.
 
+### Software volume moved into the audio HAL (2026-12-22, branch `feat/audio-output-hal`)
+
+The adhan volume ceiling is now a **board fact owned by the MAX98357A driver**
+instead of a constant inside `svc_audio` (design rev 6,
+`docs/audio-adhan-design.md` §3.1; AMEND-1 applied).
+
+- **`chronolink_hal/src/hal_audio_max98357a.c`** — `AUDIO_VOLUME_MAX_Q15` is
+  derived from `PDL_AUDIO_GAIN_DB` (the schematic fact that also selects the
+  SD_MODE strap): 12 dB strap (shipped V4, JP1 1-2) -> **19074** (-4.7 dBFS),
+  15 dB strap (JP1 2-3) -> **13503** (-7.7 dBFS); a strap with no row is an
+  `#error`, so the ceiling cannot drift from the fitted resistor.
+  `HAL_Audio_SetVolume(0..100)` clamps to 100 and stores
+  `percent * AUDIO_VOLUME_MAX_Q15 / 100` — state only, no I2S call, valid
+  before or after `HAL_Audio_Init()`, and `HAL_Audio_Init()` re-arms the
+  multiplier to the ceiling so a playback never inherits the previous level.
+  `HAL_Audio_ApplyVolume(pcm, samples)` scales a mono buffer **in place** as
+  `((int32_t)sample * q15 + 16384) >> 15` — no second buffer anywhere, no clamp
+  and no per-sample branch (the multiplier is always < 32768), and `s` / `-s`
+  stay within one count. Both sit behind the same
+  `#if PDL_PIN_AUDIO_SD_MODE >= 0` guard as the SD_MODE state, so the ES3C40P
+  rig (pin `-1`) has no strap to derive a ceiling from and keeps honest
+  `HAL_ERR_DEV` stubs (buffer byte-identical).
+- **`hil`** — `audio_api.h` / `audio_api.c` gain `audio_set_volume()` and
+  `audio_apply_volume()` (`bool` pass-throughs, like the rest of the adapter).
+- **`svc_audio.c`** — its own `AUDIO_VOLUME_MAX_Q15` constant and per-sample
+  multiply are gone. It calls `audio_set_volume()` once per playback (step 6b,
+  right after `audio_init()`, H3 sampling point unchanged) and
+  `audio_apply_volume()` once per decoded buffer before `audio_play_pcm()`. A
+  false from the setter is a DEBUG note, not a failure class: the adhan still
+  plays, unattenuated.
+- **`svc_config.h`** — comment only: the `adhan_volume` comment still said the
+  HAL reports `HAL_ERR_DEV` from `HAL_Audio_SetVolume()` and that `svc_audio`
+  scales itself. Getter/setter semantics (0..100, clamped) unchanged.
+- **New host suite `hal_audio_host_tests/`** — `make -C hal_audio_host_tests
+  test` -> **73 checks, 0 failures**. The real driver is compiled three times:
+  shipped 12 dB (`-DBOARD_V4`), 15 dB (`-include
+  stubs/gain15/gain_override_15db.h`) and the amplifier-less rig
+  (`-DBOARD_ES3C40P_RIG`). Covers the ceiling per board, Init re-arming it, the
+  percent -> Q15 mapping (0 % exactly zero, monotone, 100 % = the ceiling,
+  101/200/255 clamped), the multiply against a `floor(x*g/32768 + 0.5)` double
+  oracle on edges and 3000 random samples, negative symmetry, guard samples
+  around the in-place batch, null / zero-length arguments, and the rig stub's
+  byte-identical buffer. CI job `hal-audio-host-tests` (path filters for the
+  suite, `hal_audio_max98357a.c`, `hal_audio.h` and the three pin headers).
+- **Not changed:** `svc_audio` task/stack/queue, the decode loop's bounds, the
+  MAX98357A I2S clock, and the resident RAM figures (the scale is in place).
+- **Hardware verification pending:** audible level at 100 / 50 / 0 % on the V4
+  board (`software volume 100 % -> Q15 19074 of ceiling 19074` in the log), no
+  clipping at 100 %, and the clamp line for a stored value above 100.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -4357,7 +4410,7 @@ this, and is it proven?"
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
-| 5 | `svc_audio` | yes | verified — decode + I2S playback, volume scaling |
+| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 73 checks); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
@@ -4475,7 +4528,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_SetVolume` | returns `HAL_ERR_DEV`, does nothing. Volume is applied in software by `svc_audio` instead (see the `svc_audio` bullet above) |
+| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both return `HAL_ERR_DEV` and the PCM buffer comes back byte-identical: the rig has no amplifier strap (`PDL_PIN_AUDIO_SD_MODE = -1`) to derive a ceiling from. On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 73 checks; see the 2026-12-22 audio-HAL entry above) |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |

@@ -308,13 +308,18 @@ environments, status and key differences. Bring-up consequences go in
 pio run -e single_mcu_<newboard>
 pio run -e single_mcu             # V4 must be unaffected
 make -C gfx_font_host_tests       # host suite; compiles board_pins.h with -DBOARD_V4
+make -C hal_audio_host_tests test # host suite; compiles board_pins.h for V4 and the rig
 ```
 
 The golden-reference asserts fail the build if any pin does not match the
 schematic, and an empty/placeholder header fails with its own `#error`. The host
 suite passes `-DBOARD_V4` (`gfx_font_host_tests/Makefile:92`) because it includes
 `board_pins.h` -> `pdl_pins.h`; its default target is `all: test`
-(`Makefile:128`).
+(`Makefile:128`). `hal_audio_host_tests` compiles that chain twice — the V4
+objects with `-DBOARD_V4`, the rig object with `-DBOARD_ES3C40P_RIG`
+(`hal_audio_host_tests/Makefile:78-80`) — because the audio HAL's software
+volume ceiling is derived from `PDL_AUDIO_GAIN_DB`, so it is the one host suite
+that exercises two board headers.
 
 ## Common Pitfalls
 
@@ -505,7 +510,10 @@ header. Do **not** weaken or delete the assert to make the build pass.
 
 The `gfx_font_host_tests` suite compiles `board_pins.h` (which includes
 `pdl_pins.h`), so its `Makefile` must pass `-DBOARD_V4` (`BOARD_FLAGS`). Host
-suites that never touch the pin map do not need it.
+suites that never touch the pin map do not need it. `hal_audio_host_tests` needs
+it too, and names the board on each rule instead of in the base flags, because
+one of its objects is built against a second board header (the ES3C40P rig) in
+the same binary.
 
 ## Design rationale
 

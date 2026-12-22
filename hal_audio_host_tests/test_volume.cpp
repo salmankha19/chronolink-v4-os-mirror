@@ -1,0 +1,610 @@
+/*
+ * test_volume.cpp
+ *
+ * Host-side checks for the SOFTWARE VOLUME of the MAX98357A HAL
+ * (components/chronolink_hal/src/hal_audio_max98357a.c): the board-derived
+ * ceiling, the percent -> Q15 mapping, the in-place multiply, and the
+ * honest-stub builds. Design reference: docs/audio-adhan-design.md section 3.1.
+ *
+ * The Makefile compiles the REAL driver (as C) three times -- 12 dB JP1 strap
+ * (the shipped V4 default), 15 dB strap, and the amplifier-less ES3C40P rig --
+ * and links them against the doubles below. No ceiling, multiplier or sample
+ * loop is re-implemented here: every number asserted comes out of the driver
+ * through HAL_Audio_SetVolume() / HAL_Audio_ApplyVolume().
+ *
+ * How the ceiling is MEASURED rather than read back out of a macro: feeding
+ * INT16_MIN through a multiplier g yields exactly -g, because
+ * ((-32768 * g) + 16384) >> 15 == floor(-g + 0.5) == -g for every integer g
+ * below 32768. So HAL_Audio_ApplyVolume() on a single INT16_MIN sample reads
+ * the stored Q15 multiplier out of the driver, and the value the board
+ * actually compiled (-19074, -13503, ...) is observed, not assumed.
+ *
+ * The multiply itself is checked against an independent oracle: the driver's
+ * `(x*g + 16384) >> 15` is floor(x*g/32768 + 0.5), computed here in double
+ * (exact: |x*g| < 2^31 and 32768 is a power of two), so a change to the
+ * rounding term or the shift shows up as a mismatch instead of agreeing with
+ * itself.
+ *
+ * Output: ok / FAIL lines and the summary go to stdout; the driver's own
+ * ESP_LOG lines go to stderr (stubs/esp_log.h), so the result stays readable.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <math.h>
+
+#include "hal.h"
+#include "hal_audio.h"
+#include "board_pins.h"
+#include "volume_probe.h"
+#include "driver/i2s_std.h"
+#include "driver/gpio.h"
+#include "freertos/FreeRTOS.h"
+
+/* ---- doubles ----------------------------------------------------------- */
+
+static int      g_chan_new      = 0;   /* i2s_new_channel() calls            */
+static int      g_chan_deleted  = 0;   /* i2s_del_channel() calls            */
+static int      g_chan_enabled  = 0;
+static uint32_t g_got_rate      = 0;   /* clk_cfg.sample_rate_hz the driver  */
+static int      g_got_bclk      = -1;  /* asked for, and the pins            */
+static int      g_got_ws        = -1;
+static int      g_got_dout      = -1;
+static size_t   g_bytes_written = 0;   /* PCM bytes that crossed the I2S seam */
+
+static int      g_gpio_cfg      = 0;   /* gpio_config() calls                */
+static int      g_gpio_set      = 0;   /* gpio_set_level() calls             */
+static int      g_gpio_pin      = -1;  /* last pin driven                    */
+static int      g_gpio_level    = -1;  /* last level driven                  */
+static int      g_delay_ms      = 0;   /* vTaskDelay() total, via pdMS_TO_TICKS */
+
+static char     g_handle;              /* opaque TX-handle storage            */
+
+extern "C" {
+
+esp_err_t i2s_new_channel(const i2s_chan_config_t *cfg,
+                          i2s_chan_handle_t *ret_tx, i2s_chan_handle_t *ret_rx)
+{
+    (void)cfg;
+    g_chan_new++;
+    if (ret_tx) *ret_tx = (i2s_chan_handle_t)&g_handle;
+    if (ret_rx) *ret_rx = NULL;
+    return ESP_OK;
+}
+
+esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t handle,
+                                    const i2s_std_config_t *std_cfg)
+{
+    (void)handle;
+    if (!std_cfg) return ESP_ERR_INVALID_ARG;
+    g_got_rate = std_cfg->clk_cfg.sample_rate_hz;
+    g_got_bclk = (int)std_cfg->gpio_cfg.bclk;
+    g_got_ws   = (int)std_cfg->gpio_cfg.ws;
+    g_got_dout = (int)std_cfg->gpio_cfg.dout;
+    return ESP_OK;
+}
+
+esp_err_t i2s_channel_enable(i2s_chan_handle_t handle)
+{
+    (void)handle;
+    g_chan_enabled++;
+    return ESP_OK;
+}
+
+esp_err_t i2s_channel_disable(i2s_chan_handle_t handle)
+{
+    (void)handle;
+    if (g_chan_enabled > 0) g_chan_enabled--;
+    return ESP_OK;
+}
+
+esp_err_t i2s_del_channel(i2s_chan_handle_t handle)
+{
+    (void)handle;
+    g_chan_deleted++;
+    return ESP_OK;
+}
+
+esp_err_t i2s_channel_write(i2s_chan_handle_t handle, const void *src,
+                            size_t size, size_t *bytes_written,
+                            uint32_t timeout_ms)
+{
+    (void)handle;
+    (void)src;
+    (void)timeout_ms;
+    g_bytes_written += size;
+    if (bytes_written) *bytes_written = size;
+    return ESP_OK;
+}
+
+esp_err_t gpio_config(const gpio_config_t *cfg)
+{
+    if (!cfg) return ESP_ERR_INVALID_ARG;
+    g_gpio_cfg++;
+    return ESP_OK;
+}
+
+esp_err_t gpio_set_level(gpio_num_t gpio_num, uint32_t level)
+{
+    g_gpio_set++;
+    g_gpio_pin   = (int)gpio_num;
+    g_gpio_level = (int)level;
+    return ESP_OK;
+}
+
+void vTaskDelay(TickType_t ticks)
+{
+    g_delay_ms += (int)pdTICKS_TO_MS(ticks);
+}
+
+} /* extern "C" */
+
+/* ---- harness ----------------------------------------------------------- */
+
+static int g_checks = 0;
+static int g_fails  = 0;
+
+static void check(bool cond, const char *what)
+{
+    g_checks++;
+    if (cond) {
+        printf("ok   %s\n", what);
+    } else {
+        g_fails++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+static void check_eq(int got, int want, const char *what)
+{
+    g_checks++;
+    if (got == want) {
+        printf("ok   %s (%d)\n", what, got);
+    } else {
+        g_fails++;
+        printf("FAIL %s: got %d, want %d\n", what, got, want);
+    }
+}
+
+static void reset_doubles(void)
+{
+    g_chan_new = g_chan_deleted = g_chan_enabled = 0;
+    g_got_rate = 0;
+    g_got_bclk = g_got_ws = g_got_dout = -1;
+    g_bytes_written = 0;
+    g_gpio_cfg = g_gpio_set = 0;
+    g_gpio_pin = g_gpio_level = -1;
+    g_delay_ms = 0;
+}
+
+/* The two ceilings the driver's table holds, as the design document states
+   them. Spelled out here so a change to either constant fails a named check
+   instead of silently re-defining "correct". */
+static const int CEIL_12DB = 19074;   /* -4.7 dBFS, JP1 1-2 fitted */
+static const int CEIL_15DB = 13503;   /* -7.7 dBFS, JP1 2-3        */
+
+/* Independent oracle for the driver's ((x * g) + 16384) >> 15. */
+static int oracle(int x, int gain_q15)
+{
+    return (int)floor(((double)x * (double)gain_q15) / 32768.0 + 0.5);
+}
+
+/* The multiplier a driver copy currently holds, read out of it: INT16_MIN
+   passes through with its magnitude unchanged for any g < 32768 (see header). */
+static int stored_gain(hal_status_t (*apply)(int16_t *, size_t))
+{
+    int16_t s = INT16_MIN;
+    if (apply(&s, 1) != HAL_OK) return -1;
+    return -(int)s;
+}
+
+/* ---- checks ------------------------------------------------------------ */
+
+/* The ceiling is a derived number, not a taste: it is the multiplier that
+   puts 0 dBFS exactly at the rail limit the design document computes. This
+   recomputes both rows from their dBFS figures so the constants in the driver
+   and the numbers in docs/audio-adhan-design.md section 3.1 cannot drift. */
+static void test_ceiling_matches_design(void)
+{
+    check_eq((int)floor(32768.0 * pow(10.0, -4.7 / 20.0)), CEIL_12DB,
+             "12 dB strap: floor(32768 * 10^(-4.7/20)) is the V4 ceiling");
+    check_eq((int)floor(32768.0 * pow(10.0, -7.7 / 20.0)), CEIL_15DB,
+             "15 dB strap: floor(32768 * 10^(-7.7/20)) is the 15 dB ceiling");
+
+    /* 0.5821 of full scale is the figure the derivation quotes. */
+    check(CEIL_12DB * 10000 <= 5821 * 32768,
+          "12 dB ceiling stays at or below 0.5821 of full scale");
+    check((CEIL_12DB + 1) * 10000 > 5821 * 32768,
+          "12 dB ceiling is the largest such multiple (floor, not a round-down)");
+    check(CEIL_15DB * 10000 <= 4121 * 32768,
+          "15 dB ceiling stays at or below 0.4121 of full scale");
+}
+
+/* Init is the reset point: whatever volume the previous adhan asked for, the
+   next HAL_Audio_Init() hands out the ceiling again (so a volume of 20 left
+   over from yesterday's adhan cannot make today's silent). */
+static void test_init_arms_the_ceiling(void)
+{
+    reset_doubles();
+    check(HAL_Audio_Init() == HAL_OK, "HAL_Audio_Init() returns HAL_OK");
+
+    check_eq(g_got_rate, 44100, "I2S clock is 44.1 kHz");
+    check_eq(g_got_bclk, PDL_PIN_I2S_BCLK, "BCLK is the board pin");
+    check_eq(g_got_ws,   PDL_PIN_I2S_WS,   "WS is the board pin");
+    check_eq(g_got_dout, PDL_PIN_I2S_DOUT, "DOUT is the board pin");
+    check_eq(g_gpio_pin, PDL_PIN_AUDIO_SD_MODE, "amplifier gate is SD_MODE");
+    check_eq(g_gpio_level, 1, "amplifier is out of shutdown while playing");
+    check(g_delay_ms >= 10, "tON guard waited at least 10 ms");
+
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), CEIL_12DB,
+             "a caller that sets no volume gets the ceiling (100 %)");
+
+    /* 100 % is the ceiling, and it never reaches digital full scale. */
+    int16_t top = INT16_MAX;
+    check(HAL_Audio_ApplyVolume(&top, 1) == HAL_OK,
+          "apply on a full-scale sample succeeds");
+    check_eq(top, CEIL_12DB - 1,
+             "INT16_MAX at 100 % maps just under the ceiling");
+    check(top < INT16_MAX, "100 % is NOT digital full scale");
+
+    check(HAL_Audio_Deinit() == HAL_OK, "HAL_Audio_Deinit() returns HAL_OK");
+    check_eq(g_chan_deleted, 1, "the TX channel was released");
+}
+
+/* The percent -> Q15 mapping, and 0 % == silence (not a "+-1 residual"). */
+static void test_percent_mapping(void)
+{
+    static const int16_t src[8] = { 0, 1, -1, 12345, -12345, INT16_MAX,
+                                    INT16_MIN, 32767 };
+
+    reset_doubles();
+    HAL_Audio_Init();
+
+    /* 0 %: every sample becomes exactly 0, positive, negative and edge alike. */
+    check(HAL_Audio_SetVolume(0) == HAL_OK, "HAL_Audio_SetVolume(0) succeeds");
+    int16_t buf[8];
+    memcpy(buf, src, sizeof(buf));
+    check(HAL_Audio_ApplyVolume(buf, 8) == HAL_OK, "apply at 0 % succeeds");
+    bool all_zero = true;
+    for (int i = 0; i < 8; i++) {
+        if (buf[i] != 0) all_zero = false;
+    }
+    check(all_zero, "0 % zeroes every sample including INT16_MIN");
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), 0, "0 % stores a zero multiplier");
+
+    /* 50 %: exactly half the ceiling (19074 is even, so the halving is exact). */
+    HAL_Audio_SetVolume(50);
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), CEIL_12DB / 2,
+             "50 % stores half the ceiling");
+    check_eq(2 * (CEIL_12DB / 2), CEIL_12DB,
+             "half of the 12 dB ceiling is exact, no stray count");
+
+    HAL_Audio_SetVolume(100);
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), CEIL_12DB,
+             "100 % stores the full ceiling");
+
+    /* Monotone, and every step recomputed independently: pct * ceiling / 100. */
+    static const int pcts[] = { 0, 1, 5, 25, 33, 50, 66, 75, 99, 100 };
+    bool monotone = true;
+    bool mapping_ok = true;
+    int prev = -1;
+    for (size_t i = 0; i < sizeof(pcts) / sizeof(pcts[0]); i++) {
+        int pct = pcts[i];
+        HAL_Audio_SetVolume((uint8_t)pct);
+        int g = stored_gain(HAL_Audio_ApplyVolume);
+        if (g < prev) monotone = false;
+        prev = g;
+        if (g != (pct * CEIL_12DB) / 100) mapping_ok = false;
+    }
+    check(monotone, "the multiplier never decreases as the volume rises");
+    check(mapping_ok, "each percent maps to pct * ceiling / 100 (integer)");
+
+    HAL_Audio_Deinit();
+}
+
+/* Above 100 % is clamped, not rejected and not a second, louder gain:
+   HAL_Audio_SetVolume() answers HAL_OK and stores the ceiling. */
+static void test_clamp_above_100(void)
+{
+    reset_doubles();
+    HAL_Audio_Init();
+
+    HAL_Audio_SetVolume(100);
+    int at_100 = stored_gain(HAL_Audio_ApplyVolume);
+    check_eq(at_100, CEIL_12DB, "100 % is the reference point");
+
+    check(HAL_Audio_SetVolume(101) == HAL_OK, "101 % is accepted (clamped)");
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), at_100,
+             "101 % stores the same multiplier as 100 %");
+
+    check(HAL_Audio_SetVolume(200) == HAL_OK, "200 % is accepted (clamped)");
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), at_100,
+             "200 % stores the same multiplier as 100 %");
+
+    check(HAL_Audio_SetVolume(255) == HAL_OK, "255 % is accepted (clamped)");
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), at_100,
+             "255 % stores the same multiplier as 100 % (no uint8 wrap)");
+
+    HAL_Audio_Deinit();
+
+    /* State only: the setter works with the driver de-initialised, which is
+       what lets the service set volume before it opens the channel. */
+    check(HAL_Audio_SetVolume(40) == HAL_OK, "SetVolume works before Init");
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), (40 * CEIL_12DB) / 100,
+             "the multiplier set while idle is the one ApplyVolume uses");
+}
+
+/* A volume left over from the previous adhan must not survive the
+   Deinit/Init pair: Init re-arms the ceiling. */
+static void test_reinit_rearms_ceiling(void)
+{
+    reset_doubles();
+    HAL_Audio_Init();
+    HAL_Audio_SetVolume(20);
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), (20 * CEIL_12DB) / 100,
+             "20 % is stored while playing");
+    HAL_Audio_Deinit();
+
+    reset_doubles();
+    HAL_Audio_Init();
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), CEIL_12DB,
+             "the next Init() re-arms the ceiling");
+    HAL_Audio_Deinit();
+}
+
+/* Every sample at every volume stays inside the ceiling: the multiply needs no
+   clamp because the multiplier is below 32768, and this is the check that the
+   claim in the driver comment still holds. */
+static void test_full_scale_stays_under_ceiling(void)
+{
+    static const int16_t edges[] = { 0, 1, -1, 2, -2, 16384, -16384,
+                                     INT16_MAX, INT16_MAX - 1,
+                                     INT16_MIN, INT16_MIN + 1 };
+
+    reset_doubles();
+    HAL_Audio_Init();
+
+    int worst = 0;
+    bool inside = true;
+    bool oracle_ok = true;
+
+    for (int pct = 0; pct <= 100; pct++) {
+        HAL_Audio_SetVolume((uint8_t)pct);
+        int g = stored_gain(HAL_Audio_ApplyVolume);
+        for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+            int16_t s = edges[i];
+            HAL_Audio_ApplyVolume(&s, 1);
+            int r = (int)s;
+            if (r > worst)  worst = r;
+            if (-r > worst) worst = -r;
+            if (r > g || -r > g) inside = false;      /* never over the ceiling */
+            if (r != oracle((int)edges[i], g)) oracle_ok = false;
+        }
+    }
+    check(inside, "no sample leaves the +-ceiling band at any volume");
+    check(oracle_ok, "every product matches floor(x*g/32768 + 0.5)");
+    check(worst <= CEIL_12DB, "the largest magnitude seen is the ceiling itself");
+
+    /* The int32 product cannot overflow: 32768 * 19074 = 625 016 832 << 2^31. */
+    check((long long)32768 * CEIL_12DB < 2147483647LL,
+          "the Q15 product fits in int32 without overflow");
+
+    HAL_Audio_Deinit();
+}
+
+/* Rounding symmetry: a sample and its negation may differ by one count, never
+   more, so a symmetric waveform does not pick up a DC step. */
+static void test_negative_symmetry(void)
+{
+    reset_doubles();
+    HAL_Audio_Init();
+
+    bool ok = true;
+    int  worst = 0;
+    static const int gains[] = { 0, 1, 33, 50, 66, 99, 100 };
+    for (size_t gi = 0; gi < sizeof(gains) / sizeof(gains[0]); gi++) {
+        HAL_Audio_SetVolume((uint8_t)gains[gi]);
+        for (int x = 1; x <= 4096; x += 37) {
+            int16_t a = (int16_t)x;
+            int16_t b = (int16_t)(-x);
+            HAL_Audio_ApplyVolume(&a, 1);
+            HAL_Audio_ApplyVolume(&b, 1);
+            int err = (int)a + (int)b;
+            if (err < 0) err = -err;
+            if (err > worst) worst = err;
+            if (err > 1) ok = false;
+        }
+        /* And the top of the range: 32767 and its negation. */
+        int16_t hi = INT16_MAX, lo = (int16_t)(-32767);
+        HAL_Audio_ApplyVolume(&hi, 1);
+        HAL_Audio_ApplyVolume(&lo, 1);
+        int err = (int)hi + (int)lo;
+        if (err < 0) err = -err;
+        if (err > worst) worst = err;
+        if (err > 1) ok = false;
+    }
+    check(ok, "apply(x) + apply(-x) is within one count at every volume");
+    check(worst <= 1, "the largest asymmetry observed is at most one count");
+
+    HAL_Audio_Deinit();
+}
+
+/* Random input against the double oracle: catches a wrong shift, a missing
+   rounding term or an off-by-one that the fixed edge list happens to miss. */
+static void test_random_against_oracle(void)
+{
+    reset_doubles();
+    HAL_Audio_Init();
+
+    uint32_t seed = 0x1234567u;
+    bool ok = true;
+    int  checked = 0;
+    static const int gains[] = { 0, 7, 25, 50, 75, 100 };
+
+    for (size_t gi = 0; gi < sizeof(gains) / sizeof(gains[0]); gi++) {
+        HAL_Audio_SetVolume((uint8_t)gains[gi]);
+        int g = stored_gain(HAL_Audio_ApplyVolume);
+        for (int n = 0; n < 500; n++) {
+            seed = seed * 1664525u + 1013904223u;
+            int16_t s = (int16_t)(seed >> 16);
+            int16_t orig = s;
+            HAL_Audio_ApplyVolume(&s, 1);
+            if ((int)s != oracle((int)orig, g)) ok = false;
+            checked++;
+        }
+    }
+    check(ok, "3000 random samples match the oracle exactly");
+    check_eq(checked, 3000, "samples checked");
+
+    HAL_Audio_Deinit();
+}
+
+/* Length handling: a whole buffer is scaled in place, the same samples scaled
+   one at a time agree, and the memory either side is untouched. */
+static void test_in_place_and_bounds(void)
+{
+    enum { N = 64, GUARD = 8 };
+    int16_t buf[N + 2 * GUARD];
+
+    reset_doubles();
+    HAL_Audio_Init();
+    HAL_Audio_SetVolume(70);
+    int g = stored_gain(HAL_Audio_ApplyVolume);
+
+    for (int i = 0; i < N + 2 * GUARD; i++) buf[i] = (int16_t)(1234 + i);
+    int16_t head[GUARD];
+    int16_t tail[GUARD];
+    memcpy(head, buf, sizeof(head));
+    memcpy(tail, buf + GUARD + N, sizeof(tail));
+
+    check(HAL_Audio_ApplyVolume(buf + GUARD, N) == HAL_OK,
+          "apply on a 64-sample buffer succeeds");
+    check(memcmp(head, buf, sizeof(head)) == 0 &&
+          memcmp(tail, buf + GUARD + N, sizeof(tail)) == 0,
+          "the samples either side of the buffer are untouched");
+
+    bool batch_ok = true;
+    for (int i = 0; i < N; i++) {
+        int16_t single = (int16_t)(1234 + GUARD + i);
+        HAL_Audio_ApplyVolume(&single, 1);
+        if (single != buf[GUARD + i]) batch_ok = false;
+        if ((int)buf[GUARD + i] != oracle(1234 + GUARD + i, g)) batch_ok = false;
+    }
+    check(batch_ok, "a batch equals the same samples scaled one at a time");
+
+    HAL_Audio_Deinit();
+}
+
+/* Argument checks: an honest HAL_ERR_DEV for a null buffer, and the in-place
+   contract for the empty case (no error, nothing written). */
+static void test_null_and_empty(void)
+{
+    reset_doubles();
+    HAL_Audio_Init();
+    HAL_Audio_SetVolume(80);
+
+    check(HAL_Audio_ApplyVolume(NULL, 16) == HAL_ERR_DEV,
+          "a null buffer is HAL_ERR_DEV");
+    check(HAL_Audio_ApplyVolume(NULL, 0) == HAL_ERR_DEV,
+          "a null buffer with zero samples is still HAL_ERR_DEV");
+
+    int16_t sentinel = 12345;
+    check(HAL_Audio_ApplyVolume(&sentinel, 0) == HAL_OK,
+          "zero samples is not an error");
+    check_eq(sentinel, 12345, "zero samples leaves the buffer untouched");
+
+    HAL_Audio_Deinit();
+}
+
+/* The second compilation: same driver, JP1 strap read as 15 dB. The ceiling
+   must follow PDL_AUDIO_GAIN_DB (13503) and be quieter than the 12 dB one. */
+static void test_gain15_ceiling(void)
+{
+    reset_doubles();
+    check(gain15_init() == HAL_OK, "the 15 dB copy initialises");
+
+    check_eq(stored_gain(gain15_apply_volume), CEIL_15DB,
+             "the 15 dB copy arms the 13503 ceiling, not 19074");
+    check(CEIL_15DB < CEIL_12DB, "the 15 dB ceiling is quieter than the 12 dB one");
+
+    check(gain15_set_volume(50) == HAL_OK, "15 dB: set 50 % succeeds");
+    int half = stored_gain(gain15_apply_volume);
+    check_eq(half, (50 * CEIL_15DB) / 100, "15 dB: 50 % stores half the ceiling");
+    check(2 * half - CEIL_15DB >= -1 && 2 * half - CEIL_15DB <= 1,
+          "15 dB: 50 % is half the odd ceiling to within one count");
+
+    gain15_set_volume(100);
+    int16_t top = INT16_MAX;
+    gain15_apply_volume(&top, 1);
+    check_eq(top, CEIL_15DB, "15 dB: INT16_MAX at 100 % lands on the ceiling");
+
+    gain15_set_volume(0);
+    int16_t muted = 12345;
+    gain15_apply_volume(&muted, 1);
+    check_eq(muted, 0, "15 dB: 0 % is silence");
+
+    check(gain15_deinit() == HAL_OK, "the 15 dB copy de-initialises");
+}
+
+/* The third compilation: the ES3C40P rig (PDL_PIN_AUDIO_SD_MODE = -1, no
+   PDL_AUDIO_GAIN_DB). No amplifier strap means no ceiling to derive, so both
+   entry points are honest HAL_ERR_DEV stubs and the samples pass through
+   untouched -- never a half-applied scale and never a silent HAL_OK. */
+static void test_rig_has_no_volume_path(void)
+{
+    static const int16_t src[6] = { 0, 1234, -1234, INT16_MAX, INT16_MIN, 7 };
+    int16_t buf[6];
+
+    reset_doubles();
+    check(rig_init() == HAL_OK, "the rig copy still brings up I2S");
+    check_eq(g_gpio_cfg, 0, "the rig never configures an SD_MODE pin");
+    check_eq(g_gpio_set, 0, "the rig never drives an amplifier gate");
+
+    check(rig_amp_set_enabled(true) == HAL_ERR_DEV,
+          "rig: enabling an amplifier it does not have is HAL_ERR_DEV");
+    check_eq(g_gpio_set, 0, "rig: the refused enable drove no pin");
+
+    check(rig_set_volume(50) == HAL_ERR_DEV,
+          "rig: SetVolume is HAL_ERR_DEV (no gain to derive a ceiling from)");
+    check(rig_set_volume(100) == HAL_ERR_DEV,
+          "rig: SetVolume(100) is HAL_ERR_DEV too");
+
+    memcpy(buf, src, sizeof(buf));
+    check(rig_apply_volume(buf, 6) == HAL_ERR_DEV,
+          "rig: ApplyVolume is HAL_ERR_DEV");
+    check(memcmp(buf, src, sizeof(buf)) == 0,
+          "rig: the buffer is byte-identical after the refused apply");
+
+    check(rig_deinit() == HAL_OK, "the rig copy de-initialises");
+}
+
+int main(void)
+{
+    printf("=== MAX98357A software volume (ceiling, mapping, in-place scale, "
+           "15 dB, rig) ===\n");
+
+    test_ceiling_matches_design();
+    test_init_arms_the_ceiling();
+    test_percent_mapping();
+    test_clamp_above_100();
+    test_reinit_rearms_ceiling();
+    test_full_scale_stays_under_ceiling();
+    test_negative_symmetry();
+    test_random_against_oracle();
+    test_in_place_and_bounds();
+    test_null_and_empty();
+    test_gain15_ceiling();
+    test_rig_has_no_volume_path();
+
+    printf("\n%s (%d checks, %d failure(s))\n",
+           g_fails == 0 ? "PASSED" : "FAILED", g_checks, g_fails);
+    return g_fails == 0 ? 0 : 1;
+}
+
+
+
+
+
+
