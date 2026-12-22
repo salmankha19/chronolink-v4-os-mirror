@@ -696,8 +696,10 @@ is hardware verification only — see "Open verification" in that ledger.
   I2S channel and no Play-vs-Deinit race. `HAL_Init()` no longer calls
   `HAL_Audio_Init()`; `MAX98357A I2S ready` now appears at the first
   adhan (PR changed `chronolink_hal/src/hal_init.c`, `docs/boot.md`).
-  **Amplifier lifecycle:** SD_MODE is GPIO2 (`PDL_PIN_AUDIO_SD_MODE`),
-  R21 is DNP and R15 pulls the net low. `pdl_board_init()` drives the
+  **Amplifier lifecycle:** SD_MODE is GPIO2 (`PDL_PIN_AUDIO_SD_MODE`), driven
+  through R27 (56K 1%) into R15 (10 kR) to GND on the amp side of R27, R21
+  DNP; GPIO2 high = 0.46V typ = (L/2 + R/2) summed mono, low = shutdown.
+  `pdl_board_init()` drives the
   pin low, so the amplifier is in shutdown (0.6 uA) from the first
   instruction and a boot cannot click. `audio_amp_set_enabled(true)`
   releases shutdown per playback (the HAL waits the >= 10 ms tON guard
@@ -3900,8 +3902,10 @@ authority; this section is the **record**.
   - **Verification state: BUILT AND PARTLY ON GLASS (2026-12-21).**
     `pio run -e single_mcu_rig` and `-e single_mcu` both clean, no warnings
     from the changed files.
-    - **Rig size:** **1,666,393 flash / 96,668 RAM** (+5,008 / +316 vs the
-      pre-branch 1,661,385 / 96,352).
+    - **Rig size:** **1,666,493 flash / 96,668 RAM** (+5,108 / +316 vs the
+      pre-branch 1,661,385 / 96,352). The original 1,666,393 measurement
+      predated commit `540852c` (pill de-duplication), which added ~100 B of
+      rodata; RAM is unchanged.
     - **V4 size:** **1,324,253 flash / 61,004 RAM** -- RAM byte-identical, and
       `nm` on `.pio\build\single_mcu\firmware.elf` is EMPTY for
       `\blv_|dm_refuse|ui_prayer_face|ui_face_` (the gate holds). The +176 B

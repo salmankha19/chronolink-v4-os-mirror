@@ -137,14 +137,47 @@
 #endif
 
 /* --- Audio (MAX98357A I2S) ---
- * SD_MODE (MAX98357A pin 4) is driven directly by ESP32-S3 GPIO2 on the
- * final V4 PCB. GPIO1 carried SD_MODE on the pre-final revision; on this
- * board GPIO1 is the WS2812B night lamp (see the next block), so the two
- * functions must never be swapped back. R21 is DNP and R15 (10 kR) pulls
- * the SD_MODE net low, so the amplifier sits in hardware shutdown
- * (0.6 uA, high-Z outputs) until firmware drives GPIO2 high. That is what
- * makes a silent boot the default: pdl_board_init() drives the pin LOW
- * explicitly before any audio code can run.
+ * SD_MODE (U7 pin 4, MAX98357A) is driven by ESP32-S3 GPIO2 through R27
+ * (56K 1%) in series on the final V4 PCB; R15 (10K) pulls the SD_MODE node
+ * DIRECTLY to GND on the amplifier side of R27 (the same node as U7 pin 4).
+ * The divider is R27 : (R15 || internal R_PD ~100k), so SD_MODE never sees
+ * the full GPIO swing -- with R15 on the GPIO side instead, only the amp's
+ * R_PD would remain there and 3.3V x 100/(56+100) = 2.12V would be the LEFT
+ * channel strap (> 1.4V), not summed:
+ *
+ *   GPIO2 HIGH -> 0.46V at SD_MODE = (L/2 + R/2) summed mono
+ *   GPIO2 LOW  -> 0V at SD_MODE    = shutdown, 0.6 uA, high-Z outputs
+ *
+ * The guaranteed (L/2 + R/2) window is the datasheet EC table, not the
+ * typical 0.16V-0.77V trip points: V(SD_MODE) must sit above B0 max (0.355V)
+ * and below B1 min (0.65V). Worst case over VDDIO +/-5%, the amplifier's
+ * internal R_PD (92-108k) in parallel with R15, and the +/-1% R27/R15 pair:
+ * 0.428-0.495V (0.46V typ), so the divider lands inside the window with
+ * margin on both sides and channel selection is fixed in hardware instead
+ * of depending on slot_mask.
+ *
+ * Cost of summed mode: nothing today. Mono TX keeps both slots carrying the
+ * same sample -- on ESP32-S3 the slot macro's #else arm sets
+ * slot_mask = I2S_STD_SLOT_BOTH and the driver's copy-mono path duplicates
+ * the sample into both slots -- so (L/2 + R/2) reproduces it at full level.
+ * (L/2 + R/2) of single-slot data would be -6 dB, but that is conditional on
+ * slot_mask ever being set explicitly to a single slot.
+ *
+ * R21 (0R to +3V3) remains DNP. It is a bench-only strap for hard-enable
+ * in left mode; it must not be fitted on a shipped board.
+ *
+ * Gain is set by JP1 (SolderJumper_3_Bridged12), not by firmware: the
+ * default strap (1-2 bridged) is 12 dB, and 15 dB is available by moving
+ * the blob to 2-3. PDL_AUDIO_GAIN_DB below records the fitted default --
+ * a schematic fact for software level planning, not a pin firmware drives.
+ *
+ * GPIO1 carried SD_MODE on the pre-final revision; on this board GPIO1 is
+ * the WS2812B night lamp (see the next block), so the two functions must
+ * never be swapped back. R15 (10K to GND, on the amp side of R27) still holds
+ * the SD_MODE node low, so the amplifier sits in hardware shutdown until
+ * firmware drives GPIO2 high. That is what makes a silent boot the default:
+ * pdl_board_init() drives the pin LOW explicitly before any audio code can
+ * run.
  *
  *   high = running. Idle current then depends on the clocks: with BCLK
  *          stopped the amplifier drops into automatic standby (340-400 uA).
@@ -165,6 +198,8 @@
 #define PDL_PIN_I2S_WS           48
 #define PDL_PIN_I2S_DOUT         21
 #define PDL_PIN_AUDIO_SD_MODE     2
+/* No reader yet: the MAX98357A backend will derive its PCM ceiling from this in the audio phase and must #error if absent (the rig does not define it). */
+#define PDL_AUDIO_GAIN_DB   12   /* Matches JP1 default strap */
 
 /* --- Night lamp: WS2812B addressable LED strip ---
  * Data input (DIN) is driven by ESP32-S3 GPIO1 through R26 (100 R) in

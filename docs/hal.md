@@ -157,10 +157,15 @@ resolves `BOARD_LCD_*` from `pdl_pins_v4.h` now and keeps its two
 
 ### Audio SD_MODE (MAX98357A pin 4)
 
-**R21 is DNP and R15 (10 kR) pulls SD_MODE low**, so the amplifier is in
-hardware shutdown (0.6 uA, high-Z outputs) until firmware drives GPIO2 high.
-The pin is under firmware control and `PDL_PIN_AUDIO_SD_MODE` is `2`. GPIO1 is
-the WS2812B night-lamp data line on this board, not SD_MODE.
+**GPIO2 drives SD_MODE (U7 pin 4) through R27 (56K 1%), and R15 (10 kR) pulls
+the SD_MODE node directly to GND on the amplifier side of R27** (same node as
+U7 pin 4); **R21 (0R to +3V3, bench-only hard-enable) is DNP**. The divider is
+R27 : (R15 || internal R_PD ~100k), so GPIO2 high puts 0.46V typ
+(0.428-0.495V worst case) on the pin -- the guaranteed (L/2 + R/2) summed-mono
+window (0.355V < V(SD_MODE) < 0.65V) -- and the amplifier is in hardware
+shutdown (0.6 uA, high-Z outputs) until firmware drives GPIO2 high. The pin is
+under firmware control and `PDL_PIN_AUDIO_SD_MODE` is `2`. GPIO1 is the
+WS2812B night-lamp data line on this board, not SD_MODE.
 
 - `pdl_board_init()` (`pdl_board_esp32.c`) configures GPIO2 as an output and
   drives it **low** during board init: the amplifier is in shutdown from the

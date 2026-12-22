@@ -183,7 +183,7 @@ I2S pins (authoritative source: `pdl_pins_v4.h`, reached through the
 | `PDL_PIN_I2S_BCLK` | 47 | bit clock |
 | `PDL_PIN_I2S_WS` | 48 | LRCLK / word select |
 | `PDL_PIN_I2S_DOUT` | 21 | data into the amplifier |
-| `PDL_PIN_AUDIO_SD_MODE` | **2** | GPIO2, firmware-controlled: high = running, low = shutdown (0.6 uA) |
+| `PDL_PIN_AUDIO_SD_MODE` | **2** | GPIO2 through R27 (56K 1%) into the R15 (10 kR) pull-down: high = running (0.46V typ, (L/2 + R/2)), low = shutdown (0.6 uA) |
 
 GPIO1 is **not** SD_MODE on this board: it drives the WS2812B night lamp
 through R26 (100 R) as `PDL_PIN_WS2812B_DIN`, and GPIO3/GPIO5 are the FT6336U
@@ -192,18 +192,46 @@ PCB moved SD_MODE from the pre-final revision's GPIO1 to GPIO2. Full pin map:
 `docs/hal.md` §4.
 
 The channel is configured 16-bit, **mono**, 44.1 kHz, Philips standard
-(`I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(..., I2S_SLOT_MODE_MONO)`), which sets
-`slot_mask = I2S_STD_SLOT_LEFT`: mono PCM occupies the **LEFT slot only**.
-Requirement was "left or both", so this is compliant.
+(`I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(..., I2S_SLOT_MODE_MONO)`). `slot_mask` is
+never written in firmware, and on ESP32-S3 the macro's target-guarded `#else`
+arm sets `slot_mask = I2S_STD_SLOT_BOTH` (the `I2S_STD_SLOT_LEFT` ternary is
+the ESP32/ESP32-S2 branch). The driver's copy-mono path
+(`is_copy_mono` -> `i2s_ll_tx_enable_mono_mode`) then sets
+`tx_mono = tx_chan_equal = 1`, so the **TX peripheral duplicates the mono
+sample into both slots**. The amplifier is strapped for (L/2 + R/2) (see the
+strap paragraph below), so both halves of the sum carry the same sample and the
+output is at full level — there is no single-slot loss as built. Requirement
+was "left or both", so this is compliant. (`docs/audio-adhan-design.md` §4.1
+records the earlier "LEFT slot only" report as a wrong-target read.)
 
-**SD_MODE strap.** **R21 is DNP and R15 (10 kR) pulls SD_MODE low**, so the
-amplifier is in hardware shutdown (0.6 uA, high-Z outputs) whenever firmware is
-not driving the pin. Firmware drives it: `pdl_board_init()` sets GPIO2 as an
-output and drives it **low** (silent boot), and `HAL_Audio_AmpSetEnabled()`
-drives it high per playback. SD_MODE high selects the amplifier's (L+R)/2 mode;
-with a left-slot-only stream that costs about 6 dB, which is why `svc_audio`
-applies a 0.70 (-3.1 dB) software ceiling instead of digital full scale
-(`docs/audio-adhan-design.md` §3.1).
+**SD_MODE strap.** **GPIO2 drives SD_MODE (U7 pin 4) through R27 (56K 1%),
+and R15 (10 kR) pulls the SD_MODE node directly to GND on the amplifier side of
+R27**; **R21 (0R to +3V3, a bench-only strap that hard-enables the amplifier
+in left mode) is DNP**. So the amplifier is in hardware shutdown (0.6 uA,
+high-Z outputs) whenever firmware is not driving the pin. Firmware drives it:
+`pdl_board_init()` sets GPIO2 as an output and drives it **low** (silent
+boot), and `HAL_Audio_AmpSetEnabled()` drives it high per playback.
+
+The divider is **R27 : (R15 || internal R_PD)**, with R15 on the amp side of
+R27 -- if R15 sat on the GPIO side, the only pull-down left on the SD_MODE node
+would be the amplifier's own R_PD and 3.3V x 100/(56+100) = 2.12V would be the
+**left** channel strap (> 1.4V), not the summed window. As built, GPIO2 high
+puts **0.46V typ** on SD_MODE -- **0.428-0.495V worst case** over VDDIO +/-5%,
+the amplifier's internal R_PD (92-108k) in parallel with R15, and the +/-1%
+R27/R15 pair. That sits inside the **guaranteed** (L/2 + R/2) window from the
+datasheet EC table (0.355V B0 max < V(SD_MODE) < 0.65V B1 min), not merely the
+typical 0.16-0.77V trip points. Channel selection is therefore fixed in
+hardware and does not depend on `slot_mask` -- and today it costs nothing,
+because the S3 TX peripheral drives **both** slots with the same mono sample
+(paragraph above), so (L/2 + R/2) reproduces it at full level. **Conditional:**
+summed mode would cost 6 dB only if `slot_mask` were ever set explicitly to a
+single slot. `svc_audio`'s 0.70 (-3.1 dB) software ceiling is a separate
+matter, under recomputation in `docs/audio-adhan-design.md` §3.1.
+
+**Gain strap.** Gain is set by **JP1** (`SolderJumper_3_Bridged12`), not by
+firmware: the default strap (1-2 bridged) is **12 dB**; moving the blob to 2-3
+gives 15 dB. `PDL_AUDIO_GAIN_DB` in `pdl_pins_v4.h` records the fitted default
+and has no reader yet.
 
 ### 2.1 Firmware SD_MODE control (implemented)
 

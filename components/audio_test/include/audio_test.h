@@ -12,8 +12,10 @@
    hardcoded literals duplicating the pin map; that is why this header
    carries no pin numbers of its own.
 
-   SD_MODE is GPIO2 and IS under firmware control: R21 is DNP and R15
-   (10 kR) pulls it low, so the amplifier is in shutdown until
+   SD_MODE is GPIO2 and IS under firmware control: GPIO2 drives it THROUGH
+   R27 (56K 1%), and R15 (10 kR) pulls the SD_MODE node to GND on the amp
+   side of R27 (R21 is DNP). GPIO2 high = 0.46V typ = (L/2 + R/2) summed
+   mono, low = shutdown, so the amplifier is in shutdown until
    HAL_Audio_AmpSetEnabled(true) drives the pin high (with the >= 10 ms
    tON guard) and pdl_board_init() holds it low for a silent boot. The
    final PCB moved SD_MODE from GPIO1 to GPIO2; GPIO1 now drives the

@@ -7,10 +7,13 @@ the open → init → first-decode ordering, and the HIL (not HAL) call path.
 Anything still marked *pending build* is a measurement, not a decision.
 
 **Rev 5 — amplifier power control, three-resource discipline.** The hardware
-question of rev 4 is answered: **R15 (10 kR) is fitted, R21 is DNP, and a
-dedicated ESP32-S3 GPIO drives the MAX98357A SD_MODE pin directly** (IO1 on the
-pre-final revision, **IO2 on the final PCB** — IO1 is the WS2812B night lamp
-there). The firmware now controls the amplifier: `pdl_board_init()` holds that
+question of rev 4 is answered: **R15 (10 kR) is fitted on the SD_MODE node to
+GND, R21 is DNP, and a dedicated ESP32-S3 GPIO drives the MAX98357A SD_MODE
+pin through R27 (56K 1%)** (IO1 on the pre-final revision, **IO2 on the final
+PCB** — IO1 is the WS2812B night lamp there). The divider R27 : (R15 ||
+internal R_PD ~100k) puts 0.46V typ on the pin, the guaranteed (L/2 + R/2)
+summed-mono window, so GPIO2 high is "summed mono", not "left" and not a
+channel select. The firmware now controls the amplifier: `pdl_board_init()` holds that
 GPIO low for a silent boot,
 `HAL_Audio_AmpSetEnabled()` (HIL `audio_amp_set_enabled()`) releases shutdown
 per playback with the >= 10 ms tON guard, and `svc_audio` releases it on every
@@ -74,7 +77,7 @@ hardware notes in §7 and the `GET /debug/audio` test hook (§8).
 |---|---|---|
 | AM1 | Software volume ceiling: gain = 0.70 x (adhan_volume / 100) as one Q15 multiplier per playback, integer math only. Volume 100 is about -3.1 dBFS, not full scale | §3.1, `svc_audio.c` AUDIO_VOLUME_MAX_Q15 |
 | AM2 | Pre-deinit silence flush: >= 2 full HAL DMA chunks of digital zeros through `audio_play_pcm()` before `audio_deinit()` (MAX98357A click mitigation) | §4.5, `silence_flush()` |
-| AM3 | Read-and-report only: which I2S slot mono PCM occupies. **Reported: LEFT slot only** (`I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(16 bit, I2S_SLOT_MODE_MONO)` sets `.slot_mask = I2S_STD_SLOT_LEFT`), which satisfies "left or both". No code change | §4.1, §7 |
+| AM3 | Read-and-report only: which I2S slot mono PCM occupies. **Reported: LEFT slot only** — **corrected: wrong-target read** (the `I2S_STD_SLOT_LEFT` ternary is the ESP32/ESP32-S2 branch of `i2s_std.h`; ESP32-S3 falls to `#else`, `slot_mask = I2S_STD_SLOT_BOTH`, and `i2s_hal.c` copy-mono duplicates the sample into **both** slots). Satisfies "left or both". No code change | §4.1, §7 |
 | AM4 | Hardware notes: no I2S clock removal while BCLK runs, MAX98357A tON 7-7.5 ms, BCLK-stop standby, bench vs production module, click/pop KCP -66/-72 dBV and its sequencing-independence, standby vs shutdown idle current, R15/R21 strap statement | §7.1 (a)–(f). **Rev 5: applied.** R15/R21 statement confirmed against the schematic; SD_MODE gating implemented (§4.5 three resources, §7.1 e) |
 | AM5 | Decoder swap minimp3 -> libhelix (fixed-point). Failure table extended (decoder alloc, rate, bounded recovery) | §1.1, §3.2, §3.3, §6, §7 |
 | AM6 | Bounded recovery: <= 8 consecutive non-productive decodes and <= 64 KB scanned without a frame, then class 2c | §3.3 |
@@ -199,6 +202,7 @@ HAL/HIL log line.
     never an error.
 - **Volume (H3):** sampled **once at playback start**; changes made during playback take effect at the **next** playback. Do not re-read volume inside the decode loop (would add a race for no benefit). Scaling is done in software on the int16 samples because the MAX98357A has no digital gain.
   - **Rev 4 — ceiling (AMEND-1):** the software gain is **0.70 x (adhan_volume / 100)**, so volume 100 is about **-3.1 dBFS**, not digital full scale, and volume 0 mutes. Rationale: 0 dBFS plus the board's 12 dB analog gain demands ~14.1 dBV, while ~3.2 W into 4 ohm is ~11 dBV — digital full scale would clip. Implemented as ONE Q15 multiplier computed per playback (`AUDIO_VOLUME_MAX_Q15` = round(0.70 x 32768) = 22938, `gain = volume x 22938 / 100`), applied per sample as `(sample * gain) >> 15`. Integer math only; because the multiplier is always < 32768 no sample can leave `int16_t` range, so there is no clamp in the loop.
+    - **Recomputation — OPEN, not applied.** The shipped value stays **0.70 (-3.1 dBFS, `AUDIO_VOLUME_MAX_Q15` = 22938)**, derived as above. Recomputed against the rail limit **10.0 dBV** and the fitted **maximum gain**: 12 dB strap -> **-4.7 dBFS** -> gain **0.582** (Q15 **19074**); 15 dB strap (JP1 2-3) -> **-7.7 dBFS** -> gain **0.412** (Q15 **13503**). This is a note only; changing `AUDIO_VOLUME_MAX_Q15` is a code change and is not part of this documentation pass.
 - **Stereo (rev 3):** a stereo stream is **downmixed to mono by averaging L/R**
   before scaling, because the I2S channel is mono. Upload-time stereo
   rejection (§1.3) belongs to the deferred endpoint PR; until then a stereo
@@ -393,9 +397,11 @@ queue **it owns** (length 4); it never drains the kernel queue (M2).
    classes 2a' / 1b. Nothing I2S-related has happened, so a failure here needs
    no deinit.
 4. **`audio_amp_set_enabled(true)` (rev 5)** — amplifier out of shutdown. SD_MODE
-   is GPIO2 on the final PCB (R21 DNP, R15 10 kR pull-down), so this is a real
-   resource, not a formality. The HAL call blocks for the >= 10 ms tON guard,
-   which is why it must happen **before** any clock exists. Class **3a'** on
+   is GPIO2 on the final PCB, driven THROUGH R27 (56K 1%) into R15 (10 kR) to
+   GND on the amp side of R27 (R21 DNP): GPIO2 high = 0.46V typ = (L/2 + R/2)
+   summed mono, low = shutdown. That makes it a real resource, not a formality.
+   The HAL call blocks for the >= 10 ms tON guard, which is why it must happen
+   **before** any clock exists. Class **3a'** on
    failure: no I2S channel is open, so there is nothing to deinit; the decoder
    is freed.
 5. `audio_init()` — the **first** call that touches I2S. Class 3a on failure:
@@ -428,16 +434,37 @@ that option is off in `sdkconfig.single_mcu`). The earlier wording here named
 `HAL_Audio_Init()`/`HAL_Audio_Deinit()` for the service side; the tree says
 HIL, and the tree wins.
 
-**I2S slot report (AM3 — read-and-report, no code change).**
-`HAL_Audio_Init()` configures the channel with
+**I2S slot report (AM3 — read-and-report; wrong-target read corrected, no code
+change).** `HAL_Audio_Init()` configures the channel with
 `I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
-I2S_SLOT_MODE_MONO)`, and in the IDF header that macro sets
-`.slot_mask = (mono_or_stereo == I2S_SLOT_MODE_MONO) ? I2S_STD_SLOT_LEFT :
-I2S_STD_SLOT_BOTH`. Mono PCM therefore occupies the **LEFT slot only**, which
-meets the requirement ("left slot or both") — not a right-slot-only blocking
-finding. Two consequences are recorded in §7: the amplifier is strapped SD_MODE
-high (its (L+R)/2 mode), so a left-only stream plays about 6 dB down, and the
-§3.1 volume ceiling already assumes that headroom.
+I2S_SLOT_MODE_MONO)`, and `slot_mask` is never written explicitly in
+`hal_audio_max98357a.c`. The rev-5 report quoted that macro's ternary
+(`I2S_SLOT_MODE_MONO ? I2S_STD_SLOT_LEFT : I2S_STD_SLOT_BOTH`) and concluded
+"**LEFT slot only**". **That ternary is the ESP32 / ESP32-S2 branch.** The
+header is target-guarded: `esp_driver_i2s/include/driver/i2s_std.h` has
+`#if CONFIG_IDF_TARGET_ESP32` (line 25), `#elif CONFIG_IDF_TARGET_ESP32S2`
+(line 81) and `#else` (line 134); ESP32-S3 takes the `#else` arm, whose
+`slot_mask` is `I2S_STD_SLOT_BOTH` (line 144). The driver then takes the
+copy-mono path — `esp_hal_i2s/i2s_hal.c:164`
+`bool is_copy_mono = slot_cfg->slot_mode == I2S_SLOT_MODE_MONO &&
+slot_cfg->std.slot_mask == I2S_STD_SLOT_BOTH;`, line 165
+`i2s_ll_tx_enable_mono_mode(hal->dev, is_copy_mono);` — and on S3
+(`esp_hal_i2s/esp32s3/include/hal/i2s_ll.h`, `i2s_ll_tx_enable_mono_mode`) that
+sets `hw->tx_conf.tx_mono = mono_ena; hw->tx_conf.tx_chan_equal = mono_ena;`
+("MONO in software means two channel share same data"). **The S3 TX peripheral
+therefore DUPLICATES the mono sample into both slots.** This was a wrong-target
+read of the IDF header, not a behaviour change: no firmware line moved, and
+"left slot or both" was always the requirement, so the build stays compliant.
+`svc_audio` writes one 16-bit sample per frame (`svc_audio.c:631-636`,
+`audio_play_pcm(dst, n_samples)` at 662); the duplication is the peripheral's.
+
+Two consequences: (1) both slots carry the same sample, so the amplifier's
+summed mode reproduces it at **full level** — the ~6 dB loss recorded in rev 5
+does not exist as built; (2) the amplifier mode is **(L/2 + R/2)**, selected
+for B0 < V(SD_MODE) < B1 (datasheet Table 5); SD_MODE high is not the summed
+mode at all — V > B2 is LEFT. The root cause of that earlier misreading is
+Figure 19's asterisk: "high" there means high **through RLARGE**, which is
+exactly what R27/R15 produce at 0.46V typ.
 
 ### 4.2 Duplicate events
 
@@ -483,9 +510,10 @@ idle:
 That is why 3a (init failed) frees the decoder **and** shuts the amplifier down
 while skipping the deinit, why 3a' (amp enable failed) frees the decoder only,
 and why a decoder-allocation failure frees nothing and never turns the amplifier
-on. The amplifier is its own resource because SD_MODE is GPIO2 (final PCB;
-R21 DNP, R15 10 kR pull-down): leaving it enabled burns 340-400 uA standby
-instead of 0.6 uA,
+on. The amplifier is its own resource because SD_MODE is GPIO2 (final PCB,
+driven through R27 56K 1% into R15 10 kR to GND on the amp side of R27, R21
+DNP; high = 0.46V typ = (L/2 + R/2) summed mono, low = shutdown): leaving it
+enabled burns 340-400 uA standby instead of 0.6 uA,
 and a live output stage would mask an I2S fault behind silence that "looks
 fine". The HAL keeps the matching `s_amp_enabled` flag and its `Deinit()`
 releases the amplifier iff it enabled it, so the invariant survives a caller
@@ -566,10 +594,12 @@ shutdown while the clocks are still running, then the channel delete. The
 architect amendment also cites 100 K pull-downs **R24/R25 on I2S_BCLK /
 I2S_LRCK** — those designators do not appear anywhere in this repository, so
 treat them as **unverified** until checked against the schematic. What the tree
-documents (`components/chronolink_hal/include/pdl_pins.h`) is **R15 (10 kR)**
-pulling SD_MODE low when GPIO2 is not driven, which is why shutdown is the
-power-on default. SD_MODE gating — deferred to the jamat-alert PR in rev 4 — is
-implemented in rev 5.
+documents (`components/chronolink_hal/include/pdl_pins.h`, `pdl_pins_v4.h`) is
+GPIO2 driving SD_MODE through R27 (56K 1%), with **R15 (10 kR) on the SD_MODE
+node to GND, on the amplifier side of R27** (R21 DNP): GPIO2 high = 0.46V typ
+= (L/2 + R/2) summed mono, GPIO2 low = shutdown, which is why shutdown is the
+power-on default when GPIO2 is not driven. SD_MODE gating — deferred to the
+jamat-alert PR in rev 4 — is implemented in rev 5.
 
 **(b) MAX98357A tON is 7–7.5 ms.** SD_MODE gating therefore waits **at least
 10 ms** after releasing shutdown before starting BCLK/LRCLK, or the first
@@ -597,9 +627,14 @@ is never served from PSRAM and moving it would be a phase of its own with a
 bench run (`docs/hardware.md` §1.1).
 
 **(e) SD_MODE strap — RESOLVED in rev 5: the amplifier is under firmware
-control.** AMEND-4 was right: **R15 (10 kR) is fitted, R21 is DNP, and an
-ESP32-S3 GPIO drives the MAX98357A SD_MODE pin directly.** The rev-4 tree (JP2
-1-2 bridged, R21 0R to +3V3, `PDL_PIN_AUDIO_SD_MODE = -1`) described an earlier
+control.** AMEND-4 was right: **R15 (10 kR) is fitted on the SD_MODE node to
+GND, R21 is DNP, and an ESP32-S3 GPIO drives the MAX98357A SD_MODE pin through
+R27 (56K 1%)** — R27 : (R15 || internal R_PD ~100k) puts 0.46V typ on the pin
+for GPIO2 high, the (L/2 + R/2) summed-mono window; GPIO2 low is shutdown. R15
+sits on the amplifier side of R27 — on the GPIO side the node would be held
+only by R_PD and 3.3V x 100/(56+100) = 2.12V is the left-channel strap. The
+rev-4 tree (JP2 1-2 bridged, R21 0R to +3V3, `PDL_PIN_AUDIO_SD_MODE = -1`)
+described an earlier
 board revision and has been corrected in every pin source in the same change:
 `pdl_pins.h` (now `2`), `pdl_board_esp32.c` (GPIO2 configured as an output and
 driven LOW in `pdl_board_init()`), `hal_audio_max98357a.c`, `hal_audio.h`,
@@ -610,8 +645,9 @@ driven LOW in `pdl_board_init()`), `hal_audio_max98357a.c`, `hal_audio.h`,
 The final V4 PCB moved it to **IO2**; IO1 now drives the WS2812B night lamp
 (`PDL_PIN_WS2812B_DIN`, series R26 100 R), and IO3/IO5 are the FT6336U touch
 reset/interrupt (`PDL_PIN_TOUCH_RST` / `PDL_PIN_TOUCH_INT`). The electrical
-story — R15 pull-down, R21 DNP, firmware gating, >= 10 ms tON guard — is
-unchanged; only the GPIO number moved, and `pdl_pins.h` is the reference.
+story — R15 pull-down on the amp side of R27, R21 DNP, firmware gating,
+>= 10 ms tON guard — is unchanged; only the GPIO number moved, and
+`pdl_pins.h` is the reference.
 
 Consequences, now implemented rather than planned:
 
@@ -631,10 +667,15 @@ Consequences, now implemented rather than planned:
   playback rather than playing into a shutdown amplifier. A silent adhan with a
   clean log can no longer be mistaken for a decoder fault.
 
-**Level consequence (unchanged, AM4-e).** SD_MODE high selects the amplifier's
-(L+R)/2 mode, exactly as the old R21 strap did. Combined with the left-slot-only
-mono stream (AM3) that is roughly 6 dB of headroom already lost before the §3.1
-ceiling — which is exactly why the ceiling exists.
+**Level consequence (corrected — conditional).** GPIO2 high through the R27/R15
+divider puts 0.46V typ on SD_MODE, which is the amplifier's **(L/2 + R/2)**
+summed mode (datasheet Table 5; R21 DNP) — not "SD_MODE high = (L+R)/2", which
+was a misreading of Figure 19's asterisk ("high" = high **through RLARGE**).
+As built the S3 TX peripheral duplicates the mono sample into **both** slots
+(AM3, §4.1), so the output is at full level and there is **no** 6 dB loss today.
+**Conditional:** if `slot_mask` is ever set explicitly to a single slot, summed
+mode then costs 6 dB (one half of the sum would be empty) and the §3.1 ceiling
+would have to be recomputed. It does not apply to the current build.
 
 **(f) Click/pop figures (AM4).** The MAX98357A's own click/pop suppression is
 quoted at **KCP -66 dBV** and **-72 dBV** for the two shutdown cases, and it is
@@ -675,7 +716,7 @@ Hardware:
 - [ ] Volume change mid-day applied at next playback; **no** mid-playback effect (H3).
 - [ ] SHORT ≤10 s; shorter asset plays whole; 10 s asset SHORT==FULL (M1).
 - [ ] Duplicate adhan: log + drop, no stop, no second playback.
-- [ ] Mono stream occupies the LEFT I2S slot only (AM3, §4.1) and is audible.
+- [ ] Mono stream is audible and the I2S slot occupancy matches AM3 as corrected (§4.1: S3 TX duplicates mono into both slots).
 - [ ] Silence flush: the last 2048+ samples before deinit are zeros; no click/pop at power-down.
 - [ ] `GET /debug/audio?prayer=0` (test env only) starts an adhan without waiting for a prayer time; `prayer=5` and a non-numeric value return 400.
 - [ ] Production ELF contains no `debug/audio` string (`strings firmware.elf | findstr debug/audio`).
@@ -727,9 +768,11 @@ and the matching docs.
   operator re-saves the asset without the image. A follow-up may parse the
   `ID3` header at open and `fseek()` past it before decoding starts.
 - ~~**R15/R21 SD_MODE discrepancy (§7.1 e).**~~ **Closed in rev 5:** AMEND-4 was
-  correct (R15 fitted, R21 DNP, a GPIO drives SD_MODE). `PDL_PIN_AUDIO_SD_MODE`
-  is `2` on the final PCB (`1` on the pre-final revision), the board init drives
-  GPIO2 low, and the HAL drives it per playback with the `>= 10 ms`
+  correct (R15 fitted on the SD_MODE node, R21 DNP, a GPIO drives SD_MODE through
+  R27 56K 1%; GPIO2 high = 0.46V typ = (L/2 + R/2) summed mono, low = shutdown).
+  `PDL_PIN_AUDIO_SD_MODE` is `2` on the final PCB (`1` on the pre-final
+  revision), the board init drives GPIO2 low, and the HAL drives it per playback
+  with the `>= 10 ms`
   release-to-clock guard. Every pin source and doc was corrected; nothing
   outstanding.
 - `audio_stop()` HIL wrapper + adhan↔jamat pre-emption (jamat-alert PR).

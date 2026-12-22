@@ -112,7 +112,7 @@ esp_err_t audio_test_init(void) {
 #if CONFIG_AUDIO_TEST_SIMULATION
     ESP_LOGI(TAG, "AUDIO TEST - SIMULATION MODE");
     ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "GPIO%d -> MAX98357A SD_MODE (R21 DNP, R15 10kR pull-down)",
+    ESP_LOGI(TAG, "GPIO%d -> MAX98357A SD_MODE (R27 56kR series, R15 10kR pull-down, R21 DNP)",
              PDL_PIN_AUDIO_SD_MODE);
     ESP_LOGI(TAG, "  -> driven LOW at board init: amplifier in shutdown, 0.6 uA");
     ESP_LOGI(TAG, "  -> HAL_Audio_Init() enables it (>= 10 ms tON) for playback");
@@ -124,8 +124,8 @@ esp_err_t audio_test_init(void) {
     ESP_LOGI(TAG, "  -> SD_MODE = GPIO%d", PDL_PIN_AUDIO_SD_MODE);
     ESP_LOGI(TAG, "");
     ESP_LOGI(TAG, "MAX98357A Configuration:");
-    ESP_LOGI(TAG, "  -> Channel: RIGHT (mono output)");
-    ESP_LOGI(TAG, "  -> Gain: 15dB (via GAIN_SLOT)");
+    ESP_LOGI(TAG, "  -> Channel: (L/2 + R/2) summed mono (fixed by R27/R15 divider)");
+    ESP_LOGI(TAG, "  -> Gain: 12dB default via JP1 (1-2 bridged); 2-3 = 15dB");
     ESP_LOGI(TAG, "  -> Speaker: 3-5W, 4 ohm");
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "Audio test initialized (SIMULATION — no hardware touched)");
