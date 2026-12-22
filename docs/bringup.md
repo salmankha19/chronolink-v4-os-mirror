@@ -318,8 +318,9 @@ That is correct behaviour, not a stage-0 failure — see [boot.md](boot.md)
   deleted and regenerated, while `sdkconfig.defaults` says 240. Record which
   frequency was actually in force; every timing figure above assumes 240 MHz.
 - **Silent boot is a hardware property** — if a click *is* heard at power-up, the
-  cause is the SD_MODE strap (R21 DNP, R15 10 kR pull-down) or a pad driven
-  before firmware runs. Both are board faults, not firmware faults.
+  cause is the SD_MODE strap (GPIO2 through R27 56K 1%, R15 10 kR to GND on the
+  amp side of R27, R21 DNP) or a pad driven before firmware runs. Both are board
+  faults, not firmware faults.
 - **Debug-build leakage** — the token/passphrase print is bench-only. Do not
   leave `single_mcu_debug` flashed on a device in use.
 - **Rig straps** — leave GPIO45/46 alone. An accidental pull changes VDD_SPI
@@ -1189,10 +1190,12 @@ I (...) max98357a: MAX98357A I2S deinitialized
 - **Sample rate** — the decoder refuses a rate other than 44.1 kHz
   (`decoded sample rate %d Hz != %d Hz (no resampler)`); re-encode the asset
   rather than adding a resampler for bring-up.
-- **Mono left slot only** — the I2S channel is 16-bit mono in the LEFT slot, and
-  SD_MODE high selects (L+R)/2, which is where the ~6 dB loss comes from. A
-  "quiet" adhan is expected to a degree; do not compensate by raising the
-  software ceiling past 0.70.
+- **Mono in both slots** — the channel is 16-bit mono, and on ESP32-S3 the
+  target-guarded `#else` arm of `I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG` gives
+  `slot_mask = I2S_STD_SLOT_BOTH`; the driver's copy-mono path then duplicates
+  the sample into both slots. SD_MODE at 0.46V typ selects the amp's (L/2 +
+  R/2) summed mode, so the output is at full level — there is no ~6 dB loss to
+  explain a quiet adhan. Do not raise the software ceiling past 0.70.
 - **Brownout on the first adhan** — the amplifier pulls a transient on the 5 V
   rail; if the board resets mid-adhan, that is stage 0's current budget, not
   `svc_audio`.

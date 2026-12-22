@@ -26,7 +26,9 @@
  *   I2S       audio_init()                 -> audio_deinit()       step 6
  *
  * The amplifier is a resource in its own right. SD_MODE is GPIO2 on the final
- * PCB (R21 DNP, R15 10 kR pull-down), so an amplifier left on after a playback
+ * PCB, driving the pin through R27 (56K 1%) into R15 (10 kR) to GND on the amp
+ * side of R27 (R21 DNP): GPIO2 high = 0.46V typ = (L/2 + R/2) summed mono,
+ * GPIO2 low = shutdown. So an amplifier left on after a playback
  * burns the 340-400 uA standby current instead of 0.6 uA. It is enabled BEFORE
  * audio_init() because Init is what starts BCLK/LRCLK, and the HAL blocks
  * inside the enable call for the >= 10 ms tON guard -- so no clock edge can
