@@ -27,7 +27,22 @@ bool audio_play_pcm(const int16_t *pcm, size_t samples);
    can play a file by itself. */
 bool audio_play_mp3(const char *filepath);
 
+/* Software volume, 0..100: digital attenuation below the board's analog
+   ceiling (see hal_audio.h). 100 is the loudest level this board may safely
+   drive, NOT digital full scale; 0 is silence. Sampled once per playback by
+   svc_audio (design H3) and applied per buffer by audio_apply_volume().
+
+   Returns false when this board has no volume path at all (no amplifier strap
+   to derive a ceiling from -- the ES3C40P rig). "No volume" is a capability
+   fact, not a fault: svc_audio logs it once and plays unattenuated. */
 bool audio_set_volume(uint8_t percent_0_100);
+
+/* Scale a mono 16-bit PCM buffer in place by the volume set with
+   audio_set_volume(). One call per decoded buffer (~38/s), no allocation, no
+   second buffer. Returns false and leaves the buffer untouched when this board
+   has no volume path (or pcm is NULL); the caller decides whether that is
+   worth a log line. */
+bool audio_apply_volume(int16_t *pcm, size_t samples);
 
 /* Amplifier power (MAX98357A SD_MODE, PDL_PIN_AUDIO_SD_MODE = GPIO2 on the
  * final PCB). true = out of shutdown, false =

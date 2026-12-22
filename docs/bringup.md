@@ -1146,11 +1146,16 @@ resource figures in [audio-adhan-design.md](audio-adhan-design.md) §7 stop bein
    clocks started, with a >= 10 ms tON guard) and no click or tail at the end
    (digital silence is flushed before shutdown — [hardware.md](hardware.md) §2.2).
    Record whether the level at `adhan_volume: 100` is adequate for the room; the
-   path is capped at 0.70 (-3.1 dB) in software and the amplifier has no digital
-   gain, so loudness is a speaker/amp-gain question, not a config one.
+   path is capped at the board's ceiling — Q15 **19074** (-4.7 dBFS) on the
+   shipped 12 dB JP1 strap, **13503** (-7.7 dBFS) with JP1 2-3 bridged, both from
+   `PDL_AUDIO_GAIN_DB` — and the amplifier has no digital gain, so loudness is a
+   speaker/amp-gain question, not a config one.
 6. Sweep `adhan_volume` (0 / 50 / 100) through the portal and confirm 0 is silent
-   and the steps are audible but not doubled: the HAL's `audio_set_volume` is
-   honestly a no-op, all scaling is in `svc_audio`.
+   and the steps are audible but not doubled: the attenuation lives in the HAL
+   (`HAL_Audio_SetVolume()` once per playback, `HAL_Audio_ApplyVolume()` per
+   buffer), so the log reads `software volume 100 % -> Q15 19074 of ceiling 19074`
+   and `software volume 50 % -> Q15 9537 of ceiling 19074` on the 12 dB board.
+   Above 100 is clamped by the HAL, never louder.
 7. Truncation and failure shapes: remove or rename the asset and confirm
    `%s is absent or unreadable -- adhan skipped` and that the clock keeps
    running. A corrupt file must end in
@@ -1167,6 +1172,7 @@ I (...) svc_audio: Dhuhr adhan: mode=FULL volume=80 free_heap=...
 I (...) svc_audio: decoder opened: free heap ... -> ... (delta ... bytes)
 I (...) max98357a: SD_MODE GPIO2 high -- amplifier enabled (waited ... ms for tON)
 I (...) max98357a: MAX98357A I2S ready
+I (...) max98357a: software volume 80 % -> Q15 15259 of ceiling 19074
 I (...) svc_audio: Dhuhr decode: ... frame(s), mean ... us, max ... us, ...
 I (...) svc_audio: Dhuhr adhan complete
 I (...) max98357a: SD_MODE GPIO2 low -- amplifier in shutdown
@@ -1195,7 +1201,10 @@ I (...) max98357a: MAX98357A I2S deinitialized
   `slot_mask = I2S_STD_SLOT_BOTH`; the driver's copy-mono path then duplicates
   the sample into both slots. SD_MODE at 0.46V typ selects the amp's (L/2 +
   R/2) summed mode, so the output is at full level — there is no ~6 dB loss to
-  explain a quiet adhan. Do not raise the software ceiling past 0.70.
+  explain a quiet adhan. Do not raise the software ceiling past the board's
+  `AUDIO_VOLUME_MAX_Q15` (19074 at 12 dB, 13503 at 15 dB): it is derived from
+  `PDL_AUDIO_GAIN_DB`, and a higher number would push the rail-limited
+  speaker past the 10.0 dBV design limit that figure exists to enforce.
 - **Brownout on the first adhan** — the amplifier pulls a transient on the 5 V
   rail; if the board resets mid-adhan, that is stage 0's current budget, not
   `svc_audio`.

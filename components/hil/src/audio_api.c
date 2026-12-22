@@ -45,12 +45,20 @@ bool audio_play_mp3(const char *filepath)
 
 bool audio_set_volume(uint8_t percent_0_100)
 {
-    /* HAL_Audio_SetVolume() itself is a documented no-op on the
-       MAX98357A -- there's no digital volume control on this amp, gain
-       is set by a resistor on its GAIN pin. Calling it here doesn't
-       lie about that; it just forwards to what the HDL driver already
-       honestly returns. */
+    /* Pass-through to the HAL, which owns the ceiling: the MAX98357A has no
+       digital volume control, so HAL_Audio_SetVolume() stores a Q15
+       attenuation multiplier below the board's derived ceiling and
+       HAL_Audio_ApplyVolume() applies it per buffer. On a board with no
+       amplifier strap the HAL honestly returns HAL_ERR_DEV and this is false;
+       the caller decides what "no volume path" means for it. */
     return HAL_Audio_SetVolume(percent_0_100) == HAL_OK;
+}
+
+bool audio_apply_volume(int16_t *pcm, size_t samples)
+{
+    /* Direct pass-through. No log here: svc_audio calls this once per decoded
+       frame (~38/s) and reports a false return once per playback. */
+    return HAL_Audio_ApplyVolume(pcm, samples) == HAL_OK;
 }
 
 bool audio_is_playing(void)

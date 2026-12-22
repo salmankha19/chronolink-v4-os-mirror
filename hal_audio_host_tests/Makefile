@@ -1,0 +1,94 @@
+# Host-side MAX98357A software-volume tests (no ESP-IDF needed; needs only
+# gcc + g++).
+#
+#   make test    the REAL components/chronolink_hal/src/hal_audio_max98357a.c,
+#                compiled THREE times and linked against the doubles in
+#                test_volume.cpp:
+#                  - 12 dB JP1 strap (-DBOARD_V4, the shipped V4 default): the
+#                    ceiling is 19074 (-4.7 dBFS), Init re-arms it, 0 % is
+#                    exactly zero, 50 % is half the ceiling, 100 % is the
+#                    ceiling and never digital full scale, >100 % is clamped,
+#                    a null buffer is HAL_ERR_DEV, the multiply matches
+#                    floor(x*g/32768 + 0.5) on edges and 3000 random samples,
+#                    x and -x stay within one count, and the in-place batch
+#                    leaves its neighbours untouched            -> run in CI
+#                  - 15 dB JP1 strap (driver_v4_gain15.c + stubs/gain15):
+#                    the ceiling follows PDL_AUDIO_GAIN_DB to 13503 (-7.7 dBFS)
+#                  - the amplifier-less ES3C40P rig (-DBOARD_ES3C40P_RIG,
+#                    driver_rig.c): both entry points are honest HAL_ERR_DEV
+#                    stubs, the PCM buffer is byte-identical afterwards, and no
+#                    SD_MODE pin is ever configured or driven
+#   make clean
+#
+# Two things are double-covered here, both at the I2S/GPIO seam: the doubles
+# record the pins, the clock and the amplifier gate the driver asked for, and
+# HAL_Audio_ApplyVolume() itself never reaches them -- the volume path is pure
+# C arithmetic inside the driver.
+#
+# stubs/ supplies only what ESP-IDF would: esp_err.h, esp_log.h, driver/gpio.h,
+# driver/i2s_std.h, freertos/{FreeRTOS,task}.h, and a sdkconfig.h that defines
+# NOTHING -- this path reads no CONFIG_* symbol, and a fake one would let the
+# suite pass with a configuration the firmware does not build.
+#
+# stubs/gain15/gain_override_15db.h is force-included into driver_v4_gain15.o
+# only: it pulls in the real dispatcher and then changes the one schematic fact
+# the 15 dB build exists to exercise (PDL_AUDIO_GAIN_DB). It defines no pin, and
+# no other object sees it.
+#
+# The driver sources are #included by the two extra copies so all three live in
+# one binary, which is why $(HAL)/src is on the include path: `make
+# HAL=<temp>/chronolink_hal` builds the negative control out of a scratch copy
+# of the component.
+#
+# Same shape as gfx_font_host_tests/Makefile, svc_backlight_host_tests/Makefile
+# and display_faces_host_tests/Makefile: -C <dir>, OUT=build, no scripts.
+HAL ?= ../components/chronolink_hal
+CC   ?= gcc
+CXX  ?= g++
+INC       = -I$(HAL)/include -I$(HAL)/src -Istubs
+# The 15 dB build force-includes the override: pdl_pins.h includes its board
+# header with quotes from the same directory, so a same-named shadow header on
+# the include path can never win (gcc looks next to the including file first).
+GAIN15_FLAGS = -include stubs/gain15/gain_override_15db.h
+BOARD_FLAGS = -DBOARD_V4
+# No board flag in the base flags: pdl_pins.h refuses a translation unit that
+# names two boards, and the rig object is built from the same directory. V4 is
+# therefore named on the two V4 rules and on the link, the rig on its own rule.
+CFLAGS   ?= -std=gnu11 -O2 -Wall -Wextra $(INC)
+CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $(INC)
+OUT ?= build
+
+# Windows: gcc appends .exe even when -o names the file without it, and naming
+# the target with the real suffix stops make relinking the suite on every run.
+EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
+
+OBJ = $(OUT)/hal_audio_v4.o \
+      $(OUT)/driver_v4_gain15.o \
+      $(OUT)/driver_rig.o
+
+# Header dependencies: without these, editing a stub (stubs/*.h is how this
+# suite intercepts ESP-IDF) leaves the old .o in place. -MMD/-MP is plain gcc
+# and works the same on Linux and MSYS2.
+DEP = $(OBJ:.o=.d) $(OUT)/test_volume.d
+
+all: test
+$(OUT):; mkdir -p $(OUT)
+
+# The shipped configuration: the real driver, unmodified, as C.
+$(OUT)/hal_audio_v4.o: $(HAL)/src/hal_audio_max98357a.c | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) -MMD -MP -c $< -o $@
+$(OUT)/driver_v4_gain15.o: driver_v4_gain15.c volume_probe.h stubs/gain15/gain_override_15db.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(GAIN15_FLAGS) -MMD -MP -c $< -o $@
+$(OUT)/driver_rig.o: driver_rig.c volume_probe.h | $(OUT); $(CC) $(CFLAGS) -DBOARD_ES3C40P_RIG -MMD -MP -c $< -o $@
+# Inputs are named explicitly instead of $^: -MMD writes build/test_volume.d,
+# -include $(DEP) turns those headers into prerequisites, and $^ would then hand
+# .h files to g++ as sources (it parses them as precompiled headers and fails).
+# Naming them keeps the header tracking and keeps the link line stable.
+$(OUT)/test_volume$(EXE): test_volume.cpp $(OBJ) | $(OUT); $(CXX) $(CXXFLAGS) $(BOARD_FLAGS) -MMD -MP test_volume.cpp $(OBJ) -o $@ -lm
+
+-include $(DEP)
+
+test: $(OUT)/test_volume$(EXE)
+	@echo "=== MAX98357A software volume (ceiling, mapping, in-place scale, 15 dB, rig) ==="
+	@$(OUT)/test_volume$(EXE)
+
+clean:; rm -rf $(OUT)
+.PHONY: all test clean

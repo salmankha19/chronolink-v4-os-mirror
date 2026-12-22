@@ -25,8 +25,56 @@ hal_status_t HAL_Audio_Play(const int16_t *pcm, size_t samples);
    Returns HAL_OK if a stop was requested, HAL_ERR_INIT if not initialised. */
 hal_status_t HAL_Audio_Stop(void);
 
-/* Set master volume 0..100 */
+/* Software volume, 0..100 (clamped: > 100 means the ceiling, not more).
+
+   The MAX98357A has no digital volume control -- its gain is fixed by the
+   SD_MODE strap (JP1 on the V4 PCB). What this driver offers is digital
+   ATTENUATION below a per-board ceiling derived from that strap, the rail
+   limit and the datasheet gain window (AUDIO_VOLUME_MAX_Q15 in
+   hal_audio_max98357a.c; derivation in docs/audio-adhan-design.md 3.1):
+
+     PDL_AUDIO_GAIN_DB == 12 (V4, JP1 1-2)  -> ceiling Q15 19074  (-4.7 dBFS)
+     PDL_AUDIO_GAIN_DB == 15 (JP1 2-3)      -> ceiling Q15 13503  (-7.7 dBFS)
+
+   100 is therefore NOT digital full scale: it is the loudest level this board
+   may drive into 4 ohm without leaving the amplifier's linear range. 0 is
+   digital silence. Volume is sampled once per playback by svc_audio (design
+   H3) and applied by HAL_Audio_ApplyVolume() per buffer.
+
+   HAL_Audio_SetVolume() is state only: no I2S call, no dependency on
+   HAL_Audio_Init(), valid at any time before the next ApplyVolume().
+
+   Return contract:
+     HAL_OK       the multiplier is stored; applies from the next
+                  HAL_Audio_ApplyVolume() call.
+     HAL_ERR_DEV  this board has no amplifier strap to derive a ceiling from
+                  (PDL_PIN_AUDIO_SD_MODE < 0, the ES3C40P rig). Nothing was
+                  stored -- an honest failure, never a silent no-op HAL_OK. */
 hal_status_t HAL_Audio_SetVolume(uint8_t vol);
+
+/* Apply the current software volume to a mono 16-bit PCM buffer IN PLACE.
+ *
+ *   pcm      caller's buffer; the same memory comes back scaled (no second
+ *            buffer is allocated anywhere, so resident RAM is unchanged).
+ *   samples  number of int16_t samples.
+ *
+ * Each sample becomes ((sample * s_volume_q15) + 16384) >> 15. The multiplier
+ * is always below 32768, so no sample can leave int16_t range: there is no
+ * clamp and no branch in the loop. The +16384 rounding term makes s and -s
+ * differ by at most one count.
+ *
+ * Return contract:
+ *   HAL_OK       buffer scaled in place with the multiplier stored by the last
+ *                HAL_Audio_SetVolume() (AUDIO_VOLUME_MAX_Q15 after
+ *                HAL_Audio_Init(), i.e. volume 100).
+ *   HAL_ERR_DEV  no volume path on this board (PDL_PIN_AUDIO_SD_MODE < 0) or
+ *                pcm == NULL. The buffer is left EXACTLY as passed; a caller
+ *                that ignores this plays unattenuated, which is the board's
+ *                real capability.
+ *
+ * Task context only, and only from the task that owns the playback: the
+ * multiplier is plain driver state, not atomic. */
+hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples);
 
 /* Amplifier power state — MAX98357A SD_MODE (PDL_PIN_AUDIO_SD_MODE).
  *

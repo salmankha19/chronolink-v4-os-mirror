@@ -633,6 +633,17 @@ framebuffer-less panel.
    The map-in-phase-4 controls apply to **AdhanView too**, so this item does
    not wait on IqamahView; the transport both ride is item 5.
 
+8. **Audio volume: no end-to-end host coverage (2026-12-22).**
+   `hal_audio_host_tests` links only `hal_audio_max98357a.c`; nothing compiles
+   `svc_audio.c` or drives decode -> downmix -> `audio_apply_volume()` ->
+   `audio_play_pcm()`. A re-added service-side multiply (double attenuation,
+   ~9 dB quiet) would pass every host suite. Interim guards: the invariant
+   comments at `svc_audio.c:157-161` and `:247-252`, plus the bench item
+   ([STATUS.md](STATUS.md): audible level at 100 / 50 / 0 % pending bench).
+   Proper fix: a seam test stubbing the decoder, asserting that
+   `audio_apply_volume()` is called exactly once per `audio_play_pcm()` with
+   the same buffer.
+
 ---
 
 ## D. Hardware decisions (from `ChronoLink_esp32s3_wroom1_pinout.csv`, authoritative)

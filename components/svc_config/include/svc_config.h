@@ -21,8 +21,10 @@
  *     adhan_mode, adhan_volume
  *       -> svc_audio, read LIVE from svc_config at every playback (never
  *          cached at service start) so a flip OFF -> FULL mid-day is heard on
- *          the next adhan; volume is sampled once per playback and applied as
- *          software PCM scaling. See docs/audio-adhan-design.md I1 / H3.
+ *          the next adhan; volume is sampled once per playback and handed to
+ *          the audio HAL, which applies it as software PCM scaling below a
+ *          per-board ceiling (docs/hal.md, "Audio software volume").
+ *          See docs/audio-adhan-design.md I1 / H3.
  *     hijri_offset_days, hijri_calc_method
  *       -> svc_config_is_ramadan / svc_config_get_hijri_date, svc_timetable,
  *          svc_http
@@ -340,10 +342,14 @@ typedef struct {
     season_cfg_t           season;
 
     svc_config_adhan_mode_t adhan_mode;
-    /* 0..100; software PCM scaling in svc_audio; 0=muted, 100=unity.
-       The MAX98357A has no digital volume control (fixed GAIN pin), so the
-       HAL reports HAL_ERR_DEV from HAL_Audio_SetVolume() and svc_audio scales
-       the decoded int16 samples itself. Sampled once per playback. */
+    /* 0..100; 0 = muted, 100 = the board's safe ceiling, NOT digital full
+       scale. The MAX98357A has no digital volume control (its gain is fixed by
+       the SD_MODE strap), so the HAL attenuates below a ceiling derived from
+       that strap and the rail limit (AUDIO_VOLUME_MAX_Q15 in
+       hal_audio_max98357a.c; docs/audio-adhan-design.md section 3.1):
+       HAL_Audio_SetVolume() stores the multiplier and
+       HAL_Audio_ApplyVolume() scales the decoded int16 samples in place.
+       svc_audio samples this once per playback (design H3). */
     uint8_t  adhan_volume;
     uint8_t  brightness_mode;       /* 0=daylight, 1=evening, 2=calm */
     /* 0=auto (default), 1=none, 2=middle, 3=seventh, 4=angle.

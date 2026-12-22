@@ -198,7 +198,10 @@
 #define PDL_PIN_I2S_WS           48
 #define PDL_PIN_I2S_DOUT         21
 #define PDL_PIN_AUDIO_SD_MODE     2
-/* No reader yet: the MAX98357A backend will derive its PCM ceiling from this in the audio phase and must #error if absent (the rig does not define it). */
+/* Read by hal_audio_max98357a.c since 2026-12-22: it turns this into the
+ * software-volume ceiling AUDIO_VOLUME_MAX_Q15 (docs/audio-adhan-design.md
+ * section 3.1) and #errors on a value it has no row for. The ES3C40P rig
+ * defines no strap and has no amplifier, so it has no ceiling either. */
 #define PDL_AUDIO_GAIN_DB   12   /* Matches JP1 default strap */
 
 /* --- Night lamp: WS2812B addressable LED strip ---

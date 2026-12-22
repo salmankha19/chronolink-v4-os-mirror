@@ -300,11 +300,15 @@ flowchart TB
   `event_bus_subscribe()`; it never drains the kernel queue. For an
   adhan-tier event it re-reads `adhan_mode`/`adhan_volume` from
   `svc_config`, decodes `/storage/adhan.mp3` with libhelix-mp3 (fixed
-  point; heap-resident state), downmixes/scales the PCM in software and feeds
-  `audio_play_pcm()`. I2S is initialised on that task when playback
-  starts and deinitialised before it returns to idle, so there is no
-  idle I2S channel between adhans (the boot path no longer calls
-  `HAL_Audio_Init()`). The MAX98357A amplifier is handled the same way:
+  point; heap-resident state), downmixes stereo to mono, sets the HAL's
+  software volume once per playback (`audio_set_volume()`) and applies it per
+  buffer (`audio_apply_volume()`), then feeds `audio_play_pcm()`. The
+  multiplier itself is the HAL's: a Q15 ceiling derived from the fitted
+  amplifier strap (`docs/audio-adhan-design.md` §3.1). I2S is initialised
+  on that task when playback starts and deinitialised before it returns to
+  idle, so there is no idle I2S channel between adhans (the boot path no
+  longer calls `HAL_Audio_Init()`). The MAX98357A amplifier is handled the
+  same way:
   `pdl_board_init()` leaves SD_MODE (GPIO2) low and
   `audio_amp_set_enabled()` releases it per playback, so the amp is in
   0.6 uA shutdown between adhans. Publishes `EVENT_AUDIO_STARTED` (98),
