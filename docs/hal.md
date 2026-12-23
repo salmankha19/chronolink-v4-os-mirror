@@ -62,12 +62,12 @@ typedef enum {
 6. `HAL_Display_Init()` - **fatal on configured backend failure**
 7. Sensor registration (per the `PDL_HAS_SENSOR_*` flags in the board header
    reached through `pdl_pins.h`) + `HAL_Sensors_Init()`
-8. Audio is **not** initialised here. `svc_audio` (HIL `audio_init` ->
-   `HAL_Audio_Init`) brings I2S up on its own task at the first adhan and
-   `audio_deinit` takes it down afterwards, so no idle I2S channel exists
-   between playbacks. The amplifier is the same story: `pdl_board_init()`
-   leaves SD_MODE (GPIO2) driven low — shutdown, 0.6 uA — and
-   `HAL_Audio_AmpSetEnabled()` releases it per playback. See
+8. Audio is **not** initialised here. `svc_audio` (HIL `audio_output_start` ->
+   `HAL_Audio_OutputStart`) brings the amplifier out of shutdown and then I2S
+   up on its own task at the first adhan, and `audio_output_stop` takes both
+   down afterwards, so no idle I2S channel exists between playbacks. The
+   amplifier is the same story: `pdl_board_init()` leaves SD_MODE (GPIO2)
+   driven low — shutdown, 0.6 uA — and the start enables it per playback. See
    [boot.md](boot.md) "HAL_Init() order" and
    [audio-adhan-design.md](audio-adhan-design.md) §4.1, §5-I2.
 9. The WS2812B night lamp is **not** initialised here either.
@@ -173,13 +173,26 @@ WS2812B night-lamp data line on this board, not SD_MODE.
   as output-capable and prints it in the `PINDBG` dump.
 - `HAL_Audio_AmpSetEnabled(bool)` is the only writer after board init. It
   keeps `s_amp_enabled`, waits `HAL_AUDIO_AMP_TON_GUARD_MS` (10 ms; MAX98357A
-  tON is 7-7.5 ms) on the enable transition, and is idempotent.
+  tON is 7-7.5 ms, datasheet EC table) on the enable transition so the
+  amplifier is fully out of shutdown before the first sample, and is
+  idempotent.
   `HAL_Audio_Init()` enables the amplifier implicitly (I2S up with the amp in
   shutdown is silence); `HAL_Audio_Deinit()` releases it iff this driver
   enabled it, on both its exit paths.
-- The HIL exposes it as `audio_amp_set_enabled()`; `svc_audio` is the only
-  caller and owns the third resource pair. Shutdown order: silence flush ->
-  SD_MODE low -> channel delete (design §4.5).
+- The HIL exposes it as `audio_amp_set_enabled()`. Since 2026-12-22 the
+  per-playback pair is `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()`
+  (HIL `audio_output_start()` / `audio_output_stop()`), which own the
+  MAX98357A order: amplifier enable (blocking through the tON guard so the amp
+  is fully out of shutdown before the first sample), then
+  `HAL_Audio_Init()`; `amp_release()`, then `HAL_Audio_Deinit()`. `svc_audio`
+  calls only that pair, so the order is not re-stated in a service, and a
+  failed `Init` unwinds the amplifier inside the driver. Shutdown order:
+  silence flush -> SD_MODE low -> channel delete (design §4.5). On a board
+  with no SD_MODE (`PDL_PIN_AUDIO_SD_MODE < 0`) the start fails `HAL_ERR_DEV`
+  and touches no I2S at all: such a board has no audio output path this
+  backend can drive (ES8311 codec driver absent, MCLK not in the pin table),
+  so `svc_audio` skips the adhan — **INTERIM** until `PDL_AUDIO_BACKEND_*`
+  selects a backend per board.
 - A board with no control pin (`PDL_PIN_AUDIO_SD_MODE < 0`) gets
   `HAL_ERR_DEV` from the setter rather than a silent `HAL_OK`: the strap would
   decide the state, not the request.
@@ -200,7 +213,7 @@ driver, not with `svc_audio`.
 | Multiply | `((int32_t)sample * q15 + 16384) >> 15`; the `+16384` keeps `s` and `-s` within one count, and `q15 < 32768` means no clamp and no branch per sample |
 | Storage | none: the caller's buffer is scaled in place, so the resident-RAM figures do not move |
 | Re-arm | `HAL_Audio_Init()` restores the multiplier to the ceiling, so a playback never inherits the previous one's level |
-| Guards | `#if PDL_PIN_AUDIO_SD_MODE >= 0` -- the same guard as the SD_MODE state, so the ES3C40P rig has neither variables nor code for it |
+| Guards | `#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0` -- the same guard as the SD_MODE state, so the ES3C40P rig has neither variables nor code for it (bare `#if` on an undefined macro would read `0 >= 0`, i.e. true) |
 
 - The ceiling is `floor(x * 32768)`, not `round`: it is a hard limit, so the
   rounding error falls on the quiet side. Derivation (10.0 dBV rail limit at
@@ -214,10 +227,13 @@ driver, not with `svc_audio`.
   rig) has no gain to derive a ceiling from: both entry points return
   `HAL_ERR_DEV` and `HAL_Audio_ApplyVolume()` leaves the buffer byte-identical
   -- never a half-applied scale and never a silent `HAL_OK`.
-- Host-tested in `hal_audio_host_tests/` (73 checks): the real driver compiled
+- Host-tested in `hal_audio_host_tests/` (96 checks): the real driver compiled
   three times (12 dB, 15 dB, rig) -- ceiling, Init re-arm, percent mapping,
   clamp above 100, the multiply against a double oracle on edges and 3000
-  random samples, negative symmetry, guard samples, null/zero-length arguments.
+  random samples, negative symmetry, guard samples, null/zero-length arguments,
+  and the output order (`OutputStart` enables the amp before
+  `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`,
+  and the rig start is refused `HAL_ERR_DEV` with no channel created).
 
 ### Night lamp WS2812B (GPIO1)
 
@@ -415,7 +431,7 @@ registered.
 | Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. `HAL_GFX_Blit()` / `HAL_GFX_BlitRect()` send an unclipped bitmap as **one** `HAL_Display_BlitRect()` (one address window, native RGB565, no RGB888 round trip); a horizontally clipped bitmap, a `src_x != 0` sub-rectangle, or any bitmap on a backend whose ops table has no `blit_rect` (presence resolved once in `HAL_GFX_Init()` via `HAL_Display_HasBlitRect()`, and never counted as a failure) falls back to the per-row `BlitRow` path -- see "Rect blit" below. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`, but only when `bool HAL_GFX_EverDrawn()` says this incarnation of the panel has drawn at least once (set by any routed success, cleared by `HAL_GFX_ClearFailureState()`, which a re-init calls -- the init's own full-screen clear is backend-internal and does **not** set it, so the bit is re-armed by the repaint that the generation bump forces, not by the re-init) -- a backend that has never drawn is a capability/build problem a re-init cannot fix, so it is declined with one `W` line instead of an endless cycle, and a re-init that succeeds is one shot per successful-draw epoch (if no draw follows, the next 8-failure run is declined; the ladder stays unbounded only while the re-init itself fails). Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
-| Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. Software volume, not a gain control: `HAL_Audio_SetVolume(0..100)` stores a Q15 multiplier below a per-board ceiling derived from `PDL_AUDIO_GAIN_DB` (12 dB strap -> 19074 / -4.7 dBFS, 15 dB -> 13503 / -7.7 dBFS; a strap with no row fails the build), `HAL_Audio_ApplyVolume()` scales a mono buffer **in place** as `((int32_t)s * q15 + 16384) >> 15`, and 100 % is the ceiling, never digital full scale (`HAL_Audio_Init()` re-arms the multiplier to the ceiling) -- see "Audio software volume (Q15 ceiling)" above |
+| Audio | `hal_audio.h` | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. Internally chunked at 1024 samples with a 1000 ms per-chunk write timeout. `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` own the per-playback ORDER (amplifier enable, blocking through the tON guard, then I2S; amplifier into shutdown, then the clocks) and are what `svc_audio` calls through `audio_output_start()` / `audio_output_stop()`; on a board with no SD_MODE (the ES3C40P rig, no output path) `HAL_Audio_OutputStart()` fails `HAL_ERR_DEV` without touching I2S (INTERIM until `PDL_AUDIO_BACKEND_*`). Software volume, not a gain control: `HAL_Audio_SetVolume(0..100)` stores a Q15 multiplier below a per-board ceiling derived from `PDL_AUDIO_GAIN_DB` (12 dB strap -> 19074 / -4.7 dBFS, 15 dB -> 13503 / -7.7 dBFS; a strap with no row fails the build), `HAL_Audio_ApplyVolume()` scales a mono buffer **in place** as `((int32_t)s * q15 + 16384) >> 15`, and 100 % is the ceiling, never digital full scale (`HAL_Audio_Init()` re-arms the multiplier to the ceiling) -- see "Audio software volume (Q15 ceiling)" above |
 | Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
 | Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO5). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
 | Backlight | `hal_backlight.h` | LCD backlight PWM on `PDL_PIN_DISPLAY_BL` (GPIO8). LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE` (the only mode on the ESP32-S3), 5000 Hz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no output inversion, interrupt left disabled. `HAL_Backlight_SetBrightness(percent)` clamps 0..100 and maps to duty 0..1023 via `ledc_set_duty()` + `ledc_update_duty()`; `HAL_Backlight_Off()` is 0 %. Init is idempotent, leaves duty 0 (off) and takes GPIO8 over from the plain-high output `pdl_board_init()` left it at. **Not** initialised by `HAL_Init()`; no Deinit (single resource held for the uptime) |

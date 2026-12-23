@@ -29,6 +29,8 @@ hal_status_t rig_deinit(void);
 hal_status_t rig_set_volume(uint8_t vol);
 hal_status_t rig_apply_volume(int16_t *pcm, size_t samples);
 hal_status_t rig_amp_set_enabled(bool en);
+hal_status_t rig_output_start(void);
+hal_status_t rig_output_stop(void);
 
 #ifdef __cplusplus
 }

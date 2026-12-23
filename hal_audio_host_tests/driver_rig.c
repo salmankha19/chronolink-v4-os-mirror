@@ -25,6 +25,8 @@
 #define HAL_Audio_SetVolume      rig_HAL_Audio_SetVolume
 #define HAL_Audio_ApplyVolume    rig_HAL_Audio_ApplyVolume
 #define HAL_Audio_AmpSetEnabled  rig_HAL_Audio_AmpSetEnabled
+#define HAL_Audio_OutputStart    rig_HAL_Audio_OutputStart
+#define HAL_Audio_OutputStop     rig_HAL_Audio_OutputStop
 
 #include "hal_audio_max98357a.c"
 
@@ -54,4 +56,14 @@ hal_status_t rig_apply_volume(int16_t *pcm, size_t samples)
 hal_status_t rig_amp_set_enabled(bool en)
 {
     return rig_HAL_Audio_AmpSetEnabled(en);
+}
+
+hal_status_t rig_output_start(void)
+{
+    return rig_HAL_Audio_OutputStart();
+}
+
+hal_status_t rig_output_stop(void)
+{
+    return rig_HAL_Audio_OutputStop();
 }

@@ -385,8 +385,11 @@ disagree, the build (or the boot) fails loudly instead of driving the wrong pad:
 A driver that needs a pin the board sentinels returns an error rather than
 pretending: `HAL_Backlight_Init()` returns `HAL_ERR_DEV` when
 `PDL_PIN_DISPLAY_BL < 0`, `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV` when
-`PDL_PIN_AUDIO_SD_MODE < 0`, and the display skips the GPIO reset pulse and
-issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`.
+`PDL_PIN_AUDIO_SD_MODE < 0` (and so does `HAL_Audio_OutputStart()`: with no
+gate and the ES8311 codec's driver absent there is no output path to start, so
+it fails `HAL_ERR_DEV` without touching I2S, INTERIM until
+`PDL_AUDIO_BACKEND_*`), and the display skips the GPIO
+reset pulse and issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`.
 
 The board flag can also select a driver's bring-up table where the fitted
 hardware requires it. `hal_display_st7796s.c` branches on `BOARD_ES3C40P_RIG`

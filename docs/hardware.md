@@ -245,20 +245,29 @@ and is read by the audio HAL, which turns it into that software ceiling.
    drives it low before anything else touches audio. It also validates the pin
    as output-capable and includes it in the `PINDBG` dump. A `gpio_config()`
    failure here is logged and **not** fatal: the clock still has to keep time,
-   and the failure reappears as class 3a' at the first adhan.
+   and the failure reappears as class 3a'/3a at the first adhan
+   (`audio_output_start()` false).
 3. `HAL_Audio_AmpSetEnabled(bool)` (`hal_audio_max98357a.c`) is the only writer
-   of the pin after board init, exposed to services as the HIL
-   `audio_amp_set_enabled()`. It keeps `s_amp_enabled` so nothing can disable an
+   of the pin after board init. Services reach the amplifier through
+   `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` (HIL
+   `audio_output_start()` / `audio_output_stop()`), which own the
+   enable-before-clocks order; the HIL `audio_amp_set_enabled()` is the raw
+   pass-through. It keeps `s_amp_enabled` so nothing can disable an
    amplifier it did not enable.
-4. Wait **>= 10 ms** after releasing shutdown before starting BCLK/LRCLK: the
-   MAX98357A tON is 7-7.5 ms and the first milliseconds are lost otherwise. This
-   is `HAL_AUDIO_AMP_TON_GUARD_MS` inside the enable call, i.e. before any
-   channel exists. The call is idempotent, so `HAL_Audio_Init()`'s internal
-   enable adds no second wait.
+4. Wait **>= 10 ms** after releasing shutdown before the first sample: the
+   MAX98357A tON is 7-7.5 ms (datasheet EC table), and before that the
+   amplifier is not fully out of shutdown, so the adhan's attack would be
+   truncated. This is `HAL_AUDIO_AMP_TON_GUARD_MS` inside the enable call, i.e.
+   before any channel exists. The call is idempotent, so `HAL_Audio_Init()`'s
+   internal enable adds no second wait. The guard is ours by choice, not a
+   hard datasheet sequencing rule: at our BCLK (1.4112 MHz = 44.1 kHz x 32) the
+   datasheet's click-and-pop section says clock/SD_MODE sequencing does not
+   affect click-and-pop; "clocks must not precede enable" belongs to the
+   256 kHz BCLK mode, which this build does not use.
 5. Shutdown order at the end of a playback: silence flush -> drive SD_MODE low ->
    delete the I2S channel (`svc_audio`, design §4.5).
 
-### 2.2 Clock-stop hazard
+### 2.2 Clock-stop order
 
 "Never remove LRCLK while BCLK is still running." `HAL_Audio_Deinit()` disables
 and deletes the I2S channel, which stops both clocks together, and `svc_audio`
@@ -269,6 +278,19 @@ high-Z outputs (340-400 uA); driving SD_MODE low then takes it to shutdown
 (0.6 uA), which is the state the device idles in. Idle hiss is impossible by
 construction either way — it is the amplifier that is off, not merely the data
 that is zero.
+
+The strength of these rules is not uniform. ONLY the clock/SD_MODE order is a
+preference: Click-and-Pop (p28) says click-and-pop is "unaffected by power-up
+or power-down sequencing" at our BCLK (1.4112 MHz = 44.1 kHz x 32), and the
+"clocks cannot be applied before the part is enabled" requirement is item 1 of
+the BCLK = 256 kHz list (p18), which this build does not use. The
+LRCLK-while-BCLK rule above remains a prohibition (LRCLK Polarity p16, repeated
+I2S/LJ Mode p19), satisfied by `HAL_Audio_Deinit()` stopping both clocks from
+one channel disable. Ramping SDIN down before power-down is a recommendation
+(Click-and-Pop p28), honoured by `svc_audio`'s `silence_flush()`. The one free
+teardown choice is amp-off before channel-delete: stopping the clocks with
+SD_MODE still high merely enters standby (340-400 uA, outputs high-Z), so the
+conservative order is kept regardless.
 
 > **Unverified:** the architect's amendment cites 100 K pull-downs **R24/R25**
 > on I2S_BCLK / I2S_LRCK. Those designators appear nowhere in this repository.

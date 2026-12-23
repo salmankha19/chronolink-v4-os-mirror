@@ -62,6 +62,36 @@ static int      g_delay_ms      = 0;   /* vTaskDelay() total, via pdMS_TO_TICKS 
 
 static char     g_handle;              /* opaque TX-handle storage            */
 
+/* Call-order log across the I2S/GPIO seam. The bring-up and teardown ORDER is
+   pinned here because the driver owns it: tON (7-7.5 ms, datasheet EC table)
+   is waited out between SD_MODE going high and the first sample, and the
+   amplifier is back in shutdown before the clocks stop. The doubles below
+   therefore record what the driver asked for in the order it asked:
+     A = gpio_set_level(SD_MODE, 1)   a = gpio_set_level(SD_MODE, 0)
+     N = i2s_new_channel              I = i2s_channel_init_std_mode
+     E = i2s_channel_enable           D = i2s_channel_disable
+     X = i2s_del_channel
+   test_output_start_* and test_output_stop_* read the order off this log. */
+static char     g_seq[64];
+static int      g_seq_n = 0;
+
+static void seq_mark(char c)
+{
+    if (g_seq_n < (int)sizeof(g_seq) - 1) {
+        g_seq[g_seq_n++] = c;
+        g_seq[g_seq_n]   = '\0';
+    }
+}
+
+/* First position of c in the log, or -1 when the seam never saw it. */
+static int seq_first(char c)
+{
+    for (int i = 0; i < g_seq_n; i++) {
+        if (g_seq[i] == c) return i;
+    }
+    return -1;
+}
+
 extern "C" {
 
 esp_err_t i2s_new_channel(const i2s_chan_config_t *cfg,
@@ -69,6 +99,7 @@ esp_err_t i2s_new_channel(const i2s_chan_config_t *cfg,
 {
     (void)cfg;
     g_chan_new++;
+    seq_mark('N');
     if (ret_tx) *ret_tx = (i2s_chan_handle_t)&g_handle;
     if (ret_rx) *ret_rx = NULL;
     return ESP_OK;
@@ -83,6 +114,7 @@ esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t handle,
     g_got_bclk = (int)std_cfg->gpio_cfg.bclk;
     g_got_ws   = (int)std_cfg->gpio_cfg.ws;
     g_got_dout = (int)std_cfg->gpio_cfg.dout;
+    seq_mark('I');
     return ESP_OK;
 }
 
@@ -90,6 +122,7 @@ esp_err_t i2s_channel_enable(i2s_chan_handle_t handle)
 {
     (void)handle;
     g_chan_enabled++;
+    seq_mark('E');
     return ESP_OK;
 }
 
@@ -97,6 +130,7 @@ esp_err_t i2s_channel_disable(i2s_chan_handle_t handle)
 {
     (void)handle;
     if (g_chan_enabled > 0) g_chan_enabled--;
+    seq_mark('D');
     return ESP_OK;
 }
 
@@ -104,6 +138,7 @@ esp_err_t i2s_del_channel(i2s_chan_handle_t handle)
 {
     (void)handle;
     g_chan_deleted++;
+    seq_mark('X');
     return ESP_OK;
 }
 
@@ -131,6 +166,7 @@ esp_err_t gpio_set_level(gpio_num_t gpio_num, uint32_t level)
     g_gpio_set++;
     g_gpio_pin   = (int)gpio_num;
     g_gpio_level = (int)level;
+    seq_mark(level ? 'A' : 'a');
     return ESP_OK;
 }
 
@@ -177,6 +213,8 @@ static void reset_doubles(void)
     g_gpio_cfg = g_gpio_set = 0;
     g_gpio_pin = g_gpio_level = -1;
     g_delay_ms = 0;
+    g_seq_n = 0;
+    g_seq[0] = '\0';
 }
 
 /* The two ceilings the driver's table holds, as the design document states
@@ -518,6 +556,60 @@ static void test_null_and_empty(void)
     HAL_Audio_Deinit();
 }
 
+/* Output bring-up ORDER: the MAX98357A tON is 7-7.5 ms (datasheet EC table), so
+   the driver waits it out between SD_MODE going high and the first sample;
+   the amplifier must be out of shutdown BEFORE i2s_channel_enable(). Asserted
+   off the doubles' call-order log (A = SD_MODE high, E = i2s_channel_enable),
+   not off a comment. */
+static void test_output_start_amp_before_clocks(void)
+{
+    reset_doubles();
+    check(HAL_Audio_OutputStart() == HAL_OK,
+          "HAL_Audio_OutputStart() returns HAL_OK");
+
+    int amp_at   = seq_first('A');     /* SD_MODE driven high */
+    int clock_at = seq_first('E');     /* i2s_channel_enable  */
+    check(amp_at >= 0, "OutputStart drove SD_MODE high");
+    check(clock_at >= 0, "OutputStart enabled the I2S channel");
+    check(amp_at >= 0 && clock_at >= 0 && amp_at < clock_at,
+          "OutputStart enables the amplifier BEFORE i2s_channel_enable()");
+    check_eq(g_gpio_set, 1,
+             "the amp is driven once, not again by HAL_Audio_Init (idempotent)");
+    check(g_delay_ms >= 10,
+          "the tON guard ran before the first clock edge");
+
+    check(HAL_Audio_OutputStop() == HAL_OK,
+          "HAL_Audio_OutputStop() after a start returns HAL_OK");
+    check_eq(g_chan_deleted, 1, "OutputStop released the TX channel");
+}
+
+/* Teardown ORDER: the amplifier goes back into shutdown BEFORE the clocks
+   stop (and before the channel handle is freed). Asserted off the same log
+   (a = SD_MODE low, D = i2s_channel_disable, X = i2s_del_channel). */
+static void test_output_stop_amp_before_channel(void)
+{
+    reset_doubles();
+    check(HAL_Audio_OutputStart() == HAL_OK,
+          "the output starts before the stop sequence is measured");
+
+    /* Measure only what OutputStop does, not the start above. */
+    g_seq_n = 0;
+    g_seq[0] = '\0';
+
+    check(HAL_Audio_OutputStop() == HAL_OK, "HAL_Audio_OutputStop() returns HAL_OK");
+
+    int amp_at = seq_first('a');       /* SD_MODE driven low   */
+    int dis_at = seq_first('D');       /* i2s_channel_disable  */
+    int del_at = seq_first('X');       /* i2s_del_channel      */
+    check(amp_at >= 0, "OutputStop drove SD_MODE low");
+    check(del_at >= 0, "OutputStop deleted the I2S channel");
+    check(amp_at >= 0 && del_at >= 0 && amp_at < del_at,
+          "OutputStop disables the amplifier BEFORE i2s_del_channel()");
+    check(dis_at >= 0 && del_at >= 0 && dis_at < del_at,
+          "the clocks stop before the channel handle is freed");
+    check_eq(g_gpio_level, 0, "the amplifier is left in shutdown");
+}
+
 /* The second compilation: same driver, JP1 strap read as 15 dB. The ceiling
    must follow PDL_AUDIO_GAIN_DB (13503) and be quieter than the 12 dB one. */
 static void test_gain15_ceiling(void)
@@ -580,10 +672,34 @@ static void test_rig_has_no_volume_path(void)
     check(rig_deinit() == HAL_OK, "the rig copy de-initialises");
 }
 
+/* The rig has NO audio output path at all: PDL_PIN_AUDIO_SD_MODE is the
+   sentinel < 0, and the ES8311 codec the board carries has no driver here and
+   no MCLK in the pin table. OutputStart must therefore FAIL (HAL_ERR_DEV) and
+   bring up NOTHING -- no SD_MODE pin touched, no channel created, no clock
+   enabled. That is what makes svc_audio publish HAL_INIT and skip the adhan
+   instead of decoding a whole file into an unconfigured codec: the
+   pre-refactor outcome, kept (INTERIM until PDL_AUDIO_BACKEND_* lands). */
+static void test_rig_output_start_fails_without_output_path(void)
+{
+    reset_doubles();
+    check(rig_output_start() == HAL_ERR_DEV,
+          "rig: OutputStart is HAL_ERR_DEV (no audio output path)");
+    check_eq(g_gpio_cfg, 0, "rig: the refused start configures no SD_MODE pin");
+    check_eq(g_gpio_set, 0, "rig: the refused start drives no amplifier gate");
+    check_eq(g_chan_new, 0, "rig: the refused start creates no I2S channel");
+    check_eq(g_chan_enabled, 0, "rig: the refused start enables no I2S clock");
+    check_eq(g_seq_n, 0, "rig: the I2S/GPIO seam saw nothing at all");
+
+    /* And the refused start left nothing behind: the stop is a clean no-op. */
+    check(rig_output_stop() == HAL_OK,
+          "rig: OutputStop after a refused start returns HAL_OK");
+    check_eq(g_chan_deleted, 0, "rig: no channel to delete");
+}
+
 int main(void)
 {
     printf("=== MAX98357A software volume (ceiling, mapping, in-place scale, "
-           "15 dB, rig) ===\n");
+           "15 dB, rig, output order) ===\n");
 
     test_ceiling_matches_design();
     test_init_arms_the_ceiling();
@@ -595,8 +711,11 @@ int main(void)
     test_random_against_oracle();
     test_in_place_and_bounds();
     test_null_and_empty();
+    test_output_start_amp_before_clocks();
+    test_output_stop_amp_before_channel();
     test_gain15_ceiling();
     test_rig_has_no_volume_path();
+    test_rig_output_start_fails_without_output_path();
 
     printf("\n%s (%d checks, %d failure(s))\n",
            g_fails == 0 ? "PASSED" : "FAILED", g_checks, g_fails);

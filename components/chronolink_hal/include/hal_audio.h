@@ -92,29 +92,55 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples);
  * boot can never click.
  *
  *   en = true   drive SD_MODE high: amplifier running. This call BLOCKS for
- *               the >= 10 ms tON guard (MAX98357A tON is 7-7.5 ms) so the
- *               first BCLK edge cannot fall inside the amplifier's wake-up —
- *               call it on a task, before HAL_Audio_Init().
+ *               the >= 10 ms tON guard (MAX98357A tON is 7-7.5 ms, datasheet
+ *               EC table) so the amplifier is fully out of shutdown before the
+ *               first sample reaches it — call it on a task, before
+ *               HAL_Audio_Init(), or the adhan's attack is truncated.
  *   en = false  drive SD_MODE low: shutdown, 0.6 uA instead of 340-400 uA
  *               standby. Do it after SDIN has been ramped to zero.
  *
- * MAX98357A datasheet constraints the I2S side must keep honouring (the
- * datasheet's I2S/LRCLK timing tables; the exact heading names were not
- * re-fetched when this comment was written -- the values are the requirement):
+ * MAX98357A datasheet constraints the I2S side must keep honouring. Each
+ * bullet below cites its source section and page: LRCLK Polarity p16, I2S/LJ
+ * Mode p19, Startup p18, Click-and-Pop p28, and the EC table (tON). The quoted
+ * value is the requirement:
  *   - LRCLK/WS supports ONLY 8, 16, 32, 44.1, 48, 88.2 and 96 kHz. 11.025,
  *     12, 22.05 and 24 kHz are NOT supported by the part. 44100 Hz today
  *     (HAL_Audio_Init -> I2S_STD_CLK_DEFAULT_CONFIG(44100)) is valid -- do
  *     NOT "optimise" it to 22050; that rate does not exist on this amplifier.
  *   - BCLK must be 32, 48 or 64 x LRCLK. The current 16-bit, two-slot config
  *     gives 32 x 44100 = 1.4112 MHz.
- *   - Do not remove LRCLK while BCLK is still present: the datasheet warns
- *     that this can put a large DC voltage on the output. HAL_Audio_Deinit()
- *     stops both together (i2s_channel_disable stops BCLK and LRCLK).
- *   - There is no volume ramp-down in hardware: ramp the digital data to
- *     silence BEFORE dropping SD_MODE. svc_audio's silence_flush()
- *     (components/svc_audio/src/svc_audio.c, AMEND-2) already writes >= 2 DMA
- *     chunks of zeros ahead of audio_amp_set_enabled(false) -- do not reorder
- *     that teardown: silence flush -> amplifier off -> audio_deinit().
+ *   - PROHIBITION (datasheet LRCLK Polarity p16, repeated I2S/LJ Mode p19):
+ *     "Do not remove LRCLK while BCLK is present. Removing LRCLK while BCLK is
+ *     present can cause unexpected output behavior including a large DC output
+ *     voltage." HAL_Audio_Deinit() satisfies it through i2s_channel_disable(),
+ *     which gates the shared clock generator so BCLK and LRCLK stop together.
+ *     Not a preference; must not be reordered. LOAD-BEARING ASSUMPTION: that
+ *     the two stop together is ESP-IDF implementation behaviour we RELY ON,
+ *     not a datasheet guarantee -- if a future IDF version stops them
+ *     separately this prohibition would be violated; re-verify on any IDF
+ *     upgrade.
+ *   - RECOMMENDATION (Click-and-Pop p28): the part has no hardware volume
+ *     ramp-down, so "for optimal click-and-pop performance, ramp down the
+ *     digital data on SDIN before powering down". svc_audio's silence_flush()
+ *     does this before HAL_Audio_OutputStop().
+ *   - REQUIRED at all rates (Startup p18): "LRCLK must start within 1/2 LRCLK
+ *     period of BCLK starting." ESP-IDF starts both from one channel enable.
+ *   - NOT REQUIRED at our rate: the clock/SD_MODE order. Click-and-Pop (p28)
+ *     says click-and-pop is "unaffected by power-up or power-down sequencing";
+ *     "clocks cannot be applied before the part is enabled" is item 1 of the
+ *     BCLK = 256 kHz list (p18), and we run 1.4112 MHz = 44.1k x 32. The driver
+ *     still enables the amplifier first and waits >= 10 ms (tON 7-7.5 ms,
+ *     datasheet EC table) so the amplifier is out of shutdown before the first
+ *     SAMPLE -- otherwise the adhan attack is truncated. That ordering is a
+ *     design choice, not a sequencing rule.
+ *   - Teardown pointer (the ramp-down itself is the RECOMMENDATION above):
+ *     svc_audio's silence_flush() (components/svc_audio/src/svc_audio.c,
+ *     AMEND-2) already writes >= 2 DMA chunks of zeros ahead of
+ *     audio_output_stop() -- do not reorder that teardown: silence flush ->
+ *     HAL_Audio_OutputStop() (amplifier off, then the clocks). The
+ *     enable/disable ORDER below is the driver's since
+ *     HAL_Audio_OutputStart() / HAL_Audio_OutputStop() exist; svc_audio no
+ *     longer calls this function directly.
  *
  * Idempotent: requesting the state the pin is already in returns HAL_OK and
  * does NOT restart the tON guard, so HAL_Audio_Init()'s internal enable is a
@@ -124,8 +150,8 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples);
  *   HAL_OK       the requested state is in effect (or already was).
  *   HAL_ERR_DEV  the pin could not be configured or driven, OR this board has
  *                no firmware-controlled SD_MODE (PDL_PIN_AUDIO_SD_MODE < 0).
- *                A caller that needs the amplifier on (svc_audio) must treat
- *                this as a hard failure: the adhan would be silent.
+ *                A caller that needs the amplifier on (HAL_Audio_OutputStart())
+ *                must treat this as a hard failure: the adhan would be silent.
  *                HAL_OK is never returned from the no-pin build, because the
  *                request would not have taken effect (Constitution section 12).
  *
@@ -135,6 +161,54 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples);
  * The flag it maintains is what makes HAL_Audio_Deinit() disable the
  * amplifier if and only if this driver enabled it. */
 hal_status_t HAL_Audio_AmpSetEnabled(bool en);
+
+/* Output lifecycle — the MAX98357A bring-up and teardown ORDER, owned by this
+ * driver so a service cannot state it, or state it differently.
+ *
+ * Datasheet EC table: tON is 7-7.5 ms from SD_MODE low -> high to the amplifier
+ * accepting data. Enabling first and waiting tON out puts the amplifier fully
+ * out of shutdown before the first sample, so the adhan's attack is not
+ * truncated. (At our BCLK, 1.4112 MHz = 44.1 kHz x 32, the datasheet's
+ * click-and-pop section says clock/SD_MODE sequencing does not affect
+ * click-and-pop; "clocks must not precede enable" is the 256 kHz BCLK mode,
+ * which this build does not use. The order is kept regardless, as the
+ * conservative one.) HAL_Audio_OutputStart() is therefore amplifier (blocking
+ * through the tON guard), then I2S. HAL_Audio_OutputStop() is amplifier into
+ * shutdown, then I2S down (Deinit stops BCLK and LRCLK together, so LRCLK is
+ * never removed while BCLK is present).
+ *
+ * Neither function writes a sample: the caller ramps SDIN to zero first
+ * (no hardware ramp-down in the part).
+ *
+ * HAL_Audio_OutputStart() return contract:
+ *   HAL_OK       output running: the amplifier is out of shutdown and I2S is
+ *                up (SD_MODE boards only — every other build takes HAL_ERR_DEV
+ *                below).
+ *   HAL_ERR_DEV  nothing was started, for one of two reasons:
+ *                  - this board has an amplifier gate and it could not be
+ *                    enabled: I2S was never touched and the amplifier was not
+ *                    left enabled;
+ *                  - this board has NO audio output path at all
+ *                    (PDL_PIN_AUDIO_SD_MODE sentinel < 0, the ES3C40P rig):
+ *                    no amplifier gate, and the codec the board carries (ES8311)
+ *                    has no driver here and no MCLK in the pin table, so I2S
+ *                    is not brought up either. INTERIM until
+ *                    PDL_AUDIO_BACKEND_* lands.
+ *   HAL_ERR_INIT I2S could not be brought up. The amplifier, if this driver
+ *                enabled it, has already been released by the call.
+ *
+ * HAL_Audio_OutputStop() return contract:
+ *   HAL_OK       amplifier in shutdown (if this driver enabled it) and the
+ *                channel released.
+ *   HAL_ERR_DEV  the amplifier release failed — reported even when the channel
+ *                was released, because an amp left on is a 340-400 uA standby
+ *                drain. The channel release is still attempted.
+ *   (HAL_ERR_INIT / channel-retry status from HAL_Audio_Deinit() when the
+ *   amplifier release succeeded: a retained TX channel blocks the next
+ *   OutputStart until a retry succeeds.)
+ * Both steps always run; the amplifier failure is the one returned. */
+hal_status_t HAL_Audio_OutputStart(void);
+hal_status_t HAL_Audio_OutputStop(void);
 
 #ifdef __cplusplus
 }

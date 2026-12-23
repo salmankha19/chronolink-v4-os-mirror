@@ -26,6 +26,8 @@
 #define HAL_Audio_SetVolume      g15_HAL_Audio_SetVolume
 #define HAL_Audio_ApplyVolume    g15_HAL_Audio_ApplyVolume
 #define HAL_Audio_AmpSetEnabled  g15_HAL_Audio_AmpSetEnabled
+#define HAL_Audio_OutputStart    g15_HAL_Audio_OutputStart
+#define HAL_Audio_OutputStop     g15_HAL_Audio_OutputStop
 
 #include "hal_audio_max98357a.c"
 
