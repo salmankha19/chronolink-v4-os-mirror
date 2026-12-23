@@ -34,8 +34,10 @@
 #                            (a second compilation of the driver at a 4 KB DMA
 #                            chunk, to prove the derivation is live).
 #   hal_audio_host_tests/    the REAL components/chronolink_hal MAX98357A audio
-#                            driver (hal_audio_max98357a.c), compiled three
-#                            times: the shipped 12 dB JP1 strap (ceiling Q15
+#                            driver (hal_audio_max98357a.c) plus the board-
+#                            agnostic I2S helper it calls (hal_audio_i2s.c/.h,
+#                            compiled once, no board flag); the driver is built
+#                            three times: the shipped 12 dB JP1 strap (ceiling Q15
 #                            19074), the 15 dB strap (13503) and the
 #                            amplifier-less ES3C40P rig (both volume entry
 #                            points an honest HAL_ERR_DEV, buffer byte-identical,
@@ -78,6 +80,8 @@ on:
       - 'components/font_engine/**'
       - 'hal_audio_host_tests/**'
       - 'components/chronolink_hal/src/hal_audio_max98357a.c'
+      - 'components/chronolink_hal/src/hal_audio_i2s.c'
+      - 'components/chronolink_hal/include/hal_audio_i2s.h'
       - 'components/chronolink_hal/include/hal_audio.h'
       - 'components/chronolink_hal/include/pdl_pins.h'
       - 'components/chronolink_hal/include/pdl_pins_v4.h'
@@ -109,6 +113,8 @@ on:
       - 'components/font_engine/**'
       - 'hal_audio_host_tests/**'
       - 'components/chronolink_hal/src/hal_audio_max98357a.c'
+      - 'components/chronolink_hal/src/hal_audio_i2s.c'
+      - 'components/chronolink_hal/include/hal_audio_i2s.h'
       - 'components/chronolink_hal/include/hal_audio.h'
       - 'components/chronolink_hal/include/pdl_pins.h'
       - 'components/chronolink_hal/include/pdl_pins_v4.h'

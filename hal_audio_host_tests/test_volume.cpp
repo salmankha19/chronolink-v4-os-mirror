@@ -27,6 +27,12 @@
  *
  * Output: ok / FAIL lines and the summary go to stdout; the driver's own
  * ESP_LOG lines go to stderr (stubs/esp_log.h), so the result stays readable.
+ *
+ * Since 2026-12-23 the channel itself is the shared hal_audio_i2s.c, so this
+ * file also checks that boundary: the V4 driver's Init passes
+ * I2S_GPIO_UNUSED for MCLK (the MAX98357A needs none), din is unused (TX-only
+ * helper), and a DIRECT hal_audio_i2s_start() with mclk_pin = 4 reaches the
+ * seam as 4 -- the check that fails if the helper ever hardcodes MCLK again.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +43,7 @@
 
 #include "hal.h"
 #include "hal_audio.h"
+#include "hal_audio_i2s.h"
 #include "board_pins.h"
 #include "volume_probe.h"
 #include "driver/i2s_std.h"
@@ -49,9 +56,11 @@ static int      g_chan_new      = 0;   /* i2s_new_channel() calls            */
 static int      g_chan_deleted  = 0;   /* i2s_del_channel() calls            */
 static int      g_chan_enabled  = 0;
 static uint32_t g_got_rate      = 0;   /* clk_cfg.sample_rate_hz the driver  */
-static int      g_got_bclk      = -1;  /* asked for, and the pins            */
-static int      g_got_ws        = -1;
+static int      g_got_mclk      = -2;  /* asked for, and the pins. mclk/din  */
+static int      g_got_bclk      = -1;  /* are captured into -2 sentinels, not */
+static int      g_got_ws        = -1;  /* -1, because I2S_GPIO_UNUSED IS -1   */
 static int      g_got_dout      = -1;
+static int      g_got_din       = -2;
 static size_t   g_bytes_written = 0;   /* PCM bytes that crossed the I2S seam */
 
 static int      g_gpio_cfg      = 0;   /* gpio_config() calls                */
@@ -111,9 +120,11 @@ esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t handle,
     (void)handle;
     if (!std_cfg) return ESP_ERR_INVALID_ARG;
     g_got_rate = std_cfg->clk_cfg.sample_rate_hz;
+    g_got_mclk = (int)std_cfg->gpio_cfg.mclk;
     g_got_bclk = (int)std_cfg->gpio_cfg.bclk;
     g_got_ws   = (int)std_cfg->gpio_cfg.ws;
     g_got_dout = (int)std_cfg->gpio_cfg.dout;
+    g_got_din  = (int)std_cfg->gpio_cfg.din;
     seq_mark('I');
     return ESP_OK;
 }
@@ -208,6 +219,7 @@ static void reset_doubles(void)
 {
     g_chan_new = g_chan_deleted = g_chan_enabled = 0;
     g_got_rate = 0;
+    g_got_mclk = g_got_din = -2;
     g_got_bclk = g_got_ws = g_got_dout = -1;
     g_bytes_written = 0;
     g_gpio_cfg = g_gpio_set = 0;
@@ -272,6 +284,14 @@ static void test_init_arms_the_ceiling(void)
     check_eq(g_got_bclk, PDL_PIN_I2S_BCLK, "BCLK is the board pin");
     check_eq(g_got_ws,   PDL_PIN_I2S_WS,   "WS is the board pin");
     check_eq(g_got_dout, PDL_PIN_I2S_DOUT, "DOUT is the board pin");
+    /* The MAX98357A has no MCLK pin (it derives its clock from BCLK), and the
+       helper is TX-only. Both are the CALLER's statements through the cfg:
+       these two fail if the driver stops saying so or the helper overrides
+       them. */
+    check_eq(g_got_mclk, (int)I2S_GPIO_UNUSED,
+             "V4: the driver passes MCLK = I2S_GPIO_UNUSED (part needs none)");
+    check_eq(g_got_din, (int)I2S_GPIO_UNUSED,
+             "V4: din is I2S_GPIO_UNUSED (TX-only helper, no capture)");
     check_eq(g_gpio_pin, PDL_PIN_AUDIO_SD_MODE, "amplifier gate is SD_MODE");
     check_eq(g_gpio_level, 1, "amplifier is out of shutdown while playing");
     check(g_delay_ms >= 10, "tON guard waited at least 10 ms");
@@ -696,6 +716,43 @@ static void test_rig_output_start_fails_without_output_path(void)
     check_eq(g_chan_deleted, 0, "rig: no channel to delete");
 }
 
+/* The helper takes MCLK from the caller -- so drive the helper DIRECTLY with
+   mclk_pin = 4 (the ES8311's clock pin on the rig) and read the seam. This is
+   the check that catches a re-hardcode: the V4 checks above would still pass
+   with `I2S_GPIO_UNUSED` baked back into hal_audio_i2s.c, because that is what
+   the MAX98357A driver passes; only a caller asking for a real MCLK can tell
+   the difference. Run last: it creates the one shared channel itself and stops
+   it again, so the helper is DOWN for whatever runs next. */
+static void test_helper_takes_the_callers_mclk(void)
+{
+    reset_doubles();
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN,
+          "helper: the shared channel is down before the direct start");
+
+    hal_audio_i2s_cfg_t cfg = {
+        .mclk_pin       = 4,
+        .bclk_pin       = 5,
+        .ws_pin         = 6,
+        .dout_pin       = 7,
+        .sample_rate_hz = 48000,
+    };
+    check(hal_audio_i2s_start(&cfg) == HAL_OK,
+          "helper: hal_audio_i2s_start() with mclk_pin = 4 returns HAL_OK");
+    check_eq(g_got_mclk, 4, "helper: the seam saw mclk = 4, not I2S_GPIO_UNUSED");
+    check_eq(g_got_bclk, 5, "helper: the seam saw the caller's bclk (5)");
+    check_eq(g_got_ws,   6, "helper: the seam saw the caller's ws (6)");
+    check_eq(g_got_dout, 7, "helper: the seam saw the caller's dout (7)");
+    check_eq((int)g_got_rate, 48000, "helper: the seam saw the caller's rate");
+    check_eq(g_got_din, (int)I2S_GPIO_UNUSED,
+             "helper: din stays I2S_GPIO_UNUSED (TX only, no capture path)");
+
+    check(hal_audio_i2s_stop() == HAL_OK,
+          "helper: hal_audio_i2s_stop() releases the channel");
+    check_eq(g_chan_deleted, 1, "helper: the channel was deleted (shared state down)");
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN,
+          "helper: the shared channel is down again afterwards");
+}
+
 int main(void)
 {
     printf("=== MAX98357A software volume (ceiling, mapping, in-place scale, "
@@ -716,6 +773,7 @@ int main(void)
     test_gain15_ceiling();
     test_rig_has_no_volume_path();
     test_rig_output_start_fails_without_output_path();
+    test_helper_takes_the_callers_mclk();   /* leaves the shared channel down */
 
     printf("\n%s (%d checks, %d failure(s))\n",
            g_fails == 0 ? "PASSED" : "FAILED", g_checks, g_fails);

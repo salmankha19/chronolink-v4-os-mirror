@@ -5,30 +5,48 @@
  *
  * No I2C/SPI control. I2S TX plus the SD_MODE power gate (GPIO2).
  *
+ * What lives here is the PART: the SD_MODE power gate and its tON guard, the
+ * software-volume ceiling the fitted gain derives, the LRCLK rate this chip
+ * accepts, and the order this chip's bring-up and teardown must happen in. The
+ * I2S channel itself -- the channel, its chunking, the write timeout, the stop
+ * flag, and the clock start/stop order -- is hal_audio_i2s.c, which includes no
+ * board header and holds no chip logic (split out of this file 2026-12-23, a
+ * pure move). What stays here is what would have to differ for another part.
+ *
  * Copyright (c) 2026 ChronoLink Project
  */
 #include "hal_audio.h"
+#include "hal_audio_i2s.h"
 #include "board_pins.h"
 #include "esp_log.h"
-#include "driver/i2s_std.h"
 #include "driver/gpio.h"
+/* I2S_GPIO_UNUSED only: the channel itself is hal_audio_i2s.c's. Included
+   because "this part needs no MCLK" is the MAX98357A's fact and therefore
+   stated here, not defaulted inside the plumbing. */
+#include "driver/i2s_std.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 static const char *TAG = "HAL_AUDIO";
 
-/* Chunk size for HAL_Audio_Play(). Bounds the worst-case stop latency
-   to (HAL_AUDIO_CHUNK_SAMPLES / sample_rate) ~= 23 ms at 44.1 kHz. */
-#define HAL_AUDIO_CHUNK_SAMPLES     1024
-
-/* Per-chunk write timeout. A stalled DMA must not hang the caller
-   forever, which is what portMAX_DELAY did. */
-#define HAL_AUDIO_WRITE_TIMEOUT_MS  1000
+/* LRCLK rate this driver configures, passed to hal_audio_i2s_start(). It lives
+   here and not in the plumbing because the legal-rate list is the part's: the
+   MAX98357A accepts only 8, 16, 32, 44.1, 48, 88.2 and 96 kHz (datasheet LRCLK
+   Polarity). 44.1 kHz matches the adhan assets and svc_audio's own rate. */
+#define HAL_AUDIO_MAX98357A_RATE_HZ  44100
 
 /* I2S and SD_MODE pins come from pdl_pins.h (included via board_pins.h
    at the top of this file). PDL_PIN_I2S_BCLK=47, PDL_PIN_I2S_WS=48,
    PDL_PIN_I2S_DOUT=21, PDL_PIN_AUDIO_SD_MODE=2 (GPIO2) on the final PCB.
    GPIO1 is the WS2812B night-lamp data line there, not SD_MODE.
+
+   The three I2S pins are handed to hal_audio_i2s_start() in HAL_Audio_Init();
+   hal_audio_i2s.c includes no board header, so the pin values stay here. The
+   fourth cfg field is mclk_pin = I2S_GPIO_UNUSED: the MAX98357A derives its
+   internal clock from BCLK and has no MCLK pin (datasheet pin list), and that
+   is a fact about this part, so it is passed here rather than defaulted in
+   hal_audio_i2s.c. A codec that does need a master clock (ES8311, GPIO4 on
+   the rig) passes its real pin through the same field.
 
    An earlier #ifndef fallback block lived here with values 26/25/27,
    routed through CONFIG_BOARD_AUDIO_*. It was unreachable: board_pins.h
@@ -46,9 +64,9 @@ static const char *TAG = "HAL_AUDIO";
    the 256 kHz BCLK mode, which this build does not use). */
 #define HAL_AUDIO_AMP_TON_GUARD_MS  10
 
-static i2s_chan_handle_t s_tx_chan = NULL;
-static bool s_inited = false;
-static volatile bool s_stop_requested = false;
+/* The TX channel, the ready flag and the stop flag are hal_audio_i2s.c's: this
+   file reaches them only through hal_audio_i2s_state() / _start() / _write() /
+   _request_stop() / _stop(). */
 
 /* Amplifier state, owned by this driver. s_amp_enabled is true only while
    this driver has driven SD_MODE high; it is the single test HAL_Audio_*
@@ -202,16 +220,22 @@ static hal_status_t amp_release(void)
 
 hal_status_t HAL_Audio_Init(void)
 {
-    if (s_inited) return HAL_OK;
-
-    /* A retained handle here means a previous HAL_Audio_Deinit() failed
-       to delete the channel. Calling i2s_new_channel() would overwrite
-       s_tx_chan and leak the old one, so refuse and ask the caller to
-       retry Deinit first (see the contract comment in Deinit). */
-    if (s_tx_chan != NULL) {
+    /* Already up: nothing to re-do, and above all no second volume re-arm --
+       the multiplier a caller set between two Init calls survives, which is
+       what the pre-split `if (s_inited) return HAL_OK;` did. */
+    switch (hal_audio_i2s_state()) {
+    case HAL_AUDIO_I2S_UP:
+        return HAL_OK;
+    case HAL_AUDIO_I2S_HANDLE_STUCK:
+        /* A retained handle here means a previous HAL_Audio_Deinit() failed to
+           delete the channel. Refused BEFORE the amplifier is touched, exactly
+           as before the split: a start that cannot bring the channel up must
+           not leave the amplifier enabled. */
         ESP_LOGE(TAG, "HAL_Audio_Init: TX channel still allocated -- "
                       "retry HAL_Audio_Deinit() first");
         return HAL_ERR_INIT;
+    case HAL_AUDIO_I2S_DOWN:
+        break;
     }
 
     /* Amplifier first, and before any channel exists: an I2S channel with the
@@ -220,63 +244,42 @@ hal_status_t HAL_Audio_Init(void)
        i.e. still before the first sample can be played. Idempotent, so
        HAL_Audio_OutputStart()'s explicit enable just before this call is
        normally a no-op. */
-    #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
-        hal_status_t amp_status = HAL_Audio_AmpSetEnabled(true);
-        if (amp_status != HAL_OK) {
-            /* Nothing was allocated yet, so there is no channel to unwind.
-               Deinit is still safe to call later: amp_release() runs on its
-               idle path too. */
-            ESP_LOGE(TAG, "amplifier enable failed (%d) -- I2S not started",
-                     (int)amp_status);
-            return amp_status;
-        }
-    #endif
-
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true;
-    esp_err_t ch_err = i2s_new_channel(&chan_cfg, &s_tx_chan, NULL);
-    if (ch_err != ESP_OK) {
-        ESP_LOGE(TAG, "i2s_new_channel failed: %s", esp_err_to_name(ch_err));
-        s_tx_chan = NULL;
-        return HAL_ERR_INIT;
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+    hal_status_t amp_status = HAL_Audio_AmpSetEnabled(true);
+    if (amp_status != HAL_OK) {
+        /* Nothing was allocated yet, so there is no channel to unwind.
+           Deinit is still safe to call later: amp_release() runs on its
+           idle path too. */
+        ESP_LOGE(TAG, "amplifier enable failed (%d) -- I2S not started",
+                 (int)amp_status);
+        return amp_status;
     }
+#endif
 
-    i2s_std_config_t std_cfg = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(44100),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED,
-            .bclk = (gpio_num_t)PDL_PIN_I2S_BCLK,
-            .ws   = (gpio_num_t)PDL_PIN_I2S_WS,
-            .dout = (gpio_num_t)PDL_PIN_I2S_DOUT,
-            .din  = I2S_GPIO_UNUSED,
-        },
+    /* The channel itself: hal_audio_i2s.c. The pins, the MCLK decision and the
+       rate are the only facts the plumbing cannot know, and the rate is here
+       because the legal LRCLK rates are this part's (HAL_AUDIO_MAX98357A_RATE_HZ
+       above). Nothing is left allocated when this fails, so the error is
+       returned as-is. */
+    hal_audio_i2s_cfg_t i2s_cfg = {
+        .mclk_pin       = (int)I2S_GPIO_UNUSED,  /* MAX98357A has no MCLK pin */
+        .bclk_pin       = PDL_PIN_I2S_BCLK,
+        .ws_pin         = PDL_PIN_I2S_WS,
+        .dout_pin       = PDL_PIN_I2S_DOUT,
+        .sample_rate_hz = HAL_AUDIO_MAX98357A_RATE_HZ,
     };
-
-    esp_err_t init_err = i2s_channel_init_std_mode(s_tx_chan, &std_cfg);
-    if (init_err != ESP_OK) {
-        ESP_LOGE(TAG, "i2s_channel_init_std_mode failed: %s", esp_err_to_name(init_err));
-        i2s_del_channel(s_tx_chan);
-        s_tx_chan = NULL;
-        return HAL_ERR_INIT;
+    hal_status_t io_status = hal_audio_i2s_start(&i2s_cfg);
+    if (io_status != HAL_OK) {
+        return io_status;
     }
 
-    esp_err_t en_err = i2s_channel_enable(s_tx_chan);
-    if (en_err != ESP_OK) {
-        ESP_LOGE(TAG, "i2s_channel_enable failed: %s", esp_err_to_name(en_err));
-        i2s_del_channel(s_tx_chan);
-        s_tx_chan = NULL;
-        return HAL_ERR_INIT;
-    }
-
-    s_inited = true;
-    #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
-        /* Every playback starts at the board ceiling (volume 100). svc_audio
-           calls HAL_Audio_SetVolume() right after this, so the default is for
-           a caller that never sets one -- and it means a volume left over from
-           the previous adhan cannot survive the Deinit/Init pair. */
-        s_volume_q15 = AUDIO_VOLUME_MAX_Q15;
-    #endif
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+    /* Every playback starts at the board ceiling (volume 100). svc_audio
+       calls HAL_Audio_SetVolume() right after this, so the default is for
+       a caller that never sets one -- and it means a volume left over from
+       the previous adhan cannot survive the Deinit/Init pair. */
+    s_volume_q15 = AUDIO_VOLUME_MAX_Q15;
+#endif
     ESP_LOGI(TAG, "MAX98357A I2S ready");
     return HAL_OK;
 }
@@ -284,21 +287,14 @@ hal_status_t HAL_Audio_Init(void)
 hal_status_t HAL_Audio_Deinit(void)
 {
     /* Caller contract: do not call this while HAL_Audio_Play() is in
-       flight on another task. There is no lock guarding s_tx_chan or
-       s_inited today; a stop-then-deinit sequence should go through
-       HAL_Audio_Stop() first and wait for Play to return. Enforcing
-       that with a mutex is future work.
-
-       If i2s_del_channel() failed on a previous call, retry
-       HAL_Audio_Deinit() before calling HAL_Audio_Init() again:
-       Init expects the TX channel slot to be free.
-
-       The amplifier is a separate resource from the channel, so it is
-       released on BOTH exit paths below, and only if this driver enabled
-       it (amp_release). */
-    if (!s_inited && !s_tx_chan) {
+       flight on another task. The channel side of that caveat now lives in
+       hal_audio_i2s_stop(); what is specific to this file is that the
+       amplifier is a SEPARATE resource from the channel, so it is released on
+       BOTH exit paths below, and only if this driver enabled it
+       (amp_release). */
+    if (hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN) {
         /* Idle path. Still release the amplifier: a failed HAL_Audio_Init()
-           may have enabled it before i2s_new_channel() was reached. */
+           may have enabled it before the channel was reached. */
         hal_status_t idle_amp = amp_release();
         if (idle_amp != HAL_OK) {
             ESP_LOGW(TAG, "amplifier shutdown failed on idle deinit (%d)",
@@ -307,30 +303,13 @@ hal_status_t HAL_Audio_Deinit(void)
         return idle_amp;
     }
 
-    hal_status_t status = HAL_OK;
+    /* (1) Clocks and handle: the plumbing's teardown. It disables then deletes,
+       in that order (BCLK and LRCLK stop together), and keeps a handle IDF
+       refused to delete -- Init then refuses until a retry succeeds, exactly as
+       before the split. */
+    hal_status_t status = hal_audio_i2s_stop();
 
-    if (s_tx_chan) {
-        /* Disable is best-effort: on a retry after a failed delete,
-           the channel is already disabled and IDF returns
-           ESP_ERR_INVALID_STATE, which is not a real failure. The
-           success criterion is whether the handle is freed below. */
-        esp_err_t dis_err = i2s_channel_disable(s_tx_chan);
-        if (dis_err != ESP_OK && dis_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "i2s_channel_disable failed: %s", esp_err_to_name(dis_err));
-            /* do not set status here; i2s_del_channel decides success */
-        }
-
-        esp_err_t del_err = i2s_del_channel(s_tx_chan);
-        if (del_err != ESP_OK) {
-            ESP_LOGW(TAG, "i2s_del_channel failed: %s -- keeping handle for retry",
-                     esp_err_to_name(del_err));
-            status = HAL_ERR_DEV;
-        } else {
-            s_tx_chan = NULL;
-        }
-    }
-
-    /* Clocks are gone (or were never up). Put the amplifier back into
+    /* (2) Clocks are gone (or were never up). Put the amplifier back into
        shutdown. HAL_Audio_OutputStop() does this itself, before this call, so
        the usual outcome here is a no-op; the call is what keeps the invariant
        true for any other caller -- and it is where a failed amp_release() in
@@ -340,8 +319,6 @@ hal_status_t HAL_Audio_Deinit(void)
         status = amp_status;
     }
 
-    s_inited = false;
-    s_stop_requested = false;
     ESP_LOGI(TAG, "MAX98357A I2S deinitialized");
     return status;
 }
@@ -364,7 +341,8 @@ hal_status_t HAL_Audio_Deinit(void)
  * not use. The teardown order (amplifier off, then the clocks) is kept as the
  * conservative counterpart of the same habit, not because removing LRCLK while
  * BCLK runs would corrupt the output at this rate -- HAL_Audio_Deinit() stops
- * both clocks together through i2s_channel_disable() in any case.
+ * both clocks together through hal_audio_i2s_stop() (i2s_channel_disable() in
+ * hal_audio_i2s.c) in any case.
  *
  * Neither function writes a sample. The part has no hardware volume ramp-down,
  * so the caller ramps SDIN to zero first (svc_audio's silence_flush(), AMEND-2)
@@ -457,62 +435,23 @@ hal_status_t HAL_Audio_OutputStop(void)
 
 hal_status_t HAL_Audio_Play(const int16_t *pcm, size_t samples)
 {
-    /* Split the arg checks so callers can tell "not initialised" apart
-       from "bad argument". The old code returned HAL_ERR_INIT for both. */
-    if (!s_inited || !s_tx_chan) return HAL_ERR_INIT;
-    if (!pcm || samples == 0)   return HAL_ERR_DEV;
-
-    /* Clear any stop request left over from a previous call so a stop
-       issued between two Play() calls does not cancel this one. */
-    s_stop_requested = false;
-
-    size_t offset = 0;
-    while (offset < samples) {
-        if (s_stop_requested) {
-            ESP_LOGI(TAG, "playback stopped at %u/%u samples",
-                     (unsigned)offset, (unsigned)samples);
-            return HAL_OK;   /* caller-requested stop is not a failure */
-        }
-
-        size_t chunk = samples - offset;
-        if (chunk > HAL_AUDIO_CHUNK_SAMPLES) chunk = HAL_AUDIO_CHUNK_SAMPLES;
-
-        size_t bytes_written = 0;
-        esp_err_t err = i2s_channel_write(
-            s_tx_chan,
-            pcm + offset,
-            chunk * sizeof(int16_t),
-            &bytes_written,
-            HAL_AUDIO_WRITE_TIMEOUT_MS);
-
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "i2s_channel_write failed at %u/%u samples: %s",
-                     (unsigned)offset, (unsigned)samples, esp_err_to_name(err));
-            return (err == ESP_ERR_TIMEOUT) ? HAL_ERR_BUS : HAL_ERR_DEV;
-        }
-        if (bytes_written != chunk * sizeof(int16_t)) {
-            ESP_LOGE(TAG, "short write: %u of %u bytes",
-                     (unsigned)bytes_written, (unsigned)(chunk * sizeof(int16_t)));
-            return HAL_ERR_DEV;
-        }
-
-        offset += chunk;
-    }
-
-    return HAL_OK;
+    /* The chunking, the write timeout, the short-write check, the error
+       mapping and the cooperative-stop check are all hal_audio_i2s_write()
+       (hal_audio_i2s.c), and that is the contract this function keeps:
+       HAL_ERR_INIT when the channel is not up, HAL_ERR_DEV for a bad argument
+       or a failed/short write, HAL_ERR_BUS on a write timeout, and HAL_OK --
+       not an error -- when a stop was requested. */
+    return hal_audio_i2s_write(pcm, samples);
 }
 
 hal_status_t HAL_Audio_Stop(void)
 {
-    /* Cooperative stop: sets the flag HAL_Audio_Play() checks between
-       chunks. Does not touch the I2S channel -- doing so here would
-       race with an in-flight i2s_channel_write() on another task. The
-       caller is expected to see HAL_Audio_Play() return HAL_OK early,
-       not an error; see the header comment on HAL_Audio_Stop(). */
-    if (!s_inited) return HAL_ERR_INIT;
-    s_stop_requested = true;
-    ESP_LOGI(TAG, "stop requested");
-    return HAL_OK;
+    /* Cooperative stop: sets the flag the write loop checks between chunks. It
+       does not touch the channel -- doing so here would race with an in-flight
+       i2s_channel_write() on another task. The caller is expected to see
+       HAL_Audio_Play() return HAL_OK early, not an error; see the header
+       comment on HAL_Audio_Stop(). */
+    return hal_audio_i2s_request_stop();
 }
 
 hal_status_t HAL_Audio_SetVolume(uint8_t vol)
@@ -526,7 +465,7 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol)
 
        vol is CLAMPED, not rejected: 100 means "as loud as the board may safely
        go", so a larger value cannot mean louder. State only -- no I2S call and
-       no dependency on s_inited, so it is valid before or after
+       no dependency on the channel state, so it is valid before or after
        HAL_Audio_Init() and cannot fail on this board. */
     uint32_t pct = (vol > 100) ? 100u : (uint32_t)vol;
 

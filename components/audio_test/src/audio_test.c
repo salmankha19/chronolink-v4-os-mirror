@@ -11,9 +11,10 @@
 
 #define TAG "AUDIO_TEST"
 
-/* Must match the sample rate hal_audio_max98357a.c configures the I2S
-   channel for (I2S_STD_CLK_DEFAULT_CONFIG(44100) in HAL_Audio_Init). If
-   that ever changes, update this too — there's no runtime query for it. */
+/* Must match the sample rate the audio HAL configures the I2S channel for
+   (HAL_AUDIO_MAX98357A_RATE_HZ in hal_audio_max98357a.c, passed to
+   hal_audio_i2s_start() -> I2S_STD_CLK_DEFAULT_CONFIG). If that ever changes,
+   update this too — there's no runtime query for it. */
 #define AUDIO_TEST_SAMPLE_RATE 44100
 #define AUDIO_TEST_CHUNK_SAMPLES 1024
 #define AUDIO_TEST_AMPLITUDE 8000 /* ~25% of int16 full scale; leaves headroom */

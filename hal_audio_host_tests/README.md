@@ -24,6 +24,38 @@ times so the ceiling is measured on each board it ships to:
 | V4 with the 15 dB jumper | `-DBOARD_V4 -include stubs/gain15/gain_override_15db.h` (`driver_v4_gain15.c`) | **13503** (-7.7 dBFS) |
 | ES3C40P rig, no amplifier | `-DBOARD_ES3C40P_RIG` (`driver_rig.c`) | no ceiling: both entry points are `HAL_ERR_DEV` |
 
+The driver's I2S channel no longer lives in `hal_audio_max98357a.c`: since
+2026-12-23 the chunking, the write timeout, the stop flag and the
+disable-before-delete teardown are the board-agnostic
+`components/chronolink_hal/src/hal_audio_i2s.c`, which the Makefile compiles
+**once**, with **no** board flag (it includes no board header), and links next
+to all three driver copies — the same shape the firmware builds.
+
+**Invariant — one shared helper object, therefore shared statics.** There is
+exactly ONE `hal_audio_i2s.o` in this binary (and one `hal_audio_i2s.c` in the
+firmware), so its `s_tx_chan` / `s_ready` / `s_stop_requested` are ONE set of
+statics that every driver copy (`hal_audio_v4`, `driver_v4_gain15`,
+`driver_rig`, and any future `hal_audio_es8311`) sees and mutates. A driver
+copy is a set of *symbols*, not a set of *state*: `HAL_Audio_Init()` through
+one copy and `HAL_Audio_Deinit()` through another act on the same channel.
+Consequences, which the suite obeys and any new check must too:
+
+* **Copies never interleave.** Do not start playback through one copy while
+  another copy's channel is up: the second `start()` would see `UP` and be an
+  idempotent no-op, silently keeping the first copy's pins and rate.
+* **Every test returns the channel to DOWN** through its own
+  `HAL_Audio_Deinit()` (or `hal_audio_i2s_stop()` for a direct helper call)
+  before the next driver runs, so each test starts from
+  `HAL_AUDIO_I2S_DOWN`; `test_helper_takes_the_callers_mclk()` is the one test
+  that calls `hal_audio_i2s_start()` itself, and it stops the channel again at
+  the end.
+* This matters most when **ES8311 checks are added (ROADMAP Phase 3 follow-up
+  B)**: `hal_audio_es8311.c` would be a fourth copy linked against the same
+  `hal_audio_i2s.o`. Its tests must deinit the MAX98357A copies' channel first
+  (and vice versa), and must not assume the channel they find is theirs; the
+  MCLK check exists because the shared statics make "which copy configured
+  I2S_NUM_0 last" a suite-wide fact, not a per-copy one.
+
 The 15 dB build has to be a separate translation unit with the override
 force-included because `pdl_pins.h` pulls its board header with a quoted
 same-directory include (`#include "pdl_pins_v4.h"`), so a shadow header on the
@@ -33,8 +65,8 @@ deliberately **not** a global flag either: `pdl_pins.h` rejects a translation
 unit that names two boards and the rig object is built by the same Makefile.
 
 Every check runs even after a failure; the process then exits non-zero and
-prints `FAILED (96 checks, N failure(s))`. On success it prints
-`PASSED (96 checks, 0 failure(s))` and exits 0.
+prints `FAILED (109 checks, N failure(s))`. On success it prints
+`PASSED (109 checks, 0 failure(s))` and exits 0.
 
 | build | checked |
 | --- | --- |
@@ -47,6 +79,7 @@ prints `FAILED (96 checks, N failure(s))`. On success it prints
 | output order | `HAL_Audio_OutputStart()` drives SD_MODE high **before** `i2s_channel_enable()` (tON 7-7.5 ms) and drives the amp once, not twice; `HAL_Audio_OutputStop()` drives SD_MODE low **before** `i2s_del_channel()`, with `i2s_channel_disable()` before the delete — both read off the doubles' call-order log (`A`/`a` amp on/off, `N`/`I`/`E`/`D`/`X` channel calls) |
 | rig | the copy still brings up I2S, `amp_set_enabled(true)` / `set_volume(50)` / `set_volume(100)` / `apply_volume()` are all `HAL_ERR_DEV`, the PCM buffer is **byte-identical** afterwards, and no SD_MODE pin was configured or driven |
 | rig output | `rig_output_start()` is **`HAL_ERR_DEV`** (no audio output path: SD_MODE sentinel, ES8311 driver absent, no MCLK) and starts **nothing** — no pin configured or driven, no channel created, no clock enabled, the I2S/GPIO seam saw zero calls — and `rig_output_stop()` after the refused start is a `HAL_OK` no-op |
+| helper boundary (rev 8) | V4: the seam saw `mclk = I2S_GPIO_UNUSED` (the MAX98357A needs none) and `din = I2S_GPIO_UNUSED` (TX-only helper); direct call: `hal_audio_i2s_start()` with `mclk_pin = 4` (the ES8311's clock pin) reaches the seam as **4**, with the caller's other three pins and rate, `din` still unused — the check that fails if `hal_audio_i2s.c` ever hardcodes MCLK again, then `hal_audio_i2s_stop()` leaves the shared channel DOWN |
 
 How the ceiling is *measured* rather than read back out of a macro: feeding
 `INT16_MIN` through a multiplier `g` yields exactly `-g`, because

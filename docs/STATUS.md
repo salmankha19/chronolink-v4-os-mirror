@@ -4041,6 +4041,79 @@ unchanged (`audio_test.c` and `hal_audio_host_tests` still link them).
 - **Pending bench:** the adhan still sounds (the host tests cover the order,
   not the amplifier).
 
+### Audio I2S plumbing split out of the MAX98357A driver (2026-12-23, branch `feat/audio-i2s-split`)
+
+The generic half of the I2S TX channel moved out of `hal_audio_max98357a.c`
+into a new board-agnostic unit inside the same component. **No behaviour
+change:** the nine public `HAL_Audio_*` symbols, their signatures and
+the serial log lines are byte-identical, and `svc_audio`, the HIL and
+`audio_test` are untouched. The one API difference is the new
+`mclk_pin` field in `hal_audio_i2s_cfg_t` (internal header), which the
+MAX98357A driver fills with `I2S_GPIO_UNUSED` — the value the helper used to
+hardcode.
+
+- **New `chronolink_hal/include/hal_audio_i2s.h` + `src/hal_audio_i2s.c`** — the
+  channel (`I2S_NUM_0`, master, `auto_clear`, 16-bit Philips mono, MCLK from
+  the caller), `HAL_AUDIO_CHUNK_SAMPLES` 1024, the 1000 ms
+  per-chunk write timeout (`HAL_AUDIO_WRITE_TIMEOUT_MS`), the cooperative stop
+  flag, and the two clock-order rules (`i2s_channel_disable()` before
+  `i2s_del_channel()`; one `i2s_channel_enable()` so BCLK and LRCLK start
+  together). API: `hal_audio_i2s_start(cfg)` / `_write()` / `_request_stop()` /
+  `_stop()` / `_state()`. It includes **no board header**, holds no chip logic
+  (the only chip name in it is the datasheet citation for the two clock-order
+  rules), has no `#if BOARD_*`, takes the four pin fields (`mclk_pin`,
+  `bclk_pin`, `ws_pin`, `dout_pin`) and the sample rate from
+  `hal_audio_i2s_cfg_t`, and is internal to the component (the public contract is
+  still `hal_audio.h`). `HAL_AUDIO_I2S_HANDLE_STUCK` makes a handle that
+  `i2s_del_channel()` refused to free a refusal (`HAL_ERR_INIT`) instead of a
+  leak.
+- **`chronolink_hal/src/hal_audio_max98357a.c`** — keeps everything that is the
+  part's: the SD_MODE gate and its `-1` guard, the 10 ms tON guard, the
+  `AUDIO_VOLUME_MAX_Q15` ceiling table, `SetVolume`/`ApplyVolume`, the 44.1 kHz
+  rate (`HAL_AUDIO_MAX98357A_RATE_HZ`), and the `OutputStart`/`OutputStop`
+  order. It now builds `hal_audio_i2s_cfg_t` from `PDL_PIN_I2S_*` plus
+  `.mclk_pin = I2S_GPIO_UNUSED` (MAX98357A has no MCLK pin and derives its clock
+  from BCLK -- a chip fact, so the driver states it and includes
+  `driver/i2s_std.h` for the macro instead of the helper defaulting it; the
+  ES8311 needs a real MCLK on GPIO4) and branches
+  on `hal_audio_i2s_state()`; the retained-handle refusal still happens before
+  the amplifier is enabled, so the rig's `OutputStart` still fails `HAL_ERR_DEV`
+  and touches no I2S.
+- **`chronolink_hal/CMakeLists.txt`** — `src/hal_audio_i2s.c` added.
+- **Host suite `hal_audio_host_tests/`** — the Makefile compiles
+  `hal_audio_i2s.c` **once** with no board flag and links it next to the three
+  driver copies (the firmware shape). `make -C hal_audio_host_tests test` ->
+  **109 checks, 0 failures** (96 before the split + 13 new: V4 Init passes
+  `MCLK = I2S_GPIO_UNUSED`, `din` unused, and a direct
+  `hal_audio_i2s_start()` with `mclk_pin = 4` seen as 4 at the seam -- the
+  check that fails if the helper ever hardcodes MCLK again).
+- **Docs:** new "Audio I2S plumbing" subsection in `hal.md` (with the
+  constraint -> enforcement mapping: LRCLK prohibition and LRCLK-start timing in
+  the helper, tON and the ramp-down in the chip driver), §6 Audio row,
+  `Architecture.md` layer 2 row plus a note that the helper is HAL-internal and
+  not a layer, `ROADMAP.md` Phase 3 follow-ups (A backend selector, B ES8311 on
+  this helper, C rig `PDL_PIN_AUDIO_AMP_EN` cleanup, plus the open ES8311
+  volume-interface question), `boards.md` host-suite description, and the
+  comment-only `svc_audio.c` / `audio_test.c` references.
+- **Build (measured 2026-12-23, human):** `pio run -e single_mcu` -> V4 **61 020 B
+  RAM / 1 324 629 B flash**; `pio run -e single_mcu_rig` -> ES3C40P rig
+  **96 636 B RAM / 1 653 201 B flash**. Baseline before the split: V4 61 020 /
+  1 324 569, rig 96 668 / 1 651 945, so V4 **RAM is byte-identical** (+60 B flash)
+  and the rig **RAM is -32 B** (+1 256 B flash). That -32 B is link layout, not
+  source state: the split adds one 4-byte `TAG` pointer per file (absorbed by
+  padding on V4), and the rig's static set is a strict subset of V4's, so a
+  *decrease* cannot be new state. V4 `nm` gate re-checked: no LVGL symbol, no
+  `dm_refuse` (empty). Host suite **109 checks / 0 failures**. (The `45 916 /
+  1 225 617` figures at `STATUS.md:312` are from an earlier phase and are not the
+  baseline for this change.)
+- **CI path filter gap closed:** `.github/workflows/host-tests.yml` now lists
+  `components/chronolink_hal/src/hal_audio_i2s.c` and
+  `components/chronolink_hal/include/hal_audio_i2s.h` in both `paths:` lists
+  (pull_request and push) next to `hal_audio_max98357a.c`, so a PR touching only
+  the helper runs `hal-audio-host-tests`.
+- **Bench:** unchanged from the 2026-12-22 entry — the adhan still sounds, and
+  the audible level at 100 / 50 / 0 % is still a bench item.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -4458,7 +4531,7 @@ this, and is it proven?"
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
-| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 96 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
+| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 109 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
@@ -4576,7 +4649,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both return `HAL_ERR_DEV` and the PCM buffer comes back byte-identical: the rig has no amplifier strap (`PDL_PIN_AUDIO_SD_MODE = -1`) to derive a ceiling from. On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 96 checks; see the 2026-12-22 audio-HAL entries above) |
+| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both return `HAL_ERR_DEV` and the PCM buffer comes back byte-identical: the rig has no amplifier strap (`PDL_PIN_AUDIO_SD_MODE = -1`) to derive a ceiling from. On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 109 checks; see the 2026-12-22 audio-HAL entries above) |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |
