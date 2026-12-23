@@ -36,7 +36,7 @@ and the HIL pass-through is `audio_set_volume()` / `audio_apply_volume()`.
 holds no Q15 constant and no per-sample multiply. A board with no amplifier
 strap (the ES3C40P rig, `PDL_PIN_AUDIO_SD_MODE = -1`) has no gain to derive a
 ceiling from, so both entry points stay honest `HAL_ERR_DEV` stubs and the PCM
-passes through untouched. Host-tested in `hal_audio_host_tests/` (96 checks).
+passes through untouched. Host-tested in `hal_audio_host_tests/` (109 checks).
 **Rev 7 — the output bring-up/teardown ORDER moved into the driver
 (2026-12-22).** `HAL_Audio_OutputStart()` (amplifier enable, blocking through
 the tON guard, then `HAL_Audio_Init()`) and `HAL_Audio_OutputStop()`
@@ -59,7 +59,19 @@ output path this backend can drive — `PDL_PIN_AUDIO_SD_MODE` is the sentinel
 `< 0`, the ES8311 codec it carries has no driver here and its MCLK is not in the
 pin table — so the adhan is skipped with `EVENT_AUDIO_ERROR` (HAL_INIT) exactly
 as before this PR. **INTERIM** until `PDL_AUDIO_BACKEND_*` selects a backend per
-board; `svc_audio` gets no board `#if`. Host order checks added (96 total).
+board; `svc_audio` gets no board `#if`. Host order checks added (109 total at
+rev 8; 96 at rev 7).
+**Rev 8 — the I2S plumbing split out of the chip driver (2026-12-23, pure
+move).** The channel, the 1024-sample chunking, the 1000 ms write timeout, the
+stop flag and the disable-before-delete teardown moved from
+`hal_audio_max98357a.c` into the board-agnostic
+`chronolink_hal/{include/hal_audio_i2s.h,src/hal_audio_i2s.c}`; the chip driver
+keeps the SD_MODE gate, the tON guard, the ceiling and the bring-up/teardown
+order. `svc_audio`, the decoder and every `HAL_Audio_*` symbol are unchanged, so
+the steps below still describe the same call sequence. `mclk_pin` joined
+`hal_audio_i2s_cfg_t` in the same rev: "no MCLK" is a chip fact, so the
+MAX98357A driver passes `I2S_GPIO_UNUSED` and an ES8311 will pass GPIO4; the
+host suite pins it (109 checks).
 
 
 **Rev 4 (architect amendment v3) — decoder swap, no API change.** The decoder
@@ -251,7 +263,7 @@ HAL/HIL log line.
     A strap with no row fails to build (`#error` in `hal_audio_max98357a.c`), so the ceiling cannot drift from the fitted resistor. `floor()` because the limit is hard: the rounding error falls on the quiet side. `AUDIO_VOLUME_MAX_Q15` is that ceiling, so volume 100 is **not** digital full scale.
   - **Where the arithmetic lives (rev 6):** `HAL_Audio_SetVolume(percent)` clamps to 100 and stores `percent x AUDIO_VOLUME_MAX_Q15 / 100`; it is state only (no I2S call, valid before or after `HAL_Audio_Init()`) and `HAL_Audio_Init()` re-arms it to the ceiling so a playback never inherits the previous one's level. `HAL_Audio_ApplyVolume(pcm, samples)` scales **in place** — the caller's buffer is the only storage, so no buffer is added anywhere — as `((int32_t)sample * q15 + 16384) >> 15`. The `+16384` makes a sample and its negation differ by at most one count, and since the multiplier is always < 32768 no sample can leave `int16_t` range: no clamp and no branch per sample. HIL: `audio_set_volume()` / `audio_apply_volume()`. `svc_audio` calls the setter once per playback (step 6b of §4.1) and the applier once per decoded buffer, before `audio_play_pcm()`; it holds no Q15 constant and scales no sample itself.
   - **No volume path on a board with no amplifier (rev 6):** the ES3C40P rig has `PDL_PIN_AUDIO_SD_MODE = -1`, no strap and therefore no ceiling. Both entry points return `HAL_ERR_DEV` there (the honest-stub rule), `audio_apply_volume()` leaves the PCM byte-identical, and `svc_audio` logs one DEBUG note per playback and plays unattenuated — a capability fact, not a fault.
-  - **Host coverage:** `hal_audio_host_tests/` (96 checks) builds the real driver three times — shipped 12 dB, 15 dB through a force-included override of the one schematic fact, and the rig stub — and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, the rig stub's byte-identical buffer, and (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, and the rig start fails with `HAL_ERR_DEV` without creating a channel or enabling a clock.
+  - **Host coverage:** `hal_audio_host_tests/` (109 checks) builds the real driver three times — shipped 12 dB, 15 dB through a force-included override of the one schematic fact, and the rig stub — and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, the rig stub's byte-identical buffer, and (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, and the rig start fails with `HAL_ERR_DEV` without creating a channel or enabling a clock.
 - **Stereo (rev 3):** a stereo stream is **downmixed to mono by averaging L/R**
   before scaling, because the I2S channel is mono. Upload-time stereo
   rejection (§1.3) belongs to the deferred endpoint PR; until then a stereo
@@ -778,7 +790,7 @@ Build:
 - [ ] **Payload size check:** `_Static_assert(sizeof(payload) <= sizeof(event_t.data))` for **each of the two** audio payloads, plus the exact-size asserts (`== 16`, `== 8`); build passes. (Rev 3: two structs, three events — the earlier "three audio payloads" counted events.)
 - [ ] **Two-payload check (rev 3):** `audio_play_payload_t` is shared by `EVENT_AUDIO_STARTED` and `EVENT_AUDIO_COMPLETED`; no third struct exists.
 - [ ] `HAL_Init()` logs no `MAX98357A I2S ready` at boot; the line appears at the first adhan.
-- [ ] `make -C hal_audio_host_tests test` -> **96 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB, ES3C40P rig; includes the rev-7 output-order checks and the rig start refusal); CI job `hal-audio-host-tests`.
+- [ ] `make -C hal_audio_host_tests test` -> **109 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB, ES3C40P rig; includes the rev-7 output-order checks, the rig start refusal and the rev-8 helper boundary: V4 `MCLK = I2S_GPIO_UNUSED`, `din` unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` seen as 4); CI job `hal-audio-host-tests`.
 
 Hardware:
 - [ ] **SD_MODE (GPIO2) level checked FIRST (§7.1 e):** with the device idle

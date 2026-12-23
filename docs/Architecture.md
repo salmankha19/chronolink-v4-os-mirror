@@ -15,7 +15,7 @@ it, through their public headers.
 |---|---|---|---|
 | 0 | Flash layout | `partitions.csv` (root) | Partition table, OTA slots, `/storage` FATFS |
 | 1 | PDL - Platform/Board Definition | `pdl_*.h`, `board_pins.h`, `pdl_board_esp32.c` (inside `chronolink_hal`) | Pin map, board identity, capability flags, pin validation, initial pin configuration |
-| 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231SN), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A) |
+| 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231SN), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A over the generic `hal_audio_i2s` TX plumbing) |
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
 | 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
@@ -28,6 +28,14 @@ runs once, before the kernel's tasks exist. See [boot.md](boot.md).
 PDL is not a separate component today: its headers and one `.c` file
 live in `chronolink_hal` and are logically the bottom of that
 component.
+
+`hal_audio_i2s` (`components/chronolink_hal/{include/hal_audio_i2s.h,src/hal_audio_i2s.c}`)
+is likewise **not a layer**: it is a HAL-internal helper, the generic I2S TX
+channel that a HAL amplifier driver (`hal_audio_max98357a.c`) calls. It sits
+inside layer 2, below every driver in that layer, includes no board header and
+takes its pins and sample rate from its caller. Nothing above layer 2 includes
+it -- the public audio contract remains `hal_audio.h` and the HIL adapter
+`audio_api.h`.
 
 The legacy `src/app/*` and `src/svc/*` placeholder tree was **removed**
 (CR S2, 2026-11-18). It was never compiled: `platformio.ini` sets

@@ -135,6 +135,52 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
 - Audio stays non-fatal: a missing asset, a dead amplifier or a corrupt
   file is logged (and published as `EVENT_AUDIO_ERROR`) and never stops
   the clock.
+- **I2S plumbing split out (2026-12-23, branch `feat/audio-i2s-split`):** the
+  generic part of the I2S TX channel — `I2S_NUM_0` master, 16-bit Philips mono,
+  `HAL_AUDIO_CHUNK_SAMPLES` 1024 chunking, the 1000 ms write
+  timeout, the cooperative stop flag, the disable-before-delete teardown and
+  the single-enable start — now lives in the board-agnostic
+  `components/chronolink_hal/src/hal_audio_i2s.c` + `include/hal_audio_i2s.h`.
+  The helper includes no board header, holds no chip logic and takes the three
+  clock/data pins, **`mclk_pin`** and the sample rate from
+  `hal_audio_i2s_cfg_t`; `hal_audio_max98357a.c` keeps
+  the part (SD_MODE gate + tON guard, Q15 ceiling, the 44.1 kHz rate, the
+  bring-up/teardown order). `mclk_pin` is in the cfg because "no MCLK" is the
+  MAX98357A's fact, not a generic one: that driver passes `I2S_GPIO_UNUSED`
+  explicitly, the ES8311 will pass GPIO4. Move: the nine public `HAL_Audio_*`
+  symbols and the serial-log lines are unchanged (V4 behaviour identical; the
+  only API change is the new cfg field). Reason: the next backend needs the
+  same plumbing.
+
+### Phase 3 follow-ups (in this order)
+
+- **A. Backend selection.** No second backend can land before a per-board
+  selector exists: `PDL_AUDIO_BACKEND_*` (a board-header fact, read by
+  `hal_init.c`, never a Kconfig entry and never a second source) decides which
+  amplifier driver the HAL registers. Today the only selection is the
+  `PDL_PIN_AUDIO_SD_MODE` guard inside the MAX98357A driver, which is why
+  `HAL_Audio_OutputStart()` refuses the ES3C40P rig.
+- **B. ES8311 backend reusing the helper.** The rig's chain is ES8311 (codec,
+  I2C 0x18 on the shared bus) → analog → FM8002E amplifier. The new
+  `hal_audio_es8311.c` calls `hal_audio_i2s_start()` / `_write()` / `_stop()`
+  unchanged and adds only what is the codec's: the MCLK pin (already a cfg
+  field, `mclk_pin`; the rig pin table still needs the GPIO4 entry), register
+  init over the existing I2C HAL, its own start/stop order. If
+  the codec needs a different slot format or a second data line, that is
+  a field in `hal_audio_i2s_cfg_t` — never an `#if` inside the helper.
+- **C. Rig pin naming cleanup.** `pdl_pins_es3c40p.h` currently answers "is
+  there a firmware-owned amplifier gate?" with `PDL_PIN_AUDIO_SD_MODE = -1`, a
+  sentinel whose name and polarity are the MAX98357A's (active-high SD_MODE).
+  The rig's FM8002E `/SHUTDOWN` is active **low** on **GPIO1** with a pull-up
+  (R26), so the honest shape is a `PDL_PIN_AUDIO_AMP_EN` (GPIO1) plus a
+  per-board active level — a pin-table change with a golden-assert update and a
+  bench check on both boards, not a rename.
+- **Open question (blocks B's volume path):** the ES8311 has a real 24-bit
+  digital volume register, so `HAL_Audio_SetVolume()` would stop meaning
+  "attenuate the PCM below a fixed analog ceiling". Decide the interface before
+  writing the codec driver: keep the PCM multiplier as the one cross-board
+  contract (codec gain fixed in its init), or extend `hal_audio.h` with a
+  per-board gain stage.
 
 ---
 

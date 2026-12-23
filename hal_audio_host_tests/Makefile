@@ -2,8 +2,11 @@
 # gcc + g++).
 #
 #   make test    the REAL components/chronolink_hal/src/hal_audio_max98357a.c,
-#                compiled THREE times and linked against the doubles in
-#                test_volume.cpp:
+#                compiled THREE times, plus the board-agnostic I2S plumbing it
+#                calls (components/chronolink_hal/src/hal_audio_i2s.c, compiled
+#                ONCE -- it includes no board header, so the three driver copies
+#                share it, exactly as the firmware does), linked against the
+#                doubles in test_volume.cpp:
 #                  - 12 dB JP1 strap (-DBOARD_V4, the shipped V4 default): the
 #                    ceiling is 19074 (-4.7 dBFS), Init re-arms it, 0 % is
 #                    exactly zero, 50 % is half the ceiling, 100 % is the
@@ -18,6 +21,9 @@
 #                    driver_rig.c): both entry points are honest HAL_ERR_DEV
 #                    stubs, the PCM buffer is byte-identical afterwards, and no
 #                    SD_MODE pin is ever configured or driven
+#   and, for the shared plumbing itself: V4 hands it mclk_pin =
+#   I2S_GPIO_UNUSED and din stays unused, while a direct hal_audio_i2s_start()
+#   with mclk_pin = 4 is seen as 4 at the seam (109 checks in total).
 #   make clean
 #
 # Two things are double-covered here, both at the I2S/GPIO seam: the doubles
@@ -63,6 +69,7 @@ OUT ?= build
 EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 
 OBJ = $(OUT)/hal_audio_v4.o \
+      $(OUT)/hal_audio_i2s.o \
       $(OUT)/driver_v4_gain15.o \
       $(OUT)/driver_rig.o
 
@@ -76,6 +83,11 @@ $(OUT):; mkdir -p $(OUT)
 
 # The shipped configuration: the real driver, unmodified, as C.
 $(OUT)/hal_audio_v4.o: $(HAL)/src/hal_audio_max98357a.c | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) -MMD -MP -c $< -o $@
+# The I2S plumbing the driver calls. Built with NO board flag on purpose: it
+# includes no board header, and one object serves all three driver copies (one
+# channel exists in the firmware too). The channel/pin/rate doubles it reaches
+# are the test_volume.cpp ones, so the I2S seam is faked, not replaced.
+$(OUT)/hal_audio_i2s.o: $(HAL)/src/hal_audio_i2s.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_v4_gain15.o: driver_v4_gain15.c volume_probe.h stubs/gain15/gain_override_15db.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(GAIN15_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_rig.o: driver_rig.c volume_probe.h | $(OUT); $(CC) $(CFLAGS) -DBOARD_ES3C40P_RIG -MMD -MP -c $< -o $@
 # Inputs are named explicitly instead of $^: -MMD writes build/test_volume.d,

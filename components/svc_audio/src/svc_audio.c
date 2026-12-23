@@ -148,7 +148,7 @@ static const char *TAG = "svc_audio";
 
 /* Silence flush before audio_output_stop() (design AMEND-2). Two full HAL DMA
    chunks of digital zeros; HAL_AUDIO_CHUNK_SAMPLES in
-   chronolink_hal/src/hal_audio_max98357a.c is 1024 samples, so
+   chronolink_hal/src/hal_audio_i2s.c is 1024 samples, so
    2 x 1024 satisfies "at least two full chunks" without this service having
    to include a HAL header (layering). The MAX98357A datasheet recommends
    ramping SDIN to zero before power-down; this is the v1 click/pop

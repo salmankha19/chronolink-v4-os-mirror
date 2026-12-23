@@ -190,6 +190,18 @@ rebuild. These files are build artifacts and `.gitignore` lists
 effect on a tracked file: `sdkconfig.single_mcu_rig` is still in the git index
 (`git ls-files`), so untracking it needs `git rm --cached sdkconfig.single_mcu_rig`.
 
+**Adding a source file needs a clean build.** A new `.c` added to a component's
+`CMakeLists.txt` (`SRCS`) is **not** picked up by PlatformIO's incremental
+build: the configure step does not re-run, the new translation unit is never
+compiled, and the link fails with undefined references to the symbols it
+defines -- while the host suite (`hal_audio_host_tests`, a separate Makefile)
+still passes, so the error looks like a firmware-only regression. Run
+`pio run -e <env> -t clean` once, then the normal `pio run -e <env>`. This is
+the same non-reconfigure behaviour as editing `REQUIRES` (see the build
+gotchas in `.clinerules`): the root `CMakeLists.txt` mtime is the only trigger
+PlatformIO checks. Applies to the audio-backend work: **PR B adds two sources**
+and **PR C adds one**.
+
 ## How to Add a New Board (Step-by-Step)
 
 ### Step 1: Create the board header
@@ -315,11 +327,13 @@ The golden-reference asserts fail the build if any pin does not match the
 schematic, and an empty/placeholder header fails with its own `#error`. The host
 suite passes `-DBOARD_V4` (`gfx_font_host_tests/Makefile:92`) because it includes
 `board_pins.h` -> `pdl_pins.h`; its default target is `all: test`
-(`Makefile:128`). `hal_audio_host_tests` compiles that chain twice — the V4
-objects with `-DBOARD_V4`, the rig object with `-DBOARD_ES3C40P_RIG`
-(`hal_audio_host_tests/Makefile:78-80`) — because the audio HAL's software
-volume ceiling is derived from `PDL_AUDIO_GAIN_DB`, so it is the one host suite
-that exercises two board headers.
+(`Makefile:128`). `hal_audio_host_tests` compiles that chain three times — the two V4
+objects with `-DBOARD_V4` (shipped 12 dB and the 15 dB override), the rig object
+with `-DBOARD_ES3C40P_RIG` (`hal_audio_host_tests/Makefile:85-92`) — and links
+one extra, board-agnostic object, `hal_audio_i2s.o` (`Makefile:90`), built with
+neither flag because the I2S plumbing includes no board header. The ceiling is
+derived from `PDL_AUDIO_GAIN_DB`, so this is the one host suite that exercises
+two board headers.
 
 ## Common Pitfalls
 
@@ -343,7 +357,8 @@ that exercises two board headers.
   `#if defined(PDL_PIN_X) && (PDL_PIN_X >= 0)` (caller contract at
   `pdl_board_esp32.c:211-229`; display mask at `hal_display_st7796s.c:504-512`),
   and pin-derived module statics are compiled out the same way
-  (`hal_audio_max98357a.c:62-65` on a board with `PDL_PIN_AUDIO_SD_MODE == -1`).
+  (`hal_audio_max98357a.c:75-78` for the amplifier state and `:110-125` for the
+  volume ceiling, both absent on a board with `PDL_PIN_AUDIO_SD_MODE == -1`).
 - **Driver owns chip behaviour (polarity, timing); board header owns what's
   fitted.** The audio HAL models the MAX98357A's active-high SD_MODE. On the rig
   the FM8002E `/SHUTDOWN` is active low and not firmware-owned, so the header
@@ -502,6 +517,18 @@ selected. `PDL_HAS_DISPLAY_*`, `PDL_HAS_WIFI`, `PDL_HAS_BLE` and
 was removed on 2026-12-15; none of them is part of the set.
 **Fix:** add the missing macro (0 or 1) to the board header — never a
 fallback `#define` in a shared header.
+
+### Undefined reference to a symbol whose source file exists
+
+**Cause:** the source file is new (or was just edited into `SRCS`) and
+PlatformIO's incremental build did not reconfigure, so that translation unit
+was never compiled -- `undefined reference to 'hal_audio_i2s_start'` (or any
+new function) at link time, with the host suite still green because it uses
+its own Makefile. See "Adding a source file needs a clean build" under
+*Building for a Board*.
+**Fix:** `pio run -e <env> -t clean` then `pio run -e <env>`. Touching the root
+`CMakeLists.txt` is the lighter nudge for a `REQUIRES` edit only; a new source
+wants the clean.
 
 ### Golden-reference assert failure
 
