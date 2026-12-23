@@ -72,3 +72,17 @@ bool audio_amp_set_enabled(bool en)
 {
     return HAL_Audio_AmpSetEnabled(en) == HAL_OK;
 }
+
+/* Output bring-up / teardown ORDER. Direct pass-through: the HAL owns the
+   amplifier-before-clocks sequence (MAX98357A tON 7-7.5 ms) and unwinds the
+   amplifier itself when I2S cannot come up. Call once per playback, around the
+   decode loop; silence flush first, then audio_output_stop(). */
+bool audio_output_start(void)
+{
+    return HAL_Audio_OutputStart() == HAL_OK;
+}
+
+bool audio_output_stop(void)
+{
+    return HAL_Audio_OutputStop() == HAL_OK;
+}

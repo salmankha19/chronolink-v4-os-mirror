@@ -704,14 +704,16 @@ is hardware verification only — see "Open verification" in that ledger.
   DNP; GPIO2 high = 0.46V typ = (L/2 + R/2) summed mono, low = shutdown.
   `pdl_board_init()` drives the
   pin low, so the amplifier is in shutdown (0.6 uA) from the first
-  instruction and a boot cannot click. `audio_amp_set_enabled(true)`
-  releases shutdown per playback (the HAL waits the >= 10 ms tON guard
-  before any BCLK exists) and `audio_amp_set_enabled(false)` returns it
-  to shutdown after the silence flush, before the channel is deleted.
-  `HAL_Audio_Init()` enables the amplifier implicitly and
-  `HAL_Audio_Deinit()` releases it iff this driver enabled it. A
-  playback therefore owns three resources -- decoder, amplifier, I2S --
-  each released iff it was acquired.
+  instruction and a boot cannot click. Since 2026-12-22 the per-playback
+  pair is `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` (HIL
+  `audio_output_start()` / `audio_output_stop()`): the amp is enabled and the
+  HAL waits the >= 10 ms tON guard so it is fully out of shutdown before the
+  first sample, and THEN I2S comes up; on teardown the amp goes back to
+  shutdown after the silence flush and BEFORE the channel is deleted. `HAL_Audio_AmpSetEnabled()` is still the only
+  writer of SD_MODE; `HAL_Audio_Init()` enables the amplifier implicitly and
+  `HAL_Audio_Deinit()` releases it iff this driver enabled it. `svc_audio`
+  therefore owns two resources -- decoder and output -- each released iff it
+  was acquired.
 
   **Failure classes:** 1 (asset absent) logs and emits nothing; 1b
   (`MP3InitDecoder()` returned NULL) and 2a' (decode-buffer allocation
@@ -719,8 +721,9 @@ is hardware verification only — see "Open verification" in that ledger.
   deinit**, because both happen before `audio_init()`; 2a (no frame) and
   2a'' (decoded rate != 44100) emit the same event and do deinit; 2b
   (read error) stage=READ; 2c (mid-stream decode failure) stage=DECODE;
-  3a' (amplifier enable failed) stage=HAL_INIT and **no deinit**; 3a
-  (init failed) stage=HAL_INIT and **no deinit**; 3b
+  3a'/3a are one path since 2026-12-22 (`audio_output_start()` false: amplifier
+  enable failed, or I2S init failed, or — on the ES3C40P rig — no audio output
+  path at all), stage=HAL_INIT and **no deinit**; 3b
   (`audio_play_pcm()` false) stage=HAL_WRITE. Deinit runs iff init
   succeeded; the amplifier is disabled iff this playback enabled it; the
   per-playback decoder is freed iff `MP3InitDecoder()` succeeded. Before
@@ -3962,7 +3965,9 @@ instead of a constant inside `svc_audio` (design rev 6,
   `((int32_t)sample * q15 + 16384) >> 15` — no second buffer anywhere, no clamp
   and no per-sample branch (the multiplier is always < 32768), and `s` / `-s`
   stay within one count. Both sit behind the same
-  `#if PDL_PIN_AUDIO_SD_MODE >= 0` guard as the SD_MODE state, so the ES3C40P
+  `#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0` guard as the
+  SD_MODE state (never a bare `#if`: an undefined macro would read `0 >= 0`,
+  i.e. true), so the ES3C40P
   rig (pin `-1`) has no strap to derive a ceiling from and keeps honest
   `HAL_ERR_DEV` stubs (buffer byte-identical).
 - **`hil`** — `audio_api.h` / `audio_api.c` gain `audio_set_volume()` and
@@ -3977,7 +3982,8 @@ instead of a constant inside `svc_audio` (design rev 6,
   HAL reports `HAL_ERR_DEV` from `HAL_Audio_SetVolume()` and that `svc_audio`
   scales itself. Getter/setter semantics (0..100, clamped) unchanged.
 - **New host suite `hal_audio_host_tests/`** — `make -C hal_audio_host_tests
-  test` -> **73 checks, 0 failures**. The real driver is compiled three times:
+  test` -> **73 checks, 0 failures** at that point (96 after the output-order
+  tests added later the same day). The real driver is compiled three times:
   shipped 12 dB (`-DBOARD_V4`), 15 dB (`-include
   stubs/gain15/gain_override_15db.h`) and the amplifier-less rig
   (`-DBOARD_ES3C40P_RIG`). Covers the ceiling per board, Init re-arming it, the
@@ -3992,6 +3998,48 @@ instead of a constant inside `svc_audio` (design rev 6,
 - **Hardware verification pending:** audible level at 100 / 50 / 0 % on the V4
   board (`software volume 100 % -> Q15 19074 of ceiling 19074` in the log), no
   clipping at 100 %, and the clamp line for a stored value above 100.
+
+### Audio output bring-up/teardown order moved into the driver (2026-12-22, branch `feat/audio-backend-selector`)
+
+The MAX98357A bring-up/teardown sequence belongs with the driver that owns the
+part, not with `svc_audio`, so it now lives there. Additive only: every existing `HAL_Audio_*` symbol is
+unchanged (`audio_test.c` and `hal_audio_host_tests` still link them).
+
+- **`chronolink_hal/src/hal_audio_max98357a.c`** — new
+  `HAL_Audio_OutputStart()` (existing `HAL_Audio_AmpSetEnabled(true)` — which
+  blocks through the 10 ms tON guard — then existing `HAL_Audio_Init()`) and
+  `HAL_Audio_OutputStop()` (existing `amp_release()`, then existing
+  `HAL_Audio_Deinit()`). The reason is cited where it is enforced: tON
+  7-7.5 ms (datasheet EC table), so the amp is enabled and settled BEFORE the
+  first sample (its attack would otherwise be truncated), and the amp is off
+  before the clocks stop -- our conservative order; at our BCLK (1.4112 MHz)
+  the datasheet's click-and-pop section says clock/SD_MODE sequencing does not
+  affect click-and-pop ("clocks must not precede enable" is the 256 kHz BCLK
+  mode, which we do not use). A failed `Init` unwinds the amplifier inside the
+  driver. On a board with `PDL_PIN_AUDIO_SD_MODE < 0` (ES3C40P rig)
+  `OutputStart` fails `HAL_ERR_DEV` and does not touch I2S: that build has no
+  audio output path this backend can drive (the sentinel pin, the ES8311 codec
+  has no driver here, MCLK is not in the pin table), so `svc_audio` publishes
+  `EVENT_AUDIO_ERROR` (HAL_INIT) and skips the adhan exactly as before this PR.
+  **INTERIM** until `PDL_AUDIO_BACKEND_*` selects a backend per board — no
+  board `#if` added in `svc_audio`.
+- **`hil`** — `audio_api.h` / `audio_api.c` forward `audio_output_start()` /
+  `audio_output_stop()`.
+- **`svc_audio.c`** — the amp-enable + `audio_init()` pair and the amp-disable
+  + `audio_deinit()` pair are replaced by those two calls. Step 6b
+  (`audio_set_volume()`), `silence_flush()` and the `publish_error` stage/code
+  (`SVC_AUDIO_STAGE_HAL_INIT` / `SVC_AUDIO_ERR_INIT`) are unchanged; the two old
+  failure paths (3a' amp enable failed, 3a init failed) are one now, with the
+  amplifier unwound inside the driver and only `dec_close()` + `fclose()` left
+  for the service to run.
+- **Host suite `hal_audio_host_tests/`** — `make -C hal_audio_host_tests test`
+  -> **96 checks, 0 failures** (73 before). Three new tests, read off the
+  doubles' new call-order log: `test_output_start_amp_before_clocks()`,
+  `test_output_stop_amp_before_channel()`,
+  `test_rig_output_start_fails_without_output_path()` (the rig start is refused
+  `HAL_ERR_DEV` and the I2S/GPIO seam records no call at all).
+- **Pending bench:** the adhan still sounds (the host tests cover the order,
+  not the amplifier).
 
 ### Test Harness (v1)
 
@@ -4410,7 +4458,7 @@ this, and is it proven?"
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
-| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 73 checks); audible level at 100 / 50 / 0 % **pending bench** |
+| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 96 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
@@ -4528,7 +4576,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both return `HAL_ERR_DEV` and the PCM buffer comes back byte-identical: the rig has no amplifier strap (`PDL_PIN_AUDIO_SD_MODE = -1`) to derive a ceiling from. On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 73 checks; see the 2026-12-22 audio-HAL entry above) |
+| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both return `HAL_ERR_DEV` and the PCM buffer comes back byte-identical: the rig has no amplifier strap (`PDL_PIN_AUDIO_SD_MODE = -1`) to derive a ceiling from. On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 96 checks; see the 2026-12-22 audio-HAL entries above) |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |

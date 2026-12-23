@@ -17,7 +17,8 @@ channel select. The firmware now controls the amplifier: `pdl_board_init()` hold
 GPIO low for a silent boot,
 `HAL_Audio_AmpSetEnabled()` (HIL `audio_amp_set_enabled()`) releases shutdown
 per playback with the >= 10 ms tON guard, and `svc_audio` releases it on every
-exit path — so a playback owns **three** resources (decoder, amplifier, I2S),
+exit path — so a playback owned **three** resources (decoder, amplifier, I2S;
+since rev 7 the amplifier is part of the output pair, see the rev-7 note above),
 each released iff it was acquired (§4.5, §3.2 class 3a'). Idle current drops
 from 340-400 uA standby to 0.6 uA shutdown, and a silent adhan can no longer be
 caused by an amplifier that was never turned on without an `EVENT_AUDIO_ERROR`
@@ -35,7 +36,30 @@ and the HIL pass-through is `audio_set_volume()` / `audio_apply_volume()`.
 holds no Q15 constant and no per-sample multiply. A board with no amplifier
 strap (the ES3C40P rig, `PDL_PIN_AUDIO_SD_MODE = -1`) has no gain to derive a
 ceiling from, so both entry points stay honest `HAL_ERR_DEV` stubs and the PCM
-passes through untouched. Host-tested in `hal_audio_host_tests/` (73 checks).
+passes through untouched. Host-tested in `hal_audio_host_tests/` (96 checks).
+**Rev 7 — the output bring-up/teardown ORDER moved into the driver
+(2026-12-22).** `HAL_Audio_OutputStart()` (amplifier enable, blocking through
+the tON guard, then `HAL_Audio_Init()`) and `HAL_Audio_OutputStop()`
+(`amp_release()`, then `HAL_Audio_Deinit()`) now own the sequence below: the
+amplifier is enabled and tON (7-7.5 ms, datasheet EC table) waited out so it is
+fully out of shutdown before the first sample — otherwise the adhan's attack is
+truncated — and it is switched off before the clocks stop. That order is our
+(conservative) choice, not a hard datasheet sequencing rule: at our BCLK
+(1.4112 MHz) the datasheet's click-and-pop section says clock/SD_MODE
+sequencing does not affect click-and-pop, and "clocks must not precede enable"
+belongs to the 256 kHz BCLK mode, which this build does not use. HIL: `audio_output_start()` /
+`audio_output_stop()`. `svc_audio` calls that pair only — where the older rev-5
+text below still says `audio_amp_set_enabled(true)` then `audio_init()`, read
+the pair. A playback now owns two resources in `svc_audio` (decoder, output);
+the amplifier is part of the output pair and is unwound inside the driver when
+`Init` fails. The old classes 3a' and 3a are one path (`HAL_INIT`, `partial = 0`,
+decoder freed, no stop). A board with no `SD_MODE` (the ES3C40P rig) FAILS the
+start (`HAL_ERR_DEV`, logged) without touching I2S: such a board has no audio
+output path this backend can drive — `PDL_PIN_AUDIO_SD_MODE` is the sentinel
+`< 0`, the ES8311 codec it carries has no driver here and its MCLK is not in the
+pin table — so the adhan is skipped with `EVENT_AUDIO_ERROR` (HAL_INIT) exactly
+as before this PR. **INTERIM** until `PDL_AUDIO_BACKEND_*` selects a backend per
+board; `svc_audio` gets no board `#if`. Host order checks added (96 total).
 
 
 **Rev 4 (architect amendment v3) — decoder swap, no API change.** The decoder
@@ -227,7 +251,7 @@ HAL/HIL log line.
     A strap with no row fails to build (`#error` in `hal_audio_max98357a.c`), so the ceiling cannot drift from the fitted resistor. `floor()` because the limit is hard: the rounding error falls on the quiet side. `AUDIO_VOLUME_MAX_Q15` is that ceiling, so volume 100 is **not** digital full scale.
   - **Where the arithmetic lives (rev 6):** `HAL_Audio_SetVolume(percent)` clamps to 100 and stores `percent x AUDIO_VOLUME_MAX_Q15 / 100`; it is state only (no I2S call, valid before or after `HAL_Audio_Init()`) and `HAL_Audio_Init()` re-arms it to the ceiling so a playback never inherits the previous one's level. `HAL_Audio_ApplyVolume(pcm, samples)` scales **in place** — the caller's buffer is the only storage, so no buffer is added anywhere — as `((int32_t)sample * q15 + 16384) >> 15`. The `+16384` makes a sample and its negation differ by at most one count, and since the multiplier is always < 32768 no sample can leave `int16_t` range: no clamp and no branch per sample. HIL: `audio_set_volume()` / `audio_apply_volume()`. `svc_audio` calls the setter once per playback (step 6b of §4.1) and the applier once per decoded buffer, before `audio_play_pcm()`; it holds no Q15 constant and scales no sample itself.
   - **No volume path on a board with no amplifier (rev 6):** the ES3C40P rig has `PDL_PIN_AUDIO_SD_MODE = -1`, no strap and therefore no ceiling. Both entry points return `HAL_ERR_DEV` there (the honest-stub rule), `audio_apply_volume()` leaves the PCM byte-identical, and `svc_audio` logs one DEBUG note per playback and plays unattenuated — a capability fact, not a fault.
-  - **Host coverage:** `hal_audio_host_tests/` (73 checks) builds the real driver three times — shipped 12 dB, 15 dB through a force-included override of the one schematic fact, and the rig stub — and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments and the rig stub's byte-identical buffer.
+  - **Host coverage:** `hal_audio_host_tests/` (96 checks) builds the real driver three times — shipped 12 dB, 15 dB through a force-included override of the one schematic fact, and the rig stub — and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, the rig stub's byte-identical buffer, and (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, and the rig start fails with `HAL_ERR_DEV` without creating a channel or enabling a clock.
 - **Stereo (rev 3):** a stereo stream is **downmixed to mono by averaging L/R**
   before scaling, because the I2S channel is mono. Upload-time stereo
   rejection (§1.3) belongs to the deferred endpoint PR; until then a stereo
@@ -244,16 +268,16 @@ HAL/HIL log line.
 
 ### 3.2 Failure classes (B2, M3) — three classes, each handled distinctly
 
-Ordering matters for this table (rev 5): **fopen -> `MP3InitDecoder()` ->
-`audio_amp_set_enabled(true)` -> `audio_init()` -> first decode** (§4.1). Three
-resources are acquired, each released only if it was acquired. Class 1 happens
-before anything is acquired (so there is nothing to release and no event); a
-decoder-allocation failure happens before anything else (so there is no
-amplifier to shut down and no I2S to deinit); 3a' happens after the decoder and
-before any I2S (so there is no deinit, but the decoder is freed); classes 2x
-happen after init succeeded (so amplifier shutdown and deinit are mandatory);
-class 3a happens *because* init failed (so deinit is forbidden, while the
-amplifier and the decoder that WERE acquired are released).
+Ordering matters for this table (rev 7): **fopen -> `MP3InitDecoder()` ->
+`audio_output_start()` -> first decode** (§4.1). Two resources are acquired by
+`svc_audio` (decoder, output), each released only if it was acquired; the
+amplifier is inside the output pair and is unwound by the driver itself when
+`HAL_Audio_Init()` fails. Class 1 happens before anything is acquired (so there
+is nothing to release and no event); a decoder-allocation failure happens
+before anything else (so there is no output to stop); 3a'/3a are one path now:
+the start failed, the driver already released the amplifier, the decoder is
+freed and there is no stop; classes 2x happen after the start succeeded (so the
+stop is mandatory).
 
 | # | Condition | stage | partial | Event | Cleanup |
 |---|---|---|---|---|---|
@@ -264,13 +288,12 @@ amplifier and the decoder that WERE acquired are released).
 | 2a'' | **First decoded frame reports `samprate != 44100`** (rev 3) | DECODE | 0 | `EVENT_AUDIO_ERROR` + abort | deinit + free decoder. **No resampling** (D2) |
 | 2b | `fread()` fails / returns 0 **before the end of the asset** (`ferror()` set, FATFS / wear-leveling) | READ | 1 | `EVENT_AUDIO_ERROR` + abort | deinit |
 | 2c | **Bounded recovery exhausted** (8 consecutive non-productive decodes, or 64 KB scanned without a frame), a hard `MP3Decode()` error that does not resync, or a `samprate != 44100` frame mid-stream | DECODE | 1 | `EVENT_AUDIO_ERROR` + abort | deinit + free decoder |
-| 3a' | **`audio_amp_set_enabled(true)` returns false** (rev 5: SD_MODE GPIO could not be driven, or no firmware-controlled SD_MODE) | HAL_INIT | 0 | `EVENT_AUDIO_ERROR`, skip playback, remain idle | **NO deinit** (no channel was opened); the decoder WAS acquired, so `MP3FreeDecoder()` runs |
-| 3a | `audio_init()` returns false at playback request (HAL `HAL_Audio_Init()` failed) | HAL_INIT | 0 | `EVENT_AUDIO_ERROR`, skip playback, remain idle | **NO deinit** (init failed; nothing to deinit) — but the amplifier and the decoder WERE acquired, so `audio_amp_set_enabled(false)` then `MP3FreeDecoder()` run |
+| 3a' / 3a | **`audio_output_start()` returns false** (rev 7; formerly two rows — SD_MODE could not be driven, or `HAL_Audio_Init()` failed). A board with **no** SD_MODE (the ES3C40P rig) is the third cause: no audio output path this backend can drive, so the start fails `HAL_ERR_DEV` and I2S is never touched (INTERIM until `PDL_AUDIO_BACKEND_*`) | HAL_INIT | 0 | `EVENT_AUDIO_ERROR`, skip playback, remain idle | **NO stop** (the output never started; the driver already released the amplifier on an init failure); the decoder WAS acquired, so `MP3FreeDecoder()` runs |
 | 3b | `audio_play_pcm()` returns false (I2S write timeout / DMA stall) | HAL_WRITE | 1 if a buffer had already been written, else 0 | `EVENT_AUDIO_ERROR` + abort | deinit + free decoder |
 
 Rules that survive refactoring:
-- **Deinit is called if and only if init succeeded**, and always on the `svc_audio` task before returning to idle (§4.5, §5-I2). The tempting bug — deinit on a *failed* init (3a) — is explicitly forbidden; 3a' never reaches init at all.
-- **The amplifier is disabled if and only if this playback enabled it** (rev 5). Every class 2x / 3b path runs silence flush -> `audio_amp_set_enabled(false)` -> deinit -> free decoder; 3a runs amp disable -> free decoder, with no deinit; 3a' frees the decoder only, because the amp was never enabled.
+- **`audio_output_stop()` is called if and only if `audio_output_start()` succeeded** (rev 7), and always on the `svc_audio` task before returning to idle (§4.5, §5-I2). The tempting bug — deinit on a *failed* init — is explicitly forbidden, and `HAL_Audio_OutputStart()` upholds it: it unwinds the amplifier itself instead of leaving it on for a stop that must not run.
+- **The amplifier is disabled if and only if this playback enabled it** (rev 5). Inside the driver: `amp_release()` disables iff it enabled (`s_amp_enabled`). Every class 2x / 3b path runs silence flush -> `audio_output_stop()` (amp off, then the clocks) -> free decoder; the failed start frees the decoder only.
 - Class 2 and 3b: **no retry, no second file, no user toast.** Log ERROR, publish, abort, deinit, idle.
 - Class 1 emits no event; classes 2/3 always emit `EVENT_AUDIO_ERROR` with the stage/partial above.
 - **`partial` (exact meaning, rev 3):** `1` if and only if **at least one PCM
@@ -421,27 +444,29 @@ queue **it owns** (length 4); it never drains the kernel queue (M2).
 3. Resident decode buffers (first adhan only), then `MP3InitDecoder()` —
    classes 2a' / 1b. Nothing I2S-related has happened, so a failure here needs
    no deinit.
-4. **`audio_amp_set_enabled(true)` (rev 5)** — amplifier out of shutdown. SD_MODE
-   is GPIO2 on the final PCB, driven THROUGH R27 (56K 1%) into R15 (10 kR) to
-   GND on the amp side of R27 (R21 DNP): GPIO2 high = 0.46V typ = (L/2 + R/2)
-   summed mono, low = shutdown. That makes it a real resource, not a formality.
-   The HAL call blocks for the >= 10 ms tON guard, which is why it must happen
-   **before** any clock exists. Class **3a'** on
-   failure: no I2S channel is open, so there is nothing to deinit; the decoder
-   is freed.
-5. `audio_init()` — the **first** call that touches I2S. Class 3a on failure:
-   **no deinit**; the amplifier and the decoder are released, in that order.
-   **Volume (rev 6 — step 6b in `svc_audio.c`):** `audio_set_volume(volume)` is
-   called once, right after `audio_init()` succeeds and before the first
-   decode. A `false` return is **not** a failure class: it means this board has
-   no amplifier strap to derive a ceiling from (the ES3C40P rig), so the
-   samples pass through untouched and the only trace is a DEBUG line.
+4. **`audio_output_start()` (rev 7; rev 5 wrote this as `audio_amp_set_enabled(true)`
+   then `audio_init()`)** — amplifier out of shutdown, and only then the I2S
+   clocks. SD_MODE is GPIO2 on the final PCB, driven THROUGH R27 (56K 1%) into
+   R15 (10 kR) to GND on the amp side of R27 (R21 DNP): GPIO2 high = 0.46V typ
+   = (L/2 + R/2) summed mono, low = shutdown. The enable blocks for the
+   >= 10 ms tON guard, so the amplifier is fully out of shutdown before the
+   first sample — which is why the order lives in `HAL_Audio_OutputStart()`, not
+   here.
+   Class **3a' / 3a** on failure: no output was started (the driver already
+   released the amplifier), so there is nothing to stop; the decoder is freed.
+   A board with no SD_MODE (the ES3C40P rig) fails here too, and touches no I2S:
+   no audio output path (ES8311 driver absent, MCLK not in the pin table) —
+   INTERIM until `PDL_AUDIO_BACKEND_*`.
+5. **Volume (rev 6 — step 6b in `svc_audio.c`):** `audio_set_volume(volume)` is
+   called once, right after the output is up and before the first decode. A
+   `false` return is **not** a failure class: it means this board has no
+   amplifier strap to derive a ceiling from (the ES3C40P rig), so the samples
+   pass through untouched and the only trace is a DEBUG line.
 6. First decode and the `samprate == 44100` check: classes 2a / 2a''. From this
-   point the amplifier disable, the deinit and the decoder free are mandatory
-   on every exit.
+   point `audio_output_stop()` and the decoder free are mandatory on every exit.
 7. `EVENT_AUDIO_STARTED`, then the decode/write loop.
-8. Silence flush, then `audio_amp_set_enabled(false)`, then `audio_deinit()` on
-   this task, then `MP3FreeDecoder()`, then `fclose()`.
+8. Silence flush, then `audio_output_stop()` (amplifier into shutdown, then
+   `audio_deinit()`) on this task, then `MP3FreeDecoder()`, then `fclose()`.
 9. `EVENT_AUDIO_COMPLETED` on a normal end (an error path published
    `EVENT_AUDIO_ERROR` at the failing step, before this shutdown sequence).
 
@@ -452,10 +477,10 @@ invariant forbids. That call is removed from
 first adhan and `"deinitialized"` after it. Nothing else in the boot path
 depended on audio being up; `docs/boot.md` is updated in the same PR.
 
-**Call path (rev 3, extended rev 5 and rev 6):** the service calls
-`audio_amp_set_enabled()`, `audio_init()`, `audio_set_volume()` (once per
-playback), `audio_apply_volume()` (per decoded buffer), `audio_play_pcm()` and
-`audio_deinit()` from the HIL adapter
+**Call path (rev 3, extended rev 5, rev 6 and rev 7):** the service calls
+`audio_output_start()`, `audio_set_volume()` (once per playback),
+`audio_apply_volume()` (per decoded buffer), `audio_play_pcm()` and
+`audio_output_stop()` from the HIL adapter
 (`components/hil/audio_api.c`), not `HAL_Audio_*` directly, per
 `docs/Architecture.md` §2 rule 2 and `.clinerules`
 ("services use HIL, not HAL"). The HIL is a `bool`-returning pass-through, so
@@ -533,20 +558,22 @@ return paths that have not passed `audio_init()`, and they are the only ones
 that skip deinit. Every path after step 5 of §4.1 deinits exactly once, on that
 task, before the next `xQueueReceive()`.
 
-**Three resources, three pairs (rev 5).** Each resource is acquired per playback
-and released if and only if it was acquired, on the `svc_audio` task, before
-idle:
+**Three pairs, two of them inside one driver call (rev 7).** Each resource is
+acquired per playback and released if and only if it was acquired, on the
+`svc_audio` task, before idle:
 
 | Resource | Acquire | Release | Failure that skips the release |
 |---|---|---|---|
 | decoder | `MP3InitDecoder()` non-NULL | `MP3FreeDecoder()` | allocation failure — nothing acquired |
-| amplifier | `audio_amp_set_enabled(true)` | `audio_amp_set_enabled(false)` | 3a' / 3a — released, not leaked |
-| I2S | `audio_init()` | `audio_deinit()` | 3a / 3a' — init never ran, no deinit |
+| amplifier | `HAL_Audio_AmpSetEnabled(true)` inside `audio_output_start()` | `amp_release()` inside `audio_output_stop()` | start failed — unwound by the driver, not leaked |
+| I2S | `HAL_Audio_Init()` inside `audio_output_start()` | `HAL_Audio_Deinit()` inside `audio_output_stop()` | start failed — init never ran, no stop |
 
-That is why 3a (init failed) frees the decoder **and** shuts the amplifier down
-while skipping the deinit, why 3a' (amp enable failed) frees the decoder only,
-and why a decoder-allocation failure frees nothing and never turns the amplifier
-on. The amplifier is its own resource because SD_MODE is GPIO2 (final PCB,
+The service holds one pair for the output (`audio_output_start()` /
+`audio_output_stop()`) and one for the decoder; the amplifier's own pair lives
+inside the driver, which is why a failed start frees the decoder only and needs
+no stop, and why a decoder-allocation failure frees nothing and never turns the
+amplifier on. The amplifier is still its own resource because SD_MODE is GPIO2
+(final PCB,
 driven through R27 56K 1% into R15 10 kR to GND on the amp side of R27, R21
 DNP; high = 0.46V typ = (L/2 + R/2) summed mono, low = shutdown): leaving it
 enabled burns 340-400 uA standby instead of 0.6 uA,
@@ -564,8 +591,9 @@ also why the deinit-order hazard in §7 is tolerable (the amplifier's own
 suppression is sequencing-independent — §7.1 f). A failed flush write is
 logged and does not stop the shutdown.
 
-**Then the amplifier, then the clocks (rev 5).** The shutdown order is silence
-flush -> `audio_amp_set_enabled(false)` -> `audio_deinit()`. Driving SD_MODE low
+**Then the amplifier, then the clocks (rev 5; owned by the driver since rev 7).**
+The shutdown order is silence flush -> `audio_output_stop()` (SD_MODE low, then
+`audio_deinit()`). Driving SD_MODE low
 while the clocks are still running and SDIN is already zero is the datasheet's
 ramp-down order, and it is what actually silences the device now that SD_MODE is
 under firmware control: 0.6 uA shutdown instead of 340-400 uA standby. A failed
@@ -622,11 +650,14 @@ recollection, then delete this paragraph.
 
 ### 7.1 Hardware notes (AM4)
 
-**(a) Shutdown order — do not remove LRCLK while BCLK is present.** The HAL's
+**(a) Shutdown order — do not remove LRCLK while BCLK is present.** A
+preference rule at our clock rate (see (f)), kept as the conservative order.
+The HAL's
 `HAL_Audio_Deinit()` disables and deletes the I2S channel, which stops both
 clocks together. Since rev 5 the order is: silence flush (§4.5) so SDIN is
-already zero, then `audio_amp_set_enabled(false)` so the amplifier is in
-shutdown while the clocks are still running, then the channel delete. The
+already zero, then `audio_output_stop()` puts the amplifier in shutdown
+(`amp_release()` -> SD_MODE low) while the clocks are still running, then the
+channel delete — the order `HAL_Audio_OutputStop()` enforces since rev 7. The
 architect amendment also cites 100 K pull-downs **R24/R25 on I2S_BCLK /
 I2S_LRCK** — those designators do not appear anywhere in this repository, so
 treat them as **unverified** until checked against the schematic. What the tree
@@ -637,13 +668,20 @@ node to GND, on the amplifier side of R27** (R21 DNP): GPIO2 high = 0.46V typ
 power-on default when GPIO2 is not driven. SD_MODE gating — deferred to the
 jamat-alert PR in rev 4 — is implemented in rev 5.
 
-**(b) MAX98357A tON is 7–7.5 ms.** SD_MODE gating therefore waits **at least
-10 ms** after releasing shutdown before starting BCLK/LRCLK, or the first
-milliseconds of audio are lost. Implemented as
+**(b) MAX98357A tON is 7–7.5 ms (datasheet EC table).** SD_MODE gating
+therefore waits **at least 10 ms** after releasing shutdown before the first
+sample: before that the amplifier is not fully out of shutdown and the adhan's
+attack is truncated. Implemented as
 `HAL_AUDIO_AMP_TON_GUARD_MS` inside `HAL_Audio_AmpSetEnabled(true)`, i.e. the
 wait happens before any channel exists and is paid once per playback (the call
 is idempotent, so `HAL_Audio_Init()`'s internal enable does not add a second
-wait).
+wait). Since rev 7 the sequence that applies it is `HAL_Audio_OutputStart()` —
+amplifier enable, then `HAL_Audio_Init()` — so no caller can put a sample in
+front of an amplifier that is still waking up. The wait is our choice, not a
+hard datasheet sequencing rule: at our BCLK (1.4112 MHz) the datasheet's
+click-and-pop section says clock/SD_MODE sequencing does not affect
+click-and-pop, and "clocks must not precede enable" belongs to the 256 kHz BCLK
+mode, which this build does not use.
 
 **(c) BCLK stop puts the amp into automatic standby** with high-Z outputs, so
 there is no idle hiss by construction — a property of the lazy init/deinit
@@ -695,13 +733,18 @@ Consequences, now implemented rather than planned:
   amplifier in shutdown is silence), and `HAL_Audio_Deinit()` releases it if and
   only if this driver enabled it — on both of its exit paths, including the idle
   one, so a failed init cannot leave the amplifier running.
-- The >= 10 ms tON guard lives inside the enable call (see b), so it is
-  impossible to start BCLK/LRCLK inside the amplifier's wake-up.
+- The >= 10 ms tON guard lives inside the enable call (see b), so no sample
+  reaches the amplifier before it is fully out of shutdown: the adhan's attack
+  is intact.
 - The remaining failure mode is reported, not silent: if the GPIO cannot be
-  driven, `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV`, `svc_audio`
-  publishes `EVENT_AUDIO_ERROR` (stage=HAL_INIT, class 3a') and skips the
-  playback rather than playing into a shutdown amplifier. A silent adhan with a
-  clean log can no longer be mistaken for a decoder fault.
+  driven, `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV`,
+  `HAL_Audio_OutputStart()` fails the start, `svc_audio` publishes
+  `EVENT_AUDIO_ERROR` (stage=HAL_INIT, class 3a'/3a) and skips the playback
+  rather than playing into a shutdown amplifier. A silent adhan with a clean log
+  can no longer be mistaken for a decoder fault. A board with **no** SD_MODE pin
+  (the ES3C40P rig) fails here too, with its own reason — no audio output path
+  (ES8311 driver absent, MCLK not in the pin table) — and I2S untouched; that is
+  INTERIM until `PDL_AUDIO_BACKEND_*` lands.
 
 **Level consequence (corrected — conditional).** GPIO2 high through the R27/R15
 divider puts 0.46V typ on SD_MODE, which is the amplifier's **(L/2 + R/2)**
@@ -735,7 +778,7 @@ Build:
 - [ ] **Payload size check:** `_Static_assert(sizeof(payload) <= sizeof(event_t.data))` for **each of the two** audio payloads, plus the exact-size asserts (`== 16`, `== 8`); build passes. (Rev 3: two structs, three events — the earlier "three audio payloads" counted events.)
 - [ ] **Two-payload check (rev 3):** `audio_play_payload_t` is shared by `EVENT_AUDIO_STARTED` and `EVENT_AUDIO_COMPLETED`; no third struct exists.
 - [ ] `HAL_Init()` logs no `MAX98357A I2S ready` at boot; the line appears at the first adhan.
-- [ ] `make -C hal_audio_host_tests test` -> **73 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB, ES3C40P rig); CI job `hal-audio-host-tests`.
+- [ ] `make -C hal_audio_host_tests test` -> **96 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB, ES3C40P rig; includes the rev-7 output-order checks and the rig start refusal); CI job `hal-audio-host-tests`.
 
 Hardware:
 - [ ] **SD_MODE (GPIO2) level checked FIRST (§7.1 e):** with the device idle
@@ -745,15 +788,16 @@ Hardware:
 - [ ] **Amplifier back in shutdown afterwards:** the log shows `SD_MODE GPIO2
       low -- amplifier in shutdown` and GPIO2 is 0 V once the playback ends.
 - [ ] **tON guard honoured:** the first PCM reaches the amplifier no sooner than
-      ~10 ms after GPIO2 goes high (scope SD_MODE + BCLK; the enable call
-      blocks for the guard, so no clock edge can fall inside it).
+      ~10 ms after GPIO2 goes high (scope SD_MODE + SDIN; the enable call
+      blocks for the guard, so no sample can reach the amp inside it and the
+      adhan's attack is intact).
 - [ ] **No boot click:** power-cycle with the volume up — no pop at reset, with
       or without the SD card inserted.
 - [ ] OFF→FULL mid-day: next adhan heard (I1).
 - [ ] Volume change mid-day applied at next playback; **no** mid-playback effect (H3).
 - [ ] **Volume 100 % is the ceiling, not digital full scale (rev 6):** the log shows `software volume 100 % -> Q15 19074 of ceiling 19074` on the shipped V4 board and the adhan is audible with no clipping. 50 % logs Q15 **9537** and is audibly about 6 dB quieter; 0 % is digital silence (the playback still completes normally).
 - [ ] **Clamp above 100 (rev 6):** a stored `adhan_volume` of 255 logs `software volume 100 % -> Q15 19074 of ceiling 19074` -- clamped, never louder.
-- [ ] **Rig, no amplifier strap (rev 6):** on the ES3C40P rig the DEBUG line `adhan_volume N has no effect on this board (no volume path)` appears and the PCM plays unattenuated.
+- [ ] **Rig, no amplifier strap (rev 6; superseded by rev 7):** `HAL_Audio_SetVolume()` / `ApplyVolume()` are still `HAL_ERR_DEV` on the ES3C40P rig and `audio_set_volume()` still logs `adhan_volume N has no effect on this board (no volume path)`, but since rev 7 the rig never reaches step 6b: `audio_output_start()` fails `HAL_ERR_DEV` (no audio output path, INTERIM until `PDL_AUDIO_BACKEND_*`) and the adhan is skipped with `EVENT_AUDIO_ERROR` (HAL_INIT).
 - [ ] SHORT ≤10 s; shorter asset plays whole; 10 s asset SHORT==FULL (M1).
 - [ ] Duplicate adhan: log + drop, no stop, no second playback.
 - [ ] Mono stream is audible and the I2S slot occupancy matches AM3 as corrected (§4.1: S3 TX duplicates mono into both slots).

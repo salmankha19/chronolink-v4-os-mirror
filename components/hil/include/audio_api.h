@@ -55,8 +55,34 @@ bool audio_apply_volume(int16_t *pcm, size_t samples);
  * adhan would be silent.
  *
  * Only svc_audio calls this, and it disables the amplifier iff it enabled it
- * (the third resource pair, alongside decoder and I2S). */
+ * (the third resource pair, alongside decoder and I2S). Since the
+ * OutputStart/OutputStop pair below exists, svc_audio no longer sequences
+ * this call itself -- it uses audio_output_start() / audio_output_stop(),
+ * which own the amplifier-before-clocks order. */
 bool audio_amp_set_enabled(bool en);
+
+/* Output bring-up and teardown ORDER. MAX98357A tON is 7-7.5 ms (datasheet EC
+   table), so the amplifier is enabled and settled before the first sample: it
+   comes out of shutdown BEFORE any BCLK edge exists, and goes back into
+   shutdown BEFORE the clocks stop. That order lives in the driver, not in a
+   service: svc_audio calls these two once per playback instead of sequencing
+   audio_amp_set_enabled() with audio_init() / audio_deinit(). Neither writes a
+   sample -- the caller's silence flush stays where it is, ahead of
+   audio_output_stop().
+
+   audio_output_start() returns false when the output could not be started:
+   the amplifier could not be enabled (nothing was started), I2S could not come
+   up (the driver has already released the amplifier), or this board has NO
+   audio output path at all (PDL_PIN_AUDIO_SD_MODE sentinel < 0, the ES3C40P
+   rig: no amplifier gate, the ES8311 codec has no driver here and no MCLK in
+   the pin table) -- logged, nothing started, I2S untouched. INTERIM until
+   PDL_AUDIO_BACKEND_* selects a per-board backend; the caller needs no #if.
+
+   audio_output_stop() returns false when either step reported a failure (the
+   amplifier release is the status returned when both did); both steps always
+   ran. */
+bool audio_output_start(void);
+bool audio_output_stop(void);
 bool audio_is_playing(void);
 
 #ifdef __cplusplus

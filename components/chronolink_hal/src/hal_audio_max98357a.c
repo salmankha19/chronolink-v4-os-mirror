@@ -37,9 +37,13 @@ static const char *TAG = "HAL_AUDIO";
    branch never compiled in. The 26/25/27 values did not match this
    PCB anyway. Removed in PR 3. */
 
-/* MAX98357A tON is 7-7.5 ms (datasheet). Releasing shutdown and starting
-   BCLK inside that window loses the first milliseconds of the adhan, so
-   HAL_Audio_AmpSetEnabled(true) waits this long before returning. */
+/* MAX98357A tON is 7-7.5 ms (datasheet EC table). HAL_Audio_AmpSetEnabled(true)
+   waits this long after releasing shutdown so the amplifier is fully out of
+   shutdown before the first sample reaches it; otherwise the first
+   milliseconds of the adhan -- its attack -- are truncated. The wait is our
+   choice, not a hard datasheet sequencing rule: see the output-lifecycle
+   comment below (clock/SD_MODE sequencing is click-and-pop relevant only at
+   the 256 kHz BCLK mode, which this build does not use). */
 #define HAL_AUDIO_AMP_TON_GUARD_MS  10
 
 static i2s_chan_handle_t s_tx_chan = NULL;
@@ -117,8 +121,8 @@ hal_status_t HAL_Audio_AmpSetEnabled(bool en)
 {
 #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
     /* Idempotent, and deliberately does NOT restart the tON guard: a second
-       enable (svc_audio's explicit call followed by HAL_Audio_Init()'s
-       internal one) must not add another 10 ms. */
+       enable (HAL_Audio_OutputStart()'s explicit call followed by
+       HAL_Audio_Init()'s internal one) must not add another 10 ms. */
     if (en == s_amp_enabled) {
         return HAL_OK;
     }
@@ -154,9 +158,10 @@ hal_status_t HAL_Audio_AmpSetEnabled(bool en)
     s_amp_enabled = en;
 
     if (en) {
-        /* The pin is high now; the amplifier needs tON before it will accept
-           data. This runs before any I2S channel exists, on the caller's
-           task (svc_audio's), so the wait costs a delay, not a stall. */
+        /* The pin is high now; wait tON out so the amplifier is fully out of
+           shutdown before the caller puts a sample in front of it. This runs
+           before any I2S channel exists, on the caller's task (svc_audio's),
+           so the wait costs a delay, not a stall. */
         TickType_t guard = pdMS_TO_TICKS(HAL_AUDIO_AMP_TON_GUARD_MS);
         if (guard == 0) {
             guard = 1;   /* tick rate too coarse to express 10 ms */
@@ -212,8 +217,9 @@ hal_status_t HAL_Audio_Init(void)
     /* Amplifier first, and before any channel exists: an I2S channel with the
        amplifier in shutdown is silence, so Init is not "ready" until the amp
        is out of shutdown. The >= 10 ms tON wait happens inside the setter,
-       i.e. still before the first BCLK edge. Idempotent, so svc_audio's
-       explicit enable just before this call is normally a no-op. */
+       i.e. still before the first sample can be played. Idempotent, so
+       HAL_Audio_OutputStart()'s explicit enable just before this call is
+       normally a no-op. */
     #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
         hal_status_t amp_status = HAL_Audio_AmpSetEnabled(true);
         if (amp_status != HAL_OK) {
@@ -325,9 +331,10 @@ hal_status_t HAL_Audio_Deinit(void)
     }
 
     /* Clocks are gone (or were never up). Put the amplifier back into
-       shutdown. svc_audio normally does this itself, right after the silence
-       flush and before this call, so the usual outcome here is a no-op; the
-       call is what keeps the invariant true for any other caller. */
+       shutdown. HAL_Audio_OutputStop() does this itself, before this call, so
+       the usual outcome here is a no-op; the call is what keeps the invariant
+       true for any other caller -- and it is where a failed amp_release() in
+       OutputStop() is retried. */
     hal_status_t amp_status = amp_release();
     if (amp_status != HAL_OK && status == HAL_OK) {
         status = amp_status;
@@ -337,6 +344,115 @@ hal_status_t HAL_Audio_Deinit(void)
     s_stop_requested = false;
     ESP_LOGI(TAG, "MAX98357A I2S deinitialized");
     return status;
+}
+
+/* ---------------------------------------------------------------------------
+ * Output lifecycle -- the bring-up and teardown ORDER, owned here.
+ *
+ * MAX98357A tON is 7-7.5 ms (datasheet EC table: SD_MODE low -> high to the
+ * part accepting data). We enable the amplifier first and wait tON out
+ * (HAL_Audio_AmpSetEnabled(true) blocks through HAL_AUDIO_AMP_TON_GUARD_MS,
+ * 10 ms) so the amplifier is fully out of shutdown before the first sample is
+ * played; inside that window the adhan's attack is truncated. That is why the
+ * order is enable -> wait -> clocks, and why it lives with the part's driver:
+ * no service can get it wrong.
+ *
+ * It is NOT a hard datasheet sequencing rule at our clock rate. The datasheet's
+ * click-and-pop section says that at our BCLK (1.4112 MHz = 44.1 kHz x 32)
+ * clock/SD_MODE sequencing does not affect click-and-pop; the "clocks must not
+ * precede enable" rule belongs to the 256 kHz BCLK mode, which this build does
+ * not use. The teardown order (amplifier off, then the clocks) is kept as the
+ * conservative counterpart of the same habit, not because removing LRCLK while
+ * BCLK runs would corrupt the output at this rate -- HAL_Audio_Deinit() stops
+ * both clocks together through i2s_channel_disable() in any case.
+ *
+ * Neither function writes a sample. The part has no hardware volume ramp-down,
+ * so the caller ramps SDIN to zero first (svc_audio's silence_flush(), AMEND-2)
+ * before HAL_Audio_OutputStop().
+ *
+ * A board with no firmware-controlled SD_MODE (PDL_PIN_AUDIO_SD_MODE sentinel
+ * < 0) is not a board with an unavailable amplifier but a board with no output
+ * path this backend can drive (ES8311 codec: no driver, no MCLK in the pin
+ * table), so HAL_Audio_OutputStart() fails there without touching I2S.
+ * INTERIM until PDL_AUDIO_BACKEND_* selects a backend per board.
+ * ------------------------------------------------------------------------- */
+
+hal_status_t HAL_Audio_OutputStart(void)
+{
+#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
+    /* (1) Amplifier out of shutdown FIRST: this is the call that pays the tON
+       guard, and no I2S channel exists yet, so the amplifier is fully out of
+       shutdown before the first sample can reach it (our order by choice --
+       see the comment above). Nothing has been acquired at this point, so a
+       failure returns with nothing to unwind. */
+    hal_status_t amp_status = HAL_Audio_AmpSetEnabled(true);
+    if (amp_status != HAL_OK) {
+        ESP_LOGE(TAG, "output start: amplifier enable failed (%d) -- I2S not started",
+                 (int)amp_status);
+        return amp_status;
+    }
+#else
+    /* INTERIM, until PDL_AUDIO_BACKEND_* lands: this build has no audio OUTPUT
+       PATH at all, which is a stronger statement than "no amplifier gate".
+       PDL_PIN_AUDIO_SD_MODE is the sentinel (< 0), and the part this board
+       actually carries -- an ES8311 codec -- has no driver here and no MCLK in
+       the pin table, so there is no configuration I2S could be brought up
+       into. Failing the start is the honest answer, and it restores the
+       pre-refactor outcome: svc_audio publishes EVENT_AUDIO_ERROR
+       (stage=HAL_INIT) and skips the adhan instead of decoding a whole file
+       into an unconfigured codec. The decision belongs to the backend, so
+       svc_audio gets NO board #if for it. Nothing was acquired here, so there
+       is nothing to unwind and I2S is never touched. */
+    ESP_LOGW(TAG, "output start: no audio output path on this board (SD_MODE "
+                  "sentinel %d; ES8311 codec driver not present, MCLK not in the "
+                  "pin table) -- output not started, INTERIM until "
+                  "PDL_AUDIO_BACKEND_* lands",
+             (int)PDL_PIN_AUDIO_SD_MODE);
+    return HAL_ERR_DEV;
+#endif
+
+    /* (2) Clocks, only now. HAL_Audio_Init() enables the amplifier internally
+       too; that call is idempotent and does not pay the tON guard a second
+       time (see HAL_Audio_AmpSetEnabled). */
+    hal_status_t io_status = HAL_Audio_Init();
+    if (io_status != HAL_OK) {
+        /* Unwind what this function acquired. amp_release() disables the
+           amplifier iff this driver enabled it and is a HAL_OK no-op on a
+           board with no SD_MODE pin, so one call serves both builds. */
+        hal_status_t rel = amp_release();
+        if (rel != HAL_OK) {
+            ESP_LOGW(TAG, "output start: amplifier release after a failed I2S "
+                          "init returned %d -- HAL_Audio_Deinit() retries it",
+                     (int)rel);
+        }
+        return io_status;
+    }
+    return HAL_OK;
+}
+
+hal_status_t HAL_Audio_OutputStop(void)
+{
+    /* (1) Amplifier into shutdown first: 0.6 uA instead of 340-400 uA standby,
+       and a live output stage cannot mask a later I2S fault. amp_release()
+       disables iff this driver enabled it and is a no-op without SD_MODE. */
+    hal_status_t amp_status = amp_release();
+    if (amp_status != HAL_OK) {
+        ESP_LOGW(TAG, "output stop: amplifier shutdown failed (%d)", (int)amp_status);
+    }
+
+    /* (2) Clocks next, and unconditionally: BCLK/LRCLK must still stop when (1)
+       failed, and HAL_Audio_Deinit() is also what retries the amplifier
+       release. */
+    hal_status_t io_status = HAL_Audio_Deinit();
+    if (io_status != HAL_OK) {
+        ESP_LOGW(TAG, "output stop: I2S deinit failed (%d) -- Init refuses to "
+                      "run until a retry succeeds", (int)io_status);
+    }
+
+    /* The amplifier failure is reported first: an amp left out of shutdown is
+       a 340-400 uA standby drain plus a live output stage into the next
+       playback, while a retained channel only blocks the next start (loudly). */
+    return (amp_status != HAL_OK) ? amp_status : io_status;
 }
 
 hal_status_t HAL_Audio_Play(const int16_t *pcm, size_t samples)

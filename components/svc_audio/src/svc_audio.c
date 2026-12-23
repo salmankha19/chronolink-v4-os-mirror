@@ -10,41 +10,43 @@
  *   2. fopen(asset)      -> class 1 failure: log + skip, NO event
  *   3. decode buffers    -> resident, allocated on the first adhan
  *   4. dec_open()        -> failure: ERROR(DECODE,0); nothing else acquired
- *   5. amp enable        -> failure: ERROR(HAL_INIT,0), NO deinit (class 3a')
- *   6. audio_init()      -> class 3a failure: ERROR(HAL_INIT,0), NO deinit
+ *   5. audio_output_start() -> amplifier enable then I2S (the driver owns the
+ *                            MAX98357A order); false = amplifier enable or I2S
+ *                            init failed -> ERROR(HAL_INIT,0), NO stop
+ *                            (class 3a'/3a; the driver unwound the amplifier)
  *   6b. audio_set_volume() -> once per playback; false means this board has
  *                            no volume path (a DEBUG note, not a failure)
- *   7. first frame       -> class 2a/2a'' failure: ERROR(DECODE,0), deinit
+ *   7. first frame       -> class 2a/2a'' failure: ERROR(DECODE,0), stop
  *   8. EVENT_AUDIO_STARTED, immediately before the first PCM write
  *   9. find-sync -> decode -> downmix -> audio_apply_volume()
  *                                              -> audio_play_pcm()
- *  10. silence flush -> amp disable -> audio_deinit() -> dec_close() -> fclose()
+ *  10. silence flush -> audio_output_stop() -> dec_close() -> fclose()
  *  11. EVENT_AUDIO_COMPLETED on a normal end
  *
- * THREE resources are acquired, and each is released if and only if it was
- * acquired:
+ * TWO resources are acquired by this file, and each is released if and only if
+ * it was acquired:
  *
- *   decoder   MP3InitDecoder()             -> MP3FreeDecoder()     step 4
- *   amplifier audio_amp_set_enabled(true)  -> ...(false)           step 5
- *   I2S       audio_init()                 -> audio_deinit()       step 6
+ *   decoder   MP3InitDecoder()      -> MP3FreeDecoder()    step 4
+ *   output    audio_output_start()  -> audio_output_stop() step 5
  *
- * The amplifier is a resource in its own right. SD_MODE is GPIO2 on the final
- * PCB, driving the pin through R27 (56K 1%) into R15 (10 kR) to GND on the amp
- * side of R27 (R21 DNP): GPIO2 high = 0.46V typ = (L/2 + R/2) summed mono,
- * GPIO2 low = shutdown. So an amplifier left on after a playback
- * burns the 340-400 uA standby current instead of 0.6 uA. It is enabled BEFORE
- * audio_init() because Init is what starts BCLK/LRCLK, and the HAL blocks
- * inside the enable call for the >= 10 ms tON guard -- so no clock edge can
- * land inside the amplifier's wake-up (MAX98357A tON is 7-7.5 ms). It is
- * disabled only after the silence flush has already put zeros on SDIN, and
- * only if this playback enabled it (amp_acquired).
+ * The amplifier (MAX98357A SD_MODE, GPIO2 on the final PCB, through R27 56K 1%
+ * into R15 10 kR to GND on the amp side of R27, R21 DNP) is part of that
+ * output pair and is NOT sequenced here. Its order lives in the HAL
+ * (HAL_Audio_OutputStart() / HAL_Audio_OutputStop()): SD_MODE goes high and
+ * settles for tON (7-7.5 ms, datasheet EC table) before the first sample, so
+ * the adhan's attack is not truncated, and goes low while SDIN is zero and
+ * before the clocks stop. Those two also unwind the amplifier themselves when
+ * I2S cannot come up, and on a board with no SD_MODE (the ES3C40P rig, no
+ * audio output path this backend can drive: ES8311 driver absent, MCLK not in
+ * the pin table) fail the start without touching I2S -- INTERIM until
+ * PDL_AUDIO_BACKEND_* lands, and the reason this file needs no board #if.
+ * Left on, an amplifier burns 340-400 uA standby instead of 0.6 uA.
  *
- * Deinit on a failed init is explicitly forbidden (section 4.5) -- that is the
- * bug this file exists to not have. 3a and 3a' are the only two paths that
- * skip the deinit, and both still release everything acquired before them:
- * 3a' frees the decoder, 3a releases the amplifier and the decoder. Freeing a
- * decoder that was never opened, or leaving the amplifier enabled after a
- * failed init, is the same mistake one layer down.
+ * Deinit on a failed start is explicitly forbidden (section 4.5) -- that is
+ * the bug this file exists to not have. A failed start is the one path that
+ * skips the stop, and it still releases everything it acquired: the decoder.
+ * Freeing a decoder that was never opened, or leaving the amplifier enabled
+ * after a failed init, is the same mistake one layer down.
  *
  * Services reach audio through the HIL adapter (components/hil/audio_api.c),
  * not the HAL directly, per docs/Architecture.md section 2 rule 2 and
@@ -59,7 +61,7 @@
  */
 #include "svc_audio.h"
 
-#include "audio_api.h"   /* HIL: audio_init / audio_set_volume / audio_apply_volume / audio_play_pcm / audio_deinit */
+#include "audio_api.h"   /* HIL: audio_output_start / audio_output_stop / audio_set_volume / audio_apply_volume / audio_play_pcm */
 #include "svc_config.h"  /* svc_config_get, svc_config_adhan_mode_t          */
 #include "event_bus.h"   /* EVENT_AUDIO_*, payload structs                   */
 #include "time_events.h" /* prayer_time_event_t, PRAYER_KIND_ADHAN           */
@@ -144,7 +146,7 @@ static const char *TAG = "svc_audio";
 #define AUDIO_RESYNC_ATTEMPTS 8
 #define AUDIO_RESYNC_BYTES    65536
 
-/* Silence flush before audio_deinit() (design AMEND-2). Two full HAL DMA
+/* Silence flush before audio_output_stop() (design AMEND-2). Two full HAL DMA
    chunks of digital zeros; HAL_AUDIO_CHUNK_SAMPLES in
    chronolink_hal/src/hal_audio_max98357a.c is 1024 samples, so
    2 x 1024 satisfies "at least two full chunks" without this service having
@@ -685,8 +687,8 @@ static bool stream_playback(FILE *f, audio_decode_ctx_t *ctx, HMP3Decoder dec,
 /* AMEND-2: ramp SDIN to zero before the amplifier is powered down. Writes two
    full HAL DMA chunks of digital zeros. Reuses the resident PCM buffer, so
    nothing large touches the task stack, and a failed write is only logged:
-   the deinit that follows is what actually silences the amp. Only ever called
-   after audio_init() succeeded, so ctx is non-NULL by construction. */
+   the stop that follows is what actually silences the amp. Only ever called
+   after audio_output_start() succeeded, so ctx is non-NULL by construction. */
 static void silence_flush(audio_decode_ctx_t *ctx)
 {
     int i;
@@ -700,9 +702,10 @@ static void silence_flush(audio_decode_ctx_t *ctx)
     }
 }
 
-/* One adhan request, start to finish. The I2S lifecycle and the decoder
-   lifecycle both live entirely inside this function, so no other task can
-   ever race a deinit against a write (design section 5-I2). */
+/* One adhan request, start to finish. The output lifecycle (one
+   audio_output_start() / audio_output_stop() pair) and the decoder lifecycle
+   both live entirely inside this function, so no other task can ever race a
+   stop against a write (design section 5-I2). */
 static void play_adhan(const prayer_time_event_t *req)
 {
     svc_config_t cfg;
@@ -714,7 +717,6 @@ static void play_adhan(const prayer_time_event_t *req)
     uint32_t heap_before;
     uint32_t heap_after;
     bool completed;
-    bool amp_acquired = false;
 
     /* (1) Config is read LIVE, once per playback: adhan_mode every time
        (I1 -- a mosque flipping OFF -> FULL must hear the next adhan) and
@@ -781,36 +783,21 @@ static void play_adhan(const prayer_time_event_t *req)
              (unsigned)heap_before, (unsigned)heap_after,
              (int)((int32_t)heap_before - (int32_t)heap_after));
 
-    /* (5) Amplifier out of shutdown, BEFORE the clocks exist. The HAL does not
-       return until the >= 10 ms tON guard has elapsed, so the first BCLK edge
-       cannot fall inside the amplifier's wake-up. A failure here is class 3a'
-       -- the decoder is already acquired and must be released, but no I2S
-       channel exists, so there is nothing to deinit. */
-    if (!audio_amp_set_enabled(true)) {
-        /* On this board SD_MODE is GPIO2 with only a pull-down behind it, so
-           an amplifier that cannot be enabled means a silent adhan. Report it
-           instead of playing into a shutdown output stage. */
-        ESP_LOGE(TAG, "amplifier enable failed -- adhan skipped, I2S stays down");
+    /* (5)-(6) Output up: amplifier out of shutdown (blocking through the tON
+       guard) and THEN the I2S clocks, on this task, for this playback. That
+       order is the MAX98357A's, not this service's: it lives in
+       HAL_Audio_OutputStart() (audio_output_start()), which also unwinds the
+       amplifier itself if I2S cannot come up -- so the two old failure paths
+       (3a' amplifier enable failed, 3a init failed) are one here, and a board
+       with no audio output path at all (the ES3C40P rig, INTERIM until
+       PDL_AUDIO_BACKEND_* lands) fails here too instead of decoding into an
+       unconfigured codec -- no board #if on this side. A failure is class
+       3a'/3a: the decoder is already acquired and must be released; the output
+       was unwound by the driver, so there is nothing to stop. */
+    if (!audio_output_start()) {
+        ESP_LOGE(TAG, "output start failed -- adhan skipped, I2S stays down");
         publish_error(req->prayer_id, SVC_AUDIO_STAGE_HAL_INIT, 0,
                       SVC_AUDIO_ERR_INIT);
-        dec_close(dec);
-        fclose(f);
-        return;
-    }
-    amp_acquired = true;
-
-    /* (6) I2S comes up only now, on this task, for this playback. */
-    if (!audio_init()) {
-        /* Class 3a: init FAILED, so there is nothing to deinit -- but the
-           decoder AND the amplifier were acquired and must be released, in
-           reverse order. */
-        ESP_LOGE(TAG, "audio_init failed -- adhan skipped, I2S stays down");
-        publish_error(req->prayer_id, SVC_AUDIO_STAGE_HAL_INIT, 0,
-                      SVC_AUDIO_ERR_INIT);
-        if (amp_acquired && !audio_amp_set_enabled(false)) {
-            ESP_LOGW(TAG, "amplifier shutdown failed after audio_init error "
-                          "-- HAL_Audio_Deinit retries at the next playback");
-        }
         dec_close(dec);
         fclose(f);
         return;
@@ -833,29 +820,26 @@ static void play_adhan(const prayer_time_event_t *req)
     completed = stream_playback(f, ctx, dec, req->prayer_id, mode,
                                 req->scheduled_epoch);
 
-    /* (10) Shut the three resources down in reverse order of acquisition:
-       zeros into the amplifier first (AMEND-2), then the amplifier itself
-       (0.6 uA shutdown instead of 340-400 uA standby, and a live output stage
-       cannot mask a later I2S fault), then the I2S channel, then the decoder.
-       Reached only because enable and init both succeeded above, so every
+    /* (10) Shut the resources down in reverse order of acquisition: zeros into
+       the amplifier first (AMEND-2 -- the part has no ramp-down of its own),
+       then the output itself (amplifier into 0.6 uA shutdown, then the clocks;
+       that order is HAL_Audio_OutputStop()'s, audio_output_stop()), then the
+       decoder. Reached only because the start above succeeded, so every
        release here is paired. */
     silence_flush(ctx);
 
-    if (amp_acquired && !audio_amp_set_enabled(false)) {
-        /* Not swallowed: the HAL keeps s_amp_enabled set and its own
-           HAL_Audio_Deinit() retries the release on the very next line. */
-        ESP_LOGW(TAG, "amplifier shutdown failed -- retrying via HAL_Audio_Deinit");
-    }
-
-    if (!audio_deinit()) {
-        ESP_LOGW(TAG, "audio_deinit failed -- Init refuses to run until a "
-                      "retry succeeds");
+    if (!audio_output_stop()) {
+        /* Not swallowed: the HAL_AUDIO log lines above name the step that
+           failed. An amplifier left on drains 340-400 uA; a retained channel
+           blocks the next start until HAL_Audio_Deinit() is retried. */
+        ESP_LOGW(TAG, "output stop reported a failure -- see the HAL_AUDIO "
+                      "lines above");
     }
 
     dec_close(dec);
     fclose(f);
 
-    /* (11) Normal end: all three resources are down, so COMPLETED is published
+    /* (11) Normal end: both resources are down, so COMPLETED is published
        with the device back in its idle state. Error paths published their own
        event above. */
     if (completed) {

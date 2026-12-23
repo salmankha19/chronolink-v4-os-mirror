@@ -183,9 +183,10 @@
  *          stopped the amplifier drops into automatic standby (340-400 uA).
  *   low  = shutdown, 0.6 uA.
  *
- * Sequencing: >= 10 ms must pass between releasing shutdown and the first
- * BCLK edge (MAX98357A tON is 7-7.5 ms). HAL_Audio_AmpSetEnabled(true) owns
- * that wait; see docs/hardware.md section 2.1.
+ * Sequencing: >= 10 ms pass between releasing shutdown and the first sample
+ * (MAX98357A tON is 7-7.5 ms, datasheet EC table) so the amplifier is fully
+ * out of shutdown before the adhan's attack. HAL_Audio_AmpSetEnabled(true)
+ * owns that wait; see docs/hardware.md section 2.1.
  *
  * GPIO2 is not a strapping pin and carries nothing else on this board, so
  * driving it during board init is safe.

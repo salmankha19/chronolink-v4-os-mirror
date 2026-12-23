@@ -386,12 +386,14 @@ to begin a 3 s hold. A factory reset is now requested only through
    - `MAX98357A I2S ready` / `MAX98357A I2S deinitialized` appear around
      an adhan, not at boot.
    - The amplifier (SD_MODE, GPIO2) is driven low by `pdl_board_init()`
-     and released only by `HAL_Audio_AmpSetEnabled(true)` at playback
-     time, so it is in 0.6 uA shutdown throughout the boot. The
+     and released only at playback time (`HAL_Audio_OutputStart()` ->
+     `HAL_Audio_AmpSetEnabled(true)`), so it is in 0.6 uA shutdown
+     throughout the boot. The
      `SD_MODE GPIO2 high/low` lines therefore also belong to an adhan.
    - A board with a dead amplifier fails at playback time
-     (`EVENT_AUDIO_ERROR`, stage=HAL_INIT — class 3a' when SD_MODE cannot
-     be driven, 3a when the I2S channel cannot be created) instead of
+     (`EVENT_AUDIO_ERROR`, stage=HAL_INIT — classes 3a'/3a are one
+     `audio_output_start()` path now: SD_MODE cannot be driven, or the I2S
+     channel cannot be created) instead of
      logging a warning during boot. Nothing in the boot path depends on
      audio. Even if `AUDIO_SD_MODE`'s `gpio_config()` fails,
      `pdl_board_init()` logs an ERROR and continues — the clock must keep

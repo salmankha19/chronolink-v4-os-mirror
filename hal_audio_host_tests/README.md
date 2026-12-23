@@ -33,8 +33,8 @@ deliberately **not** a global flag either: `pdl_pins.h` rejects a translation
 unit that names two boards and the rig object is built by the same Makefile.
 
 Every check runs even after a failure; the process then exits non-zero and
-prints `FAILED (73 checks, N failure(s))`. On success it prints
-`PASSED (73 checks, 0 failure(s))` and exits 0.
+prints `FAILED (96 checks, N failure(s))`. On success it prints
+`PASSED (96 checks, 0 failure(s))` and exits 0.
 
 | build | checked |
 | --- | --- |
@@ -44,7 +44,9 @@ prints `FAILED (73 checks, N failure(s))`. On success it prints
 | in place | a guarded batch `apply(buf + 4, N)` leaves both neighbours byte-identical and equals the same samples scaled one at a time |
 | arguments | `(NULL, 16)` and `(NULL, 0)` are `HAL_ERR_DEV`; `(&sentinel, 0)` succeeds and changes nothing |
 | 15 dB | the copy initialises, its ceiling is strictly below the 12 dB one, 50 % is half that ceiling (within one count), and it de-initialises |
+| output order | `HAL_Audio_OutputStart()` drives SD_MODE high **before** `i2s_channel_enable()` (tON 7-7.5 ms) and drives the amp once, not twice; `HAL_Audio_OutputStop()` drives SD_MODE low **before** `i2s_del_channel()`, with `i2s_channel_disable()` before the delete — both read off the doubles' call-order log (`A`/`a` amp on/off, `N`/`I`/`E`/`D`/`X` channel calls) |
 | rig | the copy still brings up I2S, `amp_set_enabled(true)` / `set_volume(50)` / `set_volume(100)` / `apply_volume()` are all `HAL_ERR_DEV`, the PCM buffer is **byte-identical** afterwards, and no SD_MODE pin was configured or driven |
+| rig output | `rig_output_start()` is **`HAL_ERR_DEV`** (no audio output path: SD_MODE sentinel, ES8311 driver absent, no MCLK) and starts **nothing** — no pin configured or driven, no channel created, no clock enabled, the I2S/GPIO seam saw zero calls — and `rig_output_stop()` after the refused start is a `HAL_OK` no-op |
 
 How the ceiling is *measured* rather than read back out of a macro: feeding
 `INT16_MIN` through a multiplier `g` yields exactly `-g`, because

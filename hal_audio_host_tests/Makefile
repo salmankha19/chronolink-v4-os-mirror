@@ -87,7 +87,6 @@ $(OUT)/test_volume$(EXE): test_volume.cpp $(OBJ) | $(OUT); $(CXX) $(CXXFLAGS) $(
 -include $(DEP)
 
 test: $(OUT)/test_volume$(EXE)
-	@echo "=== MAX98357A software volume (ceiling, mapping, in-place scale, 15 dB, rig) ==="
 	@$(OUT)/test_volume$(EXE)
 
 clean:; rm -rf $(OUT)
