@@ -173,9 +173,13 @@ is already on J1.
 
 ---
 
-## 2. Audio chain (MAX98357A)
+## 2. Audio chain
 
-I2S pins (authoritative source: `pdl_pins_v4.h`, reached through the
+The rest of §2 (§2.1, §2.2) is the **V4** chain (MAX98357A). The rig is a
+different chain -- ES8311 codec into an amplifier -- and is documented
+separately in **§2.3**.
+
+V4 I2S pins (authoritative source: `pdl_pins_v4.h`, reached through the
 `pdl_pins.h` dispatcher):
 
 | Signal | Pin | Notes |
@@ -236,7 +240,7 @@ firmware: the default strap (1-2 bridged) is **12 dB**; moving the blob to 2-3
 gives 15 dB. `PDL_AUDIO_GAIN_DB` in `pdl_pins_v4.h` records the fitted default
 and is read by the audio HAL, which turns it into that software ceiling.
 
-### 2.1 Firmware SD_MODE control (implemented)
+### 2.1 Firmware SD_MODE control (V4, implemented)
 
 1. `components/chronolink_hal/include/pdl_pins_v4.h` (via the `pdl_pins.h`
    dispatcher) defines `PDL_PIN_AUDIO_SD_MODE 2`. **This is the only pin source**;
@@ -268,7 +272,7 @@ and is read by the audio HAL, which turns it into that software ceiling.
 5. Shutdown order at the end of a playback: silence flush -> drive SD_MODE low ->
    delete the I2S channel (`svc_audio`, design §4.5).
 
-### 2.2 Clock-stop order
+### 2.2 Clock-stop order (V4)
 
 "Never remove LRCLK while BCLK is still running." `HAL_Audio_Deinit()` disables
 and deletes the I2S channel, which stops both clocks together, and `svc_audio`
@@ -295,7 +299,172 @@ conservative order is kept regardless.
 
 > **Unverified:** the architect's amendment cites 100 K pull-downs **R24/R25**
 > on I2S_BCLK / I2S_LRCK. Those designators appear nowhere in this repository.
-> Confirm against the schematic before relying on them.
+> Confirm against the schematic before relying on them. (They are not the rig's
+> R24/R25 below -- different board, different schematic sheet.)
+
+### 2.3 ES3C40P rig audio chain (ES8311 codec -> amplifier)
+
+The rig is a **different** audio chain from the V4, and neither chip has a
+driver in the tree (the rig links `PDL_AUDIO_BACKEND_NONE`). Sources named per
+fact: the LCDWiki `4.0inch_ESP32-S3_Display` page, the ES3C40P user manual
+(section numbers as cited), the board schematic, the **FM8002E datasheet**
+(gain, power, wake time, coupling caps) and the **ES8311 datasheet** (DAC
+output level, register traps). Only the BCLK / WS / DOUT rows exist in
+`pdl_pins_es3c40p.h` today -- the rest is bench material for the ES8311 backend
+(`ROADMAP.md` Phase 3 follow-up B).
+
+| Signal | GPIO | Source / note |
+|---|---|---|
+| Amp enable (`/SHUTDOWN`) | **1** | LCDWiki *ESP32 Pin Parameters*: amp enable, **ACTIVE LOW**. Manual §3.2 item 4 (p12): "SHUTDOWN ... 低电平使能，默认状态为高电平" -- **LOW enables, HIGH is shutdown**, and HIGH is the part's default state. R26 pulls the net up, so the amplifier is **disabled at boot** while firmware leaves GPIO1 alone. **Not** a macro: the header carries the `-1` sentinel in `PDL_PIN_AUDIO_SD_MODE` because the MAX98357A driver models active-HIGH SD_MODE (wrong polarity for this part). `PDL_PIN_AUDIO_AMP_EN` lands with its consumer (ROADMAP follow-up C) |
+| I2S MCLK | **4** | LCDWiki pin table. **Deliberately not in `pdl_pins_es3c40p.h`**: nothing consumes it yet (no ES8311 backend; the MAX98357A driver passes `I2S_GPIO_UNUSED`). The macro lands with the driver -- `hal_audio_i2s_cfg_t.mclk_pin` already carries the field (`docs/hal.md`, "MCLK" row) |
+| I2S BCLK | 5 | `PDL_PIN_I2S_BCLK` |
+| I2S DOUT | 6 | `PDL_PIN_I2S_DOUT` -- ESP32 to codec |
+| I2S WS (LRCLK) | 7 | `PDL_PIN_I2S_WS`; **high = right channel** |
+| I2S DIN | 8 | **unused** in this firmware: playback only, no capture path |
+| I2C SCL / SDA | 15 / 16 | `PDL_PIN_I2C_SCL` / `PDL_PIN_I2C_SDA` (the shared bus, §5) |
+
+- **Codec: ES8311 at I2C `0x18`** (manual §3.2 item 16, p20), on the **same
+  I2C0 bus** as the FT6336U touch controller at **`0x38`** (manual §3.2 item 3,
+  p11). The bus is owned by `hal_i2c_esp32.c`, not by either client:
+  `HAL_I2C_Init()` is already idempotent (`i2c_ready` guard, mutex created
+  once, `ESP_ERR_INVALID_STATE` treated as ready) and every `HAL_I2C_Read()` /
+  `HAL_I2C_Write()` calls it lazily (`hal_i2c_esp32.c:230`, `:255`).
+  The eager callers today are the boot path (`hal_init.c:118`, non-fatal: "continuing
+  without RTC/sensors") and `HAL_TOUCH_Init()` (`hal_touch_ft6336u.c:170`). The
+  codec driver must therefore use `HAL_I2C_*` and must not perform its own bus
+  init -- see the OPEN design question below about who owns that init.
+- **Amp gain (FM8002E datasheet, 功能说明 / 桥路设置 -- the BTL output stage):**
+  **`A_VD = 2 x (Rf / Ri)`**. With the rig's **R24 = R25 = R28 = 20K**
+  (schematic PDF), `Rf / Ri = 20K / 20K = 1`, so **`A_VD = 2` (+6 dB) -- NOT
+  unity.** The typical-application diagram labels only the FIRST stage
+  `AV = -1`; the bridge delivers twice the single-ended swing. The earlier
+  "roughly 1:1" reading of `R28 / R24` was wrong -- it took the first-stage
+  label for the whole amplifier. Manual §3.2 item 4 (reducing R24 / R25 with R28
+  fixed raises the volume) is consistent with `Rf / Ri`, not with a fixed gain.
+- **Amp output power -- design to 1 % THD, not the headline.** FM8002E datasheet:
+  **1.1 W into 8 ohm, 1.6 W into 4 ohm at 1 % THD**; the 10 % THD / max figures
+  are **1.6 W / 2.4 W**. The manual's **1.5 W into 8 ohm / 2 W into 4 ohm**
+  (manual §3.1 item 16, p8) are the near-10 % numbers, so a ceiling derived from
+  them is a clipping ceiling. **Not 3 W** in any case -- the wiki's 3 W is the
+  module supply rating, not the amplifier's output.
+- **Amp enable timing:** FM8002E **`T_D` = 100 ms** (芯片唤醒时间) from
+  `/SHUTDOWN` low to usable output -- **over ten times** the MAX98357A `tON` of
+  7-7.5 ms the V4 driver guards for (§2.2, `HAL_AUDIO_AMP_TON_GUARD_MS` = 10 ms).
+  `output_start()` must wait **>= 100 ms** after driving SHUTDOWN low before
+  the first sample; use **120-150 ms** of margin,
+  the datasheet gives only a typical value. In shutdown (HIGH) the part draws
+  **4.2 uA**, and the datasheet **recommends** the external pull-up -- the rig
+  already has it (**R26**), so HIGH at reset is the intended idle state.
+- **Amp input caps -- SOURCE CONFLICT: manual prose vs schematic drawing.**
+  The vendor manual, **§3.2 item 4 (p11-12)**, states "C41、C48、C49为输入耦合电容。
+  C44、C45为滤波电容" (EN edition: "C41, C48, and C49 are input coupling
+  capacitors. C44 and C45 are filtering capacitors"), and names U6 as the
+  **FM8002E**. Every page number in this section is the **中文版** (21 pp,
+  CR2025-MI6874); the English edition (24 pp, CR2025-MI6875) prints the same
+  sentences one page later (this item on p13). **The schematic contradicts it.**
+  Read from the drawing
+  (`http://www.lcdwiki.com/res/ES3C40P/4.0inch_ESP32-S3_Display_Schematic.pdf`
+  -- LCDWiki "Hardware schematic diagram", Altium plot, single sheet, **not in
+  this repo**): **C41 1 uF = BYPASS**, U6 pin 2 -> GND, i.e. the datasheet's
+  `CB`; **C48 1 uF + C49 10 uF = VDD bulk decoupling**, pin 6 -> GND;
+  **C44 / C45 0.39 uF = the input coupling caps `Ci`**; **C42 / C43 / C46 /
+  C47** are the RC compensation around the **R24 / R25 / R28** gain network.
+  **Recovery method, so this can be re-verified:** the PDF is encrypted with an
+  empty user password, and the connectivity above was obtained by extracting
+  the plot's vector line segments and tracing wire contiguity around U6 plus
+  the component pin-number labels -- **a geometry trace of the drawing, NOT a
+  parsed netlist**. Treat it as a strong reading, not a machine-checked one;
+  re-trace (or buzz the board) before it gates a decision.
+  **We follow the SCHEMATIC**, on two independent corroborations: it reproduces
+  the FM8002E typical application exactly (`Ci` 0.39 uF, `CB` 1.0 uF, supply
+  bulk -- the datasheet recommends Ci 0.1-0.39 uF with CB 1 uF), and its pin
+  numbering matches the datasheet pin table (1 SHUTDOWN, 2 BYPASS, 3 +IN,
+  4 -IN, 5 VO1, 6 VDD, 7 GND, 8 VO2) pin for pin. **The earlier pop-suspect
+  bullet is WITHDRAWN:** `Ci` is *inside* the recommended 0.1-0.39 uF, so the
+  oversize-coupling-cap pop premise is unsupported and no hardware pop defect
+  is assumed. Pop control rests on **sequencing** -- `T_D` >= 100 ms after
+  SHUTDOWN low, and the codec unmuted **before** the amp is enabled -- not on a
+  hardware trait. If the rig still pops, measure it before blaming the caps.
+  **U6 stays OPEN:** the schematic symbol says **SC8002B**, the manual (and the
+  wiki) say **FM8002E**; documents do not settle it, the board marking does.
+- **Audio rail:** a separate audio LDO, **ME6217C33M5G, 800 mA** (manual §3.1
+  item 11).
+- **ES8311 DAC volume:** register **`0x32`**, **-95.5 dB to +32 dB in 0.5 dB
+  steps**; `0xBF` = 0 dB, `0xBE` = -0.5 dB, `0x00` = -95.5 dB (the reset
+  default). Mute bits live in **`0x31`**; DRC in **`0x33` / `0x34`**. Formula:
+  `reg = (dB + 95.5) * 2`.
+- **ES8311 full-scale analog output:** **AVDD / 3.3 Vrms** (ES8311 datasheet
+  §7, "DAC Analog Output") -> **1.0 Vrms at AVDD 3.3 V**. The table does not say
+  whether that is per pin or differential -- **that is the remaining ambiguity**,
+  and it is the one assumption the provisional ceiling below turns on.
+- **ES8311 driver traps -- each one passes every I2C ACK, so nothing in a log
+  says it is wrong:**
+  - **`SDP_IN_WL` (`0x09` bits 4:2) defaults to 24-bit.** We feed 16-bit I2S, so
+    without `WL = 3` every frame is misread while every register write ACKs
+    cleanly. 16-bit I2S, **left** channel, unmuted: **`0x09 = 0x0C`**.
+  - **`DRC_EN` (`0x34` bit 7) must stay 0.** If it is set, `DAC_VOLUME` stops
+    being the volume and becomes the DRC maximum gain -- the slider silently
+    stops doing anything.
+  - **Liveness probe: `0xFD` = `0x83`, `0xFE` = `0x11`.** Read both **before**
+    configuring anything: that is what separates "codec not answering" from
+    "codec answering with the wrong settings".
+- **Bench supply:** the wiki rates the module **600 mA / 3 W** with display +
+  speaker + charging; manual §3.3 warns about Type-C cable current limits.
+
+**PROVISIONAL rig ceiling -- an assumption set, not an answer.** Worst case:
+full scale is **1.0 Vrms per pin -> 2.0 Vrms differential** (the ambiguity
+above), **`A_VD = 2`**, **4 ohm** on JP3. 1.6 W into 4 ohm at 1 % THD needs
+`sqrt(1.6 x 4) = 2.53 Vrms` at the load -> `2.53 / 2 = 1.27 Vrms` from the codec
+-> `20 log10(1.27 / 2.0) = -4.0 dB` -> **`0x32` = `0xB7` at 100 %**. At 8 ohm
+(1.1 W) the need is only **-2.6 dB** -> **-3.0 dB**, **`0xB9` = 185**
+(0.4 dB of margin). **`0xBA` = 186 is -2.5 dB -- 0.1 dB *louder* than the
+requirement**, so it is not a ceiling. **Rounding rule: a ceiling rounds toward
+*more* attenuation** -- floor the register value, never round to the nearest
+step -- because `reg = (dB + 95.5) * 2` rises with volume, so rounding up puts
+the cap above the limit it encodes. `0xB7` = 183 is **exactly -4.0 dB**, so the
+value this design uses carries no rounding error, and **-4 dB covers both
+impedances**. **The 1.1 W / 1.6 W figures are 标准值 (typical): the datasheet
+gives no MIN output power**, so this ceiling rests on typical performance, not
+on a guaranteed floor. **Marked PROVISIONAL pending the U6 marking** (SC8002B
+vs FM8002E -- every amp number here is the FM8002E's) **and the JP3
+impedance**; relax it after a bench measurement.
+
+**OPEN, bench -- these still gate the rig ceiling (the provisional figure above
+is an assumption set, not a closure):**
+
+1. The schematic labels **U6 as SC8002B**, while the manual (§3.2 item 4, p12:
+   "U6 为 FM8002E 音频功放 IC") and the wiki say **FM8002E**.
+   Different parts, different power ratings, and **every amp number in this
+   section is the FM8002E's**. **Documents do not settle it** -- read the
+   marking on the actual board.
+2. **Speaker impedance on JP3** (4 or 8 ohm) -- decides 1.6 W vs 1.1 W at 1 %
+   THD and whether the 4 ohm or the 8 ohm case sets the ceiling.
+3. **ES8311 full-scale analog output: per pin or differential?** The DS value
+   is now known (AVDD / 3.3 Vrms -> 1.0 Vrms); the ambiguity is a factor of two
+   in the ceiling. Confirm with a scope, codec at 0 dB.
+
+**OPEN, design -- decide in the ES8311 PR (`ROADMAP.md` Phase 3 follow-up B):**
+
+- **Who owns the I2C0 bus init.** `hal_i2c_esp32.c` should own it -- the HAL owns
+  the bus, the FT6336U and the ES8311 are both clients, and neither client may
+  make audio depend on touch having initialised first (that is backwards
+  layering: a disabled or absent touch panel must not cost the speaker). Today
+  the HAL is already idempotent and lazily self-initialising from every
+  `HAL_I2C_Read()` / `HAL_I2C_Write()`, with two eager callers (boot at
+  `hal_init.c:118`, touch at `hal_touch_ft6336u.c:170`) -- so the codec can be
+  written against it without any touch dependency, but "lazy init on first
+  transfer" versus "one explicit init at boot" (already true in `hal_init.c`) is
+  still undecided, and a third caller has to fit whichever answer is chosen.
+- **What happens to audio when touch fails.** The latch is narrow today:
+  `i2c_disabled` is set **only** by pin validation (`hal_i2c_esp32.c:95-97`), so
+  a bad pin configuration disables the bus for everyone -- including the codec
+  and the RTC -- until reboot, while a failed `param_config()` /
+  `driver_install()` (`:118-131`) is NOT latched and is retried on the next
+  call. Both return `HAL_ERR_INIT`, so a consumer cannot tell them apart.
+  Tracked as **DEFERRED_WORK A8**, which carries the two options (clear the
+  latch on a successful retry, or separate config from transfer errors in the
+  status codes) -- the ES8311 PR inherits that decision rather than inventing
+  its own answer.
 
 ---
 

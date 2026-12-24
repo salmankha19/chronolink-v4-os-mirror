@@ -199,13 +199,78 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   init over the existing I2C HAL, its own start/stop order. If
   the codec needs a different slot format or a second data line, that is
   a field in `hal_audio_i2s_cfg_t` — never an `#if` inside the helper.
+  - **Prerequisites (bench, before any code).** Confirm the **U6 marking** —
+    the schematic says **SC8002B**, the manual and the wiki say **FM8002E**
+    (different parts, different power ratings; every amp number recorded is the
+    FM8002E's); and read the **speaker impedance on JP3** (4 ohm -> 1.6 W,
+    8 ohm -> 1.1 W **at 1 % THD** — the manual's 2 W / 1.5 W are the near-10 %
+    figures). The **ES8311 full-scale output** is now sourced: **AVDD /
+    3.3 Vrms -> 1.0 Vrms**, with the per-pin-vs-differential ambiguity still
+    open and worth a scope check. A **PROVISIONAL** ceiling exists for planning
+    only (worst case -4.0 dB -> `0x32` = `0xB7` at 100 %, which also covers
+    8 ohm); it is an assumption set, not a closure, and must be relaxed after
+    measurement. Facts and sources: [hardware.md](hardware.md) §2.3.
+  - **FM8002E timing, and pop control by sequencing.** `T_D` = **100 ms**
+    wake-up from `/SHUTDOWN` low (over ten times the MAX98357A `tON`), so
+    `output_start()` waits **>= 100 ms**, use 120-150 ms of margin, and the
+    codec is **unmuted before** the amp is enabled — that order, not the caps,
+    is the pop control. The former prerequisite "the rig's 1 uF input caps
+    (C41/C48) are above the recommended Ci 0.1-0.39 uF, so a pop on enable is
+    hardware" is **WITHDRAWN as unsupported**: the schematic puts `Ci` at
+    **C44/C45 = 0.39 uF** (inside the recommendation), with C41 = the BYPASS
+    cap `CB` and C48/C49 = VDD bulk. The manual's §3.2 item 4 prose says the
+    opposite (C41/C48/C49 = coupling caps) — a **SOURCE CONFLICT**, recorded
+    with the schematic URL and the recovery method in
+    [hardware.md](hardware.md) §2.3. If the rig pops anyway, measure it before
+    blaming the capacitors.
+  - **ES8311 init must set, not assume:** `0x09 = 0x0C` (16-bit, left, unmuted —
+    `SDP_IN_WL` resets to 24-bit and every frame is then misread while I2C still
+    ACKs), `DRC_EN` (`0x34` bit 7) **kept 0** or `DAC_VOLUME` becomes the DRC max
+    gain and the slider dies, and read the liveness probe (`0xFD` = `0x83`,
+    `0xFE` = `0x11`) **before** configuring. [hardware.md](hardware.md) §2.3.
+  - **I2C0 bus ownership -- OPEN design question, settle it before writing the
+    driver.** The codec is at `0x18` and the FT6336U at `0x38` on the **same
+    I2C0 bus**. The bus is the HAL's, not touch's: `hal_i2c_esp32.c` should own
+    the init, idempotently, with touch and codec as equal clients -- audio must
+    not depend on touch init (a disabled or failing touch panel must not cost
+    the speaker). The HAL is already idempotent and lazily self-initialising
+    from every `HAL_I2C_Read()` / `HAL_I2C_Write()`, with two eager callers
+    (`hal_init.c:118` at boot, `hal_touch_ft6336u.c:170`), but "lazy on first
+    transfer" vs "one explicit boot init" is undecided. The related failure
+    question -- `i2c_disabled` latches permanently on a pin-validation error and
+    both error classes return `HAL_ERR_INIT` -- is **DEFERRED_WORK A8**; the
+    ES8311 PR inherits that decision, it does not re-open it. Facts:
+    [hardware.md](hardware.md) §2.3 ("OPEN, design").
+  - **Pins land with their consumer.** Add `PDL_PIN_I2S_MCLK` (**GPIO4**) and
+    `PDL_PIN_AUDIO_AMP_EN` (**GPIO1, active-low**) to `pdl_pins_es3c40p.h`,
+    each with its golden assert, in the same change as the driver that reads
+    it — no macro ahead of its reader. Follow-up C is the rename half of that
+    edit.
+  - **Bring-up order:** I2S + MCLK up -> ES8311 liveness probe -> reg init (WL
+    16-bit, DRC off) -> DAC unmute (reg `0x31`) -> amp enable **LOW** (GPIO1) ->
+    **wait >= 100 ms** (FM8002E `T_D`), then the first sample. Teardown in
+    reverse.
+  - **The volume contract already fits.** `set_volume` writes DAC register
+    `0x32` (`reg = (dB + 95.5) * 2`, -95.5..+32 dB in 0.5 dB steps) and `play()`
+    leaves the caller's samples **untouched** — the hardware-volume shape
+    `hal_audio_ops_t::play()` has had since the `refactor/audio-volume-into-play`
+    change of 2026-12-24, so the open question below can be answered "the codec
+    does the attenuation" without touching the vtable.
 - **C. Rig pin naming cleanup.** `pdl_pins_es3c40p.h` currently answers "is
   there a firmware-owned amplifier gate?" with `PDL_PIN_AUDIO_SD_MODE = -1`, a
   sentinel whose name and polarity are the MAX98357A's (active-high SD_MODE).
   The rig's FM8002E `/SHUTDOWN` is active **low** on **GPIO1** with a pull-up
   (R26), so the honest shape is a `PDL_PIN_AUDIO_AMP_EN` (GPIO1) plus a
   per-board active level — a pin-table change with a golden-assert update and a
-  bench check on both boards, not a rename.
+  bench check on both boards, not a rename. **It is not cosmetic either:** today
+  GPIO1 reaches `PINDBG` as `-1` and its `s_assigned_pins[]` entry is skipped at
+  runtime (`pdl_board_esp32.c:243`, `:263`, `:310-312`, skip at `:371`), so the
+  pin-conflict audit never sees it; after the rename it becomes an assigned,
+  active-low pin and the audit gains coverage — a functional change with its own
+  check (audit output plus a bench check on both boards). The header comment that
+  claimed the amp was "ENABLED whenever that line is high" was inverted and was
+  corrected on 2026-12-24 (`fix/rig-audio-pin-facts`): the pull-up holds GPIO1
+  high, and HIGH is shutdown, so the amplifier is disabled at boot.
 - **Open question (blocks B's volume path):** the ES8311 has a real 24-bit
   digital volume register, so `HAL_Audio_SetVolume()` would stop meaning
   "attenuate the PCM below a fixed analog ceiling". Decide the interface before
