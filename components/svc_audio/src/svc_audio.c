@@ -38,8 +38,11 @@
  * before the clocks stop. Those two also unwind the amplifier themselves when
  * I2S cannot come up, and on a board with no SD_MODE (the ES3C40P rig, no
  * audio output path this backend can drive: ES8311 driver absent, MCLK not in
- * the pin table) fail the start without touching I2S -- INTERIM until
- * PDL_AUDIO_BACKEND_* lands, and the reason this file needs no board #if.
+ * the pin table) fail the start without touching I2S. The backend is chosen per
+ * board by the board header's PDL_AUDIO_BACKEND_* (pdl_pins_v4.h: MAX98357A;
+ * pdl_pins_es3c40p.h: NONE), hal_audio_get_ops() hands out that backend's const
+ * table (hal_audio_none.c answers every verb with HAL_ERR_DEV), and that is why
+ * this file needs no board #if.
  * Left on, an amplifier burns 340-400 uA standby instead of 0.6 uA.
  *
  * Deinit on a failed start is explicitly forbidden (section 4.5) -- that is
@@ -789,11 +792,13 @@ static void play_adhan(const prayer_time_event_t *req)
        HAL_Audio_OutputStart() (audio_output_start()), which also unwinds the
        amplifier itself if I2S cannot come up -- so the two old failure paths
        (3a' amplifier enable failed, 3a init failed) are one here, and a board
-       with no audio output path at all (the ES3C40P rig, INTERIM until
-       PDL_AUDIO_BACKEND_* lands) fails here too instead of decoding into an
-       unconfigured codec -- no board #if on this side. A failure is class
-       3a'/3a: the decoder is already acquired and must be released; the output
-       was unwound by the driver, so there is nothing to stop. */
+       with no audio output path at all (the ES3C40P rig, whose board header
+       selects PDL_AUDIO_BACKEND_NONE, so hal_audio_none.c's output_start verb
+       -- reached through hal_audio_get_ops() -- returns HAL_ERR_DEV) fails
+       here too instead of decoding into an unconfigured codec -- no board #if
+       on this side. A failure is class 3a'/3a: the decoder is already
+       acquired and must be released; the output was unwound by the driver, so
+       there is nothing to stop. */
     if (!audio_output_start()) {
         ESP_LOGE(TAG, "output start failed -- adhan skipped, I2S stays down");
         publish_error(req->prayer_id, SVC_AUDIO_STAGE_HAL_INIT, 0,

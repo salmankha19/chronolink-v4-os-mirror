@@ -1,16 +1,19 @@
 /*
  * test_volume.cpp
  *
- * Host-side checks for the SOFTWARE VOLUME of the MAX98357A HAL
- * (components/chronolink_hal/src/hal_audio_max98357a.c): the board-derived
- * ceiling, the percent -> Q15 mapping, the in-place multiply, and the
- * honest-stub builds. Design reference: docs/audio-adhan-design.md section 3.1.
+ * Host-side checks for the audio HAL (components/chronolink_hal/src/
+ * hal_audio_*.c): the MAX98357A backend's board-derived software-volume
+ * ceiling, the percent -> Q15 mapping, the in-place multiply, its
+ * output-bring-up order, the PDL_AUDIO_BACKEND_NONE backend of a board with no
+ * amplifier driver, and the selector that chooses between them. Design
+ * reference: docs/audio-adhan-design.md section 3.1.
  *
  * The Makefile compiles the REAL driver (as C) three times -- 12 dB JP1 strap
- * (the shipped V4 default), 15 dB strap, and the amplifier-less ES3C40P rig --
- * and links them against the doubles below. No ceiling, multiplier or sample
- * loop is re-implemented here: every number asserted comes out of the driver
- * through HAL_Audio_SetVolume() / HAL_Audio_ApplyVolume().
+ * (the shipped V4 default), 15 dB strap, and the ES3C40P rig's hal_audio_none.c
+ * -- plus ONE selector object built for V4, and links them against the doubles
+ * below. No ceiling, multiplier or sample loop is re-implemented here: every
+ * number asserted comes out of the driver through HAL_Audio_SetVolume() /
+ * HAL_Audio_ApplyVolume().
  *
  * How the ceiling is MEASURED rather than read back out of a macro: feeding
  * INT16_MIN through a multiplier g yields exactly -g, because
@@ -660,60 +663,110 @@ static void test_gain15_ceiling(void)
     check(gain15_deinit() == HAL_OK, "the 15 dB copy de-initialises");
 }
 
-/* The third compilation: the ES3C40P rig (PDL_PIN_AUDIO_SD_MODE = -1, no
-   PDL_AUDIO_GAIN_DB). No amplifier strap means no ceiling to derive, so both
-   entry points are honest HAL_ERR_DEV stubs and the samples pass through
-   untouched -- never a half-applied scale and never a silent HAL_OK. */
-static void test_rig_has_no_volume_path(void)
+/* ---- the ES3C40P rig's backend: PDL_AUDIO_BACKEND_NONE --------------------
+ * There is ONE selector object in this binary and it was built with -DBOARD_V4,
+ * so hal_audio_get_ops() answers MAX98357A. The rig's table (hal_audio_none_ops
+ * from hal_audio_none.c, in driver_rig.o) is therefore driven DIRECTLY here --
+ * that is also what "the rig has no backend of its own yet" means in code.
+ *
+ * Every verb is an honest HAL_ERR_DEV: a stub must not return success
+ * (Constitution section 12), and the board has no amplifier driver to drive. */
+
+/* One call per verb, and the seam must not have moved: nothing started, no
+   GPIO configured or driven, no channel created, no clock enabled. */
+static void test_none_backend_verbs_are_honest_failures(void)
 {
     static const int16_t src[6] = { 0, 1234, -1234, INT16_MAX, INT16_MIN, 7 };
     int16_t buf[6];
 
     reset_doubles();
-    check(rig_init() == HAL_OK, "the rig copy still brings up I2S");
-    check_eq(g_gpio_cfg, 0, "the rig never configures an SD_MODE pin");
-    check_eq(g_gpio_set, 0, "the rig never drives an amplifier gate");
 
-    check(rig_amp_set_enabled(true) == HAL_ERR_DEV,
-          "rig: enabling an amplifier it does not have is HAL_ERR_DEV");
-    check_eq(g_gpio_set, 0, "rig: the refused enable drove no pin");
+    check(hal_audio_none_ops.name != NULL &&
+          strcmp(hal_audio_none_ops.name, "NONE") == 0,
+          "NONE: the backend table is named NONE");
+    check(hal_audio_none_ops.output_start() == HAL_ERR_DEV,
+          "NONE: output_start is HAL_ERR_DEV (no audio output path)");
+    check(hal_audio_none_ops.output_stop() == HAL_ERR_DEV,
+          "NONE: output_stop is HAL_ERR_DEV");
 
-    check(rig_set_volume(50) == HAL_ERR_DEV,
-          "rig: SetVolume is HAL_ERR_DEV (no gain to derive a ceiling from)");
-    check(rig_set_volume(100) == HAL_ERR_DEV,
-          "rig: SetVolume(100) is HAL_ERR_DEV too");
+    check(hal_audio_none_ops.set_volume(50) == HAL_ERR_DEV,
+          "NONE: set_volume is HAL_ERR_DEV (no amplifier to derive a ceiling from)");
+    check(hal_audio_none_ops.set_volume(100) == HAL_ERR_DEV,
+          "NONE: set_volume(100) is HAL_ERR_DEV too");
 
     memcpy(buf, src, sizeof(buf));
-    check(rig_apply_volume(buf, 6) == HAL_ERR_DEV,
-          "rig: ApplyVolume is HAL_ERR_DEV");
+    check(hal_audio_none_ops.apply_volume(buf, 6) == HAL_ERR_DEV,
+          "NONE: apply_volume is HAL_ERR_DEV");
     check(memcmp(buf, src, sizeof(buf)) == 0,
-          "rig: the buffer is byte-identical after the refused apply");
+          "NONE: the buffer is byte-identical after the refused apply");
 
-    check(rig_deinit() == HAL_OK, "the rig copy de-initialises");
+    memcpy(buf, src, sizeof(buf));
+    check(hal_audio_none_ops.play(buf, 6) == HAL_ERR_DEV,
+          "NONE: play is HAL_ERR_DEV");
+    check(memcmp(buf, src, sizeof(buf)) == 0,
+          "NONE: play leaves the PCM byte-identical");
+
+    check_eq(g_gpio_cfg, 0, "NONE: no SD_MODE pin was configured");
+    check_eq(g_gpio_set, 0, "NONE: no amplifier gate was driven");
+    check_eq(g_chan_new, 0, "NONE: no I2S channel was created");
+    check_eq(g_chan_enabled, 0, "NONE: no I2S clock was enabled");
+    check_eq(g_seq_n, 0, "NONE: the I2S/GPIO seam saw nothing at all");
 }
 
-/* The rig has NO audio output path at all: PDL_PIN_AUDIO_SD_MODE is the
-   sentinel < 0, and the ES8311 codec the board carries has no driver here and
-   no MCLK in the pin table. OutputStart must therefore FAIL (HAL_ERR_DEV) and
-   bring up NOTHING -- no SD_MODE pin touched, no channel created, no clock
-   enabled. That is what makes svc_audio publish HAL_INIT and skip the adhan
-   instead of decoding a whole file into an unconfigured codec: the
-   pre-refactor outcome, kept (INTERIM until PDL_AUDIO_BACKEND_* lands). */
-static void test_rig_output_start_fails_without_output_path(void)
-{
-    reset_doubles();
-    check(rig_output_start() == HAL_ERR_DEV,
-          "rig: OutputStart is HAL_ERR_DEV (no audio output path)");
-    check_eq(g_gpio_cfg, 0, "rig: the refused start configures no SD_MODE pin");
-    check_eq(g_gpio_set, 0, "rig: the refused start drives no amplifier gate");
-    check_eq(g_chan_new, 0, "rig: the refused start creates no I2S channel");
-    check_eq(g_chan_enabled, 0, "rig: the refused start enables no I2S clock");
-    check_eq(g_seq_n, 0, "rig: the I2S/GPIO seam saw nothing at all");
+/* There is deliberately no "NONE HAL entry points" test any more: the three
+   stubs it checked (HAL_Audio_Init / _Deinit / _AmpSetEnabled) were removed
+   with their only caller, the HIL wrappers audio_init / audio_deinit /
+   audio_amp_set_enabled, which had zero callers (2026-12-23). hal_audio_none.c
+   exports hal_audio_none_ops and nothing else. */
 
-    /* And the refused start left nothing behind: the stop is a clean no-op. */
-    check(rig_output_stop() == HAL_OK,
-          "rig: OutputStop after a refused start returns HAL_OK");
-    check_eq(g_chan_deleted, 0, "rig: no channel to delete");
+/* ---- the selector, on the one board it was built for ---------------------
+ * hal_audio_get_ops() on V4 must resolve to the MAX98357A table. Two things are
+ * pinned: every entry IS the public HAL_Audio_* symbol itself (the table has no
+ * wrapper thunks, so a table call cannot drift from a direct call), and a call
+ * through the table really drives the driver (a multiplier stored through the
+ * table is the one a direct HAL call reads back). Leaves the channel DOWN. */
+static void test_v4_selector_dispatches_to_the_driver(void)
+{
+    const hal_audio_ops_t *ops = hal_audio_get_ops();
+
+    check(ops != NULL, "selector: hal_audio_get_ops() is never NULL");
+    check(ops != NULL && strcmp(ops->name, "MAX98357A") == 0,
+          "selector: V4 resolves to the MAX98357A backend");
+
+    check(ops->output_start == HAL_Audio_OutputStart,
+          "selector: output_start is HAL_Audio_OutputStart itself (no thunk)");
+    check(ops->output_stop == HAL_Audio_OutputStop,
+          "selector: output_stop is HAL_Audio_OutputStop itself");
+    check(ops->play == HAL_Audio_Play,
+          "selector: play is HAL_Audio_Play itself");
+    check(ops->set_volume == HAL_Audio_SetVolume,
+          "selector: set_volume is HAL_Audio_SetVolume itself");
+    check(ops->apply_volume == HAL_Audio_ApplyVolume,
+          "selector: apply_volume is HAL_Audio_ApplyVolume itself");
+
+    reset_doubles();
+    check(ops->output_start() == HAL_OK,
+          "selector: output_start() through the table starts the output");
+    check_eq(g_chan_enabled, 1,
+             "selector: the I2S channel came up through the table");
+
+    check(ops->set_volume(50) == HAL_OK,
+          "selector: set_volume(50) through the table succeeds");
+    check_eq(stored_gain(ops->apply_volume), CEIL_12DB / 2,
+             "selector: the table's apply_volume reads the multiplier it stored");
+    check_eq(stored_gain(HAL_Audio_ApplyVolume), CEIL_12DB / 2,
+             "selector: a direct HAL call sees the same driver state");
+
+    int16_t via_table = 12345;
+    int16_t direct    = 12345;
+    ops->apply_volume(&via_table, 1);
+    HAL_Audio_ApplyVolume(&direct, 1);
+    check(via_table == direct,
+          "selector: table and direct apply_volume agree on the same sample");
+
+    check(ops->output_stop() == HAL_OK,
+          "selector: output_stop() through the table tears the output down");
+    check_eq(g_chan_deleted, 1, "selector: the channel was released");
 }
 
 /* The helper takes MCLK from the caller -- so drive the helper DIRECTLY with
@@ -755,8 +808,8 @@ static void test_helper_takes_the_callers_mclk(void)
 
 int main(void)
 {
-    printf("=== MAX98357A software volume (ceiling, mapping, in-place scale, "
-           "15 dB, rig, output order) ===\n");
+    printf("=== audio HAL (MAX98357A volume, 15 dB, NONE backend, selector, "
+           "output order, I2S helper) ===\n");
 
     test_ceiling_matches_design();
     test_init_arms_the_ceiling();
@@ -771,8 +824,8 @@ int main(void)
     test_output_start_amp_before_clocks();
     test_output_stop_amp_before_channel();
     test_gain15_ceiling();
-    test_rig_has_no_volume_path();
-    test_rig_output_start_fails_without_output_path();
+    test_none_backend_verbs_are_honest_failures();
+    test_v4_selector_dispatches_to_the_driver();  /* leaves the channel down */
     test_helper_takes_the_callers_mclk();   /* leaves the shared channel down */
 
     printf("\n%s (%d checks, %d failure(s))\n",

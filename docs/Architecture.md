@@ -15,7 +15,7 @@ it, through their public headers.
 |---|---|---|---|
 | 0 | Flash layout | `partitions.csv` (root) | Partition table, OTA slots, `/storage` FATFS |
 | 1 | PDL - Platform/Board Definition | `pdl_*.h`, `board_pins.h`, `pdl_board_esp32.c` (inside `chronolink_hal`) | Pin map, board identity, capability flags, pin validation, initial pin configuration |
-| 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231SN), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (MAX98357A over the generic `hal_audio_i2s` TX plumbing) |
+| 2 | HAL - Hardware Abstraction | `chronolink_hal`, `chronolink_driver_sdk` | Drivers: GPIO, I2C, SPI, RTC (DS3231SN), display (router + ST7796S / MAX7219 / remote / mock / custom backends), sensors (SHT4x, BME280, VEML7700), audio (per-board backend chosen by `PDL_AUDIO_BACKEND_*`: MAX98357A on V4 over the generic `hal_audio_i2s` TX plumbing, an honest `NONE` stub on the ES3C40P rig) |
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
 | 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
@@ -36,6 +36,18 @@ inside layer 2, below every driver in that layer, includes no board header and
 takes its pins and sample rate from its caller. Nothing above layer 2 includes
 it -- the public audio contract remains `hal_audio.h` and the HIL adapter
 `audio_api.h`.
+
+`hal_audio_selector.c` is the same shape and the same place: not a layer, a
+HAL-internal dispatch file that returns the const `hal_audio_ops_t` table of the
+backend the board header selected (`PDL_AUDIO_BACKEND_MAX98357A` or
+`PDL_AUDIO_BACKEND_NONE`, exactly one, `#error` otherwise). It is the only file
+that names a backend table; `hal_audio_get_ops()` is a link-time constant, so
+the HIL adapter (`audio_api.c`) calls `hal_audio_get_ops()->verb()` directly
+with no cached copy and no NULL check. A board with no amplifier driver
+(`PDL_AUDIO_BACKEND_NONE`, the ES3C40P rig) links `hal_audio_none.c`, whose
+verbs are honest `HAL_ERR_DEV` stubs -- no service carries a board `#if` for
+audio. The MAX98357A driver is V4-only hardware and its file is gated on
+`PDL_AUDIO_BACKEND_MAX98357A`.
 
 The legacy `src/app/*` and `src/svc/*` placeholder tree was **removed**
 (CR S2, 2026-11-18). It was never compiled: `platformio.ini` sets
@@ -117,8 +129,8 @@ components/chronolink_hal/include/
   section 1 "Board selection".
 
 The rig build omits audio, SD and RTC by board fact (`PDL_PIN_AUDIO_SD_MODE = -1`,
-`PDL_PIN_SD_CS = -1`, all `PDL_HAS_*` = 0); the deferred work is listed in
-[boards.md](boards.md) "Stage-2 Deferrals".
+`PDL_AUDIO_BACKEND_NONE = 1`, `PDL_PIN_SD_CS = -1`, all `PDL_HAS_*` = 0); the
+deferred work is listed in [boards.md](boards.md) "Stage-2 Deferrals".
 
 ---
 
@@ -315,8 +327,11 @@ flowchart TB
   amplifier strap (`docs/audio-adhan-design.md` §3.1). I2S is initialised
   on that task when playback starts and deinitialised before it returns to
   idle, so there is no idle I2S channel between adhans (the boot path no
-  longer calls `HAL_Audio_Init()`). The MAX98357A amplifier is handled the
-  same way:
+  longer calls `HAL_Audio_Init()`). Every HIL audio verb above is the selected
+  backend's `hal_audio_ops_t` entry (`PDL_AUDIO_BACKEND_*` in the board
+  header), so on the rig the same calls return false and the adhan is skipped
+  with `EVENT_AUDIO_ERROR` -- no board `#if` in the service. The MAX98357A
+  amplifier is handled the same way:
   `pdl_board_init()` leaves SD_MODE (GPIO2) low and the driver's
   `audio_output_start()` / `audio_output_stop()` (HAL `HAL_Audio_OutputStart()`
   / `HAL_Audio_OutputStop()`) own the per-playback order — amplifier out of

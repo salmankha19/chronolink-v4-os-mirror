@@ -184,6 +184,20 @@
 #define PDL_PIN_I2S_DOUT         6
 #define PDL_PIN_AUDIO_SD_MODE    (-1)
 
+/* --- Audio backend selection (2026-12-23, branch feat/audio-ops-vtable) ---
+ * The chain above is an ES8311 codec into an FM8002E amplifier, and neither
+ * chip has a driver in the tree yet (ROADMAP Phase 3 follow-up B), so the rig
+ * selects the honest-stub backend: hal_audio_none.c, whose every verb returns
+ * HAL_ERR_DEV and whose output_start() logs one WARN. Nothing claims to drive
+ * hardware that has no driver.
+ *
+ * hal_audio_selector.c requires EXACTLY ONE PDL_AUDIO_BACKEND_* macro per
+ * board and #errors on zero or two, so only this one is defined: do NOT add
+ * PDL_AUDIO_BACKEND_MAX98357A here as 0, `defined()` would count it. The
+ * MAX98357A driver is V4-only hardware. Never a Kconfig entry, never a build
+ * flag. */
+#define PDL_AUDIO_BACKEND_NONE 1
+
 /* --- WS2812B night lamp ---
  * Data input on GPIO42, driven by one RMT TX channel from hal_ws2812b.c; the
  * HIL side is hil_nightlamp_* in led_api.h. GPIO42 is an MTMS/JTAG pad, free

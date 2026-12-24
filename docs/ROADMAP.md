@@ -151,17 +151,43 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   symbols and the serial-log lines are unchanged (V4 behaviour identical; the
   only API change is the new cfg field). Reason: the next backend needs the
   same plumbing.
+- **Audio ops vtable + backend selector (2026-12-23, branch
+  `feat/audio-ops-vtable`):** `hal_audio.h` gains the coarse contract
+  `hal_audio_ops_t` (`name`, `output_start`, `output_stop`, `play`,
+  `set_volume`, `apply_volume` -- Init / Deinit / AmpSetEnabled stay public HAL
+  functions, not verbs, and the `stop` slot was removed later on the branch
+  because nothing called it) plus `hal_audio_get_ops()`. New
+  `hal_audio_selector.c` is the only file that names a backend table and
+  `#error`s unless exactly one `PDL_AUDIO_BACKEND_*` is defined (a board-header
+  fact: `PDL_AUDIO_BACKEND_MAX98357A` on V4, `PDL_AUDIO_BACKEND_NONE` on the
+  rig -- no Kconfig entry, no build flag). `hal_audio_max98357a.c` is V4-only
+  hardware: the whole file is behind `#if defined(PDL_AUDIO_BACKEND_MAX98357A)`
+  and its ops table points straight at the public `HAL_Audio_*` symbols. New
+  `hal_audio_none.c` (`.name = "NONE"`) returns `HAL_ERR_DEV` from every verb --
+  one WARN on `output_start()` only -- and exports that table only (the three
+  `HAL_Audio_*` stubs went with the dead HIL wrappers). `audio_api.c` calls
+  `hal_audio_get_ops()->verb()` directly; `audio_test.c` goes through the HIL.
+  The HIL wrappers `audio_init()` / `audio_deinit()` / `audio_amp_set_enabled()`
+  had zero callers and were deleted. Host suite retargeted (120 checks, 0
+  failures). V4 behaviour unchanged. The HAL abort path
+  (`HAL_Audio_Stop()` -> `hal_audio_i2s_request_stop()`) is still uncalled:
+  DEFERRED_WORK A7.
 
 ### Phase 3 follow-ups (in this order)
 
-- **A. Backend selection.** No second backend can land before a per-board
-  selector exists: `PDL_AUDIO_BACKEND_*` (a board-header fact, read by
-  `hal_init.c`, never a Kconfig entry and never a second source) decides which
-  amplifier driver the HAL registers. Today the only selection is the
-  `PDL_PIN_AUDIO_SD_MODE` guard inside the MAX98357A driver, which is why
-  `HAL_Audio_OutputStart()` refuses the ES3C40P rig.
+- **A. Backend selection — landed 2026-12-23 (`feat/audio-ops-vtable`).**
+  `PDL_AUDIO_BACKEND_*` is a board-header fact (exactly one per board:
+  `PDL_AUDIO_BACKEND_MAX98357A` on V4, `PDL_AUDIO_BACKEND_NONE` on the rig);
+  `hal_audio_selector.c` returns the const `hal_audio_ops_t` table for it
+  through `hal_audio_get_ops()`, and `hal_audio_max98357a.c` is gated on its
+  backend macro. The slot for a real second backend therefore exists: one new
+  term in the selector's count check, one extern, one `#elif` branch.
 - **B. ES8311 backend reusing the helper.** The rig's chain is ES8311 (codec,
-  I2C 0x18 on the shared bus) → analog → FM8002E amplifier. The new
+  I2C 0x18 on the shared bus) → analog → FM8002E amplifier. Its table and
+  `PDL_AUDIO_BACKEND_ES8311` in `pdl_pins_es3c40p.h` replace the rig's
+  `PDL_AUDIO_BACKEND_NONE` selection; the host suite adds one
+  `hal_audio_es8311_ops` check set (see the shared-statics invariant in
+  `hal_audio_host_tests/README.md`). The new
   `hal_audio_es8311.c` calls `hal_audio_i2s_start()` / `_write()` / `_stop()`
   unchanged and adds only what is the codec's: the MCLK pin (already a cfg
   field, `mclk_pin`; the rig pin table still needs the GPIO4 entry), register

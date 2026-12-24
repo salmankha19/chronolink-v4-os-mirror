@@ -13,11 +13,31 @@
  * board header and holds no chip logic (split out of this file 2026-12-23, a
  * pure move). What stays here is what would have to differ for another part.
  *
+ * V4-ONLY backend (since 2026-12-23, branch feat/audio-ops-vtable): the whole
+ * file sits behind #if defined(PDL_AUDIO_BACKEND_MAX98357A), which
+ * pdl_pins_v4.h sets and pdl_pins_es3c40p.h does not. A board that selects a
+ * different backend compiles this translation unit to one harmless declaration
+ * and links the backend it did select. The MAX98357A is the amplifier the V4
+ * PCB carries; the rig's pin table describes a different chip and selects
+ * PDL_AUDIO_BACKEND_NONE, so nothing here claims to drive it.
+ *
+ * Dispatch: the public HAL_Audio_* functions below are the backend's
+ * hal_audio_ops_t entries themselves -- the table at the end of this file
+ * points straight at them, with no wrapper thunks -- and hal_audio_selector.c
+ * is the one place that table is named (hal_audio_get_ops()).
+ *
  * Copyright (c) 2026 ChronoLink Project
  */
+/* The board header FIRST: it is what defines PDL_AUDIO_BACKEND_*, and the file
+   gate below reads it. Reached through board_pins.h -> pdl_pins.h ->
+   pdl_pins_<board>.h, so the pin values and the backend selection arrive from
+   the same one board fact source. */
+#include "board_pins.h"
+
+#if defined(PDL_AUDIO_BACKEND_MAX98357A)
+
 #include "hal_audio.h"
 #include "hal_audio_i2s.h"
-#include "board_pins.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
 /* I2S_GPIO_UNUSED only: the channel itself is hal_audio_i2s.c's. Included
@@ -45,8 +65,8 @@ static const char *TAG = "HAL_AUDIO";
    fourth cfg field is mclk_pin = I2S_GPIO_UNUSED: the MAX98357A derives its
    internal clock from BCLK and has no MCLK pin (datasheet pin list), and that
    is a fact about this part, so it is passed here rather than defaulted in
-   hal_audio_i2s.c. A codec that does need a master clock (ES8311, GPIO4 on
-   the rig) passes its real pin through the same field.
+   hal_audio_i2s.c. A part that does need a master clock passes its real pin
+   through the same field.
 
    An earlier #ifndef fallback block lived here with values 26/25/27,
    routed through CONFIG_BOARD_AUDIO_*. It was unreachable: board_pins.h
@@ -77,10 +97,11 @@ static const char *TAG = "HAL_AUDIO";
 
    Both exist only on a board that has a firmware-controlled SD_MODE pin.
    The only readers/writers are inside HAL_Audio_AmpSetEnabled() and
-   amp_release(), each already under the same guard below, so on a board with
-   PDL_PIN_AUDIO_SD_MODE = -1 (the ES3C40P rig) there are neither variables
-   nor references to them -- an unused static is a -Wunused-variable error,
-   and the honest fix is that the state does not exist, not a cast to void. */
+   amp_release(), each already under the same guard below, so on a MAX98357A
+   board whose SD_MODE is tied to VDD (PDL_PIN_AUDIO_SD_MODE = -1) there are
+   neither variables nor references to them -- an unused static is a
+   -Wunused-variable error, and the honest fix is that the state does not
+   exist, not a cast to void. */
 #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
 static bool s_amp_enabled = false;
 static bool s_amp_gpio_ready = false;
@@ -111,11 +132,11 @@ static bool s_amp_gpio_ready = false;
    PDL_AUDIO_GAIN_DB (pdl_pins_v4.h, 12) is the board-header fact the strap is
    described in, so the ceiling cannot drift from the fitted resistor: a board
    that changes JP1 and not that symbol fails to build instead of silently
-   clipping. A board with no amplifier strap at all (the ES3C40P rig,
-   PDL_PIN_AUDIO_SD_MODE = -1) has no gain to derive a ceiling from -- which is
-   why this block, the state and both volume entry points sit behind the same
-   guard as the SD_MODE state above, and the rig keeps the honest
-   HAL_ERR_DEV stub. */
+   clipping. A MAX98357A board whose SD_MODE is tied to VDD
+   (PDL_PIN_AUDIO_SD_MODE = -1) has no strap under firmware control and so no
+   ceiling to derive -- which is why this block, the state and both volume
+   entry points sit behind the same guard as the SD_MODE state above, and
+   that build keeps the honest HAL_ERR_DEV stub. */
 #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
 #if PDL_AUDIO_GAIN_DB == 12
 #define AUDIO_VOLUME_MAX_Q15  19074     /* -4.7 dBFS, 12 dB strap        */
@@ -193,10 +214,12 @@ hal_status_t HAL_Audio_AmpSetEnabled(bool en)
     }
     return HAL_OK;
 #else
-    /* No control pin on this board: the hardware strap decides the amplifier's
-       state and firmware cannot change it. Returning HAL_OK would claim the
-       request took effect, which Constitution section 12 forbids. */
-    ESP_LOGW(TAG, "SD_MODE not under firmware control (pin %d) -- amp state unchanged",
+    /* MAX98357A selected but SD_MODE not under firmware control: the hardware
+       strap decides the amplifier's state and firmware cannot change it.
+       Returning HAL_OK would claim the request took effect, which Constitution
+       section 12 forbids. */
+    ESP_LOGW(TAG, "MAX98357A selected but SD_MODE not under firmware control "
+                  "(pin %d) -- amp state unchanged",
              (int)PDL_PIN_AUDIO_SD_MODE);
     (void)en;
     return HAL_ERR_DEV;
@@ -348,11 +371,11 @@ hal_status_t HAL_Audio_Deinit(void)
  * so the caller ramps SDIN to zero first (svc_audio's silence_flush(), AMEND-2)
  * before HAL_Audio_OutputStop().
  *
- * A board with no firmware-controlled SD_MODE (PDL_PIN_AUDIO_SD_MODE sentinel
- * < 0) is not a board with an unavailable amplifier but a board with no output
- * path this backend can drive (ES8311 codec: no driver, no MCLK in the pin
- * table), so HAL_Audio_OutputStart() fails there without touching I2S.
- * INTERIM until PDL_AUDIO_BACKEND_* selects a backend per board.
+ * A MAX98357A board whose SD_MODE is not under firmware control
+ * (PDL_PIN_AUDIO_SD_MODE sentinel < 0) fails HAL_Audio_OutputStart() without
+ * touching I2S: firmware cannot know whether the part is in shutdown, so it
+ * does not claim an output it cannot verify. A board with no amplifier at all
+ * selects PDL_AUDIO_BACKEND_NONE instead of this backend.
  * ------------------------------------------------------------------------- */
 
 hal_status_t HAL_Audio_OutputStart(void)
@@ -370,21 +393,16 @@ hal_status_t HAL_Audio_OutputStart(void)
         return amp_status;
     }
 #else
-    /* INTERIM, until PDL_AUDIO_BACKEND_* lands: this build has no audio OUTPUT
-       PATH at all, which is a stronger statement than "no amplifier gate".
-       PDL_PIN_AUDIO_SD_MODE is the sentinel (< 0), and the part this board
-       actually carries -- an ES8311 codec -- has no driver here and no MCLK in
-       the pin table, so there is no configuration I2S could be brought up
-       into. Failing the start is the honest answer, and it restores the
-       pre-refactor outcome: svc_audio publishes EVENT_AUDIO_ERROR
-       (stage=HAL_INIT) and skips the adhan instead of decoding a whole file
-       into an unconfigured codec. The decision belongs to the backend, so
-       svc_audio gets NO board #if for it. Nothing was acquired here, so there
-       is nothing to unwind and I2S is never touched. */
-    ESP_LOGW(TAG, "output start: no audio output path on this board (SD_MODE "
-                  "sentinel %d; ES8311 codec driver not present, MCLK not in the "
-                  "pin table) -- output not started, INTERIM until "
-                  "PDL_AUDIO_BACKEND_* lands",
+    /* MAX98357A selected but SD_MODE not under firmware control: the pin is
+       the sentinel (< 0), so the amplifier strap is a hardware fact (tied to
+       VDD or to GND) that firmware can neither read nor drive. Failing the
+       start is the honest answer -- HAL_OK would claim an output whose
+       amplifier state is unknown. svc_audio then publishes EVENT_AUDIO_ERROR
+       (stage=HAL_INIT) and skips the adhan. Nothing was acquired here, so
+       there is nothing to unwind and I2S is never touched. A board with no
+       MAX98357A at all selects another backend. */
+    ESP_LOGW(TAG, "MAX98357A selected but SD_MODE not under firmware control "
+                  "(pin %d) -- output not started",
              (int)PDL_PIN_AUDIO_SD_MODE);
     return HAL_ERR_DEV;
 #endif
@@ -450,7 +468,12 @@ hal_status_t HAL_Audio_Stop(void)
        does not touch the channel -- doing so here would race with an in-flight
        i2s_channel_write() on another task. The caller is expected to see
        HAL_Audio_Play() return HAL_OK early, not an error; see the header
-       comment on HAL_Audio_Stop(). */
+       comment on HAL_Audio_Stop().
+
+       NO CALLER as of 2026-12-23 (not a vtable verb, no HIL wrapper, nothing
+       in any service): this is the only remaining caller of
+       hal_audio_i2s_request_stop(), so the abort path has no trigger.
+       docs/DEFERRED_WORK.md A7 -- do not delete the mechanism in this PR. */
     return hal_audio_i2s_request_stop();
 }
 
@@ -474,20 +497,18 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol)
              (unsigned)pct, (int)s_volume_q15, (int)AUDIO_VOLUME_MAX_Q15);
     return HAL_OK;
 #else
-    /* No amplifier on this board (PDL_PIN_AUDIO_SD_MODE = -1), so there is no
-     * fitted gain to derive a ceiling from and nothing to attenuate below.
+    /* MAX98357A selected but SD_MODE not under firmware control
+     * (PDL_PIN_AUDIO_SD_MODE = -1): no amplifier strap is under firmware
+     * control, so there is no fitted gain to derive a ceiling from and
+     * nothing to attenuate below.
      *
      * Constitution section 12 (honest-stub rule): returning HAL_OK from a
      * function that does nothing is forbidden -- a caller that checked the
      * result would conclude volume had been set. Return HAL_ERR_DEV so the
      * failure is visible; svc_audio treats it as "no volume path" and plays
-     * unattenuated.
-     *
-     * If a future revision fits an amplifier on the rig (or replaces the amp
-     * with a digitally controlled one), this function becomes real. Until
-     * then, it is a stub. */
-    ESP_LOGW(TAG, "Volume control not supported on this board (pin %d): no "
-                  "amplifier gain to derive a ceiling from",
+     * unattenuated. */
+    ESP_LOGW(TAG, "MAX98357A selected but SD_MODE not under firmware control "
+                  "(pin %d) -- no amplifier gain to derive a ceiling from",
              (int)PDL_PIN_AUDIO_SD_MODE);
     (void)vol;
     return HAL_ERR_DEV;
@@ -517,10 +538,10 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples)
     }
     return HAL_OK;
 #else
-    /* Nothing to attenuate below: this board has no amplifier strap
-       (PDL_PIN_AUDIO_SD_MODE = -1) and therefore no derived ceiling. The buffer
-       is left EXACTLY as passed -- an honest HAL_ERR_DEV, never a half-applied
-       scale.
+    /* Nothing to attenuate below: MAX98357A selected but SD_MODE not under
+       firmware control (PDL_PIN_AUDIO_SD_MODE = -1), so no amplifier strap and
+       therefore no derived ceiling. The buffer is left EXACTLY as passed -- an
+       honest HAL_ERR_DEV, never a half-applied scale.
 
        No log here: svc_audio calls this once per decoded frame (~38/s) and
        logs the false return itself, once per playback. */
@@ -529,3 +550,31 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples)
     return HAL_ERR_DEV;
 #endif
 }
+
+/* ---------------------------------------------------------------------------
+ * The backend table. Every entry is the public HAL_Audio_* function itself --
+ * NO wrapper thunks, so the table cannot drift from the driver and a
+ * direct call in a test is the same code path as a table call. Only
+ * hal_audio_selector.c names this symbol (hal_audio_get_ops()).
+ *
+ * Init / Deinit / AmpSetEnabled are deliberately absent: they are the
+ * driver's bring-up contract, not per-board verbs (hal_audio.h). So is
+ * HAL_Audio_Stop(): it stays a public HAL function, but nothing calls it
+ * (docs/DEFERRED_WORK.md A7).
+ * ------------------------------------------------------------------------- */
+const hal_audio_ops_t hal_audio_max98357a_ops = {
+    .name         = "MAX98357A",
+    .output_start = HAL_Audio_OutputStart,
+    .output_stop  = HAL_Audio_OutputStop,
+    .play         = HAL_Audio_Play,
+    .set_volume   = HAL_Audio_SetVolume,
+    .apply_volume = HAL_Audio_ApplyVolume,
+};
+
+#else
+/* MAX98357A not selected (PDL_AUDIO_BACKEND_MAX98357A absent from the board
+   header): this translation unit contributes nothing. One harmless declaration
+   keeps it a valid C translation unit and gives a reader landing here from a
+   host test a name to search for. */
+typedef int hal_audio_max98357a_not_selected_t;
+#endif

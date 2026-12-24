@@ -28,6 +28,9 @@
 #define HAL_Audio_AmpSetEnabled  g15_HAL_Audio_AmpSetEnabled
 #define HAL_Audio_OutputStart    g15_HAL_Audio_OutputStart
 #define HAL_Audio_OutputStop     g15_HAL_Audio_OutputStop
+/* The backend table is a global symbol too (the selector points at the V4 one):
+   renamed for the same reason as the nine functions above. */
+#define hal_audio_max98357a_ops  g15_hal_audio_max98357a_ops
 
 #include "hal_audio_max98357a.c"
 

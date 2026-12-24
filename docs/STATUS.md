@@ -694,8 +694,10 @@ is hardware verification only — see "Open verification" in that ledger.
   `audio_play_pcm()`. Modes: OFF (nothing touched), FULL (whole file),
   SHORT (`SVC_AUDIO_SHORT_DURATION_S` = 10 s of the same asset, counted
   in decoded samples; reaching the cap is a normal completion).
-  **I2S lifecycle:** `audio_init()` runs on that task at playback time
-  and `audio_deinit()` runs after the last buffer, so there is no idle
+  **I2S lifecycle:** `audio_output_start()` runs on that task at playback time
+  and `audio_output_stop()` runs after the last buffer (`audio_init()` /
+  `audio_deinit()` when this was written -- those HIL wrappers had zero callers
+  and were removed 2026-12-23), so there is no idle
   I2S channel and no Play-vs-Deinit race. `HAL_Init()` no longer calls
   `HAL_Audio_Init()`; `MAX98357A I2S ready` now appears at the first
   adhan (PR changed `chronolink_hal/src/hal_init.c`, `docs/boot.md`).
@@ -718,7 +720,8 @@ is hardware verification only — see "Open verification" in that ledger.
   **Failure classes:** 1 (asset absent) logs and emits nothing; 1b
   (`MP3InitDecoder()` returned NULL) and 2a' (decode-buffer allocation
   failed) emit `EVENT_AUDIO_ERROR` (stage=DECODE, partial=0) with **no
-  deinit**, because both happen before `audio_init()`; 2a (no frame) and
+  deinit**, because both happen before the output start (`audio_init()` when
+  this was written); 2a (no frame) and
   2a'' (decoded rate != 44100) emit the same event and do deinit; 2b
   (read error) stage=READ; 2c (mid-stream decode failure) stage=DECODE;
   3a'/3a are one path since 2026-12-22 (`audio_output_start()` false: amplifier
@@ -4114,6 +4117,102 @@ hardcode.
 - **Bench:** unchanged from the 2026-12-22 entry — the adhan still sounds, and
   the audible level at 100 / 50 / 0 % is still a bench item.
 
+### Audio ops vtable + per-board backend selector (2026-12-23, branch `feat/audio-ops-vtable`)
+
+The audio HAL now dispatches through a const verb table and the MAX98357A
+driver is V4-only hardware. **V4 behaviour unchanged**: the nine public
+`HAL_Audio_*` symbols, their signatures and the serial log lines of the V4 path
+are unchanged, and `svc_audio` is untouched.
+
+- **`hal_audio.h`** — coarse contract `hal_audio_ops_t` (`name`,
+  `output_start`, `output_stop`, `play`, `set_volume`, `apply_volume`; a `stop`
+  slot was listed here at first and removed later on the same branch, see the
+  correction below) plus `const hal_audio_ops_t *hal_audio_get_ops(void)`.
+  `HAL_Audio_Init()`, `HAL_Audio_Deinit()` and `HAL_Audio_AmpSetEnabled()` are
+  deliberately NOT verbs: they are the driver's bring-up contract and stay
+  public HAL functions. The backend tables are selector-internal (declared in
+  `hal_audio_selector.c` only). The contract paragraphs that said INTERIM
+  "until `PDL_AUDIO_BACKEND_*`" now describe the landed rule.
+- **New `chronolink_hal/src/hal_audio_selector.c`** — the only file that names a
+  backend table. `#if (defined(PDL_AUDIO_BACKEND_MAX98357A) +
+  defined(PDL_AUDIO_BACKEND_NONE)) != 1` -> `#error "exactly one
+  PDL_AUDIO_BACKEND_* must be defined"`; one extern and one `#elif` branch per
+  backend. There is no ES8311 branch -- that driver does not exist yet.
+- **`hal_audio_max98357a.c`** — board header included first, then the whole file
+  behind `#if defined(PDL_AUDIO_BACKEND_MAX98357A)`; the `#else` is one harmless
+  `typedef` so the TU is not empty. The ops table (`hal_audio_max98357a_ops`)
+  points straight at the public `HAL_Audio_*` symbols (no thunks). The internal
+  `PDL_PIN_AUDIO_SD_MODE >= 0` guards stay (a board could strap SD_MODE to VDD);
+  their `#else` branches now read "MAX98357A selected but SD_MODE not under
+  firmware control" / "SD_MODE tied to VDD", and the ES8311 / MCLK / INTERIM
+  wording is gone.
+- **New `chronolink_hal/src/hal_audio_none.c`** — `.name = "NONE"`:
+  `output_start()` logs one `W` and returns `HAL_ERR_DEV`; every other verb
+  returns `HAL_ERR_DEV` silently; no statics, no one-shot flag. It exports the
+  table and nothing else -- the three `HAL_Audio_*` stubs it briefly carried
+  went away with the dead HIL wrappers (correction below).
+- **Board headers** — `pdl_pins_v4.h`: `PDL_AUDIO_BACKEND_MAX98357A 1`;
+  `pdl_pins_es3c40p.h`: `PDL_AUDIO_BACKEND_NONE 1` (never the other one as `0`).
+- **HIL `audio_api.c`** — the per-board verbs call
+  `hal_audio_get_ops()->verb()` directly: no cached copy, no `s_ops` static, no
+  NULL check. Positive evidence: `audio_api.c.o` defines 7 `T` verbs plus one
+  `b`, `s_is_playing` (`audio_api.c:34`, 1 B, V4 `0x3fcac870`); the only other
+  file-scope static is `TAG` (`:33`), which folds to a flash string and has no
+  symbol -- there is no ops-pointer object in the TU. `s_is_playing` is
+  pre-existing, not added by this branch: every pre-branch build
+  (`single_mcu_test` / `single_mcu_debug` 2026-12-15, `single_mcu_rig_test`
+  2026-12-17, `single_mcu_rig_debug` 2026-12-19) carries the same 1 B
+  `b s_is_playing` from `audio_api.c.o`; the constraint itself is the
+  `docs/hal.md` "Getter" row. The
+  `s_ops` that `nm firmware.elf` prints (`0x3fcabe08`, 4 B) is
+  `hal_display.c.o`'s display-router pointer (`.bss.s_ops`), another TU.
+- **`audio_test.c`** — goes through the HIL (`audio_output_start()`,
+  `audio_play_pcm()`) instead of `HAL_Audio_*`, so it runs on any backend and
+  fails honestly on NONE; `audio_test/CMakeLists.txt` gains `hil` in `REQUIRES`.
+- **`chronolink_hal/CMakeLists.txt`** — `hal_audio_selector.c` and
+  `hal_audio_none.c` added (needs a clean build, docs/boards.md).
+- **Host suite `hal_audio_host_tests/` — retargeted; `make -C
+  hal_audio_host_tests test` -> 120 checks, 0 failures** (109 - 18 deleted
+  MAX98357A-on-rig-pins checks + 36 new; the correction below removes 7 more).
+  `driver_rig.c` now includes `hal_audio_none.c`; the rig tests drive
+  `hal_audio_none_ops` DIRECTLY (there is one selector object in the binary,
+  built for V4 -- a second would define `hal_audio_get_ops` twice). Deleted:
+  `test_rig_has_no_volume_path` (10 checks) and
+  `test_rig_output_start_fails_without_output_path` (8). New:
+  `test_none_backend_verbs_are_honest_failures` (now 14),
+  `test_v4_selector_dispatches_to_the_driver` (now 15: non-NULL, named
+  `MAX98357A`, five pointer-identity checks against the public symbols, then
+  table/direct agreement). `driver_v4_gain15.c` also renames
+  `hal_audio_max98357a_ops`; the gain override still sees the backend macro
+  because it pulls the real dispatcher in before the file gate.
+- **CI:** `hal_audio_selector.c` and `hal_audio_none.c` added to both `paths:`
+  lists of `hal-audio-host-tests`.
+- **Correction, same branch (2026-12-23) — dead HIL wrappers + dead `stop`
+  verb.** `audio_init()`, `audio_deinit()` and `audio_amp_set_enabled()` had
+  **zero callers** anywhere in `components/*/src|include` and `main/*.c`
+  (`svc_audio` drives `audio_output_start()` / `audio_output_stop()`), so they
+  were deleted from `audio_api.c` and `audio_api.h`, and the three `HAL_ERR_DEV`
+  stubs in `hal_audio_none.c` that existed only to link them were deleted too.
+  `HAL_Audio_Init` / `_Deinit` / `_AmpSetEnabled` stay public HAL functions
+  (V4 host suite links them directly; `HAL_Audio_Stop()` likewise). The `stop`
+  verb was removed from `hal_audio_ops_t` **and** both tables (`.stop =
+  HAL_Audio_Stop` in `hal_audio_max98357a_ops`, `none_stop` in
+  `hal_audio_none_ops`) -- nothing called it. Host-delta: deleted
+  `test_none_hal_entry_points_are_honest_stubs` (5 checks) and the `stop`
+  assertion in each of `test_none_backend_verbs_are_honest_failures` and
+  `test_v4_selector_dispatches_to_the_driver` (1 + 1); `driver_rig.c` loses its
+  three `rig_HAL_Audio_*` renames and wrappers, `volume_probe.h` loses
+  `rig_hal_init` / `rig_hal_deinit` / `rig_hal_amp_set_enabled`;
+  `hal_audio_none.c` now exports `hal_audio_none_ops` only. **Nothing calls
+  `hal_audio_i2s_request_stop()` except `HAL_Audio_Stop()`, which nothing
+  calls** -- the abort path has no trigger, kept deliberately and registered as
+  [DEFERRED_WORK.md](DEFERRED_WORK.md) A7. `make -C hal_audio_host_tests -B
+  test` -> **120 checks, 0 failures**, no warnings.
+- **Build figures: pending** — human to run `pio run -e single_mcu` and
+  `pio run -e single_mcu_rig` (expect the V4 flash to move by the selector object
+  and the rig to replace the MAX98357A driver with `hal_audio_none.o`).
+- **Bench:** unchanged -- audible level at 100 / 50 / 0 % still outstanding.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -4531,7 +4630,7 @@ this, and is it proven?"
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
-| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 109 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
+| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 120 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
@@ -4649,7 +4748,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both return `HAL_ERR_DEV` and the PCM buffer comes back byte-identical: the rig has no amplifier strap (`PDL_PIN_AUDIO_SD_MODE = -1`) to derive a ceiling from. On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 109 checks; see the 2026-12-22 audio-HAL entries above) |
+| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both are `hal_audio_none.c` stubs: `HAL_ERR_DEV`, and the PCM buffer comes back byte-identical (since 2026-12-23 the rig selects `PDL_AUDIO_BACKEND_NONE`; the MAX98357A driver is V4-only and compiles to nothing there). On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 120 checks; see the 2026-12-22 audio-HAL entries above) |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |
@@ -4699,8 +4798,9 @@ Verify each against hardware or datasheet before fixing.
     suppressed, and lazy init is not under the lock. No bus recovery.
 8. **Audio:** stop/abort is cooperative only -- `HAL_Audio_Stop()` sets a
     flag that `HAL_Audio_Play()` polls between 1024-sample chunks (~23 ms
-    at 44.1 kHz) -- and nothing calls it yet. `Play()` has no lock against
-    `Stop()`/`Deinit()` on another task.
+    at 44.1 kHz) -- and nothing calls it yet (the `stop` vtable slot was removed
+    2026-12-23; the mechanism has no trigger: DEFERRED_WORK A7). `Play()` has no
+    lock against `Stop()`/`Deinit()` on another task.
 9. **Display router:** custom SDK driver unreachable when a built-in
     backend is selected; mock replaces rather than adds; lock has no
     timeout.

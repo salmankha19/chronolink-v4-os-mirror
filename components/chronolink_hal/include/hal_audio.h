@@ -14,6 +14,43 @@
 extern "C" {
 #endif
 
+/* ---------------------------------------------------------------------------
+ * Backend dispatch -- the COARSE per-board contract.
+ *
+ * A board has exactly one audio backend. The board header picks it with
+ * PDL_AUDIO_BACKEND_* (pdl_pins_v4.h: PDL_AUDIO_BACKEND_MAX98357A;
+ * pdl_pins_es3c40p.h: PDL_AUDIO_BACKEND_NONE) and hal_audio_selector.c refuses
+ * a build that selects zero or two of them. hal_audio_get_ops() returns the
+ * table for the backend this image was built with: a constant address, valid
+ * before any Init, never NULL -- so a caller (the HIL adapter audio_api.c)
+ * calls a verb directly, hal_audio_get_ops()->play(pcm, samples), with no
+ * cached copy and no NULL check.
+ *
+ * Only the verbs EVERY backend can answer are in the table. HAL_Audio_Init(),
+ * HAL_Audio_Deinit() and HAL_Audio_AmpSetEnabled() are deliberately NOT here:
+ * they are the driver's own bring-up contract (a codec with no SD_MODE pin has
+ * no amplifier gate to set), and they stay ordinary public HAL functions that
+ * the backend compiles or stubs out. HAL_Audio_Stop() is not a verb either --
+ * its cooperative-stop flag has no caller at all (docs/DEFERRED_WORK.md A7), so
+ * a `stop` entry would be a table slot nothing reads.
+ *
+ * The backend tables themselves are selector-internal: they are declared in
+ * hal_audio_selector.c and nowhere else. Nothing outside chronolink_hal names
+ * one, and a board with no output path (PDL_AUDIO_BACKEND_NONE) supplies the
+ * honest stub table from hal_audio_none.c instead. */
+typedef struct {
+    const char *name;                          /* "MAX98357A", "NONE", ...    */
+    hal_status_t (*output_start)(void);        /* HAL_Audio_OutputStart       */
+    hal_status_t (*output_stop)(void);         /* HAL_Audio_OutputStop        */
+    hal_status_t (*play)(const int16_t *pcm, size_t samples);  /* HAL_Audio_Play */
+    hal_status_t (*set_volume)(uint8_t pct);   /* HAL_Audio_SetVolume         */
+    hal_status_t (*apply_volume)(int16_t *pcm, size_t samples); /* HAL_Audio_ApplyVolume */
+} hal_audio_ops_t;
+
+/* The selected backend's table. Never NULL, never changes: a link-time constant
+ * (hal_audio_selector.c returns the address of a const table). */
+const hal_audio_ops_t *hal_audio_get_ops(void);
+
 hal_status_t HAL_Audio_Init(void);
 hal_status_t HAL_Audio_Deinit(void);
 
@@ -22,7 +59,14 @@ hal_status_t HAL_Audio_Deinit(void);
 hal_status_t HAL_Audio_Play(const int16_t *pcm, size_t samples);
 
 /* Request a stop of any in-flight HAL_Audio_Play() from another task.
-   Returns HAL_OK if a stop was requested, HAL_ERR_INIT if not initialised. */
+   Returns HAL_OK if a stop was requested, HAL_ERR_INIT if not initialised.
+
+   NOT a vtable verb, and it has NO caller in the tree as of 2026-12-23: the
+   HIL exposes no stop, and svc_audio lets a playback finish. The cooperative
+   abort path it triggers (hal_audio_i2s_request_stop() / the write loop's
+   check of s_stop_requested) therefore has no trigger; kept, not removed, and
+   registered in docs/DEFERRED_WORK.md A7 (needs a real caller -- adhan
+   interrupted, mute -- or removal of the mechanism). */
 hal_status_t HAL_Audio_Stop(void);
 
 /* Software volume, 0..100 (clamped: > 100 means the ceiling, not more).
@@ -47,9 +91,11 @@ hal_status_t HAL_Audio_Stop(void);
    Return contract:
      HAL_OK       the multiplier is stored; applies from the next
                   HAL_Audio_ApplyVolume() call.
-     HAL_ERR_DEV  this board has no amplifier strap to derive a ceiling from
-                  (PDL_PIN_AUDIO_SD_MODE < 0, the ES3C40P rig). Nothing was
-                  stored -- an honest failure, never a silent no-op HAL_OK. */
+     HAL_ERR_DEV  this backend has no volume path -- no amplifier strap to
+                  derive a ceiling from (PDL_PIN_AUDIO_SD_MODE < 0 under the
+                  MAX98357A backend, or a board selecting
+                  PDL_AUDIO_BACKEND_NONE). Nothing was stored -- an honest
+                  failure, never a silent no-op HAL_OK. */
 hal_status_t HAL_Audio_SetVolume(uint8_t vol);
 
 /* Apply the current software volume to a mono 16-bit PCM buffer IN PLACE.
@@ -67,7 +113,8 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol);
  *   HAL_OK       buffer scaled in place with the multiplier stored by the last
  *                HAL_Audio_SetVolume() (AUDIO_VOLUME_MAX_Q15 after
  *                HAL_Audio_Init(), i.e. volume 100).
- *   HAL_ERR_DEV  no volume path on this board (PDL_PIN_AUDIO_SD_MODE < 0) or
+ *   HAL_ERR_DEV  no volume path on this backend (PDL_PIN_AUDIO_SD_MODE < 0, or
+ *                a board that selects PDL_AUDIO_BACKEND_NONE) or
  *                pcm == NULL. The buffer is left EXACTLY as passed; a caller
  *                that ignores this plays unattenuated, which is the board's
  *                real capability.
@@ -188,12 +235,13 @@ hal_status_t HAL_Audio_AmpSetEnabled(bool en);
  *                  - this board has an amplifier gate and it could not be
  *                    enabled: I2S was never touched and the amplifier was not
  *                    left enabled;
- *                  - this board has NO audio output path at all
- *                    (PDL_PIN_AUDIO_SD_MODE sentinel < 0, the ES3C40P rig):
- *                    no amplifier gate, and the codec the board carries (ES8311)
- *                    has no driver here and no MCLK in the pin table, so I2S
- *                    is not brought up either. INTERIM until
- *                    PDL_AUDIO_BACKEND_* lands.
+ *                  - the MAX98357A backend is selected but SD_MODE is not
+ *                    under firmware control (PDL_PIN_AUDIO_SD_MODE sentinel
+ *                    < 0): firmware cannot know whether the part is in
+ *                    shutdown, so it refuses rather than play into a silent
+ *                    amplifier. A board with no amplifier at all selects
+ *                    PDL_AUDIO_BACKEND_NONE, whose output_start() is the
+ *                    honest stub in hal_audio_none.c.
  *   HAL_ERR_INIT I2S could not be brought up. The amplifier, if this driver
  *                enabled it, has already been released by the call.
  *

@@ -1,17 +1,24 @@
 #pragma once
-/* The two extra copies of the MAX98357A driver (driver_v4_gain15.c at the
- * 15 dB JP1 strap, driver_rig.c on the amplifier-less ES3C40P rig), reduced to
- * the calls the suite makes.
+/* The extra compilations of the audio HAL in this binary, reduced to the calls
+ * the suite makes.
  *
- * Same driver source, three configurations, three sets of static state in one
- * process. test_gain15_ceiling() and test_rig_no_volume() drive these, so the
- * ceiling is measured coming out of each build rather than read back out of a
- * macro -- a driver that ignored PDL_AUDIO_GAIN_DB would fail here.
+ *   driver_v4_gain15.c  the MAX98357A driver again, at the 15 dB JP1 strap
+ *                       (the override force-includes the real board header, so
+ *                       the backend macro is still PDL_AUDIO_BACKEND_MAX98357A
+ *                       and the file gate compiles the driver).
+ *   driver_rig.c        the ES3C40P rig's backend (hal_audio_none.c,
+ *                       PDL_AUDIO_BACKEND_NONE). Its table is driven DIRECTLY:
+ *                       this binary has one selector object, built for V4.
+ *
+ * test_gain15_ceiling() and the NONE tests drive these, so the ceiling is
+ * measured coming out of each build rather than read back out of a macro -- a
+ * driver that ignored PDL_AUDIO_GAIN_DB would fail here.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include "hal.h"
+#include "hal_audio.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,14 +30,11 @@ hal_status_t gain15_deinit(void);
 hal_status_t gain15_set_volume(uint8_t vol);
 hal_status_t gain15_apply_volume(int16_t *pcm, size_t samples);
 
-/* ES3C40P rig: PDL_PIN_AUDIO_SD_MODE = -1, no PDL_AUDIO_GAIN_DB. */
-hal_status_t rig_init(void);
-hal_status_t rig_deinit(void);
-hal_status_t rig_set_volume(uint8_t vol);
-hal_status_t rig_apply_volume(int16_t *pcm, size_t samples);
-hal_status_t rig_amp_set_enabled(bool en);
-hal_status_t rig_output_start(void);
-hal_status_t rig_output_stop(void);
+/* ES3C40P rig: PDL_AUDIO_BACKEND_NONE. The table lives in hal_audio_none.c
+   (included by driver_rig.c); the test calls its verbs directly, because the
+   one selector object here was built for V4. It is the ONLY symbol that file
+   exports -- no HAL_Audio_* entry point is stubbed there any more. */
+extern const hal_audio_ops_t hal_audio_none_ops;
 
 #ifdef __cplusplus
 }

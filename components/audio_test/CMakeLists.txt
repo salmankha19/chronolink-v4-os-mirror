@@ -15,4 +15,5 @@ idf_component_register(
         esp_common
         log
         chronolink_hal
+        hil
 )

@@ -69,8 +69,8 @@ extern "C" {
 /* audio_error_payload_t.err. The HIL audio adapter returns bool, so the
    granular HAL status is not visible here; the HAL/HIL log line carries the
    detail. These codes name the failing call. */
-#define SVC_AUDIO_ERR_INIT   (-1) /* audio_init() or the amplifier enable
-                                     returned false (stage HAL_INIT)          */
+#define SVC_AUDIO_ERR_INIT   (-1) /* audio_output_start() returned false
+                                     (stage HAL_INIT)                         */
 #define SVC_AUDIO_ERR_WRITE  (-2) /* audio_play_pcm() returned false          */
 #define SVC_AUDIO_ERR_DECODE (-3) /* libhelix: no frame / corrupt / wrong rate */
 #define SVC_AUDIO_ERR_NO_MEM (-4) /* alloc failed: buffers or MP3InitDecoder  */

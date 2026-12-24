@@ -305,6 +305,35 @@ Dependent sites, all verified after the change:
 touched by this change. Hardware verification of the lamp output is unaffected
 and still pending (`bringup.md` Stage 3).
 
+### A7. Audio cooperative-stop abort path has no trigger (2026-12-23)
+
+**What is there.** `hal_audio_i2s_request_stop()` (`hal_audio_i2s.c`) sets
+`s_stop_requested`, which `hal_audio_i2s_write()` checks between 1024-sample
+chunks and turns into an early `HAL_OK` from `HAL_Audio_Play()`. Its ONLY
+caller is `HAL_Audio_Stop()` (`hal_audio_max98357a.c`), and that function is
+called by nobody: it is not a `hal_audio_ops_t` verb (the `stop` slot was
+removed 2026-12-23 -- it was a table entry no code reached), the HIL exposes no
+stop, and no service calls it. The mechanism is armed and never triggered: a
+playback can only end by finishing.
+
+**Why deferred, not removed.** Deleting it removes the only interruption point
+inside a blocking write loop, and whether an adhan may be interrupted is a
+product decision (mute? a newer adhan? shutdown?), not a cleanup.
+
+**What unblocks it -- pick one, in one change:**
+
+1. **A real caller.** Interrupt the adhan on mute / on a newer adhan / on a
+   shutdown request, wired as `audio_stop()` through the HIL (and back into the
+   ops table if a backend needs its own answer). `HAL_Audio_Stop()` then has a
+   caller and the flag has a trigger.
+2. **Removal.** Delete `HAL_Audio_Stop()`, `hal_audio_i2s_request_stop()`,
+   `s_stop_requested` and the write-loop check, and drop the paragraph from
+   `docs/hal.md` / `hal_audio.h`.
+
+Keep the two halves together: an abort path with no caller and a caller whose
+driver has no abort path are both untestable, and the host suite can only check
+what exists.
+
 ---
 
 ## B. Remaining review items, in priority order
@@ -768,6 +797,7 @@ A1 (correctness) -> ~~C1 (recovery guard)~~ (done 2026-12-07) ->
 fault indication; rollback itself is already in place) ->
 ~~B3 (subscribe failure policy)~~ (done 2026-12-07) -> ~~B4 (kernel hardening:
 Task WDT)~~ (done 2026-12-08) -> ~~A2 (Kconfig audit)~~ (done 2026-12-08; one
-decision left, `PDL_I2C_FREQ_HZ`) -> B5..B8 -> E (bench) -> D
+decision left, `PDL_I2C_FREQ_HZ`) -> B5..B8 -> A7 (audio abort path: give it a
+caller or remove it) -> E (bench) -> D
 (hardware, only if the board is un-ordered). Font pipeline (B10, B11) is its own
 effort.
