@@ -33,8 +33,11 @@
 static const char *TAG = "AUDIO_API";
 static volatile bool s_is_playing = false;
 
-bool audio_play_pcm(const int16_t *pcm, size_t samples)
+bool audio_play_pcm(int16_t *pcm, size_t samples)
 {
+    /* The buffer is handed over as mutable on purpose: a backend that scales
+       in software (MAX98357A) does it inside play(), before the I2S write, and
+       the samples are consumed. Nothing here copies or rescales them. */
     if (!pcm || samples == 0) return false;
     s_is_playing = true;
     hal_status_t hs = hal_audio_get_ops()->play(pcm, samples);
@@ -55,18 +58,11 @@ bool audio_set_volume(uint8_t percent_0_100)
 {
     /* Dispatch to the backend, which owns the ceiling: the MAX98357A has no
        digital volume control, so its set_volume() stores a Q15 attenuation
-       multiplier below the board's derived ceiling and its apply_volume()
-       applies it per buffer. On a board with no amplifier strap, or with
+       multiplier below the board's derived ceiling and its play() applies it
+       to every buffer. On a board with no amplifier strap, or with
        PDL_AUDIO_BACKEND_NONE, the verb honestly returns HAL_ERR_DEV and this
        is false; the caller decides what "no volume path" means for it. */
     return hal_audio_get_ops()->set_volume(percent_0_100) == HAL_OK;
-}
-
-bool audio_apply_volume(int16_t *pcm, size_t samples)
-{
-    /* Direct pass-through. No log here: svc_audio calls this once per decoded
-       frame (~38/s) and reports a false return once per playback. */
-    return hal_audio_get_ops()->apply_volume(pcm, samples) == HAL_OK;
 }
 
 bool audio_is_playing(void)

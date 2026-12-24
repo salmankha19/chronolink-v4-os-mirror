@@ -18,8 +18,9 @@
  *                            no volume path (a DEBUG note, not a failure)
  *   7. first frame       -> class 2a/2a'' failure: ERROR(DECODE,0), stop
  *   8. EVENT_AUDIO_STARTED, immediately before the first PCM write
- *   9. find-sync -> decode -> downmix -> audio_apply_volume()
- *                                              -> audio_play_pcm()
+ *   9. find-sync -> decode -> downmix -> audio_play_pcm()
+ *                            (the HAL scales the mono buffer in place inside
+ *                             play(); there is no separate apply call)
  *  10. silence flush -> audio_output_stop() -> dec_close() -> fclose()
  *  11. EVENT_AUDIO_COMPLETED on a normal end
  *
@@ -64,7 +65,7 @@
  */
 #include "svc_audio.h"
 
-#include "audio_api.h"   /* HIL: audio_output_start / audio_output_stop / audio_set_volume / audio_apply_volume / audio_play_pcm */
+#include "audio_api.h"   /* HIL: audio_output_start / audio_output_stop / audio_set_volume / audio_play_pcm */
 #include "svc_config.h"  /* svc_config_get, svc_config_adhan_mode_t          */
 #include "event_bus.h"   /* EVENT_AUDIO_*, payload structs                   */
 #include "time_events.h" /* prayer_time_event_t, PRAYER_KIND_ADHAN           */
@@ -161,12 +162,15 @@ static const char *TAG = "svc_audio";
 
 /* Software volume lives in the HAL (design AMEND-1, applied 2026-12-22): the
    ceiling is derived per board from the fitted amplifier gain, and the scaling
-   itself is done in place by HAL_Audio_ApplyVolume(), reached through
-   audio_apply_volume(). This service therefore holds no Q15 constant and
-   scales no sample itself -- see AUDIO_VOLUME_MAX_Q15 in
+   itself is done in place inside the backend's play() (MAX98357A:
+   HAL_Audio_ApplyVolume(), called from HAL_Audio_Play() before the I2S
+   write). This service therefore holds no Q15 constant and scales no sample
+   itself -- see AUDIO_VOLUME_MAX_Q15 in
    chronolink_hal/src/hal_audio_max98357a.c for the per-board values (Q15 19074
    at the 12 dB strap, 13503 at 15 dB) and docs/audio-adhan-design.md section
-   3.1 for the derivation. Volume 100 is still NOT digital full scale. */
+   3.1 for the derivation. Volume 100 is still NOT digital full scale.
+   The old HIL verb audio_apply_volume() was deleted on 2026-12-24: there is no
+   apply step in the contract any more. */
 
 _Static_assert(AUDIO_READ_CHUNK > AUDIO_MIN_DECODE_BYTES,
                "read chunk must hold one full decode window plus a refill");
@@ -249,12 +253,12 @@ static void publish_error(uint8_t prayer_id, uint8_t stage, uint8_t partial,
  * Sample processing
  * ----------------------------------------------------------------------- */
 
-/* Volume is no longer computed or applied here. The Q15 multiplier and the
-   multiply itself belong to the amplifier's owner (the HAL), because the
-   ceiling is a property of the fitted gain strap, not of this service; this
-   file asks for the volume once per playback (audio_set_volume) and has the
-   mono buffer scaled in place per frame (audio_apply_volume, just before
-   audio_play_pcm()). Design H3 holds: the value is sampled once, never re-read
+/* Volume is not computed or applied here. The Q15 multiplier and the multiply
+   itself belong to the amplifier's owner (the HAL), because the ceiling is a
+   property of the fitted gain strap, not of this service; this file asks for
+   the volume once per playback (audio_set_volume) and then hands each decoded
+   buffer straight to audio_play_pcm(), whose backend applies that volume
+   inside play(). Design H3 holds: the sample happens once, never re-read
    inside the decode loop, so a mid-playback change lands on the NEXT adhan. */
 
 /* Stereo -> mono by averaging L/R BEFORE scaling (design section 3.1). The
@@ -461,7 +465,6 @@ static bool stream_playback(FILE *f, audio_decode_ctx_t *ctx, HMP3Decoder dec,
     bool     eof       = false;
     bool     started   = false;
     bool     saw_frame = false;
-    bool     vol_warned = false; /* "no volume path" already noted this playback */
 
     for (;;) {
         dec_frame_result_t res;
@@ -634,16 +637,13 @@ static bool stream_playback(FILE *f, audio_decode_ctx_t *ctx, HMP3Decoder dec,
             }
         }
 
-        /* Digital attenuation below the board's analog ceiling, IN PLACE by
-           the HAL (design AMEND-1, applied). Optional: a board with no volume
-           path returns false and leaves the buffer exactly as decoded, so the
-           adhan still plays -- a capability fact, not an error. Noted once per
-           playback at DEBUG: this runs ~38 times a second. */
-        if (!audio_apply_volume(dst, n_samples) && !vol_warned) {
-            ESP_LOGD(TAG, "no software volume path on this board -- playing "
-                          "unattenuated");
-            vol_warned = true;
-        }
+        /* No apply step: the HAL's play() scales the mono buffer in place by
+           the multiplier audio_set_volume() stored at step 6b (MAX98357A:
+           HAL_Audio_ApplyVolume(), inside HAL_Audio_Play()). A board with no
+           volume path REFUSES the write rather than playing unattenuated (the
+           HAL will not emit samples at an unknown level), so that lands in the
+           failure branch below as any other write failure -- the adhan ends
+           with EVENT_AUDIO_ERROR. */
 
         if (!started) {
             /* 98: the decoder produced a valid, correctly-rated frame and
@@ -809,15 +809,18 @@ static void play_adhan(const prayer_time_event_t *req)
     }
 
     /* (6b) Volume, sampled ONCE per playback (H3). The HAL stores the Q15
-       multiplier derived from this value below the board's analog ceiling, and
-       audio_apply_volume() applies it per buffer inside the decode loop. A
-       false return means this board has no volume path at all -- no amplifier
-       strap to derive a ceiling from -- so the samples will pass through
-       untouched. That is a capability fact, not a failure: the adhan still
-       plays, and the DEBUG note is the only trace. */
+       multiplier derived from this value below the board's analog ceiling and
+       applies it inside play(), to every buffer this service writes -- there is
+       no separate apply call in the contract (audio_apply_volume() was deleted
+       2026-12-24; the MAX98357A's per-frame scale step lives in
+       HAL_Audio_Play()). A false return means this board has no volume path at
+       all -- no amplifier strap to derive a ceiling from -- and in that case
+       the HAL's play() refuses as well: no samples are emitted at an unknown
+       level, so the adhan does not play. The DEBUG note is the only trace here;
+       the refusal itself is reported by the write failure below. */
     if (!audio_set_volume(volume)) {
         ESP_LOGD(TAG, "adhan_volume %u has no effect on this board (no volume "
-                      "path) -- playing unattenuated", (unsigned)volume);
+                      "path) -- the HAL will refuse the write", (unsigned)volume);
     }
 
     /* (7)-(9) Decode and write. stream_playback returns false only when it

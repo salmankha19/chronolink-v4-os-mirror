@@ -31,12 +31,16 @@ strap) in `hal_audio_max98357a.c`, and the sample arithmetic moved with it.
 (state only, valid before or after `HAL_Audio_Init()`),
 `HAL_Audio_ApplyVolume(pcm, samples)` scales a mono buffer **in place** (the
 caller's buffer is the only storage, so the resident-RAM figures do not move),
-and the HIL pass-through is `audio_set_volume()` / `audio_apply_volume()`.
+and the HIL pass-through is `audio_set_volume()` / `audio_apply_volume()`
+*(rev 10: `audio_apply_volume()` is deleted — `HAL_Audio_Play()` applies the
+multiplier itself; see rev 10 below)*.
 `svc_audio` keeps the H3 sampling point — one read at playback start — and
 holds no Q15 constant and no per-sample multiply. A board with no amplifier
 strap (the ES3C40P rig, `PDL_PIN_AUDIO_SD_MODE = -1`) has no gain to derive a
 ceiling from, so both entry points stay honest `HAL_ERR_DEV` stubs and the PCM
-passes through untouched. Host-tested in `hal_audio_host_tests/` (120 checks).
+passes through untouched *(rev 10: `HAL_Audio_Play()` now refuses instead of
+writing the untouched buffer — see the rev 10 entry below)*. Host-tested in
+`hal_audio_host_tests/` (138 checks; 120 at rev 6).
 **Rev 7 — the output bring-up/teardown ORDER moved into the driver
 (2026-12-22).** `HAL_Audio_OutputStart()` (amplifier enable, blocking through
 the tON guard, then `HAL_Audio_Init()`) and `HAL_Audio_OutputStop()`
@@ -74,11 +78,13 @@ order. `svc_audio`, the decoder and every `HAL_Audio_*` symbol are unchanged, so
 the steps below still describe the same call sequence. `mclk_pin` joined
 `hal_audio_i2s_cfg_t` in the same rev: "no MCLK" is a chip fact, so the
 MAX98357A driver passes `I2S_GPIO_UNUSED` and an ES8311 will pass GPIO4; the
-host suite pins it (109 checks at rev 8, 120 at rev 9b).
+host suite pins it (109 checks at rev 8, 120 at rev 9b, 133 at rev 10, 138
+once the refusal was covered on a valid buffer).
 **Rev 9 — audio ops vtable and per-board backend selector (2026-12-23, branch
 `feat/audio-ops-vtable`).** The HAL audio verbs are a const table
 (`hal_audio_ops_t` in `hal_audio.h`: name / output_start / output_stop / play /
-set_volume / apply_volume) chosen at compile time by the board header's
+set_volume / apply_volume -- rev 10 removed `apply_volume`, so the table is
+four verbs today) chosen at compile time by the board header's
 `PDL_AUDIO_BACKEND_*` (exactly one per board; `hal_audio_selector.c` `#error`s
 otherwise) and handed out by `hal_audio_get_ops()`. `audio_api.c` calls
 `hal_audio_get_ops()->verb()` directly, so **every step below describes the same
@@ -101,10 +107,77 @@ removed from `hal_audio_ops_t` and from both tables: nothing called it. With the
 verb gone, `hal_audio_i2s_request_stop()`'s only remaining caller is
 `HAL_Audio_Stop()`, which nothing calls either -- the cooperative abort path has
 no trigger. It is kept, not deleted, and registered as
-[DEFERRED_WORK.md](DEFERRED_WORK.md) A7. Host suite **120 checks**: the two
+[DEFERRED_WORK.md](DEFERRED_WORK.md) A7. Host suite **120 checks** (138 at
+rev 10): the two
 deleted tests are `test_none_hal_entry_points_are_honest_stubs` (5) and the
 `stop` assertions inside `test_none_backend_verbs_are_honest_failures` (1) and
 `test_v4_selector_dispatches_to_the_driver` (1); nothing was added.
+
+**Rev 10 — the software volume folded into `play()` (2026-12-24, branch
+`refactor/audio-volume-into-play`).** The `apply_volume` verb left
+`hal_audio_ops_t` and `audio_apply_volume()` left the HIL, so the table is
+**four** verbs (`name` / `output_start` / `output_stop` / `play` /
+`set_volume` — the struct's members, `name` included). Why: the per-frame
+multiply is the MAX98357A's implementation detail, because that part has no
+digital volume control at all. An ES8311 has a real DAC volume register and
+needs no per-frame step, so a mandatory verb would force that driver — and
+every future one — to implement something it does not do. `play(pcm, samples)`
+now means "get these samples to the speaker at the configured volume": its
+buffer argument is **mutable and consumed**, a software-scaling backend scales
+in place before the write, a hardware-volume backend leaves the samples
+untouched. `HAL_Audio_ApplyVolume()` stays a public HAL function, math
+unchanged, because `HAL_Audio_Play()` is defined in terms of it and the host
+suite measures the multiply directly; it is simply not a slot. `svc_audio`'s
+buffer loop is now downmix -> SHORT cap -> `audio_play_pcm()` (the separate
+apply call, and the `vol_warned` note that went with it, are gone). Host suite
+**127 checks** at that point: `test_play_applies_the_stored_volume()` (9 checks)
+asserts the in-place scale, that the buffer is consumed, that the **scaled**
+samples are what crossed the I2S seam double (it copies the first 8 samples it
+was handed, so the scale-before-write order is observable), that the byte count
+is unchanged, and that 0 % reaches the seam as silence. Count: 120 + 9 new,
+minus the NONE backend's `apply_volume` check and the selector's fifth-verb
+pointer assertion = **127**. `svc_audio.c` still holds no Q15 constant and
+scales no sample itself — that invariant is unchanged, only the boundary it is
+enforced at moved one call down.
+
+**Rev 10, same day — `play()` refuses instead of falling back (127 -> 133
+checks, 138 after the second half).** With the scale inside `play()` (or a hardware register) there is no
+longer any path that "skips volume and plays anyway": if the volume step fails,
+`HAL_Audio_Play()` returns that status and **writes nothing**. That is not
+defensive style, it is the rail: 0 dBFS into the strapped 12 dB gain sits 4.7 dB
+above the -4.7 dBFS ceiling, demanding ~7.4 W against the 2.5 W rail limit
+(2.5 W x 10^0.47 = 7.38 W; §3.1), so an un-attenuated buffer is a damaged
+speaker, not a graceful degradation. Consequences: (a) a MAX98357A build whose
+SD_MODE is not under firmware control now emits **no** audio (it used to play
+unattenuated), which is the honest reading of "this firmware cannot set the
+level"; (b) `audio_play_pcm()` returning false covers that case too, so
+`svc_audio` reports `EVENT_AUDIO_ERROR` through the existing write-failure
+branch — no new error class, no new stage; (c) no shipped board changes: V4 has
+`SD_MODE = GPIO2` and the ES3C40P rig already fails in `audio_output_start()`
+before a sample is decoded. New test `test_play_refuses_when_the_volume_step_fails()`
+(6 checks): the apply is failed at runtime with a NULL buffer (the same early
+return the no-strap build takes), `play()` returns `HAL_ERR_DEV`, the seam saw
+**zero bytes and zero samples**, and a control play on the same open channel
+then succeeds and writes 8 bytes — proving the refusal came from the volume
+step, not from a dead output. 127 + 6 = **133 checks**.
+
+**Rev 10, second half — the refusal on a VALID buffer.** `HAL_Audio_Play()`
+does not test `pcm` itself: it hands it to `HAL_Audio_ApplyVolume()`, whose
+argument guard returns `HAL_ERR_DEV` for `pcm == NULL`. So on the shipped
+12 dB / 15 dB builds the test above reaches Play's refusal branch through that
+guard, not through a missing volume path. The other arm — a MAX98357A board
+whose SD_MODE is not under firmware control, where the volume block is compiled
+out and the apply fails for ANY buffer — needed a build nothing else compiled:
+`hal_audio_host_tests/driver_v4_nosd.c` + `stubs/nosd/nosd_override.h` (real V4
+header and its golden asserts first, then `PDL_PIN_AUDIO_SD_MODE = -1`, the same
+shape as the 15 dB override). New `test_play_refuses_a_valid_buffer_without_a_
+volume_path()` (5 checks): `set_volume(60)` is `HAL_ERR_DEV` (the proof the
+override landed), `play()` on a valid buffer is `HAL_ERR_DEV`, the buffer comes
+back **byte-identical** (never a half-applied scale), the seam saw **zero
+bytes**, and the I2S/GPIO call log is empty. That copy shares
+`hal_audio_i2s.c`'s single channel with the V4 object, so it is never
+initialised (its Init/Deinit are not exported at all) and the empty call log is
+what proves the shared channel was not entered. 133 + 5 = **138 checks**.
 
 
 **Rev 4 (architect amendment v3) — decoder swap, no API change.** The decoder
@@ -294,9 +367,9 @@ HAL/HIL log line.
     | 15 dB (JP1 2-3) | 17.7 dBV | -7.7 dBFS | **13503** |
 
     A strap with no row fails to build (`#error` in `hal_audio_max98357a.c`), so the ceiling cannot drift from the fitted resistor. `floor()` because the limit is hard: the rounding error falls on the quiet side. `AUDIO_VOLUME_MAX_Q15` is that ceiling, so volume 100 is **not** digital full scale.
-  - **Where the arithmetic lives (rev 6):** `HAL_Audio_SetVolume(percent)` clamps to 100 and stores `percent x AUDIO_VOLUME_MAX_Q15 / 100`; it is state only (no I2S call, valid before or after `HAL_Audio_Init()`) and `HAL_Audio_Init()` re-arms it to the ceiling so a playback never inherits the previous one's level. `HAL_Audio_ApplyVolume(pcm, samples)` scales **in place** — the caller's buffer is the only storage, so no buffer is added anywhere — as `((int32_t)sample * q15 + 16384) >> 15`. The `+16384` makes a sample and its negation differ by at most one count, and since the multiplier is always < 32768 no sample can leave `int16_t` range: no clamp and no branch per sample. HIL: `audio_set_volume()` / `audio_apply_volume()`. `svc_audio` calls the setter once per playback (step 6b of §4.1) and the applier once per decoded buffer, before `audio_play_pcm()`; it holds no Q15 constant and scales no sample itself.
-  - **No volume path on a board with no amplifier (rev 6):** the ES3C40P rig has `PDL_PIN_AUDIO_SD_MODE = -1`, no strap and therefore no ceiling. Both entry points return `HAL_ERR_DEV` there (the honest-stub rule), `audio_apply_volume()` leaves the PCM byte-identical, and `svc_audio` logs one DEBUG note per playback and plays unattenuated — a capability fact, not a fault.
-  - **Host coverage:** `hal_audio_host_tests/` (120 checks) builds the real driver twice — shipped 12 dB and 15 dB through a force-included override of the one schematic fact — plus the rig's `hal_audio_none.c` and one selector object, and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, the NONE backend's byte-identical buffer and untouched I2S/GPIO seam, (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, and (rev 9) the selector: `hal_audio_get_ops()` is non-NULL, named `MAX98357A`, its entries are the public `HAL_Audio_*` symbols and a table call agrees with a direct one.
+  - **Where the arithmetic lives (rev 6):** `HAL_Audio_SetVolume(percent)` clamps to 100 and stores `percent x AUDIO_VOLUME_MAX_Q15 / 100`; it is state only (no I2S call, valid before or after `HAL_Audio_Init()`) and `HAL_Audio_Init()` re-arms it to the ceiling so a playback never inherits the previous one's level. `HAL_Audio_ApplyVolume(pcm, samples)` scales **in place** — the caller's buffer is the only storage, so no buffer is added anywhere — as `((int32_t)sample * q15 + 16384) >> 15`. The `+16384` makes a sample and its negation differ by at most one count, and since the multiplier is always < 32768 no sample can leave `int16_t` range: no clamp and no branch per sample. HIL: `audio_set_volume()` / `audio_apply_volume()`. `svc_audio` calls the setter once per playback (step 6b of §4.1) and scales nothing itself; it holds no Q15 constant. *(Rev 10: the separate applier call is gone too — `HAL_Audio_Play()` calls `HAL_Audio_ApplyVolume()` on every buffer it writes, so `audio_play_pcm()` is the one call per decoded buffer.)*
+  - **No volume path on a board with no amplifier (rev 6):** the ES3C40P rig has `PDL_PIN_AUDIO_SD_MODE = -1`, no strap and therefore no ceiling. `HAL_Audio_SetVolume()` and `HAL_Audio_ApplyVolume()` both return `HAL_ERR_DEV` there (the honest-stub rule), the PCM buffer stays byte-identical, and `svc_audio` logs one DEBUG note per playback and plays unattenuated — a capability fact, not a fault. *(Rev 10: the rig selects `PDL_AUDIO_BACKEND_NONE`, whose `play()` is `HAL_ERR_DEV` as well, so nothing is written at all — and since rev 10's second half, `play()` refuses whenever the volume step fails, so "no volume path" never means "play it anyway".)*
+  - **Host coverage:** `hal_audio_host_tests/` (138 checks) builds the real driver three times — shipped 12 dB, 15 dB, and SD_MODE strapped to -1, each through a force-included override of the one board fact — plus the rig's `hal_audio_none.c` and one selector object, and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, the NONE backend's byte-identical buffer and untouched I2S/GPIO seam, (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, (rev 9) the selector: `hal_audio_get_ops()` is non-NULL, named `MAX98357A`, its entries are the public `HAL_Audio_*` symbols and a table call agrees with a direct one, and (rev 10) `test_play_applies_the_stored_volume()`: `HAL_Audio_Play()` scales the buffer in place, consumes it, and the **scaled** samples (not the input) are what the I2S seam double was handed — 0 % arrives there as silence — plus `test_play_refuses_when_the_volume_step_fails()`: a failed volume step returns its status with zero bytes at the seam, while a control play on the same channel succeeds, plus `test_play_refuses_a_valid_buffer_without_a_volume_path()` on the SD_MODE-strapped build: `set_volume()` and `play()` on a valid buffer are `HAL_ERR_DEV`, the buffer is byte-identical and the I2S/GPIO seam saw no call at all.
 - **Stereo (rev 3):** a stereo stream is **downmixed to mono by averaging L/R**
   before scaling, because the I2S channel is mono. Upload-time stereo
   rejection (§1.3) belongs to the deferred endpoint PR; until then a stereo
@@ -524,9 +597,10 @@ invariant forbids. That call is removed from
 first adhan and `"deinitialized"` after it. Nothing else in the boot path
 depended on audio being up; `docs/boot.md` is updated in the same PR.
 
-**Call path (rev 3, extended rev 5, rev 6 and rev 7):** the service calls
+**Call path (rev 3, extended rev 5, rev 6, rev 7 and rev 10):** the service calls
 `audio_output_start()`, `audio_set_volume()` (once per playback),
-`audio_apply_volume()` (per decoded buffer), `audio_play_pcm()` and
+`audio_play_pcm()` (per decoded buffer — the volume rides on this call since
+rev 10; there is no separate apply step) and
 `audio_output_stop()` from the HIL adapter
 (`components/hil/audio_api.c`), not `HAL_Audio_*` directly, per
 `docs/Architecture.md` §2 rule 2 and `.clinerules`
@@ -540,7 +614,10 @@ HIL, and the tree wins. **Rev 6** took the same route for volume: the
 multiplier and the per-sample multiply (`AUDIO_VOLUME_MAX_Q15`,
 `HAL_Audio_ApplyVolume()`) live in `hal_audio_max98357a.c`, reached through
 `audio_set_volume()` / `audio_apply_volume()`; `svc_audio` holds no Q15
-constant and scales no sample.
+constant and scales no sample. *(Rev 10 folded that per-frame multiply into
+`HAL_Audio_Play()`: `audio_apply_volume()` and the `apply_volume` verb are
+gone, `audio_play_pcm()` carries the volume — and refuses to write when the
+volume step fails, rather than emitting the samples unscaled.)*
 
 **I2S slot report (AM3 — read-and-report; wrong-target read corrected, no code
 change).** `HAL_Audio_Init()` configures the channel with
@@ -826,7 +903,7 @@ Build:
 - [ ] **Payload size check:** `_Static_assert(sizeof(payload) <= sizeof(event_t.data))` for **each of the two** audio payloads, plus the exact-size asserts (`== 16`, `== 8`); build passes. (Rev 3: two structs, three events — the earlier "three audio payloads" counted events.)
 - [ ] **Two-payload check (rev 3):** `audio_play_payload_t` is shared by `EVENT_AUDIO_STARTED` and `EVENT_AUDIO_COMPLETED`; no third struct exists.
 - [ ] `HAL_Init()` logs no `MAX98357A I2S ready` at boot; the line appears at the first adhan.
-- [ ] `make -C hal_audio_host_tests test` -> **120 checks, 0 failures** (the real driver compiled twice: shipped 12 dB and 15 dB, plus the rig's `hal_audio_none.c` and one V4 selector object; includes the rev-7 output-order checks, the rev-8 helper boundary: V4 `MCLK = I2S_GPIO_UNUSED`, `din` unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` seen as 4, and the rev-9 NONE-backend and selector-dispatch checks -- 127 before rev 9b dropped the `stop` slot's two checks and the NONE HAL-entry-point test); CI job `hal-audio-host-tests`.
+- [ ] `make -C hal_audio_host_tests test` -> **138 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB and SD_MODE strapped to -1, plus the rig's `hal_audio_none.c` and one V4 selector object; includes the rev-7 output-order checks, the rev-8 helper boundary: V4 `MCLK = I2S_GPIO_UNUSED`, `din` unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` seen as 4, the rev-9 NONE-backend and selector-dispatch checks, the rev-10 `play()`-applies-the-volume checks against the seam double's copy of the written samples, and the rev-10 `play()`-refuses-when-the-volume-step-fails checks: error status, zero bytes at the seam, plus the same refusal on a VALID buffer in the SD_MODE-strapped build); CI job `hal-audio-host-tests`.
 
 Hardware:
 - [ ] **SD_MODE (GPIO2) level checked FIRST (§7.1 e):** with the device idle
@@ -873,7 +950,7 @@ gates it to once per prayer per day.
 - [ ] **Non-fatal start:** force `xTaskCreate` → `pdFAIL` via test hook; confirm boot continues, no rollback gate, clock still runs.
 
 ## 9. Line-by-line implementation review rules
-1. Read `event_bus.h`, the HIL audio header (`components/hil/include/audio_api.h` — `audio_output_start`, `audio_play_pcm`, `audio_output_stop`, `audio_set_volume`, `audio_apply_volume`; `audio_init`/`audio_deinit`/`audio_amp_set_enabled` no longer exist, and `s_stop_requested` lives in the HAL with no trigger -- DEFERRED_WORK A7), and the `svc_config` getters **before** writing code; the tree is authority. *Rev 3:* `audio_play_pcm()` is a HIL function, not a HAL one — the original rule pointed at the wrong header, which is how the HAL/HIL confusion in §4.1 started.
+1. Read `event_bus.h`, the HIL audio header (`components/hil/include/audio_api.h` — `audio_output_start`, `audio_play_pcm`, `audio_output_stop`, `audio_set_volume`; `audio_init`/`audio_deinit`/`audio_amp_set_enabled` no longer exist, `audio_apply_volume` is gone as of rev 10 because `play()` carries the volume, and `s_stop_requested` lives in the HAL with no trigger -- DEFERRED_WORK A7), and the `svc_config` getters **before** writing code; the tree is authority. *Rev 3:* `audio_play_pcm()` is a HIL function, not a HAL one — the original rule pointed at the wrong header, which is how the HAL/HIL confusion in §4.1 started.
 2. **No `audio_stop()`; no resampling interface.** *Rev 5 lifts the rev-4 "no HAL change" rule for one specific reason:* SD_MODE is under firmware control, so the amplifier needs an API (`HAL_Audio_AmpSetEnabled`, HIL `audio_amp_set_enabled`) and the driver needs an `s_amp_enabled` flag. Nothing else in the HAL changed — no resampling, no volume control, no stop hook. (Rev 6 does add the software volume pair; see below.) Permitted edits: `event_bus.h` gains three enumerators at 98/99/100 plus **two** payload structs and four `_Static_assert`s (B1), `svc_config.h` comment-only (H4), `hal_init.c` loses the eager `HAL_Audio_Init()` call (§4.1 rev 3), the decoder is the managed component `chmorgan/esp-libhelix-mp3` (§3.3, nothing
 vendored), and the gated `GET /debug/audio` hook is added in `svc_http.c`. Rev 5
 adds: `hal_audio.h` + `hal_audio_max98357a.c` (amp setter, tON guard,
@@ -884,12 +961,13 @@ pin validated and dumped), `main/Kconfig.projbuild` (legacy duplicate corrected)
 and the matching docs. **Rev 6** adds: `hal_audio.h` + `hal_audio_max98357a.c`
 (`HAL_Audio_SetVolume`, `HAL_Audio_ApplyVolume`, `AUDIO_VOLUME_MAX_Q15` derived
 from `PDL_AUDIO_GAIN_DB` with an `#error` for a strap that has no row),
-`audio_api.h` + `audio_api.c` (HIL `audio_set_volume` / `audio_apply_volume`),
+`audio_api.h` + `audio_api.c` (HIL `audio_set_volume` / `audio_apply_volume` --
+the latter deleted again at rev 10),
 `svc_audio.c` (its own scaling removed, step 6b sets the volume once per
 playback), `svc_config.h` comment-only (the `adhan_volume` comment still
 described the old HAL stub), the new `hal_audio_host_tests/` suite and the
 matching docs. No other HAL surface moved: still no resampling and no stop hook.
-3. `svc_config.h`'s `adhan_volume` header comment rewritten from "future HW only" to "software PCM scaling in `svc_audio`; 0=muted, 100=unity"; getter/setter semantics (0..100, clamped) unchanged (H4). *Rev 6:* the comment now points at the HAL (0 = muted, 100 = the board's ceiling, `HAL_Audio_ApplyVolume()`) — the getter/setter semantics are still unchanged.
+3. `svc_config.h`'s `adhan_volume` header comment rewritten from "future HW only" to "software PCM scaling in `svc_audio`; 0=muted, 100=unity"; getter/setter semantics (0..100, clamped) unchanged (H4). *Rev 6:* the comment now points at the HAL (0 = muted, 100 = the board's ceiling) — the getter/setter semantics are still unchanged. *Rev 10:* it says the ceiling is applied by `HAL_Audio_Play()` to each buffer it writes (`HAL_Audio_ApplyVolume()` is the arithmetic underneath, not a verb and not a HIL call); the getters/setters are still untouched.
 4. `adhan_mode` and `adhan_volume` fetched via live getters inside the playback path, not at start (I1); volume sampled once at playback start (H3). Concretely: one `svc_config_get()` snapshot per playback, read after the event arrives.
 5. The audio init/deinit lifecycle is driven **only** from `svc_audio`'s task, bracketing the `audio_play_pcm()` loop (I2), and since rev 5 the amplifier enable/disable is too. In the tree, the HAL-level functions live behind `components/hil/audio_api.c`; nothing else in a shipping build calls them (the `CONFIG_AUDIO_TEST_ENABLE` dev harness is the one gated exception). Deinit only if init succeeded (§4.5); amp disable only if the amp enable succeeded.
 6. Failure handling matches §3.2 exactly: class 1 no event; class 2/3 `EVENT_AUDIO_ERROR` with stage/partial; no retry/second file/toast.

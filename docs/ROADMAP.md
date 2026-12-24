@@ -156,7 +156,10 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   `hal_audio_ops_t` (`name`, `output_start`, `output_stop`, `play`,
   `set_volume`, `apply_volume` -- Init / Deinit / AmpSetEnabled stay public HAL
   functions, not verbs, and the `stop` slot was removed later on the branch
-  because nothing called it) plus `hal_audio_get_ops()`. New
+  because nothing called it; `apply_volume` was removed on 2026-12-24 with the
+  volume folded into `play()`, so the table is four verbs -- see the
+  `refactor/audio-volume-into-play` entry in [STATUS.md](STATUS.md)) plus
+  `hal_audio_get_ops()`. New
   `hal_audio_selector.c` is the only file that names a backend table and
   `#error`s unless exactly one `PDL_AUDIO_BACKEND_*` is defined (a board-header
   fact: `PDL_AUDIO_BACKEND_MAX98357A` on V4, `PDL_AUDIO_BACKEND_NONE` on the
@@ -169,7 +172,9 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   `hal_audio_get_ops()->verb()` directly; `audio_test.c` goes through the HIL.
   The HIL wrappers `audio_init()` / `audio_deinit()` / `audio_amp_set_enabled()`
   had zero callers and were deleted. Host suite retargeted (120 checks, 0
-  failures). V4 behaviour unchanged. The HAL abort path
+  failures; 138 since the 2026-12-24 volume-into-play change, which also made
+  `play()` refuse rather than emit unattenuated samples). V4 behaviour
+  unchanged. The HAL abort path
   (`HAL_Audio_Stop()` -> `hal_audio_i2s_request_stop()`) is still uncalled:
   DEFERRED_WORK A7.
 
