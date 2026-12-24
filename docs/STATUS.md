@@ -2347,7 +2347,7 @@ Golden-reference asserts pin every value and every sentinel:
 | SD CS | `-1` | sentinel: SDIO 4-bit, no driver (stage 2) |
 | I2C SCL / SDA | 15 / 16 | the XTAL_32K_P/N pads; no 32 kHz crystal fitted |
 | I2S BCLK / WS / DOUT | 5 / 7 / 6 | into the **ES8311** codec (I2C 0x18 on the shared bus, MIC ADC in); its analog output feeds the **FM8002E** amp -> speaker. Two chips in series, both fitted |
-| `PDL_PIN_AUDIO_SD_MODE` | `-1` | sentinel: FM8002E `/SHUTDOWN` on GPIO1 (active low, R26 pull-up) is not firmware-owned — `1` would enable the amp |
+| `PDL_PIN_AUDIO_SD_MODE` | `-1` | sentinel: FM8002E `/SHUTDOWN` on GPIO1 is **active low** (manual §3.2 item 4: LOW enables, HIGH = shutdown, HIGH is the default state) and not firmware-owned; R26 pulls the line up, so the amp is **disabled at boot** (corrected 2026-12-24 - the original text said the opposite, which was wrong) |
 | WS2812B DIN | 42 | |
 | Touch RST / INT | 18 / 17 | |
 | `PDL_PIN_LED_STATUS` / `PDL_PIN_RTC_INT` | `-1` | no status LED; RTC breakout unfitted |
@@ -4321,6 +4321,130 @@ same rounding, the same samples written to I2S.
   fewer function pointer per table).
 - **Bench:** unchanged -- audible level at 100 / 50 / 0 % still outstanding, and
   now also the 0 % path through `play()`.
+
+### ES3C40P rig audio facts recorded; inverted amp-polarity comment fixed (2026-12-24, branch `fix/rig-audio-pin-facts`)
+
+- **The bug (comment only, no logic).** `pdl_pins_es3c40p.h`'s audio block said
+  the rig amplifier's `/SHUTDOWN` was "active LOW ... so the amplifier is
+  ENABLED whenever that line is high" and that "Writing 1 here would drive the
+  pin high and enable the amplifier permanently". Both sentences were backwards
+  and the first contradicted itself. Manual §3.2 item 4 (p12) reads
+  "SHUTDOWN ... 低电平使能，默认状态为高电平": **LOW enables, HIGH is shutdown**,
+  and HIGH is the part's default state. With R26 pulling the net up and
+  firmware not driving GPIO1, the amplifier is **disabled at boot** -- the safe
+  default, which the comment now states explicitly. The `-1` sentinel and the
+  correct reason for it are unchanged: the MAX98357A driver models active-HIGH
+  SD_MODE, the wrong polarity for this part, so its enable write would hold the
+  part in shutdown.
+- **Same inverted claim swept:** `docs/boards.md` "Common Pitfalls" (it also
+  said `1` would enable the amplifier) and the 2026-12-14 rig pin-map row in
+  this file (`1` would enable the amp); both now name the default state and
+  cite the manual clause. `docs/bringup.md`'s stage-4 row gained the "LOW
+  enables, HIGH = shutdown, disabled until something drives it low" wording.
+- **No `PDL_PIN_I2S_MCLK`.** Nothing on the rig consumes it (the only backend is
+  `hal_audio_none.c`; the MAX98357A driver passes `I2S_GPIO_UNUSED`), and an
+  unread macro is the trap being cleared. GPIO4 is recorded in
+  [hardware.md](hardware.md) §2.3 and in `hal.md`'s MCLK row instead; the macro
+  lands with the ES8311 driver.
+- **New `docs/hardware.md` §2.3 "ES3C40P rig audio chain":** pin map with
+  sources (IO1 amp enable active low, IO4 MCLK, IO5 BCLK, IO6 DOUT, IO7 WS high =
+  right, IO8 DIN unused, IO15/IO16 I2C); ES8311 at `0x18` on the **same I2C0
+  bus** as the FT6336U at `0x38`, the bus owned by `hal_i2c_esp32.c`
+  (`HAL_I2C_Init()` is already idempotent and lazily called by every
+  `HAL_I2C_Read/Write`, so the codec uses `HAL_I2C_*` and does no bus init of
+  its own); R24 = R25 = R28 = 20K with **`A_VD = 2 x (Rf/Ri)` = 2 (+6 dB), NOT
+  unity** (FM8002E 功能说明 / 桥路设置; the typical diagram's first-stage `AV =
+  -1` label is not the whole amplifier -- the earlier "1:1" reading was wrong);
+  **1.1 W into 8 ohm / 1.6 W into 4 ohm at 1 % THD** to design against, 1.6 / 2.4 W
+  at 10 % THD, the manual's 1.5 / 2 W being near-10 % figures -- **never 3 W**;
+  separate ME6217C33M5G 800 mA audio LDO;
+  ES8311 DAC volume `0x32` (-95.5..+32 dB, 0.5 dB steps, `0xBF` = 0 dB,
+  `0xBE` = -0.5 dB, `0x00` = -95.5 dB default; mute `0x31`, DRC `0x33`/`0x34`;
+  `reg = (dB + 95.5) * 2`); the open bench items (U6 marking SC8002B vs FM8002E,
+  JP3 speaker impedance, ES8311 full-scale output); and a new **OPEN, design**
+  block: who owns the I2C0 init, and what happens to audio when touch fails.
+  The sticky-latch half is now tracked as **DEFERRED_WORK A8** (2026-12-24):
+  `i2c_disabled` is set only by pin validation (`:95-97`) and really is
+  permanent, while a `param_config()`/`driver_install()` failure (`:118-131`) is
+  not latched and already retries -- both return `HAL_ERR_INIT`, so a caller
+  cannot tell "misconfigured" from "not up yet". Affects touch, RTC and sensors
+  today, not only the future codec.
+- **Datasheet facts added to `hardware.md` §2.3 (2026-12-24), each cited:**
+  FM8002E `T_D` = **100 ms** wake-up (over ten times the MAX98357A `tON`
+  7-7.5 ms) -> `output_start()` waits >= 100 ms, use 120-150 ms; 4.2 uA in
+  shutdown and the datasheet **recommends** the pull-up the rig has (R26); Ci
+  **0.1-0.39 uF** with CB 1 uF recommended (the "rig fits 1 uF (C41/C48), so a
+  pop on enable is hardware" reading is **withdrawn** -- corrected below under
+  "Amp input-cap roles"); ES8311 full scale = **AVDD / 3.3 Vrms -> 1.0 Vrms at
+  3.3 V** (DS §7, "DAC Analog Output") with per-pin-vs-differential **still
+  ambiguous**; ES8311
+  traps: `SDP_IN_WL` (`0x09` bits 4:2) resets to 24-bit (**set `0x09 = 0x0C`**,
+  16-bit/left/unmuted -- otherwise every frame misreads while I2C ACKs),
+  `DRC_EN` (`0x34` bit 7) **must stay 0** or `DAC_VOLUME` becomes DRC max gain,
+  liveness probe `0xFD` = `0x83` / `0xFE` = `0x11` read before configuring.
+  **PROVISIONAL ceiling** (assumptions stated, not shipped): worst case 1.0 Vrms
+  per pin -> 2.0 Vrms differential, `A_VD = 2`, 4 ohm: 1.6 W needs 2.53 Vrms at
+  the load -> 1.27 Vrms from the codec -> -4.0 dB -> `0x32` = `0xB7` at 100 %;
+  8 ohm needs only -2.6 dB, so -4 dB covers both. Pending U6 marking and JP3
+  impedance; relax after bench measurement. ROADMAP follow-up B carries the
+  same prerequisites, the >= 100 ms wait in the bring-up order, and the init
+  must-set list.
+- **`docs/ROADMAP.md` Phase 3 follow-up B** now lists the ES8311 prerequisites
+  (the three bench items, the I2C0 bus-ownership design question above,
+  `PDL_PIN_I2S_MCLK` 4 and `PDL_PIN_AUDIO_AMP_EN` 1 active-low added *with*
+  their consumer, bring-up order I2S+MCLK -> codec I2C -> DAC unmute -> amp
+  enable LOW) and notes that `set_volume` = reg `0x32` with `play()` leaving
+  samples untouched is already the shape the contract has since the
+  volume-into-play refactor. **Follow-up C** now says the rename is *not*
+  cosmetic: GPIO1 shows as `-1` in PINDBG and its `s_assigned_pins[]` entry is
+  skipped today, so after the rename the pin-conflict audit gains coverage --
+  a functional change needing its own check.
+- **History kept, not rewritten:** the 2026-12-14 rig pin-map row (`:2350`) keeps
+  its corrected facts and now carries "corrected 2026-12-24 - the original text
+  said the opposite, which was wrong". The `boards.md` Common Pitfalls bullet and
+  the `bringup.md` §1 rig row carry no date (live reference text, not a dated
+  entry), so they were fixed in place without an annotation.
+- **Rig-build readers of `PDL_PIN_AUDIO_SD_MODE`** (sizes the rename to
+  `PDL_PIN_AUDIO_AMP_EN`): `pdl_pins_es3c40p.h:185` (definition) and `:255`
+  (golden assert); `pdl_board_esp32.c:130-134` (`PINDBG_AUDIO_SD_MODE` macro ->
+  -1), `:243` / `:263` (PINDBG format + argument, prints -1), `:310-312`
+  (`s_assigned_pins[]` entry, compiled under `#ifdef`, skipped at `:371` because
+  it is -1); `:458-463` and `:624-653` are compiled out on the rig
+  (`>= 0` guard). `audio_test.c:129-130` reads it but the file is behind
+  `CONFIG_AUDIO_TEST_ENABLE`, which is not set for the rig. Comments only:
+  `hal_audio.h`, `audio_api.h`, `hal_gpio_esp32.c:16`, `audio_test.h:11`.
+  `hal_audio_max98357a.c` is **not** a rig reader at all -- its whole body is
+  behind `#if defined(PDL_AUDIO_BACKEND_MAX98357A)` (`:37`), so its `:60`,
+  `:105`, `:558`, `:580` references do not compile.
+- **Amp input-cap roles -- SOURCE CONFLICT, the schematic is followed
+  (2026-12-24, docs only).** Manual §3.2 item 4 (p11-12, 中文版 -- the EN
+  edition prints it on p13) states "C41、C48、C49为输入耦合电容。C44、C45为滤波电容"
+  and names U6 as the FM8002E; the LCDWiki schematic
+  (`http://www.lcdwiki.com/res/ES3C40P/4.0inch_ESP32-S3_Display_Schematic.pdf`,
+  "Hardware schematic diagram", Altium plot, single sheet -- **not in this
+  repo**) shows the opposite: **C41 1 uF = BYPASS** (U6 pin 2 -> GND, the
+  datasheet's `CB`), **C48 1 uF + C49 10 uF = VDD bulk decoupling** (pin 6 ->
+  GND), **C44/C45 0.39 uF = `Ci`**, **C42/C43/C46/C47** = the RC compensation
+  around the R24/R25/R28 gain network. Recovery method, so a future reader can
+  re-verify: the PDF is encrypted with an empty user password, and the
+  connectivity was recovered by extracting the plot's vector line segments and
+  tracing wire contiguity around U6 with the component pin-number labels -- a
+  **geometry trace of the drawing, not a parsed netlist**; re-trace or buzz the
+  board before it gates a decision. The schematic wins on two independent
+  corroborations -- it reproduces the FM8002E typical application (`Ci`
+  0.39 uF, `CB` 1.0 uF, supply bulk) and its pin numbering matches the
+  datasheet pin table (1 SHUTDOWN, 2 BYPASS, 3 +IN, 4 -IN, 5 VO1, 6 VDD,
+  7 GND, 8 VO2) pin for pin. **Pop-suspect bullet withdrawn** (`Ci` is inside
+  the recommended 0.1-0.39 uF, so the oversize-cap premise is unsupported):
+  pop control is sequencing -- `T_D` >= 100 ms, codec unmuted before amp
+  enable -- not a hardware defect. ROADMAP follow-up B's prerequisite was
+  rewritten to match. **U6 marking stays OPEN, bench:** the schematic symbol
+  says SC8002B, the manual and the wiki say FM8002E -- documents do not settle
+  it.
+- **Build figures: pending** -- comment-only edit inside a header and docs; no
+  preprocessor output changes, so both images are expected to be identical.
+  Human to run `pio run -e single_mcu` / `pio run -e single_mcu_rig` (or accept
+  the host suite as sufficient for a comment change).
 
 ### Test Harness (v1)
 

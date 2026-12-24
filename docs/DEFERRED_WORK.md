@@ -336,6 +336,60 @@ what exists.
 
 ---
 
+### A8. `HAL_I2C_Init()` cannot tell a permanent pin error from a retryable one (2026-12-24)
+
+**What is there.** `hal_i2c_esp32.c` has two ways to fail and one return value:
+
+1. **Pin validation** (`hal_i2c_resolve_pins()`, `:67-81`) rejects the
+   `pdl_pins.h` pins -> `i2c_disabled = true` (`:96`) -- the ONLY assignment to
+   the static declared at `:11` -- and every later `HAL_I2C_Read()` (`:141`),
+   `Write()` (`:178`), `Transmit()` (`:228`), `Receive()` (`:253`) and
+   `TransmitReceive()` (`:280`) returns `HAL_ERR_INIT`. Nothing clears it: not a
+   retry, not a later `HAL_I2C_Init()`, no path inside a running process.
+2. **`i2c_param_config()` / `i2c_driver_install()`** failing (`:118-131`) ->
+   `HAL_ERR_INIT` with the latch **not** set and `i2c_ready` still false, so the
+   next call tries again.
+
+So the sticky disable today covers **only** class 1, and class 1 is a
+compile-time configuration error (the pins come from `pdl_pins.h`; they cannot
+change at runtime). **For a bad pin configuration failing fast is the honest
+answer** -- retrying cannot help, and returning `HAL_OK` later would claim a bus
+that does not exist (PR 4, `hal_i2c_esp32.c:26-28`). **A transient failure** --
+a device holding SDA low, contention at boot -- already lands in class 2 and is
+retried, because the latch is not set there.
+
+**What is actually open: the caller cannot tell the two apart.** Both classes
+return `HAL_ERR_INIT`, so `hal_init.c:118-122` logs "continuing without
+RTC/sensors" and every later consumer sees the same value whether the pins are
+wrong for good or the install merely lost a race. The risk to guard against is
+someone "improving" class 2 by setting `i2c_disabled` on `i2c_driver_install()`
+failure -- that would make a stuck bus a permanent disable, which is harsh for a
+clock whose time source is the RTC on that bus. It affects touch, RTC and
+sensors **today**, not only the future codec: `hal_touch_ft6336u.c:64`,
+`hal_rtc_ds3231m.c` (every read/write), `hal_sensor_bme280.c:37,42`, and
+`i2c_api.c:20`.
+
+**Why deferred.** No evidence on the bench that either class has fired, and
+changing it is a HAL error-taxonomy change, not a typo.
+
+**What unblocks it -- pick one, in one change (with the bus-ownership question
+in [hardware.md](hardware.md) §2.3, "OPEN, design", decided in the same PR):**
+
+1. **Clear the latch on a successful retry.** Allow `HAL_I2C_Init()` to re-run
+   its pin validation after `i2c_disabled`, and clear the latch on success (a
+   bounded retry from the boot path or the first consumer). Simple, but only
+   helps if the pins could ever become valid -- they cannot today.
+2. **Separate the classes in the return value** -- config errors permanent
+   (`HAL_ERR_INIT`, sticky), a failed `param_config()`/`driver_install()`
+   recoverable (`HAL_ERR_BUS`, retried) -- so a consumer can log "misconfigured,
+   permanently" differently from "bus not up yet, will retry". The latch already
+   draws that line; the status codes do not. Transfer failures are separate again
+   (`HAL_ERR_DEV` on a NACK, `HAL_ERR_BUS` on lock timeout, both non-sticky).
+   The work is making the return values say what the latch already knows, plus
+   host-test coverage for both branches.
+
+---
+
 ## B. Remaining review items, in priority order
 
 1. ~~`core_os_init` returns void and carries on after failure -> `esp_err_t`,

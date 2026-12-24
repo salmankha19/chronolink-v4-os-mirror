@@ -368,10 +368,13 @@ one host suite that exercises two board headers.
   (`hal_audio_max98357a.c:75-78` for the amplifier state and `:110-125` for the
   volume ceiling, both absent on a board with `PDL_PIN_AUDIO_SD_MODE == -1`).
 - **Driver owns chip behaviour (polarity, timing); board header owns what's
-  fitted.** The audio HAL models the MAX98357A's active-high SD_MODE. On the rig
-  the FM8002E `/SHUTDOWN` is active low and not firmware-owned, so the header
-  carries `-1` rather than a number -- writing `1` would drive the pin and
-  enable the amplifier permanently.
+  fitted.** The audio HAL models the MAX98357A's active-high SD_MODE (1 =
+  enabled). On the rig the FM8002E `/SHUTDOWN` is **active low** -- manual 3.2
+  item 4 (p12): LOW enables, HIGH is shutdown, HIGH is its default state -- and
+  not firmware-owned, so the header carries `-1` rather than a number. The
+  R26 pull-up holds GPIO1 high, so the amplifier is **disabled at boot**; a `1`
+  there would hold it in shutdown permanently, and the driver's active-high
+  enable write would be the wrong level for this part either way.
 - **Both board headers must define the same `PDL_HAS_*` macro set.** A missing
   flag fails the build for that board; never add a fallback `#define` in a
   shared header.

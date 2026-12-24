@@ -168,17 +168,26 @@
  * DOUT 6)-> ES8311 codec (I2C 0x18 on the shared bus, MIC ADC in) -analog->
  * FM8002E amplifier -> speaker. Neither chip has a driver in the tree; the
  * pins below are the codec link, the FM8002E is fed by the codec's analog
- * output, not by the ESP32. The FM8002E /SHUTDOWN input is active LOW and
- * sits on GPIO1 with a pull-up (R26), so the amplifier is ENABLED whenever
- * that line is high. PDL_PIN_AUDIO_SD_MODE is therefore the
- * -1 sentinel: firmware does not drive GPIO1 at all. That is what keeps
- * pdl_board_config_pins() from writing a level to it and makes
- * HAL_Audio_AmpSetEnabled() give the honest answer -- "SD_MODE not under
- * firmware control", HAL_ERR_DEV -- instead of pretending a write took
- * effect. Writing 1 here would drive the pin high and enable the amplifier
- * permanently (the driver's model is the MAX98357A's active-high SD_MODE,
- * which is the wrong polarity for this part). Do not put a number here
- * without a bench check. */
+ * output, not by the ESP32. The codec's MCLK (GPIO4) is deliberately NOT a
+ * macro here yet: nothing in the tree consumes it (the only backend is
+ * hal_audio_none.c), and the pin lands with the ES8311 driver that reads it.
+ *
+ * POLARITY (manual 3.2 item 4, p12): the amplifier's SHUTDOWN input is
+ * ACTIVE LOW -- "SHUTDOWN ... 低电平使能，默认状态为高电平", i.e. a LOW
+ * level ENABLES the amplifier, HIGH is shutdown, and HIGH is the part's
+ * default state. It sits on GPIO1 with a pull-up (R26), so with firmware
+ * not driving GPIO1 the line idles HIGH and the amplifier is DISABLED from
+ * reset: the safe default, silent at boot.
+ *
+ * PDL_PIN_AUDIO_SD_MODE is therefore the -1 sentinel: firmware does not
+ * drive GPIO1 at all. That is what keeps pdl_board_config_pins() from
+ * writing a level to it and makes HAL_Audio_AmpSetEnabled() give the honest
+ * answer -- "SD_MODE not under firmware control", HAL_ERR_DEV -- instead of
+ * pretending a write took effect. A number here would not mean what the
+ * driver thinks either: the MAX98357A driver models active-HIGH SD_MODE
+ * (1 = enabled), the wrong polarity for this part, so its enable write
+ * would hold the amplifier in shutdown and its disable write would turn it
+ * on. Do not put a number here without a bench check. */
 #define PDL_PIN_I2S_BCLK         5
 #define PDL_PIN_I2S_WS           7
 #define PDL_PIN_I2S_DOUT         6
