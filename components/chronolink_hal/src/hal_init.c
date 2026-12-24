@@ -195,9 +195,12 @@ hal_status_t HAL_Init(void)
 
     /* Audio is deliberately NOT initialised here.
      *
-     * svc_audio owns the I2S lifecycle: it calls audio_init() (HIL ->
-     * HAL_Audio_Init) only when a playback is requested, and audio_deinit()
-     * right after the last PCM buffer is written. Initialising at boot would
+     * svc_audio owns the I2S lifecycle: it calls audio_output_start() (HIL ->
+     * hal_audio_get_ops()->output_start(), which drives the amplifier and then
+     * HAL_Audio_Init()) only when a playback is requested, and
+     * audio_output_stop() right after the last PCM buffer is written. (The old
+     * HIL wrappers audio_init()/audio_deinit() had zero callers and are gone.)
+     * Initialising at boot would
      * leave an enabled I2S channel (and its DMA descriptors) idle for the
      * whole uptime, which is exactly what the "no idle I2S instance"
      * invariant in docs/audio-adhan-design.md section 5-I2 forbids, and it

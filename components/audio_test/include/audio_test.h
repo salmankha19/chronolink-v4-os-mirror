@@ -32,10 +32,12 @@ extern "C" {
  * config info that would be used (no hardware touched — useful for CI
  * builds and machines with no speaker wired up).
  *
- * Otherwise this calls straight into the real chronolink_hal audio
- * driver (HAL_Audio_Init -> hal_audio_max98357a.c), so a pass here means
- * the actual I2S channel + MAX98357A path came up, not just that this
- * test component compiled.
+ * Otherwise it goes through the HIL (audio_output_start ->
+ * hal_audio_get_ops()->output_start(), audio_play_pcm -> ->play()), so the
+ * board's selected backend decides what runs: a pass here means the actual
+ * output path came up (the MAX98357A's I2S channel on V4), and a board with
+ * PDL_AUDIO_BACKEND_NONE reports an honest failure instead of linking a
+ * symbol it does not have.
  *
  * @return ESP_OK on success
  */

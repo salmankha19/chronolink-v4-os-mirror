@@ -1,69 +1,31 @@
 /*
  * driver_rig.c
  *
- * A SECOND compilation of the same MAX98357A driver for the ES3C40P bring-up
- * rig (-DBOARD_ES3C40P_RIG). That board header sets PDL_PIN_AUDIO_SD_MODE = -1
- * and defines no PDL_AUDIO_GAIN_DB at all, so the whole volume block -- the
- * ceiling, s_volume_q15, the multiply -- is compiled OUT and both entry points
- * are the honest HAL_ERR_DEV stub (Constitution section 12: a stub must not
- * return success).
+ * The ES3C40P rig's audio backend, compiled into this binary
+ * (-DBOARD_ES3C40P_RIG -> PDL_AUDIO_BACKEND_NONE in pdl_pins_es3c40p.h).
  *
- * This copy is what stops that guard from being assumed: it is the build in
- * which HAL_Audio_ApplyVolume() must leave the caller's buffer byte-identical
- * and report failure, and in which HAL_Audio_AmpSetEnabled() must never touch
- * a GPIO. If the guard is ever dropped, this copy either fails to compile (no
- * ceiling) or is caught here scaling samples on a board that has no amplifier.
+ * Until 2026-12-23 this file was a second compilation of the MAX98357A driver
+ * on rig pins: it asserted that a board with no MAX98357A got MAX98357A
+ * behaviour (the SD_MODE guard's HAL_ERR_DEV stubs). The MAX98357A is V4-only
+ * hardware -- the driver now sits behind
+ * #if defined(PDL_AUDIO_BACKEND_MAX98357A) and compiles to nothing here -- so
+ * this object includes hal_audio_none.c instead, and the tests drive
+ * hal_audio_none_ops DIRECTLY. There is only ONE selector object in this binary
+ * and it is built for V4: a second one would define hal_audio_get_ops twice and
+ * fail to link.
  *
- * Symbols are renamed so it links next to the V4 copy; same rule as
- * driver_v4_gain15.c.
+ * hal_audio_none.c defines ONE symbol -- hal_audio_none_ops -- and no public
+ * HAL_Audio_* entry point: the three stubs it used to carry went away with the
+ * HIL wrappers that were their only caller (2026-12-23, zero callers). Nothing
+ * here therefore needs renaming, and nothing in the suite drives a HAL entry
+ * point on the rig. If hal_audio_none.c ever gains a public HAL_Audio_* symbol
+ * the link fails on a duplicate symbol with hal_audio_v4.o -- loud, never
+ * silent; rename it here the way driver_v4_gain15.c does.
  */
 
-#define HAL_Audio_Init           rig_HAL_Audio_Init
-#define HAL_Audio_Deinit         rig_HAL_Audio_Deinit
-#define HAL_Audio_Play           rig_HAL_Audio_Play
-#define HAL_Audio_Stop           rig_HAL_Audio_Stop
-#define HAL_Audio_SetVolume      rig_HAL_Audio_SetVolume
-#define HAL_Audio_ApplyVolume    rig_HAL_Audio_ApplyVolume
-#define HAL_Audio_AmpSetEnabled  rig_HAL_Audio_AmpSetEnabled
-#define HAL_Audio_OutputStart    rig_HAL_Audio_OutputStart
-#define HAL_Audio_OutputStop     rig_HAL_Audio_OutputStop
+#include "hal_audio_none.c"
 
-#include "hal_audio_max98357a.c"
-
-/* Probe surface, so the test only sees what it uses. */
+/* Probe surface: checks the declaration of hal_audio_none_ops in
+   volume_probe.h against the definition above. */
 #include "volume_probe.h"
 
-hal_status_t rig_init(void)
-{
-    return rig_HAL_Audio_Init();
-}
-
-hal_status_t rig_deinit(void)
-{
-    return rig_HAL_Audio_Deinit();
-}
-
-hal_status_t rig_set_volume(uint8_t vol)
-{
-    return rig_HAL_Audio_SetVolume(vol);
-}
-
-hal_status_t rig_apply_volume(int16_t *pcm, size_t samples)
-{
-    return rig_HAL_Audio_ApplyVolume(pcm, samples);
-}
-
-hal_status_t rig_amp_set_enabled(bool en)
-{
-    return rig_HAL_Audio_AmpSetEnabled(en);
-}
-
-hal_status_t rig_output_start(void)
-{
-    return rig_HAL_Audio_OutputStart();
-}
-
-hal_status_t rig_output_stop(void)
-{
-    return rig_HAL_Audio_OutputStop();
-}

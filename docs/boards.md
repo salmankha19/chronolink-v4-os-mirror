@@ -199,8 +199,9 @@ still passes, so the error looks like a firmware-only regression. Run
 `pio run -e <env> -t clean` once, then the normal `pio run -e <env>`. This is
 the same non-reconfigure behaviour as editing `REQUIRES` (see the build
 gotchas in `.clinerules`): the root `CMakeLists.txt` mtime is the only trigger
-PlatformIO checks. Applies to the audio-backend work: **PR B adds two sources**
-and **PR C adds one**.
+PlatformIO checks. Applies to the audio-backend work:
+`feat/audio-ops-vtable` added **two** sources (`hal_audio_selector.c`,
+`hal_audio_none.c`), and the ES8311 PR will add one.
 
 ## How to Add a New Board (Step-by-Step)
 
@@ -228,6 +229,12 @@ through `pdl_pins.h`; do not re-define it here.
 
 /* Optional: the glass is mounted landscape on the case (omit = portrait) */
 /* #define PDL_DISPLAY_ORIENTATION_LANDSCAPE 1 */
+
+/* Audio backend: EXACTLY ONE of the PDL_AUDIO_BACKEND_* macros, the one the
+   board's amplifier / codec has a driver for. hal_audio_selector.c #errors on
+   zero or two, so never define the other as 0 (defined() would count it).
+   PDL_AUDIO_BACKEND_MAX98357A (V4) or PDL_AUDIO_BACKEND_NONE (no driver yet). */
+#define PDL_AUDIO_BACKEND_NONE   1
 
 /* Pin definitions (from the board schematic). -1 = function not present. */
 #define PDL_PIN_SPI_SCLK        <GPIO>
@@ -328,12 +335,13 @@ schematic, and an empty/placeholder header fails with its own `#error`. The host
 suite passes `-DBOARD_V4` (`gfx_font_host_tests/Makefile:92`) because it includes
 `board_pins.h` -> `pdl_pins.h`; its default target is `all: test`
 (`Makefile:128`). `hal_audio_host_tests` compiles that chain three times — the two V4
-objects with `-DBOARD_V4` (shipped 12 dB and the 15 dB override), the rig object
-with `-DBOARD_ES3C40P_RIG` (`hal_audio_host_tests/Makefile:85-92`) — and links
-one extra, board-agnostic object, `hal_audio_i2s.o` (`Makefile:90`), built with
-neither flag because the I2S plumbing includes no board header. The ceiling is
-derived from `PDL_AUDIO_GAIN_DB`, so this is the one host suite that exercises
-two board headers.
+objects with `-DBOARD_V4` (shipped 12 dB, the 15 dB override) plus the one
+selector object, then the rig object with `-DBOARD_ES3C40P_RIG`
+(`hal_audio_host_tests/Makefile:89-102`) — and links one extra, board-agnostic
+object, `hal_audio_i2s.o` (`Makefile:94`), built with neither flag because the
+I2S plumbing includes no board header. The ceiling is derived from
+`PDL_AUDIO_GAIN_DB` and the backend from `PDL_AUDIO_BACKEND_*`, so this is the
+one host suite that exercises two board headers.
 
 ## Common Pitfalls
 
@@ -400,11 +408,16 @@ disagree, the build (or the boot) fails loudly instead of driving the wrong pad:
 A driver that needs a pin the board sentinels returns an error rather than
 pretending: `HAL_Backlight_Init()` returns `HAL_ERR_DEV` when
 `PDL_PIN_DISPLAY_BL < 0`, `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV` when
-`PDL_PIN_AUDIO_SD_MODE < 0` (and so does `HAL_Audio_OutputStart()`: with no
-gate and the ES8311 codec's driver absent there is no output path to start, so
-it fails `HAL_ERR_DEV` without touching I2S, INTERIM until
-`PDL_AUDIO_BACKEND_*`), and the display skips the GPIO
-reset pulse and issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`.
+`PDL_PIN_AUDIO_SD_MODE < 0` (under the MAX98357A backend, and so does
+`HAL_Audio_OutputStart()`: firmware cannot know whether a strapped part is in
+shutdown, so it fails `HAL_ERR_DEV` without touching I2S), and the display skips
+the GPIO reset pulse and issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`.
+
+Which audio backend a board links is itself a board-header fact since
+2026-12-23: exactly one `PDL_AUDIO_BACKEND_*` (`PDL_AUDIO_BACKEND_MAX98357A` on
+V4, `PDL_AUDIO_BACKEND_NONE` on the rig), checked by `hal_audio_selector.c`'s
+`#error` and handed to the HIL through `hal_audio_get_ops()` -- see
+[hal.md](hal.md) "Audio backend selection".
 
 The board flag can also select a driver's bring-up table where the fitted
 hardware requires it. `hal_display_st7796s.c` branches on `BOARD_ES3C40P_RIG`
@@ -467,7 +480,7 @@ each item:
 
 | Item | State today | What unblocks it |
 |------|-------------|------------------|
-| **ES8311 audio codec** (and the FM8002E amplifier behind it) | No driver for either chip. The rig routes I2S BCLK/WS/DOUT `5/7/6` into the ES8311 (I2C `0x18`, MIC ADC in); the codec's analog output feeds the FM8002E, not the ESP32. `PDL_PIN_AUDIO_SD_MODE = -1` because the FM8002E `/SHUTDOWN` (GPIO1, active low) is not firmware-owned, so `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV`. Bring-up stage 4 is V4 only | An ES8311 HAL driver plus a board-header capability/pin decision for the amp gate; do not put a GPIO in `PDL_PIN_AUDIO_SD_MODE` without a bench check of the active-low polarity |
+| **ES8311 audio codec** (and the FM8002E amplifier behind it) | No driver for either chip. The rig routes I2S BCLK/WS/DOUT `5/7/6` into the ES8311 (I2C `0x18`, MIC ADC in); the codec's analog output feeds the FM8002E, not the ESP32. `PDL_PIN_AUDIO_SD_MODE = -1` because the FM8002E `/SHUTDOWN` (GPIO1, active low) is not firmware-owned, so `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV`. Because neither chip has a driver, the rig selects `PDL_AUDIO_BACKEND_NONE` (`hal_audio_none.c`: every verb `HAL_ERR_DEV`, one WARN on `output_start()`) and the `PDL_AUDIO_BACKEND_MAX98357A` driver is V4-only. Bring-up stage 4 is V4 only | An ES8311 HAL driver plus its `hal_audio_ops_t` table, one `#elif` in `hal_audio_selector.c`, and `PDL_AUDIO_BACKEND_ES8311` in `pdl_pins_es3c40p.h` replacing `PDL_AUDIO_BACKEND_NONE`; plus a board-header capability/pin decision for the amp gate -- do not put a GPIO in `PDL_PIN_AUDIO_SD_MODE` without a bench check of the active-low polarity |
 | **SDIO support** | The rig's microSD slot is wired to SDMMC in 4-bit mode; `PDL_PIN_SD_CS = -1` and no SD driver exists. `/storage` is the internal FATFS partition on both boards; the V4 pin map owns SD CS GPIO9 only as an allocation with no driver | An SD/MMC driver and board-header pins for that slot (stage 2) |
 | **RTC / sensor breakout** | Not fitted on the rig: all four `PDL_HAS_*` = 0, `PDL_PIN_RTC_INT = -1`. The RTC driver still probes `0x68` and soft-fails; the sensor drivers are not registered while their flags are 0 | Wire the breakout to I2C 15/16 and flip the relevant `PDL_HAS_*` flags to 1 in `pdl_pins_es3c40p.h` (a board-header edit, not Kconfig). If the RTC interrupt line is wired, give `PDL_PIN_RTC_INT` a real GPIO and update its golden assert |
 | **Display backend unification** | The panel is still selected at build time by the Kconfig display-backend choice (`CHRONOLINK_HAL_DISPLAY_BACKEND_*`, `components/chronolink_hal/Kconfig`), not by a board header; `PDL_HAS_DISPLAY_ST7796` / `_MAX7219` were deleted as zero-consumer flags. Moving backend selection into the board headers is deferred | A later change that makes the panel a board fact without adding a second switch beside the Kconfig choice |

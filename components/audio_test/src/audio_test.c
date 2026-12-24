@@ -7,14 +7,16 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "audio_test.h"
-#include "hal_audio.h"
+#include "audio_api.h"   /* HIL: audio_output_start / audio_play_pcm / ...  */
+#include "hal_audio.h"   /* hal_audio_get_ops()->name, a log line only       */
 
 #define TAG "AUDIO_TEST"
 
-/* Must match the sample rate the audio HAL configures the I2S channel for
-   (HAL_AUDIO_MAX98357A_RATE_HZ in hal_audio_max98357a.c, passed to
-   hal_audio_i2s_start() -> I2S_STD_CLK_DEFAULT_CONFIG). If that ever changes,
-   update this too — there's no runtime query for it. */
+/* Must match the sample rate the selected audio backend configures the I2S
+   channel for (HAL_AUDIO_MAX98357A_RATE_HZ in hal_audio_max98357a.c for the
+   V4 MAX98357A backend, passed to hal_audio_i2s_start() ->
+   I2S_STD_CLK_DEFAULT_CONFIG). If that ever changes, update this too —
+   there's no runtime query for it. */
 #define AUDIO_TEST_SAMPLE_RATE 44100
 #define AUDIO_TEST_CHUNK_SAMPLES 1024
 #define AUDIO_TEST_AMPLITUDE 8000 /* ~25% of int16 full scale; leaves headroom */
@@ -22,11 +24,6 @@
 
 static volatile bool s_is_playing = false;
 static volatile bool s_stop_requested = false;
-
-static esp_err_t hal_to_esp(hal_status_t hs)
-{
-    return (hs == HAL_OK) ? ESP_OK : ESP_FAIL;
-}
 
 /* Fill `out` with `count` samples of a sine tone at `freq_hz`, applying a
    short linear fade in/out so starting/stopping doesn't produce an
@@ -98,10 +95,14 @@ static esp_err_t play_buffer_chunked(const int16_t *buf, size_t count)
         size_t chunk = count - offset;
         if (chunk > AUDIO_TEST_CHUNK_SAMPLES) chunk = AUDIO_TEST_CHUNK_SAMPLES;
 
-        hal_status_t hs = HAL_Audio_Play(buf + offset, chunk);
-        if (hs != HAL_OK) {
-            ESP_LOGE(TAG, "HAL_Audio_Play failed (%d) at offset %u", (int)hs, (unsigned)offset);
-            return hal_to_esp(hs);
+        /* HIL, not HAL: audio_play_pcm() dispatches through the selected
+           backend's table, so this component runs on any board and reports an
+           honest failure on PDL_AUDIO_BACKEND_NONE instead of failing to link.
+           The HAL's own failure detail (which error, which chunk) is logged by
+           the backend / reported by svc_audio; here only the offset matters. */
+        if (!audio_play_pcm(buf + offset, chunk)) {
+            ESP_LOGE(TAG, "audio_play_pcm failed at offset %u", (unsigned)offset);
+            return ESP_FAIL;
         }
         offset += chunk;
     }
@@ -113,21 +114,17 @@ esp_err_t audio_test_init(void) {
 #if CONFIG_AUDIO_TEST_SIMULATION
     ESP_LOGI(TAG, "AUDIO TEST - SIMULATION MODE");
     ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "GPIO%d -> MAX98357A SD_MODE (R27 56kR series, R15 10kR pull-down, R21 DNP)",
-             PDL_PIN_AUDIO_SD_MODE);
-    ESP_LOGI(TAG, "  -> driven LOW at board init: amplifier in shutdown, 0.6 uA");
-    ESP_LOGI(TAG, "  -> HAL_Audio_Init() enables it (>= 10 ms tON) for playback");
-    ESP_LOGI(TAG, "");
+    ESP_LOGI(TAG, "Board: %s (audio backend: %s)", PDL_BOARD_NAME,
+             hal_audio_get_ops()->name);
     ESP_LOGI(TAG, "I2S Pins (would be configured):");
     ESP_LOGI(TAG, "  -> BCLK  = GPIO%d", PDL_PIN_I2S_BCLK);
     ESP_LOGI(TAG, "  -> LRCK  = GPIO%d", PDL_PIN_I2S_WS);
     ESP_LOGI(TAG, "  -> DOUT  = GPIO%d", PDL_PIN_I2S_DOUT);
-    ESP_LOGI(TAG, "  -> SD_MODE = GPIO%d", PDL_PIN_AUDIO_SD_MODE);
-    ESP_LOGI(TAG, "");
-    ESP_LOGI(TAG, "MAX98357A Configuration:");
-    ESP_LOGI(TAG, "  -> Channel: (L/2 + R/2) summed mono (fixed by R27/R15 divider)");
-    ESP_LOGI(TAG, "  -> Gain: 12dB default via JP1 (1-2 bridged); 2-3 = 15dB");
-    ESP_LOGI(TAG, "  -> Speaker: 3-5W, 4 ohm");
+    ESP_LOGI(TAG, "  -> amp gate (PDL_PIN_AUDIO_SD_MODE) = GPIO%d (-1: not firmware-owned)",
+             PDL_PIN_AUDIO_SD_MODE);
+    ESP_LOGI(TAG, "The selected backend decides what a real playback does: the");
+    ESP_LOGI(TAG, "MAX98357A driver on V4, the honest HAL_ERR_DEV stub when the");
+    ESP_LOGI(TAG, "board header selects PDL_AUDIO_BACKEND_NONE.");
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "Audio test initialized (SIMULATION — no hardware touched)");
     s_is_playing = false;
@@ -136,14 +133,20 @@ esp_err_t audio_test_init(void) {
 #else
     ESP_LOGI(TAG, "AUDIO TEST - HARDWARE MODE");
     ESP_LOGI(TAG, "========================================");
-    hal_status_t hs = HAL_Audio_Init();
-    if (hs != HAL_OK) {
-        ESP_LOGE(TAG, "HAL_Audio_Init failed (%d)", (int)hs);
-        return hal_to_esp(hs);
+    /* HIL, not HAL: audio_output_start() calls the selected backend's
+       output_start(), which owns the amplifier-before-clocks order and pays
+       the MAX98357A tON guard. On PDL_AUDIO_BACKEND_NONE it logs one WARN and
+       returns false, so this reports an honest failure instead of linking a
+       symbol that board does not have. (No audio_test_deinit() exists, so the
+       output is not stopped at the end of a test run -- same as before.) */
+    if (!audio_output_start()) {
+        ESP_LOGE(TAG, "audio_output_start failed -- no audio output path on this board");
+        return ESP_FAIL;
     }
     s_is_playing = false;
     s_stop_requested = false;
-    ESP_LOGI(TAG, "Audio test initialized (real HAL/I2S path up)");
+    ESP_LOGI(TAG, "Audio test initialized (backend %s up)",
+             hal_audio_get_ops()->name);
     return ESP_OK;
 #endif
 }

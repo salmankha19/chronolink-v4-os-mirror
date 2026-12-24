@@ -205,6 +205,16 @@
  * defines no strap and has no amplifier, so it has no ceiling either. */
 #define PDL_AUDIO_GAIN_DB   12   /* Matches JP1 default strap */
 
+/* Audio backend selection (2026-12-23, branch feat/audio-ops-vtable).
+ * hal_audio_selector.c requires EXACTLY ONE PDL_AUDIO_BACKEND_* macro per board
+ * and #errors on zero or two, so only the selected one is defined here: do NOT
+ * add the other as 0, `defined()` would count it. V4 carries the MAX98357A
+ * above, so this is the backend the V4 image links: hal_audio_max98357a.c
+ * compiles, and hal_audio_none.o is an archive member nothing references (the
+ * selector is the only thing that would). Same class of fact as the pins:
+ * never a Kconfig entry, never a build flag. */
+#define PDL_AUDIO_BACKEND_MAX98357A 1
+
 /* --- Night lamp: WS2812B addressable LED strip ---
  * Data input (DIN) is driven by ESP32-S3 GPIO1 through R26 (100 R) in
  * series with the data line at the ESP32 end; the resistor damps the

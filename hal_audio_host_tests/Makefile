@@ -1,12 +1,13 @@
-# Host-side MAX98357A software-volume tests (no ESP-IDF needed; needs only
-# gcc + g++).
+# Host-side audio HAL tests (no ESP-IDF needed; needs only gcc + g++).
 #
 #   make test    the REAL components/chronolink_hal/src/hal_audio_max98357a.c,
-#                compiled THREE times, plus the board-agnostic I2S plumbing it
-#                calls (components/chronolink_hal/src/hal_audio_i2s.c, compiled
-#                ONCE -- it includes no board header, so the three driver copies
-#                share it, exactly as the firmware does), linked against the
-#                doubles in test_volume.cpp:
+#                compiled TWICE (12 dB and 15 dB, both -DBOARD_V4) plus the rig's
+#                hal_audio_none.c once, plus the board-agnostic I2S plumbing the
+#                driver calls (components/chronolink_hal/src/hal_audio_i2s.c,
+#                compiled ONCE -- it includes no board header, so every driver
+#                copy that uses it shares it, exactly as the firmware does) and
+#                the ONE selector object (hal_audio_selector.c, -DBOARD_V4),
+#                linked against the doubles in test_volume.cpp:
 #                  - 12 dB JP1 strap (-DBOARD_V4, the shipped V4 default): the
 #                    ceiling is 19074 (-4.7 dBFS), Init re-arms it, 0 % is
 #                    exactly zero, 50 % is half the ceiling, 100 % is the
@@ -17,13 +18,16 @@
 #                    leaves its neighbours untouched            -> run in CI
 #                  - 15 dB JP1 strap (driver_v4_gain15.c + stubs/gain15):
 #                    the ceiling follows PDL_AUDIO_GAIN_DB to 13503 (-7.7 dBFS)
-#                  - the amplifier-less ES3C40P rig (-DBOARD_ES3C40P_RIG,
-#                    driver_rig.c): both entry points are honest HAL_ERR_DEV
-#                    stubs, the PCM buffer is byte-identical afterwards, and no
-#                    SD_MODE pin is ever configured or driven
-#   and, for the shared plumbing itself: V4 hands it mclk_pin =
-#   I2S_GPIO_UNUSED and din stays unused, while a direct hal_audio_i2s_start()
-#   with mclk_pin = 4 is seen as 4 at the seam (109 checks in total).
+#                  - the ES3C40P rig's NONE backend (-DBOARD_ES3C40P_RIG,
+#                    driver_rig.c includes hal_audio_none.c): every verb is an
+#                    honest HAL_ERR_DEV, the PCM buffer is byte-identical
+#                    afterwards, and no SD_MODE pin is ever configured or driven
+#   and, for the dispatch layer: hal_audio_get_ops() on V4 resolves to a
+#   non-NULL table named MAX98357A whose entries ARE the public HAL symbols
+#   (pointer identity, no thunks) and whose dispatch agrees with a direct HAL
+#   call; for the shared plumbing: V4 hands it mclk_pin = I2S_GPIO_UNUSED and
+#   din stays unused, while a direct hal_audio_i2s_start() with mclk_pin = 4 is
+#   seen as 4 at the seam.
 #   make clean
 #
 # Two things are double-covered here, both at the I2S/GPIO seam: the doubles
@@ -41,8 +45,9 @@
 # the 15 dB build exists to exercise (PDL_AUDIO_GAIN_DB). It defines no pin, and
 # no other object sees it.
 #
-# The driver sources are #included by the two extra copies so all three live in
-# one binary, which is why $(HAL)/src is on the include path: `make
+# The driver sources are #included by the two extra copies (driver_v4_gain15.c
+# and driver_rig.c) so all of them live in one binary, which is why $(HAL)/src
+# is on the include path: `make
 # HAL=<temp>/chronolink_hal` builds the negative control out of a scratch copy
 # of the component.
 #
@@ -70,6 +75,7 @@ EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 
 OBJ = $(OUT)/hal_audio_v4.o \
       $(OUT)/hal_audio_i2s.o \
+      $(OUT)/hal_audio_selector.o \
       $(OUT)/driver_v4_gain15.o \
       $(OUT)/driver_rig.o
 
@@ -88,6 +94,12 @@ $(OUT)/hal_audio_v4.o: $(HAL)/src/hal_audio_max98357a.c | $(OUT); $(CC) $(CFLAGS
 # channel exists in the firmware too). The channel/pin/rate doubles it reaches
 # are the test_volume.cpp ones, so the I2S seam is faked, not replaced.
 $(OUT)/hal_audio_i2s.o: $(HAL)/src/hal_audio_i2s.c | $(OUT); $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+# The selector: ONE object, built for V4, so hal_audio_get_ops() resolves to the
+# MAX98357A table in this binary and the dispatch test has something to call.
+# There is deliberately NO second selector object for the rig -- two would both
+# define hal_audio_get_ops and fail to link. The rig's backend is therefore
+# driven through its table directly (hal_audio_none_ops in driver_rig.c).
+$(OUT)/hal_audio_selector.o: $(HAL)/src/hal_audio_selector.c | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_v4_gain15.o: driver_v4_gain15.c volume_probe.h stubs/gain15/gain_override_15db.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(GAIN15_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_rig.o: driver_rig.c volume_probe.h | $(OUT); $(CC) $(CFLAGS) -DBOARD_ES3C40P_RIG -MMD -MP -c $< -o $@
 # Inputs are named explicitly instead of $^: -MMD writes build/test_volume.d,

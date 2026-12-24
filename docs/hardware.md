@@ -251,8 +251,9 @@ and is read by the audio HAL, which turns it into that software ceiling.
    of the pin after board init. Services reach the amplifier through
    `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` (HIL
    `audio_output_start()` / `audio_output_stop()`), which own the
-   enable-before-clocks order; the HIL `audio_amp_set_enabled()` is the raw
-   pass-through. It keeps `s_amp_enabled` so nothing can disable an
+   enable-before-clocks order. The HIL has no wrapper for the raw setter any
+   more (`audio_amp_set_enabled()` had zero callers and was removed 2026-12-23).
+   It keeps `s_amp_enabled` so nothing can disable an
    amplifier it did not enable.
 4. Wait **>= 10 ms** after releasing shutdown before the first sample: the
    MAX98357A tON is 7-7.5 ms (datasheet EC table), and before that the

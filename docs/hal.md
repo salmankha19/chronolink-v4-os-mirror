@@ -172,9 +172,9 @@ service includes it; the public contract stays `hal_audio.h`).
 | MCLK | `mclk_pin` is the caller's: "no MCLK" is a **chip** fact, not a generic one. MAX98357A passes `I2S_GPIO_UNUSED` (derives its clock from BCLK), an ES8311 passes a real pin (GPIO4 on the rig). The helper never hardcodes `I2S_GPIO_UNUSED` |
 | Fixed here | one standard-mode TX channel: `I2S_NUM_0`, `I2S_ROLE_MASTER`, `auto_clear` on, Philips slot, 16-bit, mono |
 | Chunking | `HAL_AUDIO_CHUNK_SAMPLES` 1024 (worst-case stop latency ~23 ms at 44.1 kHz); `HAL_AUDIO_WRITE_TIMEOUT_MS` 1000 per chunk, `ESP_ERR_TIMEOUT` -> `HAL_ERR_BUS` |
-| Stop flag | `hal_audio_i2s_request_stop()` sets it; `_write()` clears it at entry and checks it between chunks, returning `HAL_OK` (a requested stop is not a failure) |
+| Stop flag | `hal_audio_i2s_request_stop()` sets it; `_write()` clears it at entry and checks it between chunks, returning `HAL_OK` (a requested stop is not a failure). **No trigger since 2026-12-23**: its only caller is `HAL_Audio_Stop()`, which nothing calls, and the `stop` vtable slot was removed -- kept, not deleted, see DEFERRED_WORK A7 |
 | State | `HAL_AUDIO_I2S_DOWN` / `_UP` / `_HANDLE_STUCK`; the last is a handle `i2s_del_channel()` refused to free, so `start()` refuses `HAL_ERR_INIT` instead of overwriting and leaking it |
-| Host tests | `hal_audio_host_tests/` compiles it **once** (no board flag) next to the three driver copies; the I2S/GPIO doubles are the same ones. Pinned explicitly: the V4 driver hands it `mclk_pin = I2S_GPIO_UNUSED`, `din` stays unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` reaches the seam as 4 (so a re-hardcoded MCLK fails a named check). Since the object is shared, its statics are shared too — see the invariant in `hal_audio_host_tests/README.md` |
+| Host tests | `hal_audio_host_tests/` compiles it **once** (no board flag) next to the three driver compilations (12 dB, 15 dB, NONE) and the one selector object; the I2S/GPIO doubles are the same ones. Pinned explicitly: the V4 driver hands it `mclk_pin = I2S_GPIO_UNUSED`, `din` stays unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` reaches the seam as 4 (so a re-hardcoded MCLK fails a named check). Since the object is shared, its statics are shared too — see the invariant in `hal_audio_host_tests/README.md` |
 
 Where the datasheet constraints are enforced — the reason the split is drawn
 where it is:
@@ -193,6 +193,24 @@ the header that owns the API but not the code drifts as soon as either file
 changes; the host suite pins the order instead (`E` after `A`, `a` before `D`,
 `D` before `X` in the doubles' call-order log), so moving either half fails a
 named check. `hal_audio.h` keeps the contract and points here.
+
+### Audio backend selection (`PDL_AUDIO_BACKEND_*`, `hal_audio_selector.c`)
+
+Since 2026-12-23 (branch `feat/audio-ops-vtable`) a board picks exactly one
+audio backend in its pin header and the HAL dispatches through a const verb
+table. The rule, the selector and the NONE backend:
+
+| Item | Value |
+|---|---|
+| Board fact | `PDL_AUDIO_BACKEND_MAX98357A` (`pdl_pins_v4.h`) / `PDL_AUDIO_BACKEND_NONE` (`pdl_pins_es3c40p.h`). Exactly one per board: `hal_audio_selector.c` `#error`s on zero or two, so the unselected macro must **not** be defined as `0` (`defined()` would count it). Never a Kconfig entry, never a build flag -- same class of fact as the pins |
+| Table | `hal_audio_ops_t` in `hal_audio.h`: `name`, `output_start`, `output_stop`, `play`, `set_volume`, `apply_volume` -- a **coarse** contract: only the verbs every backend can answer **and something calls**. The `stop` slot was removed on 2026-12-23: no code reached it (`HAL_Audio_Stop()` has no caller, DEFERRED_WORK A7) |
+| Not in the table | `HAL_Audio_Init()`, `HAL_Audio_Deinit()`, `HAL_Audio_AmpSetEnabled()`: the driver's bring-up contract (a chip with no SD_MODE pin has no gate to set). They stay public HAL functions, compiled by the selected backend or stubbed by it. `HAL_Audio_Stop()` is not a verb either -- it stays public, and nothing calls it (the cooperative abort path has no trigger: DEFERRED_WORK A7) |
+| Getter | `const hal_audio_ops_t *hal_audio_get_ops(void)` returns the address of a const table: never NULL, never changes, valid before any Init. `audio_api.c` calls `hal_audio_get_ops()->verb()` directly -- no cached copy, no `s_ops` static, no NULL check |
+| Tables | `hal_audio_max98357a_ops` in `hal_audio_max98357a.c` (each entry **is** the public `HAL_Audio_*` symbol, no wrapper thunks), `hal_audio_none_ops` in `hal_audio_none.c`. Both are declared in `hal_audio_selector.c` and nowhere else -- selector-internal, not in `hal_audio.h` |
+| File gate | the MAX98357A is V4-only hardware: the whole of `hal_audio_max98357a.c` is behind `#if defined(PDL_AUDIO_BACKEND_MAX98357A)`, with one harmless `typedef` in the `#else` so the TU is not empty. Its internal `PDL_PIN_AUDIO_SD_MODE >= 0` guards stay -- a board could select this chip with SD_MODE strapped to VDD -- and that `#else` branch now reads "MAX98357A selected but SD_MODE not under firmware control" |
+| NONE backend | `hal_audio_none.c`, `.name = "NONE"`: `output_start()` logs ONE `W` line and returns `HAL_ERR_DEV`; every other verb returns `HAL_ERR_DEV` silently. No statics, no one-shot flag -- `svc_audio` already reports the failure once. It exports the table and **nothing else**: the three `HAL_Audio_Init` / `_Deinit` / `_AmpSetEnabled` stubs it used to carry went away on 2026-12-23 with the HIL wrappers they propped up (zero callers), and no file in the tree names a `HAL_Audio_*` symbol on a NONE board |
+| Adding a backend | one term in the selector's count check, one extern, one `#elif` branch, plus the board-header macro and the driver. No ES8311 branch exists until that driver does (ROADMAP Phase 3 follow-up B) |
+| Host tests | `hal_audio_host_tests/` compiles **one** selector object (`-DBOARD_V4`): `hal_audio_get_ops()` must be non-NULL, named `MAX98357A`, every entry must be the public `HAL_Audio_*` symbol (pointer identity) and a call through the table must agree with a direct HAL call. The rig's table is driven directly (`hal_audio_none_ops`) -- a second selector object would define `hal_audio_get_ops` twice |
 
 ### Audio SD_MODE (MAX98357A pin 4)
 
@@ -218,7 +236,8 @@ WS2812B night-lamp data line on this board, not SD_MODE.
   `HAL_Audio_Init()` enables the amplifier implicitly (I2S up with the amp in
   shutdown is silence); `HAL_Audio_Deinit()` releases it iff this driver
   enabled it, on both its exit paths.
-- The HIL exposes it as `audio_amp_set_enabled()`. Since 2026-12-22 the
+- The HIL has no wrapper for it: the old `audio_amp_set_enabled()` had zero
+  callers and was removed on 2026-12-23. Since 2026-12-22 the
   per-playback pair is `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()`
   (HIL `audio_output_start()` / `audio_output_stop()`), which own the
   MAX98357A order: amplifier enable (blocking through the tON guard so the amp
@@ -227,11 +246,12 @@ WS2812B night-lamp data line on this board, not SD_MODE.
   calls only that pair, so the order is not re-stated in a service, and a
   failed `Init` unwinds the amplifier inside the driver. Shutdown order:
   silence flush -> SD_MODE low -> channel delete (design §4.5). On a board
-  with no SD_MODE (`PDL_PIN_AUDIO_SD_MODE < 0`) the start fails `HAL_ERR_DEV`
-  and touches no I2S at all: such a board has no audio output path this
-  backend can drive (ES8311 codec driver absent, MCLK not in the pin table),
-  so `svc_audio` skips the adhan — **INTERIM** until `PDL_AUDIO_BACKEND_*`
-  selects a backend per board.
+  whose SD_MODE is not under firmware control (`PDL_PIN_AUDIO_SD_MODE < 0`)
+  fails the start `HAL_ERR_DEV` and touches no I2S at all: firmware cannot know
+  whether the part is in shutdown, and a board with no amplifier this backend
+  can drive selects another backend, so `svc_audio` skips the adhan.
+  Since 2026-12-23 the ES3C40P rig selects `PDL_AUDIO_BACKEND_NONE`, whose
+  `output_start()` is the honest stub in `hal_audio_none.c`.
 - A board with no control pin (`PDL_PIN_AUDIO_SD_MODE < 0`) gets
   `HAL_ERR_DEV` from the setter rather than a silent `HAL_OK`: the strap would
   decide the state, not the request.
@@ -252,7 +272,7 @@ driver, not with `svc_audio`.
 | Multiply | `((int32_t)sample * q15 + 16384) >> 15`; the `+16384` keeps `s` and `-s` within one count, and `q15 < 32768` means no clamp and no branch per sample |
 | Storage | none: the caller's buffer is scaled in place, so the resident-RAM figures do not move |
 | Re-arm | `HAL_Audio_Init()` restores the multiplier to the ceiling, so a playback never inherits the previous one's level |
-| Guards | `#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0` -- the same guard as the SD_MODE state, so the ES3C40P rig has neither variables nor code for it (bare `#if` on an undefined macro would read `0 >= 0`, i.e. true) |
+| Guards | `#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0` -- the same guard as the SD_MODE state, so a MAX98357A board with SD_MODE tied to VDD has neither variables nor code for it (bare `#if` on an undefined macro would read `0 >= 0`, i.e. true). The ES3C40P rig does not compile this file at all (`PDL_AUDIO_BACKEND_NONE`) |
 
 - The ceiling is `floor(x * 32768)`, not `round`: it is a hard limit, so the
   rounding error falls on the quiet side. Derivation (10.0 dBV rail limit at
@@ -262,19 +282,23 @@ driver, not with `svc_audio`.
   stores a multiplier (no I2S call, no dependency on the channel state), so it
   is valid before or after `HAL_Audio_Init()`. Values above 100 are clamped, not
   rejected -- 100 already means "as loud as this board may safely go".
-- A board with no amplifier strap (`PDL_PIN_AUDIO_SD_MODE < 0`, the ES3C40P
-  rig) has no gain to derive a ceiling from: both entry points return
-  `HAL_ERR_DEV` and `HAL_Audio_ApplyVolume()` leaves the buffer byte-identical
+- A board with no amplifier strap under firmware control
+  (`PDL_PIN_AUDIO_SD_MODE < 0` on a MAX98357A build), and every board that
+  selects `PDL_AUDIO_BACKEND_NONE`, has no gain to derive a ceiling from: both
+  entry points return `HAL_ERR_DEV` and the PCM buffer is left byte-identical
   -- never a half-applied scale and never a silent `HAL_OK`.
-- Host-tested in `hal_audio_host_tests/` (109 checks): the real driver compiled
-  three times (12 dB, 15 dB, rig) -- ceiling, Init re-arm, percent mapping,
-  clamp above 100, the multiply against a double oracle on edges and 3000
-  random samples, negative symmetry, guard samples, null/zero-length arguments,
-  the output order (`OutputStart` enables the amp before
-  `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`,
-  and the rig start is refused `HAL_ERR_DEV` with no channel created), and the
-  helper boundary: V4 passes `MCLK = I2S_GPIO_UNUSED`, `din` is unused, and a
-  direct `hal_audio_i2s_start()` with `mclk_pin = 4` reaches the seam as 4.
+- Host-tested in `hal_audio_host_tests/` (120 checks): the real driver compiled
+  twice (12 dB, 15 dB), the rig's `hal_audio_none.c` once, plus one selector
+  object on V4 -- ceiling, Init re-arm, percent mapping, clamp above 100, the
+  multiply against a double oracle on edges and 3000 random samples, negative
+  symmetry, guard samples, null/zero-length arguments, the output order
+  (`OutputStart` enables the amp before `i2s_channel_enable()`, `OutputStop`
+  disables it before `i2s_del_channel()`), the NONE backend (every verb in the
+  table is `HAL_ERR_DEV`, buffer byte-identical, I2S/GPIO seam untouched), the
+  selector (non-NULL, named `MAX98357A`, entries pointer-identical to the
+  public `HAL_Audio_*` symbols, table and direct call agreeing), and the helper
+  boundary: V4 passes `MCLK = I2S_GPIO_UNUSED`, `din` is unused, and a direct
+  `hal_audio_i2s_start()` with `mclk_pin = 4` reaches the seam as 4.
 
 ### Night lamp WS2812B (GPIO1)
 
@@ -472,7 +496,7 @@ registered.
 | Graphics | `hal_gfx.h` | Clipped primitives (lines, rects, circles, round rects, blit) over the display router, RGB565 API. `HAL_GFX_Blit()` / `HAL_GFX_BlitRect()` send an unclipped bitmap as **one** `HAL_Display_BlitRect()` (one address window, native RGB565, no RGB888 round trip); a horizontally clipped bitmap, a `src_x != 0` sub-rectangle, or any bitmap on a backend whose ops table has no `blit_rect` (presence resolved once in `HAL_GFX_Init()` via `HAL_Display_HasBlitRect()`, and never counted as a failure) falls back to the per-row `BlitRow` path -- see "Rect blit" below. Every router return is captured into three failure counters (consecutive run, lifetime count, last error — plain integer types, because this header is reached from `display_faces.h` and must not pull in `hal.h`); `display_manager` reads the run and re-initialises the panel at `DM_RECOVERY_FAIL_THRESHOLD`, but only when `bool HAL_GFX_EverDrawn()` says this incarnation of the panel has drawn at least once (set by any routed success, cleared by `HAL_GFX_ClearFailureState()`, which a re-init calls -- the init's own full-screen clear is backend-internal and does **not** set it, so the bit is re-armed by the repaint that the generation bump forces, not by the re-init) -- a backend that has never drawn is a capability/build problem a re-init cannot fix, so it is declined with one `W` line instead of an endless cycle, and a re-init that succeeds is one shot per successful-draw epoch (if no draw follows, the next 8-failure run is declined; the ladder stays unbounded only while the re-init itself fails). Drawing signatures are still `void`. A bench-only `HAL_GFX_InjectFailures(n)` exists **only** under `CHRONOLINK_DEBUG_FORCE_PANEL_FAULT` (no declaration, no definition, no symbol otherwise) because an absent panel produces no router errors and so cannot drive the recovery path. Lives here for now; planned to move out |
 | Font | `font_engine.h`, `font_ui_sans.h`, `font_builtin_8x8.h` | Runtime registry (FE_MAX_FONTS = 6). Two formats: `FONT_FORMAT_MONO_1BPP` (1-bit panels, per-pixel draw) and `FONT_FORMAT_RGB565` (colour panels, row blit via `HAL_GFX_BlitScaled`, scalable to a target height). Both first-class. `FONT_BUILTIN_8X8` (id 0) is the reference mono font. `FONT_UI_SANS` (id 1) is a placeholder RGB565 font pending the project TTF (Inter SemiBold, SIL OFL). `font_engine_draw_text()` renders MONO; `font_engine_draw_text_scaled()` renders RGB565. |
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
-| Audio | `hal_audio.h` (`hal_audio_i2s.h` internal) | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. The I2S channel itself — 1024-sample chunks (`HAL_AUDIO_CHUNK_SAMPLES`), 1000 ms per-chunk write timeout (`HAL_AUDIO_WRITE_TIMEOUT_MS`), the cooperative stop flag and the disable-before-delete teardown — is the board-agnostic `hal_audio_i2s.h` (`src/hal_audio_i2s.c`): it includes no board header and takes the three pins plus the rate from `hal_audio_i2s_cfg_t`, so a new amplifier driver reuses it as-is (see "Audio I2S plumbing" above). The MAX98357A file keeps the SD_MODE gate, the volume ceiling, the legal rate and the bring-up/teardown order. Blocking play; `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` own the per-playback ORDER (amplifier enable, blocking through the tON guard, then I2S; amplifier into shutdown, then the clocks) and are what `svc_audio` calls through `audio_output_start()` / `audio_output_stop()`; on a board with no SD_MODE (the ES3C40P rig, no output path) `HAL_Audio_OutputStart()` fails `HAL_ERR_DEV` without touching I2S (INTERIM until `PDL_AUDIO_BACKEND_*`). Software volume, not a gain control: `HAL_Audio_SetVolume(0..100)` stores a Q15 multiplier below a per-board ceiling derived from `PDL_AUDIO_GAIN_DB` (12 dB strap -> 19074 / -4.7 dBFS, 15 dB -> 13503 / -7.7 dBFS; a strap with no row fails the build), `HAL_Audio_ApplyVolume()` scales a mono buffer **in place** as `((int32_t)s * q15 + 16384) >> 15`, and 100 % is the ceiling, never digital full scale (`HAL_Audio_Init()` re-arms the multiplier to the ceiling) -- see "Audio software volume (Q15 ceiling)" above |
+| Audio | `hal_audio.h` (`hal_audio_i2s.h` internal) | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. The I2S channel itself — 1024-sample chunks (`HAL_AUDIO_CHUNK_SAMPLES`), 1000 ms per-chunk write timeout (`HAL_AUDIO_WRITE_TIMEOUT_MS`), the cooperative stop flag and the disable-before-delete teardown — is the board-agnostic `hal_audio_i2s.h` (`src/hal_audio_i2s.c`): it includes no board header and takes the three pins plus the rate from `hal_audio_i2s_cfg_t`, so a new amplifier driver reuses it as-is (see "Audio I2S plumbing" above). The MAX98357A file keeps the SD_MODE gate, the volume ceiling, the legal rate and the bring-up/teardown order. Blocking play; `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` own the per-playback ORDER (amplifier enable, blocking through the tON guard, then I2S; amplifier into shutdown, then the clocks) and are what `svc_audio` calls through `audio_output_start()` / `audio_output_stop()`; which backend answers them is the board header's `PDL_AUDIO_BACKEND_*` (see "Audio backend selection" above): V4 links the MAX98357A driver, the ES3C40P rig links `hal_audio_none.c`, whose `output_start()` returns `HAL_ERR_DEV` without touching I2S. Software volume, not a gain control: `HAL_Audio_SetVolume(0..100)` stores a Q15 multiplier below a per-board ceiling derived from `PDL_AUDIO_GAIN_DB` (12 dB strap -> 19074 / -4.7 dBFS, 15 dB -> 13503 / -7.7 dBFS; a strap with no row fails the build), `HAL_Audio_ApplyVolume()` scales a mono buffer **in place** as `((int32_t)s * q15 + 16384) >> 15`, and 100 % is the ceiling, never digital full scale (`HAL_Audio_Init()` re-arms the multiplier to the ceiling) -- see "Audio software volume (Q15 ceiling)" above |
 | Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
 | Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO5). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
 | Backlight | `hal_backlight.h` | LCD backlight PWM on `PDL_PIN_DISPLAY_BL` (GPIO8). LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE` (the only mode on the ESP32-S3), 5000 Hz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no output inversion, interrupt left disabled. `HAL_Backlight_SetBrightness(percent)` clamps 0..100 and maps to duty 0..1023 via `ledc_set_duty()` + `ledc_update_duty()`; `HAL_Backlight_Off()` is 0 %. Init is idempotent, leaves duty 0 (off) and takes GPIO8 over from the plain-high output `pdl_board_init()` left it at. **Not** initialised by `HAL_Init()`; no Deinit (single resource held for the uptime) |
