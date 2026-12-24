@@ -87,6 +87,18 @@ hal_status_t hal_audio_i2s_start(const hal_audio_i2s_cfg_t *cfg)
         },
     };
 
+    /* MCLK / LRCLK ratio. The default config above fills it with
+       I2S_MCLK_MULTIPLE_256, which is what the ES8311's clock-manager values
+       are derived for; a caller that depends on the ratio states it through
+       the cfg and it lands HERE, so the dependency is visible at the seam
+       instead of being an assumption about what the IDF macro happens to
+       contain. 0 means "leave the default" (the V4 MAX98357A driver and the
+       direct start() in the host suite do not set it -- the part has no MCLK
+       pin, so the value moves no clock). */
+    if (cfg->mclk_multiple != 0u) {
+        std_cfg.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)cfg->mclk_multiple;
+    }
+
     esp_err_t init_err = i2s_channel_init_std_mode(s_tx_chan, &std_cfg);
     if (init_err != ESP_OK) {
         ESP_LOGE(TAG, "i2s_channel_init_std_mode failed: %s", esp_err_to_name(init_err));

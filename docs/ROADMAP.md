@@ -187,12 +187,22 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   through `hal_audio_get_ops()`, and `hal_audio_max98357a.c` is gated on its
   backend macro. The slot for a real second backend therefore exists: one new
   term in the selector's count check, one extern, one `#elif` branch.
-- **B. ES8311 backend reusing the helper.** The rig's chain is ES8311 (codec,
-  I2C 0x18 on the shared bus) → analog → FM8002E amplifier. Its table and
-  `PDL_AUDIO_BACKEND_ES8311` in `pdl_pins_es3c40p.h` replace the rig's
-  `PDL_AUDIO_BACKEND_NONE` selection; the host suite adds one
-  `hal_audio_es8311_ops` check set (see the shared-statics invariant in
-  `hal_audio_host_tests/README.md`). The new
+- **B. ES8311 backend reusing the helper — landed 2026-12-24
+  (`feat/audio-es8311-backend`).** The rig's chain is ES8311 (codec,
+  I2C 0x18 on the shared bus) → analog → FM8002E amplifier.
+  `hal_audio_es8311.c` implements the four-verb table (hardware volume in DAC
+  register `0x32`, `play()` passes the samples through untouched), the chip-id
+  probe (`0xFD`/`0xFE` before any write), the register init (clock manager
+  `0x01-0x08` derived for MCLK = 256 × fs, `0x09` = `0x0C`, `0x34` DRC_EN = 0),
+  the FM8002E gate (`PDL_PIN_AUDIO_AMP_EN`, ACTIVE LOW, `T_D` ≥ 100 ms) and the
+  I2S + MCLK request through `hal_audio_i2s.c` (`mclk_multiple` is now a
+  `hal_audio_i2s_cfg_t` field because the helper could only express 256
+  implicitly). `PDL_AUDIO_BACKEND_ES8311` replaced the rig's
+  `PDL_AUDIO_BACKEND_NONE` in `pdl_pins_es3c40p.h`, `PDL_PIN_I2S_MCLK` (4) and
+  `PDL_PIN_AUDIO_AMP_EN` (1) landed with the driver, and `hal_audio_none.c` was
+  deleted (no board selected it). The host suite gained an I2C seam and the
+  ES8311 check set (224 checks). The original scope note, kept for its facts:
+  its table and
   `hal_audio_es8311.c` calls `hal_audio_i2s_start()` / `_write()` / `_stop()`
   unchanged and adds only what is the codec's: the MCLK pin (already a cfg
   field, `mclk_pin`; the rig pin table still needs the GPIO4 entry), register

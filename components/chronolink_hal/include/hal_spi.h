@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include "hal.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Cap on the largest single transaction the shared bus can carry.
 
    HAL_SPI_Init() passes this to spi_bus_initialize() as max_transfer_sz, so it
@@ -62,5 +66,9 @@ int HAL_SPI_GetMaxTransferSize(void);
 
 /* Log all registered SPI devices. Safe to call at any time. */
 void HAL_SPI_DebugDump(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* CHRONOLINK_HAL_SPI_H */

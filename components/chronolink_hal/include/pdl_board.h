@@ -5,6 +5,10 @@
 #include <stdbool.h>
 #include "esp_err.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Board identity and basic API for board-level initialization */
 
 typedef enum {
@@ -26,5 +30,9 @@ typedef struct {
 const pdl_board_info_t *pdl_board_get_info(void);
 esp_err_t pdl_board_init(void);
 bool valid_gpio(int pin);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PDL_BOARD_H */

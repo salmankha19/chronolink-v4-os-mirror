@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include "hal.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* LCD backlight dimming: hardware PWM on PDL_PIN_DISPLAY_BL (GPIO8).
  *
  * The ST7796S has no brightness command -- the panel's LED string is switched
@@ -75,5 +79,9 @@ hal_status_t HAL_Backlight_Off(void);
    board's firmware holds for the whole uptime, and there is no second LEDC
    user to hand it back to (the night lamp is RMT). Use HAL_Backlight_Off() to
    go dark; the timer keeps running at 0 % duty. */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* CHRONOLINK_HAL_BACKLIGHT_H */

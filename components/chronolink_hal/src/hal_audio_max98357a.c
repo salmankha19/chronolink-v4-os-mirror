@@ -18,8 +18,9 @@
  * pdl_pins_v4.h sets and pdl_pins_es3c40p.h does not. A board that selects a
  * different backend compiles this translation unit to one harmless declaration
  * and links the backend it did select. The MAX98357A is the amplifier the V4
- * PCB carries; the rig's pin table describes a different chip and selects
- * PDL_AUDIO_BACKEND_NONE, so nothing here claims to drive it.
+ * PCB carries; the rig's chain is an ES8311 codec into an FM8002E and selects
+ * PDL_AUDIO_BACKEND_ES8311 (hal_audio_es8311.c, 2026-12-24), so nothing here
+ * claims to drive it.
  *
  * Dispatch: the public HAL_Audio_* functions below are the backend's
  * hal_audio_ops_t entries themselves -- the table at the end of this file
@@ -298,6 +299,11 @@ hal_status_t HAL_Audio_Init(void)
         .ws_pin         = PDL_PIN_I2S_WS,
         .dout_pin       = PDL_PIN_I2S_DOUT,
         .sample_rate_hz = HAL_AUDIO_MAX98357A_RATE_HZ,
+        /* The part has no MCLK pin at all, so this value clocks nothing here;
+           it is stated anyway (256 = the IDF default) because the field is the
+           one place a caller names the ratio, and a board whose codec needs a
+           real MCLK cannot inherit it by accident. */
+        .mclk_multiple  = I2S_MCLK_MULTIPLE_256,
     };
     hal_status_t io_status = hal_audio_i2s_start(&i2s_cfg);
     if (io_status != HAL_OK) {
@@ -382,8 +388,9 @@ hal_status_t HAL_Audio_Deinit(void)
  * A MAX98357A board whose SD_MODE is not under firmware control
  * (PDL_PIN_AUDIO_SD_MODE sentinel < 0) fails HAL_Audio_OutputStart() without
  * touching I2S: firmware cannot know whether the part is in shutdown, so it
- * does not claim an output it cannot verify. A board with no amplifier at all
- * selects PDL_AUDIO_BACKEND_NONE instead of this backend.
+ * does not claim an output it cannot verify. A board carrying a different
+ * amplifier selects its own PDL_AUDIO_BACKEND_* instead of this one
+ * (hal_audio_selector.c); there is no generic "no audio" backend.
  * ------------------------------------------------------------------------- */
 
 hal_status_t HAL_Audio_OutputStart(void)

@@ -103,9 +103,10 @@ static esp_err_t play_buffer_chunked(int16_t *buf, size_t count)
 
         /* HIL, not HAL: audio_play_pcm() dispatches through the selected
            backend's table, so this component runs on any board and reports an
-           honest failure on PDL_AUDIO_BACKEND_NONE instead of failing to link.
-           The HAL's own failure detail (which error, which chunk) is logged by
-           the backend / reported by svc_audio; here only the offset matters. */
+           honest failure (a bring-up that did not finish, a refused volume
+           write) instead of failing to link. The HAL's own failure detail
+           (which error, which chunk) is logged by the backend / reported by
+           svc_audio; here only the offset matters. */
         if (!audio_play_pcm(buf + offset, chunk)) {
             ESP_LOGE(TAG, "audio_play_pcm failed at offset %u", (unsigned)offset);
             return ESP_FAIL;
@@ -126,11 +127,18 @@ esp_err_t audio_test_init(void) {
     ESP_LOGI(TAG, "  -> BCLK  = GPIO%d", PDL_PIN_I2S_BCLK);
     ESP_LOGI(TAG, "  -> LRCK  = GPIO%d", PDL_PIN_I2S_WS);
     ESP_LOGI(TAG, "  -> DOUT  = GPIO%d", PDL_PIN_I2S_DOUT);
+#ifdef PDL_PIN_I2S_MCLK
+    ESP_LOGI(TAG, "  -> MCLK  = GPIO%d (the ES8311 divides it; V4 has none)", PDL_PIN_I2S_MCLK);
+#endif
     ESP_LOGI(TAG, "  -> amp gate (PDL_PIN_AUDIO_SD_MODE) = GPIO%d (-1: not firmware-owned)",
              PDL_PIN_AUDIO_SD_MODE);
+#ifdef PDL_PIN_AUDIO_AMP_EN
+    ESP_LOGI(TAG, "  -> amp enable (PDL_PIN_AUDIO_AMP_EN) = GPIO%d (ACTIVE LOW: LOW enables)",
+             PDL_PIN_AUDIO_AMP_EN);
+#endif
     ESP_LOGI(TAG, "The selected backend decides what a real playback does: the");
-    ESP_LOGI(TAG, "MAX98357A driver on V4, the honest HAL_ERR_DEV stub when the");
-    ESP_LOGI(TAG, "board header selects PDL_AUDIO_BACKEND_NONE.");
+    ESP_LOGI(TAG, "MAX98357A driver on V4 (PDL_AUDIO_BACKEND_MAX98357A), the ES8311");
+    ESP_LOGI(TAG, "codec + FM8002E driver on the rig (PDL_AUDIO_BACKEND_ES8311).");
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "Audio test initialized (SIMULATION — no hardware touched)");
     s_is_playing = false;
@@ -140,11 +148,13 @@ esp_err_t audio_test_init(void) {
     ESP_LOGI(TAG, "AUDIO TEST - HARDWARE MODE");
     ESP_LOGI(TAG, "========================================");
     /* HIL, not HAL: audio_output_start() calls the selected backend's
-       output_start(), which owns the amplifier-before-clocks order and pays
-       the MAX98357A tON guard. On PDL_AUDIO_BACKEND_NONE it logs one WARN and
-       returns false, so this reports an honest failure instead of linking a
-       symbol that board does not have. (No audio_test_deinit() exists, so the
-       output is not stopped at the end of a test run -- same as before.) */
+       output_start(), which owns the bring-up order -- the MAX98357A's
+       amplifier-before-clocks sequence and its tON guard on V4, I2S + MCLK,
+       the ES8311 probe and register init, the DAC unmute, the FM8002E gate and
+       its T_D wait on the rig. A false return is an honest failure of that
+       bring-up (nothing started), never a missing symbol. (No
+       audio_test_deinit() exists, so the output is not stopped at the end of a
+       test run -- same as before.) */
     if (!audio_output_start()) {
         ESP_LOGE(TAG, "audio_output_start failed -- no audio output path on this board");
         return ESP_FAIL;

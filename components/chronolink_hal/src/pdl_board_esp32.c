@@ -310,6 +310,12 @@ static const pdl_pin_owner_t s_assigned_pins[] = {
 #ifdef PDL_PIN_AUDIO_SD_MODE
     { PDL_PIN_AUDIO_SD_MODE, "AUDIO_SD_MODE" },
 #endif
+#ifdef PDL_PIN_I2S_MCLK
+    { PDL_PIN_I2S_MCLK,      "I2S_MCLK"      },
+#endif
+#ifdef PDL_PIN_AUDIO_AMP_EN
+    { PDL_PIN_AUDIO_AMP_EN,  "AUDIO_AMP_EN"  },
+#endif
 #ifdef PDL_PIN_WS2812B_DIN
     { PDL_PIN_WS2812B_DIN,   "WS2812B_DIN"   },
 #endif
@@ -460,6 +466,14 @@ static esp_err_t validate_pdl_pins(void)
        HAL_Audio_AmpSetEnabled() at playback time, so it must be
        output-capable. */
     ok = validate_output_pin(PDL_PIN_AUDIO_SD_MODE, "AUDIO_SD_MODE") && ok;
+#endif
+#if defined(PDL_PIN_AUDIO_AMP_EN) && (PDL_PIN_AUDIO_AMP_EN >= 0)
+    /* The FM8002E /SHUTDOWN gate, ACTIVE LOW: owned and driven by the audio
+       backend's HAL_Audio_AmpSetEnabled() at playback time (NOT by
+       pdl_board_config_pins() -- the R26 pull-up keeps the amplifier off until
+       the driver drives it LOW, which is the same boot state board init would
+       produce), so it must be output-capable. */
+    ok = validate_output_pin(PDL_PIN_AUDIO_AMP_EN, "AUDIO_AMP_EN") && ok;
 #endif
 
     /* Duplicate coverage is separate from range validity: a pad can be

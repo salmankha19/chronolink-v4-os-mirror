@@ -304,24 +304,39 @@ conservative order is kept regardless.
 
 ### 2.3 ES3C40P rig audio chain (ES8311 codec -> amplifier)
 
-The rig is a **different** audio chain from the V4, and neither chip has a
-driver in the tree (the rig links `PDL_AUDIO_BACKEND_NONE`). Sources named per
-fact: the LCDWiki `4.0inch_ESP32-S3_Display` page, the ES3C40P user manual
+The rig is a **different** audio chain from the V4: an ES8311 codec into an
+FM8002E amplifier. Both are driven by `hal_audio_es8311.c` since 2026-12-24
+(branch `feat/audio-es8311-backend`; the rig's `PDL_AUDIO_BACKEND_ES8311`), which
+replaced the `PDL_AUDIO_BACKEND_NONE` / `hal_audio_none.c` honest stub the rig
+carried while neither chip had a driver -- that file is deleted. Sources named
+per fact: the LCDWiki `4.0inch_ESP32-S3_Display` page, the ES3C40P user manual
 (section numbers as cited), the board schematic, the **FM8002E datasheet**
 (gain, power, wake time, coupling caps) and the **ES8311 datasheet** (DAC
-output level, register traps). Only the BCLK / WS / DOUT rows exist in
-`pdl_pins_es3c40p.h` today -- the rest is bench material for the ES8311 backend
-(`ROADMAP.md` Phase 3 follow-up B).
+output level, register traps, clock manager). The driver's register table and
+its clock-divider arithmetic are commented register by register in
+`components/chronolink_hal/src/hal_audio_es8311.c`.
 
 | Signal | GPIO | Source / note |
 |---|---|---|
-| Amp enable (`/SHUTDOWN`) | **1** | LCDWiki *ESP32 Pin Parameters*: amp enable, **ACTIVE LOW**. Manual §3.2 item 4 (p12): "SHUTDOWN ... 低电平使能，默认状态为高电平" -- **LOW enables, HIGH is shutdown**, and HIGH is the part's default state. R26 pulls the net up, so the amplifier is **disabled at boot** while firmware leaves GPIO1 alone. **Not** a macro: the header carries the `-1` sentinel in `PDL_PIN_AUDIO_SD_MODE` because the MAX98357A driver models active-HIGH SD_MODE (wrong polarity for this part). `PDL_PIN_AUDIO_AMP_EN` lands with its consumer (ROADMAP follow-up C) |
-| I2S MCLK | **4** | LCDWiki pin table. **Deliberately not in `pdl_pins_es3c40p.h`**: nothing consumes it yet (no ES8311 backend; the MAX98357A driver passes `I2S_GPIO_UNUSED`). The macro lands with the driver -- `hal_audio_i2s_cfg_t.mclk_pin` already carries the field (`docs/hal.md`, "MCLK" row) |
+| Amp enable (`/SHUTDOWN`) | **1** | LCDWiki *ESP32 Pin Parameters*: amp enable, **ACTIVE LOW**. Manual §3.2 item 4 (p12): "SHUTDOWN ... 低电平使能，默认状态为高电平" -- **LOW enables, HIGH is shutdown**, and HIGH is the part's default state. R26 pulls the net up, so the amplifier is **disabled at boot** while firmware leaves GPIO1 alone. `PDL_PIN_AUDIO_AMP_EN` (GPIO1, ACTIVE LOW, golden assert in the board header); the driver drives it LOW to enable, and `PDL_PIN_AUDIO_SD_MODE` stays the `-1` sentinel because the MAX98357A driver models active-HIGH SD_MODE (wrong polarity for this part) |
+| I2S MCLK | **4** | LCDWiki pin table. `PDL_PIN_I2S_MCLK`, read by `hal_audio_es8311.c`; the driver asks `hal_audio_i2s_cfg_t` for `mclk_pin = 4` and `mclk_multiple = 256` (`MCLK = 256 x fs = 11 289 600 Hz`), the ratio its clock-manager values are derived for |
 | I2S BCLK | 5 | `PDL_PIN_I2S_BCLK` |
 | I2S DOUT | 6 | `PDL_PIN_I2S_DOUT` -- ESP32 to codec |
 | I2S WS (LRCLK) | 7 | `PDL_PIN_I2S_WS`; **high = right channel** |
 | I2S DIN | 8 | **unused** in this firmware: playback only, no capture path |
 | I2C SCL / SDA | 15 / 16 | `PDL_PIN_I2C_SCL` / `PDL_PIN_I2C_SDA` (the shared bus, §5) |
+
+**Bring-up order the driver implements** (`HAL_Audio_Init()`, which
+`HAL_Audio_OutputStart()` is): I2S + MCLK up -> liveness probe (`0xFD` = `0x83`,
+`0xFE` = `0x11`; a mismatch is `HAL_ERR_DEV` and **no register is written**)
+-> register init -> unmute the DAC (`0x31` = `0x00`) -> drive the amp enable
+**LOW** -> wait `T_D` (>= 100 ms; 120 ms used). Teardown is the reverse: mute
+the DAC (`0x31` = `0x60`), amp enable **HIGH**, stop I2S. Volume is the
+hardware DAC register `0x32` (below): 0 % is the `0x31` mute bits (since
+`0x32` = `0x00` is only -95.5 dB, not silence) and 1..100 % maps to
+`floor(pct * 183 / 100)` in `0x32`, so 100 % is the PROVISIONAL ceiling `0xB7`
+= -4.0 dB and `play()` passes the samples through **untouched** (the opposite
+of the V4 software-volume path).
 
 - **Codec: ES8311 at I2C `0x18`** (manual §3.2 item 16, p20), on the **same
   I2C0 bus** as the FT6336U touch controller at **`0x38`** (manual §3.2 item 3,
@@ -443,7 +458,8 @@ is an assumption set, not a closure):**
    is now known (AVDD / 3.3 Vrms -> 1.0 Vrms); the ambiguity is a factor of two
    in the ceiling. Confirm with a scope, codec at 0 dB.
 
-**OPEN, design -- decide in the ES8311 PR (`ROADMAP.md` Phase 3 follow-up B):**
+**OPEN, design -- the ES8311 PR landed the driver; these two questions are still
+open (it follows the lazy path):**
 
 - **Who owns the I2C0 bus init.** `hal_i2c_esp32.c` should own it -- the HAL owns
   the bus, the FT6336U and the ES8311 are both clients, and neither client may
@@ -455,6 +471,10 @@ is an assumption set, not a closure):**
   written against it without any touch dependency, but "lazy init on first
   transfer" versus "one explicit init at boot" (already true in `hal_init.c`) is
   still undecided, and a third caller has to fit whichever answer is chosen.
+  What the landed driver does: every register access goes through
+  `HAL_I2C_Write()` / `HAL_I2C_Read()` and it **never calls `HAL_I2C_Init()`**
+  (the host suite asserts that call count stays zero), so the codec rides the
+  lazy path and has no touch dependency; it does not re-init the bus, per A8.
 - **What happens to audio when touch fails.** The latch is narrow today:
   `i2c_disabled` is set **only** by pin validation (`hal_i2c_esp32.c:95-97`), so
   a bad pin configuration disables the bus for everyone -- including the codec
@@ -464,7 +484,22 @@ is an assumption set, not a closure):**
   Tracked as **DEFERRED_WORK A8**, which carries the two options (clear the
   latch on a successful retry, or separate config from transfer errors in the
   status codes) -- the ES8311 PR inherits that decision rather than inventing
-  its own answer.
+  its own answer: any non-OK status from an I2C access fails the bring-up with
+  `HAL_ERR_DEV` and nothing is left running (the channel is stopped, the
+  amplifier never enabled).
+
+**Register values the driver writes that this section does NOT state (a doc gap,
+filled from the ES8311 datasheet and the vendor driver -- espressif
+`esp_codec_dev` `es8311.c`: `es8311_open` + `es8311_start` +
+`es8311_config_sample` -- and re-stated, with asserts, in
+`hal_audio_es8311.c`):** the analog power-up set `0x0B`, `0x0C`, `0x0D`
+(`0xFA` park then `0x01`), `0x0E` (`0x02`), `0x10` (`0x1F`), `0x11` (`0x7F`),
+`0x12` (`0x00`), `0x13` (`0x10`), `0x14` (`0x1A`), `0x37` (`0x08`), `0x45`
+(`0x00`), the reset bytes `0x00` = `0x1F` (assert, 5 ms) then `0x80` (CSM on,
+`MSC` = 0 = I2S slave), the clock manager `0x01-0x08` (derived in the driver
+for MCLK = 256 x fs) and the `0x34` DRC-off value `0x00`. The two traps and the
+probe above ARE stated here and are the values the host suite pins; the rest
+needs a bench confirmation on the first sound test.
 
 ---
 

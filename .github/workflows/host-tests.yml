@@ -33,20 +33,28 @@
 #                            blend it replaced, and the Kconfig -> driver route
 #                            (a second compilation of the driver at a 4 KB DMA
 #                            chunk, to prove the derivation is live).
-#   hal_audio_host_tests/    the REAL components/chronolink_hal MAX98357A audio
-#                            driver (hal_audio_max98357a.c) plus the board-
-#                            agnostic I2S helper it calls (hal_audio_i2s.c/.h,
-#                            compiled once, no board flag); the driver is built
+#   hal_audio_host_tests/    the REAL components/chronolink_hal audio drivers --
+#                            the MAX98357A backend (hal_audio_max98357a.c) and
+#                            the ES3C40P rig's ES8311 codec backend
+#                            (hal_audio_es8311.c) -- plus the board-agnostic I2S
+#                            helper they call (hal_audio_i2s.c/.h, compiled
+#                            once, no board flag); the MAX98357A driver is built
 #                            three times: the shipped 12 dB JP1 strap (ceiling Q15
 #                            19074), the 15 dB strap (13503) and the
-#                            amplifier-less ES3C40P rig (both volume entry
-#                            points an honest HAL_ERR_DEV, buffer byte-identical,
-#                            no SD_MODE pin touched). Covers the board-derived
+#                            SD_MODE-strapped V4 (both volume entry points an
+#                            honest HAL_ERR_DEV, buffer byte-identical, no
+#                            SD_MODE pin touched). Covers the board-derived
 #                            ceiling, Init re-arming it, percent -> Q15 mapping
 #                            (0 % exactly zero, 100 % never digital full scale),
 #                            the clamp above 100, the in-place multiply against a
 #                            double oracle on edges and 3000 random samples,
-#                            negative symmetry and the null/empty arguments.
+#                            negative symmetry and the null/empty arguments; and
+#                            on the rig the ES8311 register init over an I2C
+#                            seam (0x09 = 0x0C, DRC_EN = 0, volume 0x32 = 0xB7 at
+#                            100 %, clock manager 0x01-0x08), the chip-id probe
+#                            (0xFD/0xFE before any write), the FM8002E gate
+#                            (ACTIVE LOW, T_D >= 100 ms) and play() passing the
+#                            samples through untouched.
 #
 # Each path filter mirrors exactly what that directory's Makefile compiles, so
 # an unrelated PR costs zero minutes here.
@@ -82,8 +90,9 @@ on:
       - 'components/chronolink_hal/src/hal_audio_max98357a.c'
       - 'components/chronolink_hal/src/hal_audio_i2s.c'
       - 'components/chronolink_hal/src/hal_audio_selector.c'
-      - 'components/chronolink_hal/src/hal_audio_none.c'
+      - 'components/chronolink_hal/src/hal_audio_es8311.c'
       - 'components/chronolink_hal/include/hal_audio_i2s.h'
+      - 'components/chronolink_hal/include/hal_i2c.h'
       - 'components/chronolink_hal/include/hal_audio.h'
       - 'components/chronolink_hal/include/pdl_pins.h'
       - 'components/chronolink_hal/include/pdl_pins_v4.h'
@@ -117,8 +126,9 @@ on:
       - 'components/chronolink_hal/src/hal_audio_max98357a.c'
       - 'components/chronolink_hal/src/hal_audio_i2s.c'
       - 'components/chronolink_hal/src/hal_audio_selector.c'
-      - 'components/chronolink_hal/src/hal_audio_none.c'
+      - 'components/chronolink_hal/src/hal_audio_es8311.c'
       - 'components/chronolink_hal/include/hal_audio_i2s.h'
+      - 'components/chronolink_hal/include/hal_i2c.h'
       - 'components/chronolink_hal/include/hal_audio.h'
       - 'components/chronolink_hal/include/pdl_pins.h'
       - 'components/chronolink_hal/include/pdl_pins_v4.h'

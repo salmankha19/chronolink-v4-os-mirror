@@ -161,16 +161,19 @@
 #endif
 #endif
 
-/* --- Audio: ES8311 codec -> FM8002E amplifier, gate NOT under firmware
- *     control ---
+/* --- Audio: ES8311 codec -> FM8002E amplifier -> speaker ---
  * The rig's audio chain is two different chips in series, both fitted (user
  * manual 3.1 items 16/18, 3.2 items 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 /
- * DOUT 6)-> ES8311 codec (I2C 0x18 on the shared bus, MIC ADC in) -analog->
- * FM8002E amplifier -> speaker. Neither chip has a driver in the tree; the
- * pins below are the codec link, the FM8002E is fed by the codec's analog
- * output, not by the ESP32. The codec's MCLK (GPIO4) is deliberately NOT a
- * macro here yet: nothing in the tree consumes it (the only backend is
- * hal_audio_none.c), and the pin lands with the ES8311 driver that reads it.
+ * DOUT 6, MCLK 4)-> ES8311 codec (I2C 0x18 on the shared bus, MIC ADC in)
+ * -analog-> FM8002E amplifier -> speaker. The FM8002E is fed by the codec's
+ * analog output, not by the ESP32; it has no control bus, so its /SHUTDOWN
+ * gate is the one line the firmware drives.
+ *
+ * Driver: hal_audio_es8311.c (2026-12-24, branch feat/audio-es8311-backend),
+ * selected by PDL_AUDIO_BACKEND_ES8311 below. The three macros that driver
+ * reads -- PDL_PIN_I2S_MCLK, PDL_PIN_AUDIO_AMP_EN and PDL_AUDIO_BACKEND_ES8311
+ * -- landed in the same change as their consumer, so no macro is ahead of its
+ * reader. docs/hardware.md section 2.3 is the source of truth for the chain.
  *
  * POLARITY (manual 3.2 item 4, p12): the amplifier's SHUTDOWN input is
  * ACTIVE LOW -- "SHUTDOWN ... 低电平使能，默认状态为高电平", i.e. a LOW
@@ -179,33 +182,36 @@
  * not driving GPIO1 the line idles HIGH and the amplifier is DISABLED from
  * reset: the safe default, silent at boot.
  *
- * PDL_PIN_AUDIO_SD_MODE is therefore the -1 sentinel: firmware does not
- * drive GPIO1 at all. That is what keeps pdl_board_config_pins() from
- * writing a level to it and makes HAL_Audio_AmpSetEnabled() give the honest
- * answer -- "SD_MODE not under firmware control", HAL_ERR_DEV -- instead of
- * pretending a write took effect. A number here would not mean what the
- * driver thinks either: the MAX98357A driver models active-HIGH SD_MODE
- * (1 = enabled), the wrong polarity for this part, so its enable write
- * would hold the amplifier in shutdown and its disable write would turn it
- * on. Do not put a number here without a bench check. */
+ * PDL_PIN_AUDIO_SD_MODE stays the -1 sentinel: it is the MAX98357A's pin and
+ * active-HIGH polarity (V4-only hardware, hal_audio_max98357a.c), not this
+ * part's. A number there would be read by the MAX98357A driver's model, which
+ * is the wrong polarity -- its enable write would hold this amplifier in
+ * shutdown. The rig's gate is PDL_PIN_AUDIO_AMP_EN, and its active level is
+ * the driver's (it drives LOW to enable). */
+#define PDL_PIN_I2S_MCLK         4
 #define PDL_PIN_I2S_BCLK         5
 #define PDL_PIN_I2S_WS           7
 #define PDL_PIN_I2S_DOUT         6
+#define PDL_PIN_AUDIO_AMP_EN     1   /* FM8002E /SHUTDOWN, ACTIVE LOW: LOW
+                                        enables, HIGH is shutdown (manual 3.2
+                                        item 4, p12); R26 pulls it HIGH, so the
+                                        amplifier is off until the driver
+                                        drives it LOW */
 #define PDL_PIN_AUDIO_SD_MODE    (-1)
 
-/* --- Audio backend selection (2026-12-23, branch feat/audio-ops-vtable) ---
- * The chain above is an ES8311 codec into an FM8002E amplifier, and neither
- * chip has a driver in the tree yet (ROADMAP Phase 3 follow-up B), so the rig
- * selects the honest-stub backend: hal_audio_none.c, whose every verb returns
- * HAL_ERR_DEV and whose output_start() logs one WARN. Nothing claims to drive
- * hardware that has no driver.
+/* --- Audio backend selection (2026-12-24, branch feat/audio-es8311-backend)
+ * The rig selects the ES8311 backend: hal_audio_es8311.c (codec at 0x18 over
+ * the shared I2C bus, hardware volume in DAC register 0x32, the FM8002E gate
+ * on PDL_PIN_AUDIO_AMP_EN). It replaced PDL_AUDIO_BACKEND_NONE /
+ * hal_audio_none.c, the honest-stub backend the rig carried while neither
+ * chip had a driver; that file is gone -- no board selected it any more.
  *
  * hal_audio_selector.c requires EXACTLY ONE PDL_AUDIO_BACKEND_* macro per
  * board and #errors on zero or two, so only this one is defined: do NOT add
  * PDL_AUDIO_BACKEND_MAX98357A here as 0, `defined()` would count it. The
  * MAX98357A driver is V4-only hardware. Never a Kconfig entry, never a build
  * flag. */
-#define PDL_AUDIO_BACKEND_NONE 1
+#define PDL_AUDIO_BACKEND_ES8311 1
 
 /* --- WS2812B night lamp ---
  * Data input on GPIO42, driven by one RMT TX channel from hal_ws2812b.c; the
@@ -262,7 +268,9 @@ PDL_STATIC_ASSERT(PDL_PIN_TOUCH_RST == 18 && PDL_PIN_TOUCH_INT == 17,
                   "Rig touch must be RST=18, INT=17");
 PDL_STATIC_ASSERT(PDL_PIN_I2S_BCLK == 5 && PDL_PIN_I2S_WS == 7 &&
                   PDL_PIN_I2S_DOUT == 6 && PDL_PIN_AUDIO_SD_MODE == -1,
-                  "Rig I2S must be BCLK=5, WS=7, DOUT=6; amp gate is not firmware-owned (-1)");
+                  "Rig I2S must be BCLK=5, WS=7, DOUT=6; the MAX98357A SD_MODE sentinel stays -1 (this board has no MAX98357A)");
+PDL_STATIC_ASSERT(PDL_PIN_I2S_MCLK == 4 && PDL_PIN_AUDIO_AMP_EN == 1,
+                  "Rig ES8311 chain must be MCLK=GPIO4 and FM8002E /SHUTDOWN=GPIO1 (ACTIVE LOW, R26 pull-up)");
 PDL_STATIC_ASSERT(PDL_PIN_WS2812B_DIN == 42,
                   "Rig night lamp DIN must be GPIO42");
 PDL_STATIC_ASSERT(PDL_PIN_LED_STATUS == -1 && PDL_PIN_SD_CS == -1 &&

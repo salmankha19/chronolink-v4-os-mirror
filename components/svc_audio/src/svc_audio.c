@@ -37,13 +37,15 @@
  * settles for tON (7-7.5 ms, datasheet EC table) before the first sample, so
  * the adhan's attack is not truncated, and goes low while SDIN is zero and
  * before the clocks stop. Those two also unwind the amplifier themselves when
- * I2S cannot come up, and on a board with no SD_MODE (the ES3C40P rig, no
- * audio output path this backend can drive: ES8311 driver absent, MCLK not in
- * the pin table) fail the start without touching I2S. The backend is chosen per
- * board by the board header's PDL_AUDIO_BACKEND_* (pdl_pins_v4.h: MAX98357A;
- * pdl_pins_es3c40p.h: NONE), hal_audio_get_ops() hands out that backend's const
- * table (hal_audio_none.c answers every verb with HAL_ERR_DEV), and that is why
- * this file needs no board #if.
+ * I2S cannot come up, and on the ES3C40P rig the pair is the ES8311 backend's:
+ * I2S + MCLK up, the codec's chip-id probe (0xFD/0xFE), its register table,
+ * the DAC unmute, the FM8002E gate driven LOW (ACTIVE LOW) and the T_D wait
+ * (>= 100 ms) -- a failed bring-up (or a codec that does not answer) fails the
+ * start with nothing left running. The backend is chosen per board by the
+ * board header's PDL_AUDIO_BACKEND_* (pdl_pins_v4.h: MAX98357A;
+ * pdl_pins_es3c40p.h: ES8311), hal_audio_get_ops() hands out that backend's
+ * const table (hal_audio_es8311.c), and that is why this file needs no board
+ * #if.
  * Left on, an amplifier burns 340-400 uA standby instead of 0.6 uA.
  *
  * Deinit on a failed start is explicitly forbidden (section 4.5) -- that is
@@ -792,13 +794,14 @@ static void play_adhan(const prayer_time_event_t *req)
        HAL_Audio_OutputStart() (audio_output_start()), which also unwinds the
        amplifier itself if I2S cannot come up -- so the two old failure paths
        (3a' amplifier enable failed, 3a init failed) are one here, and a board
-       with no audio output path at all (the ES3C40P rig, whose board header
-       selects PDL_AUDIO_BACKEND_NONE, so hal_audio_none.c's output_start verb
-       -- reached through hal_audio_get_ops() -- returns HAL_ERR_DEV) fails
-       here too instead of decoding into an unconfigured codec -- no board #if
-       on this side. A failure is class 3a'/3a: the decoder is already
-       acquired and must be released; the output was unwound by the driver, so
-       there is nothing to stop. */
+       whose backend cannot bring its output up (the ES3C40P rig: the ES8311's
+       probe, register init or amp enable failed, so hal_audio_es8311.c's
+       output_start verb -- reached through hal_audio_get_ops() -- returns
+       HAL_ERR_DEV with the channel stopped again) fails here too instead of
+       decoding into an unconfigured codec -- no board #if on this side. A
+       failure is class 3a'/3a: the decoder is already acquired and must be
+       released; the output was unwound by the driver, so there is nothing to
+       stop. */
     if (!audio_output_start()) {
         ESP_LOGE(TAG, "output start failed -- adhan skipped, I2S stays down");
         publish_error(req->prayer_id, SVC_AUDIO_STAGE_HAL_INIT, 0,

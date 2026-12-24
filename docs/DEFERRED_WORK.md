@@ -753,8 +753,9 @@ framebuffer-less panel.
    `hal_audio_host_tests/driver_v4_nosd.c` (a third compilation with
    `PDL_PIN_AUDIO_SD_MODE` overridden to -1) pins, so option (a) will have to
    change that object and its test. No board in the tree is in that state (V4
-   has `SD_MODE = GPIO2`; the rig selects `PDL_AUDIO_BACKEND_NONE`), which is
-   why this was not fixed in the `refactor/audio-volume-into-play` PR.
+   has `SD_MODE = GPIO2`; the rig selects `PDL_AUDIO_BACKEND_ES8311` since
+   2026-12-24 and has its own hardware volume), which is why this was not fixed
+   in the `refactor/audio-volume-into-play` PR.
    **Pre-existing coupling** (introduced with the rev-6 volume work,
    2026-12-22), not created by folding the volume into `play()`.
    Decision needed, separately: (a) key the ceiling and the statics on

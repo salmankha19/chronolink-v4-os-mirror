@@ -35,9 +35,10 @@ extern "C" {
  * Otherwise it goes through the HIL (audio_output_start ->
  * hal_audio_get_ops()->output_start(), audio_play_pcm -> ->play()), so the
  * board's selected backend decides what runs: a pass here means the actual
- * output path came up (the MAX98357A's I2S channel on V4), and a board with
- * PDL_AUDIO_BACKEND_NONE reports an honest failure instead of linking a
- * symbol it does not have.
+ * output path came up (the MAX98357A's I2S channel on V4,
+ * PDL_AUDIO_BACKEND_MAX98357A; the ES8311 codec + FM8002E on the rig,
+ * PDL_AUDIO_BACKEND_ES8311), and a backend whose bring-up fails reports an
+ * honest error instead of linking a symbol the board does not have.
  *
  * @return ESP_OK on success
  */

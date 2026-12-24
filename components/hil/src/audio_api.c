@@ -15,8 +15,8 @@
  * selector returns the address of a const table chosen at compile time by the
  * board header's PDL_AUDIO_BACKEND_*, so the call is a load of a fixed pointer.
  * That is what lets this one file serve every board -- the MAX98357A backend
- * answers with the real driver, PDL_AUDIO_BACKEND_NONE with the honest
- * HAL_ERR_DEV stub -- and this adapter needs no board #if.
+ * answers with the V4 driver, PDL_AUDIO_BACKEND_ES8311 with the rig's ES8311
+ * codec driver -- and this adapter needs no board #if.
  *
  * HAL_Audio_Init() / _Deinit() / _AmpSetEnabled() are NOT vtable verbs (they
  * are the driver's bring-up contract, hal_audio.h) and they are NOT wrapped
@@ -56,12 +56,14 @@ bool audio_play_mp3(const char *filepath)
 
 bool audio_set_volume(uint8_t percent_0_100)
 {
-    /* Dispatch to the backend, which owns the ceiling: the MAX98357A has no
+    /* Dispatch to the backend, which owns the volume: the MAX98357A has no
        digital volume control, so its set_volume() stores a Q15 attenuation
        multiplier below the board's derived ceiling and its play() applies it
-       to every buffer. On a board with no amplifier strap, or with
-       PDL_AUDIO_BACKEND_NONE, the verb honestly returns HAL_ERR_DEV and this
-       is false; the caller decides what "no volume path" means for it. */
+       to every buffer; the rig's ES8311 has a real DAC volume register (0x32)
+       and its play() passes the samples through untouched. When the verb
+       fails (no strap on a MAX98357A build, or a failed I2C write on the
+       codec) it returns HAL_ERR_DEV and this is false; the caller decides what
+       "no volume path" means for it. */
     return hal_audio_get_ops()->set_volume(percent_0_100) == HAL_OK;
 }
 
@@ -71,9 +73,10 @@ bool audio_is_playing(void)
 }
 
 /* Output bring-up / teardown ORDER, through the backend table. The backend
-   owns the amplifier-before-clocks sequence (MAX98357A tON 7-7.5 ms) and
-   unwinds the amplifier itself when I2S cannot come up; PDL_AUDIO_BACKEND_NONE
-   answers both verbs with HAL_ERR_DEV. Call once per playback, around the
+   owns the sequence and unwinds what it acquired itself when a step fails: on
+   V4 the amplifier-before-clocks order (MAX98357A tON 7-7.5 ms); on the rig
+   I2S + MCLK, the ES8311 probe and register init, the DAC unmute, the FM8002E
+   gate LOW and the T_D wait (>= 100 ms). Call once per playback, around the
    decode loop; silence flush first, then audio_output_stop(). */
 bool audio_output_start(void)
 {
