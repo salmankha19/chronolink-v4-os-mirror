@@ -1,8 +1,9 @@
 # Host-side audio HAL tests (no ESP-IDF needed; needs only gcc + g++).
 #
 #   make test    the REAL components/chronolink_hal/src/hal_audio_max98357a.c,
-#                compiled TWICE (12 dB and 15 dB, both -DBOARD_V4) plus the rig's
-#                hal_audio_none.c once, plus the board-agnostic I2S plumbing the
+#                compiled THREE times (12 dB, 15 dB, and SD_MODE strapped to
+#                -1; all three -DBOARD_V4) plus the rig's hal_audio_none.c
+#                once, plus the board-agnostic I2S plumbing the
 #                driver calls (components/chronolink_hal/src/hal_audio_i2s.c,
 #                compiled ONCE -- it includes no board header, so every driver
 #                copy that uses it shares it, exactly as the firmware does) and
@@ -18,6 +19,12 @@
 #                    leaves its neighbours untouched            -> run in CI
 #                  - 15 dB JP1 strap (driver_v4_gain15.c + stubs/gain15):
 #                    the ceiling follows PDL_AUDIO_GAIN_DB to 13503 (-7.7 dBFS)
+#                  - SD_MODE strapped / not under firmware control
+#                    (driver_v4_nosd.c + stubs/nosd, PDL_PIN_AUDIO_SD_MODE = -1):
+#                    the volume block is compiled out, set_volume is HAL_ERR_DEV
+#                    and play() REFUSES a valid buffer, byte-identical, with
+#                    nothing reaching the I2S seam. This copy is never
+#                    initialised -- hal_audio_i2s.c is one shared channel.
 #                  - the ES3C40P rig's NONE backend (-DBOARD_ES3C40P_RIG,
 #                    driver_rig.c includes hal_audio_none.c): every verb is an
 #                    honest HAL_ERR_DEV, the PCM buffer is byte-identical
@@ -43,10 +50,12 @@
 # stubs/gain15/gain_override_15db.h is force-included into driver_v4_gain15.o
 # only: it pulls in the real dispatcher and then changes the one schematic fact
 # the 15 dB build exists to exercise (PDL_AUDIO_GAIN_DB). It defines no pin, and
-# no other object sees it.
+# no other object sees it. stubs/nosd/nosd_override.h is the same shape for the
+# third copy: the real board header (golden asserts included) first, then
+# PDL_PIN_AUDIO_SD_MODE = -1.
 #
-# The driver sources are #included by the two extra copies (driver_v4_gain15.c
-# and driver_rig.c) so all of them live in one binary, which is why $(HAL)/src
+# The driver sources are #included by the three extra copies (driver_v4_gain15.c,
+# driver_v4_nosd.c and driver_rig.c) so all of them live in one binary, which is why $(HAL)/src
 # is on the include path: `make
 # HAL=<temp>/chronolink_hal` builds the negative control out of a scratch copy
 # of the component.
@@ -61,6 +70,9 @@ INC       = -I$(HAL)/include -I$(HAL)/src -Istubs
 # header with quotes from the same directory, so a same-named shadow header on
 # the include path can never win (gcc looks next to the including file first).
 GAIN15_FLAGS = -include stubs/gain15/gain_override_15db.h
+# The no-SD_MODE build: the same shape, for the pin sentinel the refusal test
+# needs (apply fails on a valid buffer).
+NOSD_FLAGS = -include stubs/nosd/nosd_override.h
 BOARD_FLAGS = -DBOARD_V4
 # No board flag in the base flags: pdl_pins.h refuses a translation unit that
 # names two boards, and the rig object is built from the same directory. V4 is
@@ -77,6 +89,7 @@ OBJ = $(OUT)/hal_audio_v4.o \
       $(OUT)/hal_audio_i2s.o \
       $(OUT)/hal_audio_selector.o \
       $(OUT)/driver_v4_gain15.o \
+      $(OUT)/driver_v4_nosd.o \
       $(OUT)/driver_rig.o
 
 # Header dependencies: without these, editing a stub (stubs/*.h is how this
@@ -101,6 +114,7 @@ $(OUT)/hal_audio_i2s.o: $(HAL)/src/hal_audio_i2s.c | $(OUT); $(CC) $(CFLAGS) -MM
 # driven through its table directly (hal_audio_none_ops in driver_rig.c).
 $(OUT)/hal_audio_selector.o: $(HAL)/src/hal_audio_selector.c | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_v4_gain15.o: driver_v4_gain15.c volume_probe.h stubs/gain15/gain_override_15db.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(GAIN15_FLAGS) -MMD -MP -c $< -o $@
+$(OUT)/driver_v4_nosd.o: driver_v4_nosd.c volume_probe.h stubs/nosd/nosd_override.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(NOSD_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_rig.o: driver_rig.c volume_probe.h | $(OUT); $(CC) $(CFLAGS) -DBOARD_ES3C40P_RIG -MMD -MP -c $< -o $@
 # Inputs are named explicitly instead of $^: -MMD writes build/test_volume.d,
 # -include $(DEP) turns those headers into prerequisites, and $^ would then hand

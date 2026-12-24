@@ -136,7 +136,13 @@ static bool s_amp_gpio_ready = false;
    (PDL_PIN_AUDIO_SD_MODE = -1) has no strap under firmware control and so no
    ceiling to derive -- which is why this block, the state and both volume
    entry points sit behind the same guard as the SD_MODE state above, and
-   that build keeps the honest HAL_ERR_DEV stub. */
+   that build keeps the honest HAL_ERR_DEV stub.
+
+   KNOWN COUPLING (pre-existing, rev 6 -- docs/DEFERRED_WORK.md C9): the guard
+   is the SD_MODE PIN, the ceiling above is PDL_AUDIO_GAIN_DB. A board that
+   straps SD_MODE to VDD has no pin to drive yet still has a fitted gain and
+   would still need attenuation; the statics are compiled out for it anyway.
+   Decided separately, not in the volume-into-play change. */
 #if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0
 #if PDL_AUDIO_GAIN_DB == 12
 #define AUDIO_VOLUME_MAX_Q15  19074     /* -4.7 dBFS, 12 dB strap        */
@@ -147,7 +153,9 @@ static bool s_amp_gpio_ready = false;
 #endif
 
 /* Current multiplier, 0..AUDIO_VOLUME_MAX_Q15. Written by
-   HAL_Audio_SetVolume(), read by HAL_Audio_ApplyVolume(). Always <= the
+   HAL_Audio_SetVolume(), read by HAL_Audio_ApplyVolume() -- which is what
+   HAL_Audio_Play() calls on every buffer before the I2S write, because this
+   part has no digital volume register. Always <= the
    ceiling, so the shifted product can never leave int16_t range.
    Initialised to the ceiling so a caller that never sets a volume still gets
    the safe level, and re-armed by HAL_Audio_Init() on every playback. */
@@ -451,14 +459,42 @@ hal_status_t HAL_Audio_OutputStop(void)
     return (amp_status != HAL_OK) ? amp_status : io_status;
 }
 
-hal_status_t HAL_Audio_Play(const int16_t *pcm, size_t samples)
+hal_status_t HAL_Audio_Play(int16_t *pcm, size_t samples)
 {
-    /* The chunking, the write timeout, the short-write check, the error
+    /* Volume FIRST, then the write. The MAX98357A has no digital volume
+       register: its gain is fixed by the SD_MODE strap, so "play these
+       samples at the configured volume" can only mean scaling them in place
+       here -- HAL_Audio_ApplyVolume() is that step (same Q15 ceiling, same
+       rounding), and it is why `play()` carries the volume and the ops table
+       needs no apply_volume verb.
+
+       If the volume step fails, NOTHING IS WRITTEN: the apply's status is
+       returned as-is. A backend that cannot attenuate must not emit samples at
+       an unknown level -- full-scale PCM into the strapped 12 dB gain sits
+       4.7 dB ABOVE the -4.7 dBFS ceiling, which would demand about 7.4 W of a
+       2.5 W rail (2.5 W x 10^(4.7/10) = 7.38 W; docs/audio-adhan-design.md
+       section 3.1), so "play anyway" is a destroyed speaker, not a graceful
+       fallback. Reached when pcm == NULL, and on a MAX98357A board whose
+       SD_MODE is not under firmware control (PDL_PIN_AUDIO_SD_MODE < 0: no
+       strap, so no ceiling to derive -- the buffer then leaves here EXACTLY as
+       passed and the caller sees HAL_ERR_DEV instead of audio). No log here:
+       this runs
+       once per decoded frame (~38/s); HAL_Audio_SetVolume() already logged the
+       missing ceiling.
+
+       The chunking, the write timeout, the short-write check, the error
        mapping and the cooperative-stop check are all hal_audio_i2s_write()
        (hal_audio_i2s.c), and that is the contract this function keeps:
        HAL_ERR_INIT when the channel is not up, HAL_ERR_DEV for a bad argument
        or a failed/short write, HAL_ERR_BUS on a write timeout, and HAL_OK --
        not an error -- when a stop was requested. */
+    hal_status_t vol_status = HAL_Audio_ApplyVolume(pcm, samples);
+    if (vol_status != HAL_OK) {
+        /* No volume path (or a NULL buffer): refuse rather than play at a
+           level nobody chose -- un-attenuated full scale would ask ~7.4 W of
+           the 2.5 W rail. Zero samples reach the I2S seam. */
+        return vol_status;
+    }
     return hal_audio_i2s_write(pcm, samples);
 }
 
@@ -483,7 +519,8 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol)
     /* Digital attenuation below the board's analog ceiling, NOT a gain
        control: the MAX98357A's own gain is fixed by the SD_MODE strap and this
        call cannot change it. What it changes is the Q15 multiplier
-       HAL_Audio_ApplyVolume() will use for the next buffer. The ceiling is
+       HAL_Audio_Play() applies to the next buffer (through
+       HAL_Audio_ApplyVolume()). The ceiling is
        AUDIO_VOLUME_MAX_Q15 above (docs/audio-adhan-design.md section 3.1).
 
        vol is CLAMPED, not rejected: 100 means "as loud as the board may safely
@@ -505,8 +542,9 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol)
      * Constitution section 12 (honest-stub rule): returning HAL_OK from a
      * function that does nothing is forbidden -- a caller that checked the
      * result would conclude volume had been set. Return HAL_ERR_DEV so the
-     * failure is visible; svc_audio treats it as "no volume path" and plays
-     * unattenuated. */
+     * failure is visible: svc_audio logs it once, and HAL_Audio_Play() then
+     * refuses to write (a part this firmware cannot attenuate is not played at
+     * full scale). */
     ESP_LOGW(TAG, "MAX98357A selected but SD_MODE not under firmware control "
                   "(pin %d) -- no amplifier gain to derive a ceiling from",
              (int)PDL_PIN_AUDIO_SD_MODE);
@@ -541,10 +579,15 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples)
     /* Nothing to attenuate below: MAX98357A selected but SD_MODE not under
        firmware control (PDL_PIN_AUDIO_SD_MODE = -1), so no amplifier strap and
        therefore no derived ceiling. The buffer is left EXACTLY as passed -- an
-       honest HAL_ERR_DEV, never a half-applied scale.
+       honest HAL_ERR_DEV, never a half-applied scale -- and HAL_Audio_Play()
+       returns that status without writing anything, so this build emits no
+       audio rather than audio at an unknown level (full scale sits 4.7 dB above
+       the -4.7 dBFS ceiling: ~7.4 W demanded against the 2.5 W rail,
+       docs/audio-adhan-design.md section 3.1).
 
-       No log here: svc_audio calls this once per decoded frame (~38/s) and
-       logs the false return itself, once per playback. */
+       No log here: HAL_Audio_Play() would reach this once per decoded frame
+       (~38/s) on a build that did play, and HAL_Audio_SetVolume() already
+       logged that this board has no ceiling. */
     (void)pcm;
     (void)samples;
     return HAL_ERR_DEV;
@@ -560,7 +603,10 @@ hal_status_t HAL_Audio_ApplyVolume(int16_t *pcm, size_t samples)
  * Init / Deinit / AmpSetEnabled are deliberately absent: they are the
  * driver's bring-up contract, not per-board verbs (hal_audio.h). So is
  * HAL_Audio_Stop(): it stays a public HAL function, but nothing calls it
- * (docs/DEFERRED_WORK.md A7).
+ * (docs/DEFERRED_WORK.md A7). HAL_Audio_ApplyVolume() is not a verb either
+ * (removed 2026-12-24): it is this part's software-scaling step, reached from
+ * HAL_Audio_Play(), and an ES8311 with a hardware volume register will never
+ * need it.
  * ------------------------------------------------------------------------- */
 const hal_audio_ops_t hal_audio_max98357a_ops = {
     .name         = "MAX98357A",
@@ -568,7 +614,6 @@ const hal_audio_ops_t hal_audio_max98357a_ops = {
     .output_stop  = HAL_Audio_OutputStop,
     .play         = HAL_Audio_Play,
     .set_volume   = HAL_Audio_SetVolume,
-    .apply_volume = HAL_Audio_ApplyVolume,
 };
 
 #else

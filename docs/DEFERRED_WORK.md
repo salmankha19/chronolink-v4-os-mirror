@@ -662,16 +662,52 @@ framebuffer-less panel.
    The map-in-phase-4 controls apply to **AdhanView too**, so this item does
    not wait on IqamahView; the transport both ride is item 5.
 
-8. **Audio volume: no end-to-end host coverage (2026-12-22).**
+8. **Audio volume: no end-to-end host coverage (2026-12-22; restated
+   2026-12-24).**
    `hal_audio_host_tests` links only `hal_audio_max98357a.c`; nothing compiles
-   `svc_audio.c` or drives decode -> downmix -> `audio_apply_volume()` ->
-   `audio_play_pcm()`. A re-added service-side multiply (double attenuation,
-   ~9 dB quiet) would pass every host suite. Interim guards: the invariant
-   comments at `svc_audio.c:157-161` and `:247-252`, plus the bench item
+   `svc_audio.c` or drives decode -> downmix -> `audio_play_pcm()`. A re-added
+   service-side multiply (double attenuation, ~9 dB quiet) would pass every host
+   suite. Since 2026-12-24 there is no separate apply step at all — the
+   `apply_volume` verb left `hal_audio_ops_t` and `audio_apply_volume()` was
+   deleted from the HIL, so the whole path is `audio_set_volume()` once per
+   playback plus `audio_play_pcm()` per buffer, with the scale inside the
+   backend's `play()` (host-tested there, against the seam double's copy of the
+   written samples). What is still uncovered is the *service* side.
+   Interim guards: the invariant comments at `svc_audio.c:163-173` and
+   `:256-262`, plus the bench item
    ([STATUS.md](STATUS.md): audible level at 100 / 50 / 0 % pending bench).
-   Proper fix: a seam test stubbing the decoder, asserting that
-   `audio_apply_volume()` is called exactly once per `audio_play_pcm()` with
-   the same buffer.
+   Proper fix: a seam test stubbing the decoder, asserting that the samples
+   handed to `audio_play_pcm()` are the **unscaled** downmix (so a service-side
+   multiply is caught) and that `audio_play_pcm()` is called once per decoded
+   buffer.
+
+9. **Audio: the volume guard keys on the SD_MODE pin, the ceiling on the gain
+   strap (2026-12-24, found while reviewing the `play()` refusal).**
+   `hal_audio_max98357a.c` derives the Q15 ceiling from `PDL_AUDIO_GAIN_DB`
+   (the fitted JP1 strap: 12 dB -> 19074, 15 dB -> 13503), but the whole
+   volume block -- `AUDIO_VOLUME_MAX_Q15`, `s_volume_q15`,
+   `HAL_Audio_SetVolume()` and `HAL_Audio_ApplyVolume()` -- sits behind
+   `#if defined(PDL_PIN_AUDIO_SD_MODE) && PDL_PIN_AUDIO_SD_MODE >= 0`, i.e.
+   behind the *pin* being under firmware control. Those are two different
+   board facts: a board that straps SD_MODE to VDD (amplifier permanently out
+   of shutdown) has no pin to drive and still has a fitted gain, so it still
+   needs attenuation to stay under the 2.5 W rail -- yet this build compiles
+   the statics out and `HAL_Audio_SetVolume()` returns `HAL_ERR_DEV`.
+   Since 2026-12-24 the symptom got louder, not quieter: `HAL_Audio_Play()`
+   refuses when the volume step fails, so such a board now emits **no audio**
+   instead of unattenuated audio. That refusal is what
+   `hal_audio_host_tests/driver_v4_nosd.c` (a third compilation with
+   `PDL_PIN_AUDIO_SD_MODE` overridden to -1) pins, so option (a) will have to
+   change that object and its test. No board in the tree is in that state (V4
+   has `SD_MODE = GPIO2`; the rig selects `PDL_AUDIO_BACKEND_NONE`), which is
+   why this was not fixed in the `refactor/audio-volume-into-play` PR.
+   **Pre-existing coupling** (introduced with the rev-6 volume work,
+   2026-12-22), not created by folding the volume into `play()`.
+   Decision needed, separately: (a) key the ceiling and the statics on
+   `PDL_AUDIO_GAIN_DB` alone (every MAX98357A board then attenuates, and only
+   the SD_MODE gate stays behind the pin guard), or (b) keep requiring
+   firmware control of SD_MODE and say so in `pdl_pins_*.h` -- option (a)
+   looks right, because the ceiling never depended on the pin.
 
 ---
 
@@ -798,6 +834,7 @@ fault indication; rollback itself is already in place) ->
 ~~B3 (subscribe failure policy)~~ (done 2026-12-07) -> ~~B4 (kernel hardening:
 Task WDT)~~ (done 2026-12-08) -> ~~A2 (Kconfig audit)~~ (done 2026-12-08; one
 decision left, `PDL_I2C_FREQ_HZ`) -> B5..B8 -> A7 (audio abort path: give it a
-caller or remove it) -> E (bench) -> D
+caller or remove it) -> C9 (audio volume guard: SD_MODE pin vs gain strap — a
+decision, no code yet) -> E (bench) -> D
 (hardware, only if the board is un-ordered). Font pipeline (B10, B11) is its own
 effort.

@@ -34,6 +34,17 @@ extern "C" {
  * its cooperative-stop flag has no caller at all (docs/DEFERRED_WORK.md A7), so
  * a `stop` entry would be a table slot nothing reads.
  *
+ * Four verbs -- and NO `apply_volume` (removed 2026-12-24). Volume used to be
+ * a fifth verb because the MAX98357A has no digital volume control and its
+ * driver has to scale each buffer in software. That is an implementation
+ * detail of THIS part, not a capability every backend has: an ES8311 has a
+ * real DAC volume register and needs no per-frame step at all, so the verb
+ * would force that driver -- and every future one -- to implement a verb it
+ * does not need. `play()` therefore means "get these samples to the speaker
+ * at the configured volume": a software-scaling backend scales inside play(),
+ * a hardware-volume backend leaves the buffer untouched. Do not add
+ * `apply_volume` back to this table.
+ *
  * The backend tables themselves are selector-internal: they are declared in
  * hal_audio_selector.c and nowhere else. Nothing outside chronolink_hal names
  * one, and a board with no output path (PDL_AUDIO_BACKEND_NONE) supplies the
@@ -42,9 +53,11 @@ typedef struct {
     const char *name;                          /* "MAX98357A", "NONE", ...    */
     hal_status_t (*output_start)(void);        /* HAL_Audio_OutputStart       */
     hal_status_t (*output_stop)(void);         /* HAL_Audio_OutputStop        */
-    hal_status_t (*play)(const int16_t *pcm, size_t samples);  /* HAL_Audio_Play */
+    /* play() may modify the buffer in place; samples are consumed. A backend
+       that scales in software does so here; a backend with hardware volume
+       leaves the buffer untouched. */
+    hal_status_t (*play)(int16_t *pcm, size_t samples);  /* HAL_Audio_Play      */
     hal_status_t (*set_volume)(uint8_t pct);   /* HAL_Audio_SetVolume         */
-    hal_status_t (*apply_volume)(int16_t *pcm, size_t samples); /* HAL_Audio_ApplyVolume */
 } hal_audio_ops_t;
 
 /* The selected backend's table. Never NULL, never changes: a link-time constant
@@ -54,9 +67,28 @@ const hal_audio_ops_t *hal_audio_get_ops(void);
 hal_status_t HAL_Audio_Init(void);
 hal_status_t HAL_Audio_Deinit(void);
 
-/* Play a 16-bit mono PCM buffer (blocking). The I2S channel is
-   configured for mono; a stereo buffer is not accepted. */
-hal_status_t HAL_Audio_Play(const int16_t *pcm, size_t samples);
+/* Play a 16-bit mono PCM buffer (blocking) at the volume last stored by
+   HAL_Audio_SetVolume(). The I2S channel is configured for mono; a stereo
+   buffer is not accepted.
+
+   THE BUFFER IS MUTABLE AND IS CONSUMED: a backend that scales in software
+   does so here, in place, before the write (MAX98357A: the same Q15 ceiling,
+   the same rounding, and the same code as HAL_Audio_ApplyVolume(), which is
+   what it calls). A backend with a hardware volume register (ES8311) leaves
+   the samples untouched and writes them exactly as passed. A caller must
+   therefore not read its buffer afterwards and expect the values it passed
+   in. There is no separate apply step in the contract -- see the note on
+   hal_audio_ops_t above for why the verb is gone.
+
+   If the volume step fails the buffer is NOT written and its status is
+   returned (HAL_ERR_DEV): a backend that cannot attenuate must not emit samples
+   at an unknown level, because full-scale PCM into the strapped 12 dB gain sits
+   4.7 dB above the -4.7 dBFS ceiling and would demand ~7.4 W of the 2.5 W rail
+   (2.5 W x 10^(4.7/10) = 7.38 W; docs/audio-adhan-design.md section 3.1).
+   So HAL_ERR_DEV from HAL_Audio_Play() can mean "no samples were written"
+   (volume step refused) as well as "the write failed"; either way nothing of
+   this buffer reached the amplifier. */
+hal_status_t HAL_Audio_Play(int16_t *pcm, size_t samples);
 
 /* Request a stop of any in-flight HAL_Audio_Play() from another task.
    Returns HAL_OK if a stop was requested, HAL_ERR_INIT if not initialised.
@@ -83,22 +115,33 @@ hal_status_t HAL_Audio_Stop(void);
    100 is therefore NOT digital full scale: it is the loudest level this board
    may drive into 4 ohm without leaving the amplifier's linear range. 0 is
    digital silence. Volume is sampled once per playback by svc_audio (design
-   H3) and applied by HAL_Audio_ApplyVolume() per buffer.
+   H3) and applied by HAL_Audio_Play() to every buffer it writes (there is no
+   separate apply call in the contract -- see hal_audio_ops_t above).
 
    HAL_Audio_SetVolume() is state only: no I2S call, no dependency on
-   HAL_Audio_Init(), valid at any time before the next ApplyVolume().
+   HAL_Audio_Init(), valid at any time before the next HAL_Audio_Play().
 
    Return contract:
      HAL_OK       the multiplier is stored; applies from the next
-                  HAL_Audio_ApplyVolume() call.
+                  HAL_Audio_Play() call.
      HAL_ERR_DEV  this backend has no volume path -- no amplifier strap to
                   derive a ceiling from (PDL_PIN_AUDIO_SD_MODE < 0 under the
                   MAX98357A backend, or a board selecting
                   PDL_AUDIO_BACKEND_NONE). Nothing was stored -- an honest
-                  failure, never a silent no-op HAL_OK. */
+                  failure, never a silent no-op HAL_OK. On such a build
+                  HAL_Audio_Play() then REFUSES (the volume step cannot run, so
+                  no sample is written); it does not fall back to unattenuated
+                  playback. */
 hal_status_t HAL_Audio_SetVolume(uint8_t vol);
 
 /* Apply the current software volume to a mono 16-bit PCM buffer IN PLACE.
+ *
+ * NOT a vtable verb any more (removed from hal_audio_ops_t on 2026-12-24):
+ * the MAX98357A driver's HAL_Audio_Play() calls this itself before the I2S
+ * write, so the `play()` verb already carries the volume, and an ES8311 will
+ * use its hardware volume register instead of scaling at all. Kept public
+ * because the host suite tests this multiply directly and play() is defined
+ * in terms of it.
  *
  *   pcm      caller's buffer; the same memory comes back scaled (no second
  *            buffer is allocated anywhere, so resident RAM is unchanged).
@@ -115,9 +158,10 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol);
  *                HAL_Audio_Init(), i.e. volume 100).
  *   HAL_ERR_DEV  no volume path on this backend (PDL_PIN_AUDIO_SD_MODE < 0, or
  *                a board that selects PDL_AUDIO_BACKEND_NONE) or
- *                pcm == NULL. The buffer is left EXACTLY as passed; a caller
- *                that ignores this plays unattenuated, which is the board's
- *                real capability.
+ *                pcm == NULL. The buffer is left EXACTLY as passed, and
+ *                HAL_Audio_Play() -- the only caller in the driver -- returns
+ *                this status WITHOUT writing, so no sample reaches the amplifier
+ *                at a level nobody chose.
  *
  * Task context only, and only from the task that owns the playback: the
  * multiplier is plain driver state, not atomic. */

@@ -321,8 +321,17 @@ flowchart TB
   adhan-tier event it re-reads `adhan_mode`/`adhan_volume` from
   `svc_config`, decodes `/storage/adhan.mp3` with libhelix-mp3 (fixed
   point; heap-resident state), downmixes stereo to mono, sets the HAL's
-  software volume once per playback (`audio_set_volume()`) and applies it per
-  buffer (`audio_apply_volume()`), then feeds `audio_play_pcm()`. The
+  software volume once per playback (`audio_set_volume()`), then feeds each
+  buffer to `audio_play_pcm()` — which carries the volume itself: since
+  2026-12-24 the backend's `play()` scales the buffer in place before the I2S
+  write, and there is no separate apply call (`audio_apply_volume()` and the
+  `apply_volume` vtable slot are gone). If that scale step fails, `play()`
+  returns its status and writes **nothing** — a backend that cannot attenuate
+  must not emit samples at an unknown level (full-scale into the strapped
+  12 dB gain sits 4.7 dB above the -4.7 dBFS ceiling, ~7.4 W demanded against
+  the 2.5 W rail) — so `audio_play_pcm()` returning
+  false covers "no volume path" as well as a failed write, and the adhan ends
+  with `EVENT_AUDIO_ERROR`. The
   multiplier itself is the HAL's: a Q15 ceiling derived from the fitted
   amplifier strap (`docs/audio-adhan-design.md` §3.1). I2S is initialised
   on that task when playback starts and deinitialised before it returns to

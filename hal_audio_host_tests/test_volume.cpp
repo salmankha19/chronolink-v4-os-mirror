@@ -9,11 +9,21 @@
  * reference: docs/audio-adhan-design.md section 3.1.
  *
  * The Makefile compiles the REAL driver (as C) three times -- 12 dB JP1 strap
- * (the shipped V4 default), 15 dB strap, and the ES3C40P rig's hal_audio_none.c
- * -- plus ONE selector object built for V4, and links them against the doubles
+ * (the shipped V4 default), 15 dB strap, and the same V4 map with SD_MODE read
+ * as "not under firmware control" (the only build where the volume step fails
+ * on a valid buffer) -- plus the ES3C40P rig's hal_audio_none.c, plus ONE
+ * selector object built for V4, and links them against the doubles
  * below. No ceiling, multiplier or sample loop is re-implemented here: every
  * number asserted comes out of the driver through HAL_Audio_SetVolume() /
  * HAL_Audio_ApplyVolume().
+ *
+ * Since 2026-12-24 the volume is applied INSIDE play(): the apply_volume verb
+ * left hal_audio_ops_t (it is the MAX98357A's software-scaling step, not a
+ * capability every backend has). HAL_Audio_ApplyVolume() is still public and
+ * still the arithmetic these checks measure, but the contract the suite pins
+ * for the table is that HAL_Audio_Play() scales the caller's buffer in place
+ * BEFORE the I2S write -- test_play_applies_the_stored_volume() reads the
+ * samples back off the seam double to see that order.
  *
  * How the ceiling is MEASURED rather than read back out of a macro: feeding
  * INT16_MIN through a multiplier g yields exactly -g, because
@@ -65,6 +75,12 @@ static int      g_got_ws        = -1;  /* -1, because I2S_GPIO_UNUSED IS -1   */
 static int      g_got_dout      = -1;
 static int      g_got_din       = -2;
 static size_t   g_bytes_written = 0;   /* PCM bytes that crossed the I2S seam */
+/* What actually crossed the seam, first SEAM_MAX samples: HAL_Audio_Play() now
+   scales BEFORE the write (the apply_volume verb is gone), so the suite has to
+   be able to see the bytes that were written, not only how many. */
+#define SEAM_MAX 8
+static int16_t  g_seam_buf[SEAM_MAX];
+static size_t   g_seam_samples = 0;
 
 static int      g_gpio_cfg      = 0;   /* gpio_config() calls                */
 static int      g_gpio_set      = 0;   /* gpio_set_level() calls             */
@@ -161,9 +177,15 @@ esp_err_t i2s_channel_write(i2s_chan_handle_t handle, const void *src,
                             uint32_t timeout_ms)
 {
     (void)handle;
-    (void)src;
     (void)timeout_ms;
     g_bytes_written += size;
+    if (src) {
+        const int16_t *pcm = (const int16_t *)src;
+        size_t n = size / sizeof(int16_t);
+        for (size_t i = 0; i < n && g_seam_samples < SEAM_MAX; i++) {
+            g_seam_buf[g_seam_samples++] = pcm[i];
+        }
+    }
     if (bytes_written) *bytes_written = size;
     return ESP_OK;
 }
@@ -225,6 +247,8 @@ static void reset_doubles(void)
     g_got_mclk = g_got_din = -2;
     g_got_bclk = g_got_ws = g_got_dout = -1;
     g_bytes_written = 0;
+    g_seam_samples = 0;
+    memset(g_seam_buf, 0, sizeof(g_seam_buf));
     g_gpio_cfg = g_gpio_set = 0;
     g_gpio_pin = g_gpio_level = -1;
     g_delay_ms = 0;
@@ -579,6 +603,132 @@ static void test_null_and_empty(void)
     HAL_Audio_Deinit();
 }
 
+/* play() CARRIES THE VOLUME (2026-12-24: the apply_volume verb left
+   hal_audio_ops_t). The check that matters now is that HAL_Audio_Play() scales
+   the buffer it was handed AND that what crossed the I2S seam is the SCALED
+   sample, not the caller's input: the seam double copies what it was given, so
+   the ORDER of the two steps is observable. A scale applied after the write
+   would leave the seam holding the raw samples and fail the seam checks, and a
+   play() that forgot to scale at all would fail the in-place checks. */
+static void test_play_applies_the_stored_volume(void)
+{
+    enum { N = 8 };
+    static const int16_t src[N] = { 0, 1000, -1000, 12345, -12345,
+                                    INT16_MAX, INT16_MIN, 7 };
+    int16_t buf[N];
+
+    reset_doubles();
+    HAL_Audio_Init();
+    HAL_Audio_SetVolume(60);
+    int g = stored_gain(HAL_Audio_ApplyVolume);
+
+    memcpy(buf, src, sizeof(buf));
+    check(HAL_Audio_Play(buf, N) == HAL_OK, "play on a mutable buffer succeeds");
+
+    bool in_place_ok = true;
+    for (int i = 0; i < N; i++) {
+        if ((int)buf[i] != oracle((int)src[i], g)) in_place_ok = false;
+    }
+    check(in_place_ok, "play scales every sample in place by the stored multiplier");
+    check(memcmp(buf, src, sizeof(buf)) != 0,
+          "the caller's buffer is consumed, not preserved");
+
+    check_eq((int)g_seam_samples, N, "the seam received the whole buffer");
+    check(memcmp(g_seam_buf, buf, sizeof(buf)) == 0,
+          "the seam saw the scaled bytes");
+    check(memcmp(g_seam_buf, src, sizeof(src)) != 0,
+          "the written bytes are not the input (scaled BEFORE the write)");
+    check_eq((int)g_bytes_written, (int)(N * sizeof(int16_t)),
+             "the byte count crossing the seam is unchanged by the scaling");
+
+    /* 0 %: silence, in the caller's buffer and at the seam alike. The seam
+       capture is first SEAM_MAX samples since the reset, so clear it before the
+       second write or the old, scaled samples would still be sitting there. */
+    g_seam_samples = 0;
+    memset(g_seam_buf, 0, sizeof(g_seam_buf));
+    HAL_Audio_SetVolume(0);
+    memcpy(buf, src, sizeof(buf));
+    check(HAL_Audio_Play(buf, N) == HAL_OK, "play at 0 % succeeds");
+    bool silent = true;
+    for (int i = 0; i < N; i++) {
+        if (buf[i] != 0 || g_seam_buf[i] != 0) silent = false;
+    }
+    check(silent, "0 %: silence is written, in the buffer and at the seam");
+
+    HAL_Audio_Deinit();
+}
+
+/* play() MUST NOT FALL BACK TO UNATTENUATED OUTPUT (2026-12-24). If the volume
+   step fails, the play() returns that status and NOTHING is written: a backend
+   that cannot attenuate must not emit samples at an unknown level, because
+   full-scale PCM into the strapped 12 dB gain sits 4.7 dB above the -4.7 dBFS
+   ceiling -- ~7.4 W demanded against the 2.5 W rail. On a V4 build the runtime
+   way to fail the step is a NULL buffer (HAL_Audio_ApplyVolume() returns
+   HAL_ERR_DEV for pcm == NULL); note this test therefore exercises
+   HAL_Audio_ApplyVolume()'s argument guard feeding Play's refusal branch, not a
+   missing volume path -- that is test_play_refuses_a_valid_buffer_without_a_
+   volume_path(), on the SD_MODE-strapped build. The trailing successful play is
+   the control: it proves the channel was up, so the refusal above came from the
+   volume step and not from a dead output, and that the refused call left the
+   seam untouched (no partial write, no stray sample). */
+static void test_play_refuses_when_the_volume_step_fails(void)
+{
+    int16_t buf[4] = { 1000, -1000, 0, 7 };
+
+    reset_doubles();
+    check(HAL_Audio_Init() == HAL_OK,
+          "refusal check: the output comes up first");
+    HAL_Audio_SetVolume(60);
+
+    check_eq((int)HAL_Audio_Play(NULL, 4), (int)HAL_ERR_DEV,
+             "play() returns the volume step's status, HAL_ERR_DEV");
+    check_eq((int)g_bytes_written, 0,
+             "the I2S seam saw ZERO bytes when the volume step failed");
+    check_eq((int)g_seam_samples, 0, "no sample reached the seam");
+
+    check(HAL_Audio_Play(buf, 4) == HAL_OK,
+          "a valid buffer on the same open channel still plays");
+    check(g_bytes_written == (size_t)4 * sizeof(int16_t),
+          "the control play proves the channel was up during the refusal");
+
+    HAL_Audio_Deinit();
+}
+
+/* The refusal with a VALID buffer. On the shipped 12 dB / 15 dB builds
+   HAL_Audio_ApplyVolume() can only fail for pcm == NULL, so the test above
+   reaches the refusal through that argument guard. The other way to reach it --
+   a MAX98357A board whose SD_MODE is not under firmware control, where the
+   volume block is compiled out and the apply is HAL_ERR_DEV for ANY buffer --
+   is the third compilation of the same driver (driver_v4_nosd.c,
+   PDL_PIN_AUDIO_SD_MODE overridden to -1). What that build does with a valid
+   buffer is the whole point: refuse, leave the caller's samples unscaled (never
+   a half-applied scale) and write nothing.
+
+   SHARED-STATICS INVARIANT: that copy shares hal_audio_i2s.c's one channel
+   object with the V4 object, so it is never initialised here -- Play() refuses
+   before the write, and "the seam saw nothing at all" is what proves the shared
+   channel (and the amplifier gate) was not touched. */
+static void test_play_refuses_a_valid_buffer_without_a_volume_path(void)
+{
+    static const int16_t src[4] = { 1000, -1000, 0, 7 };
+    int16_t buf[4];
+
+    reset_doubles();
+
+    check(nosd_set_volume(60) == HAL_ERR_DEV,
+          "no volume path: set_volume is HAL_ERR_DEV (the volume block is compiled out)");
+
+    memcpy(buf, src, sizeof(buf));
+    check(nosd_play(buf, 4) == HAL_ERR_DEV,
+          "no volume path: play() on a VALID buffer returns HAL_ERR_DEV");
+    check(memcmp(buf, src, sizeof(buf)) == 0,
+          "no volume path: the buffer leaves byte-identical (no scaling at all)");
+    check_eq((int)g_bytes_written, 0,
+             "no volume path: the I2S seam saw ZERO bytes");
+    check_eq(g_seq_n, 0,
+             "no volume path: no I2S/GPIO call at all (the shared channel was not touched)");
+}
+
 /* Output bring-up ORDER: the MAX98357A tON is 7-7.5 ms (datasheet EC table), so
    the driver waits it out between SD_MODE going high and the first sample;
    the amplifier must be out of shutdown BEFORE i2s_channel_enable(). Asserted
@@ -695,16 +845,10 @@ static void test_none_backend_verbs_are_honest_failures(void)
           "NONE: set_volume(100) is HAL_ERR_DEV too");
 
     memcpy(buf, src, sizeof(buf));
-    check(hal_audio_none_ops.apply_volume(buf, 6) == HAL_ERR_DEV,
-          "NONE: apply_volume is HAL_ERR_DEV");
-    check(memcmp(buf, src, sizeof(buf)) == 0,
-          "NONE: the buffer is byte-identical after the refused apply");
-
-    memcpy(buf, src, sizeof(buf));
     check(hal_audio_none_ops.play(buf, 6) == HAL_ERR_DEV,
           "NONE: play is HAL_ERR_DEV");
     check(memcmp(buf, src, sizeof(buf)) == 0,
-          "NONE: play leaves the PCM byte-identical");
+          "NONE: play leaves the PCM byte-identical (no scaling, no write)");
 
     check_eq(g_gpio_cfg, 0, "NONE: no SD_MODE pin was configured");
     check_eq(g_gpio_set, 0, "NONE: no amplifier gate was driven");
@@ -741,8 +885,6 @@ static void test_v4_selector_dispatches_to_the_driver(void)
           "selector: play is HAL_Audio_Play itself");
     check(ops->set_volume == HAL_Audio_SetVolume,
           "selector: set_volume is HAL_Audio_SetVolume itself");
-    check(ops->apply_volume == HAL_Audio_ApplyVolume,
-          "selector: apply_volume is HAL_Audio_ApplyVolume itself");
 
     reset_doubles();
     check(ops->output_start() == HAL_OK,
@@ -752,17 +894,20 @@ static void test_v4_selector_dispatches_to_the_driver(void)
 
     check(ops->set_volume(50) == HAL_OK,
           "selector: set_volume(50) through the table succeeds");
-    check_eq(stored_gain(ops->apply_volume), CEIL_12DB / 2,
-             "selector: the table's apply_volume reads the multiplier it stored");
     check_eq(stored_gain(HAL_Audio_ApplyVolume), CEIL_12DB / 2,
-             "selector: a direct HAL call sees the same driver state");
+             "selector: the multiplier set through the table is the driver's");
 
+    /* There is no apply_volume slot to call any more: the volume reaches the
+       samples through the table's play(), which IS HAL_Audio_Play. */
     int16_t via_table = 12345;
     int16_t direct    = 12345;
-    ops->apply_volume(&via_table, 1);
+    check(ops->play(&via_table, 1) == HAL_OK,
+          "selector: play through the table succeeds with the half ceiling armed");
     HAL_Audio_ApplyVolume(&direct, 1);
     check(via_table == direct,
-          "selector: table and direct apply_volume agree on the same sample");
+          "selector: the table's play() scales a sample as ApplyVolume does");
+    check_eq((int)g_seam_samples, 1,
+             "selector: the table's play() wrote the scaled sample to the seam");
 
     check(ops->output_stop() == HAL_OK,
           "selector: output_stop() through the table tears the output down");
@@ -821,6 +966,9 @@ int main(void)
     test_random_against_oracle();
     test_in_place_and_bounds();
     test_null_and_empty();
+    test_play_applies_the_stored_volume();
+    test_play_refuses_when_the_volume_step_fails();
+    test_play_refuses_a_valid_buffer_without_a_volume_path();
     test_output_start_amp_before_clocks();
     test_output_stop_amp_before_channel();
     test_gain15_ceiling();

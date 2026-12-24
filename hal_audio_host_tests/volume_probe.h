@@ -6,6 +6,9 @@
  *                       (the override force-includes the real board header, so
  *                       the backend macro is still PDL_AUDIO_BACKEND_MAX98357A
  *                       and the file gate compiles the driver).
+ *   driver_v4_nosd.c    the MAX98357A driver again, on the V4 pin map with
+ *                       SD_MODE read as -1 (strapped): no volume statics, no
+ *                       ceiling, apply is HAL_ERR_DEV for every buffer.
  *   driver_rig.c        the ES3C40P rig's backend (hal_audio_none.c,
  *                       PDL_AUDIO_BACKEND_NONE). Its table is driven DIRECTLY:
  *                       this binary has one selector object, built for V4.
@@ -29,6 +32,15 @@ hal_status_t gain15_init(void);
 hal_status_t gain15_deinit(void);
 hal_status_t gain15_set_volume(uint8_t vol);
 hal_status_t gain15_apply_volume(int16_t *pcm, size_t samples);
+
+/* V4 pin map, SD_MODE read as "not under firmware control" (the third
+   compilation, driver_v4_nosd.c): the whole volume block is compiled out, so
+   HAL_Audio_ApplyVolume() is HAL_ERR_DEV for ANY buffer and HAL_Audio_Play()
+   must refuse a valid one. nsm_init()/nsm_deinit() are deliberately NOT
+   exported: that copy shares hal_audio_i2s.c's single channel with the V4
+   object and must never initialise it. */
+hal_status_t nosd_set_volume(uint8_t vol);
+hal_status_t nosd_play(int16_t *pcm, size_t samples);
 
 /* ES3C40P rig: PDL_AUDIO_BACKEND_NONE. The table lives in hal_audio_none.c
    (included by driver_rig.c); the test calls its verbs directly, because the

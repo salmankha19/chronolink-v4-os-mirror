@@ -9,9 +9,22 @@
 extern "C" {
 #endif
 
-/* Play a mono or stereo 16-bit PCM buffer (blocking). This is the
-   actual capability chronolink_hal has today. */
-bool audio_play_pcm(const int16_t *pcm, size_t samples);
+/* Play a mono 16-bit PCM buffer (blocking) at the volume set with
+   audio_set_volume(). This is the actual capability chronolink_hal has today.
+
+   THE BUFFER IS MUTABLE AND IS CONSUMED: the backend's play() applies the
+   volume itself, so a backend that scales in software (MAX98357A) scales these
+   samples IN PLACE before the write, and a caller must not rely on the buffer
+   afterwards. A backend with a hardware volume register (ES8311) leaves the
+   samples untouched. There is no separate apply step -- see hal_audio.h.
+
+   Returns false for a NULL buffer, a zero length, a failed/short write, OR a
+   backend whose volume step cannot run: the HAL refuses to emit samples at an
+   unknown level (full-scale PCM into the strapped 12 dB gain sits 4.7 dB above
+   the -4.7 dBFS ceiling, ~7.4 W demanded against the 2.5 W rail), so "no volume
+   path" means NO audio, never unattenuated audio. svc_audio treats that like
+   any other write failure. */
+bool audio_play_pcm(int16_t *pcm, size_t samples);
 
 /* NOT IMPLEMENTED HERE: there is no decoder in the HIL. chronolink_hal's
    HAL_Audio_Play() only accepts raw PCM, so an .mp3 file has to be decoded
@@ -28,20 +41,18 @@ bool audio_play_mp3(const char *filepath);
 /* Software volume, 0..100: digital attenuation below the board's analog
    ceiling (see hal_audio.h). 100 is the loudest level this board may safely
    drive, NOT digital full scale; 0 is silence. Sampled once per playback by
-   svc_audio (design H3) and applied per buffer by audio_apply_volume().
+   svc_audio (design H3); audio_play_pcm() applies it to every buffer it
+   writes, so there is no separate apply call (audio_apply_volume() was
+   deleted on 2026-12-24: the MAX98357A's per-frame scale step is inside its
+   play(), and an ES8311 will use its hardware volume register).
 
    Returns false when this board has no volume path at all: no amplifier strap
    to derive a ceiling from, or a board that selects PDL_AUDIO_BACKEND_NONE.
-   "No volume" is a capability fact, not a fault: svc_audio logs it once and
-   plays unattenuated. */
+   "No volume" is a capability fact, not a fault, and it is NOT a licence to
+   play: audio_play_pcm() then refuses as well (see above), so a board with an
+   amplifier but no ceiling produces no adhan instead of a 4.7 dB-over-rail
+   one. svc_audio logs this once per playback at DEBUG. */
 bool audio_set_volume(uint8_t percent_0_100);
-
-/* Scale a mono 16-bit PCM buffer in place by the volume set with
-   audio_set_volume(). One call per decoded buffer (~38/s), no allocation, no
-   second buffer. Returns false and leaves the buffer untouched when this board
-   has no volume path (or pcm is NULL); the caller decides whether that is
-   worth a log line. */
-bool audio_apply_volume(int16_t *pcm, size_t samples);
 
 /* Output bring-up and teardown ORDER. MAX98357A tON is 7-7.5 ms (datasheet EC
    table), so the amplifier is enabled and settled before the first sample: it

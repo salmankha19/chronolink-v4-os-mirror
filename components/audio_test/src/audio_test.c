@@ -83,8 +83,14 @@ static void fill_sweep(int16_t *out, size_t count, double f0, double f1)
 
 /* Push `buf` (count samples) to the HAL in chunks, re-checking
    s_stop_requested between chunks so audio_test_stop() actually cuts
-   playback short instead of just being a no-op flag nobody reads. */
-static esp_err_t play_buffer_chunked(const int16_t *buf, size_t count)
+   playback short instead of just being a no-op flag nobody reads.
+
+   `buf` is MUTABLE, not const: audio_play_pcm() hands the samples to the
+   backend's play(), and a software-volume backend (MAX98357A) scales them in
+   place before the write. The buffers this file passes are malloc'd by
+   audio_test_play_tone() / audio_test_play_sweep(), so that is legal; no
+   static const tone table may be passed here. */
+static esp_err_t play_buffer_chunked(int16_t *buf, size_t count)
 {
     size_t offset = 0;
     while (offset < count) {

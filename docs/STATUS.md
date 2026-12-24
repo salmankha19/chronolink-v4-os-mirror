@@ -687,11 +687,12 @@ is hardware verification only — see "Open verification" in that ledger.
   never re-read mid-playback), decodes `/storage/adhan.mp3`
   (44.1 kHz) with libhelix-mp3 (fixed-point, heap-resident state),
   downmixes stereo to mono, calls `audio_set_volume()` once per playback and
-  `audio_apply_volume()` per decoded buffer (since 2026-12-22 the Q15
+  then feeds each buffer to `audio_play_pcm()` -- the volume is applied inside
+  the HAL's `play()` since 2026-12-24, so there is no separate apply call any
+  more (`audio_apply_volume()` was deleted; since 2026-12-22 the Q15
   attenuation lives in the HAL: 0 = muted, 100 = the board's ceiling derived
   from the amplifier strap, **not** digital full scale -- see the audio-HAL
-  entry below) and feeds
-  `audio_play_pcm()`. Modes: OFF (nothing touched), FULL (whole file),
+  entry below). Modes: OFF (nothing touched), FULL (whole file),
   SHORT (`SVC_AUDIO_SHORT_DURATION_S` = 10 s of the same asset, counted
   in decoded samples; reaching the cap is a normal completion).
   **I2S lifecycle:** `audio_output_start()` runs on that task at playback time
@@ -3975,12 +3976,17 @@ instead of a constant inside `svc_audio` (design rev 6,
   `HAL_ERR_DEV` stubs (buffer byte-identical).
 - **`hil`** — `audio_api.h` / `audio_api.c` gain `audio_set_volume()` and
   `audio_apply_volume()` (`bool` pass-throughs, like the rest of the adapter).
+  *(2026-12-24: `audio_apply_volume()` is deleted -- `audio_play_pcm()` carries
+  the volume; see the `refactor/audio-volume-into-play` section below.)*
 - **`svc_audio.c`** — its own `AUDIO_VOLUME_MAX_Q15` constant and per-sample
   multiply are gone. It calls `audio_set_volume()` once per playback (step 6b,
   right after `audio_init()`, H3 sampling point unchanged) and
   `audio_apply_volume()` once per decoded buffer before `audio_play_pcm()`. A
   false from the setter is a DEBUG note, not a failure class: the adhan still
-  plays, unattenuated.
+  plays, unattenuated. *(2026-12-24: the per-buffer apply call is gone with the
+  verb -- the loop is downmix -> SHORT cap -> `audio_play_pcm()` -- and a failed
+  volume step is now a REFUSAL, not unattenuated playback; see the
+  `refactor/audio-volume-into-play` section below.)*
 - **`svc_config.h`** — comment only: the `adhan_volume` comment still said the
   HAL reports `HAL_ERR_DEV` from `HAL_Audio_SetVolume()` and that `svc_audio`
   scales itself. Getter/setter semantics (0..100, clamped) unchanged.
@@ -4127,7 +4133,9 @@ are unchanged, and `svc_audio` is untouched.
 - **`hal_audio.h`** — coarse contract `hal_audio_ops_t` (`name`,
   `output_start`, `output_stop`, `play`, `set_volume`, `apply_volume`; a `stop`
   slot was listed here at first and removed later on the same branch, see the
-  correction below) plus `const hal_audio_ops_t *hal_audio_get_ops(void)`.
+  correction below; `apply_volume` followed it out on 2026-12-24, so the table
+  is **four** verbs today -- see `refactor/audio-volume-into-play` below) plus
+  `const hal_audio_ops_t *hal_audio_get_ops(void)`.
   `HAL_Audio_Init()`, `HAL_Audio_Deinit()` and `HAL_Audio_AmpSetEnabled()` are
   deliberately NOT verbs: they are the driver's bring-up contract and stay
   public HAL functions. The backend tables are selector-internal (declared in
@@ -4173,7 +4181,8 @@ are unchanged, and `svc_audio` is untouched.
   `hal_audio_none.c` added (needs a clean build, docs/boards.md).
 - **Host suite `hal_audio_host_tests/` — retargeted; `make -C
   hal_audio_host_tests test` -> 120 checks, 0 failures** (109 - 18 deleted
-  MAX98357A-on-rig-pins checks + 36 new; the correction below removes 7 more).
+  MAX98357A-on-rig-pins checks + 36 new; the correction below removes 7 more;
+  138 after the 2026-12-24 volume-into-play change).
   `driver_rig.c` now includes `hal_audio_none.c`; the rig tests drive
   `hal_audio_none_ops` DIRECTLY (there is one selector object in the binary,
   built for V4 -- a second would define `hal_audio_get_ops` twice). Deleted:
@@ -4207,11 +4216,111 @@ are unchanged, and `svc_audio` is untouched.
   `hal_audio_i2s_request_stop()` except `HAL_Audio_Stop()`, which nothing
   calls** -- the abort path has no trigger, kept deliberately and registered as
   [DEFERRED_WORK.md](DEFERRED_WORK.md) A7. `make -C hal_audio_host_tests -B
-  test` -> **120 checks, 0 failures**, no warnings.
+  test` -> **120 checks, 0 failures**, no warnings (138 as of 2026-12-24).
 - **Build figures: pending** — human to run `pio run -e single_mcu` and
   `pio run -e single_mcu_rig` (expect the V4 flash to move by the selector object
   and the rig to replace the MAX98357A driver with `hal_audio_none.o`).
 - **Bench:** unchanged -- audible level at 100 / 50 / 0 % still outstanding.
+
+### Audio volume folded into `play()` (2026-12-24, branch `refactor/audio-volume-into-play`)
+
+The `apply_volume` verb left `hal_audio_ops_t` and `audio_apply_volume()` left
+the HIL: the table is **four** verbs and the per-frame multiply happens inside
+the backend's `play()`. **V4 behaviour unchanged** -- the same Q15 ceiling, the
+same rounding, the same samples written to I2S.
+
+- **Why:** the per-frame scale is the MAX98357A's implementation detail (that
+  part has no digital volume control at all). An ES8311 has a real DAC volume
+  register and needs no per-frame step, so a mandatory verb would force that
+  driver, and every future one, to implement something it does not do. `play()`
+  now means "get these samples to the speaker at the configured volume": its
+  buffer is **mutable and consumed**, a software backend scales in place before
+  the write, a hardware-volume backend writes the samples as passed.
+- **Caller audit:** `audio_apply_volume()` had exactly one caller
+  (`components/svc_audio/src/svc_audio.c:642`). No other TU, test harness entry
+  or script named it or the vtable slot.
+- **`hal_audio.h`** — `hal_audio_ops_t` is `name` / `output_start` /
+  `output_stop` / `play` / `set_volume`; `play` takes a non-const `int16_t *`
+  with the mutable/consumed contract spelled out at the slot and at
+  `HAL_Audio_Play()`. `HAL_Audio_ApplyVolume()` stays a public HAL function
+  with unchanged math, marked "not a vtable verb": `HAL_Audio_Play()` is
+  defined in terms of it and the host suite measures the multiply directly.
+- **`hal_audio_max98357a.c`** — `HAL_Audio_Play()` calls
+  `HAL_Audio_ApplyVolume()` on the buffer and then `hal_audio_i2s_write()`.
+  `.apply_volume` removed from the table.
+- **Correction, same branch (2026-12-24) — a failed volume step is a refusal,
+  not a fallback.** The first cut of `HAL_Audio_Play()` ignored the apply's
+  `HAL_ERR_DEV` ("no volume path, play anyway"). That was wrong: a backend that
+  cannot attenuate must not emit samples at an unknown level -- 0 dBFS into the
+  strapped 12 dB gain sits 4.7 dB above the -4.7 dBFS ceiling, demanding ~7.4 W
+  against the 2.5 W rail limit (2.5 W x 10^0.47 = 7.38 W;
+  `docs/audio-adhan-design.md` §3.1). `HAL_Audio_Play()` now returns the
+  apply's status and calls `hal_audio_i2s_write()` **not at all**. Consequences:
+  a MAX98357A build with `SD_MODE` not under firmware control emits no audio
+  (it used to play unattenuated); `audio_play_pcm()` returns false for that too,
+  so `svc_audio` reports it through the existing write-failure branch
+  (`EVENT_AUDIO_ERROR`, no new stage or error class); no shipped board changes
+  (V4 has `SD_MODE = GPIO2`, and the rig already fails in
+  `audio_output_start()` before a sample is decoded). Comments in `hal_audio.h`,
+  `audio_api.h`, `svc_audio.c` and the driver's `#else` branches were corrected
+  with it.
+- **`hal_audio_none.c`** — `none_apply_volume()` deleted, `none_play(int16_t *)`
+  kept `HAL_ERR_DEV`; the table now has four verbs.
+- **`audio_api.h` / `audio_api.c`** — `audio_play_pcm(int16_t *, size_t)`,
+  `audio_apply_volume()` deleted from both, comments retargeted to "play()
+  applies the stored volume".
+- **`svc_audio.c`** — the apply call, the `vol_warned` note that depended on it
+  and the stale comments about an "applier" are gone; the buffer loop is
+  downmix -> SHORT cap -> `audio_play_pcm()`. Still no Q15 constant and no
+  per-sample multiply in the service.
+- **`audio_test.c`** — its chunk helper takes a mutable buffer
+  (`play_buffer_chunked(int16_t *buf, ...)`) since the samples are consumed.
+- **Host suite `hal_audio_host_tests/` — `make -C hal_audio_host_tests test`
+  -> 138 checks, 0 failures** (127 before the refusal follow-up below). The I2S
+  seam double now copies the first 8 samples it is handed, so "the scaled
+  sample crossed the seam, not the caller's input" is observable; new
+  `test_play_applies_the_stored_volume()` (9 checks) asserts the in-place
+  scale, that the buffer is consumed, the seam copy, an unchanged byte count,
+  and 0 % reaching the seam as silence. The NONE backend's `apply_volume` check
+  and the selector's fifth-verb pointer assertion went with the slot; the
+  selector now drives `ops->play()`. New
+  `test_play_refuses_when_the_volume_step_fails()` (6 checks): the apply is
+  failed at runtime with a NULL buffer, `HAL_Audio_Play()` returns
+  `HAL_ERR_DEV`, the seam saw zero bytes and zero samples, and a control play
+  on the same open channel then succeeds and writes 8 bytes (proving the
+  channel was up during the refusal).
+- **Correction, same branch (2026-12-24) — the refusal on a VALID buffer.**
+  `HAL_Audio_Play()` does not test `pcm` itself; `HAL_Audio_ApplyVolume()`'s
+  argument guard returns `HAL_ERR_DEV` for `pcm == NULL`, so on the shipped
+  12 dB / 15 dB builds the test above reaches Play's refusal branch through that
+  guard, not through a missing volume path. The build where the apply fails for
+  **any** buffer (MAX98357A with `SD_MODE` not under firmware control, volume
+  block compiled out) was compiled by nothing: new `driver_v4_nosd.c` +
+  `stubs/nosd/nosd_override.h` (real V4 header and golden asserts first, then
+  `PDL_PIN_AUDIO_SD_MODE = -1`; same shape as the 15 dB override) and new
+  `test_play_refuses_a_valid_buffer_without_a_volume_path()` (5 checks):
+  `set_volume(60)` is `HAL_ERR_DEV` (proves the override landed), `play()` on a
+  valid buffer is `HAL_ERR_DEV`, the buffer is **byte-identical**, the seam saw
+  zero bytes and the I2S/GPIO call log is empty. That copy shares
+  `hal_audio_i2s.c`'s single channel with the V4 object, so the suite never
+  initialises it (its `Init`/`Deinit` are not exported through
+  `volume_probe.h`) and the empty log is what proves the shared channel was not
+  entered. 133 + 5 = **138 checks**. The refusal comments in
+  `hal_audio_max98357a.c`, `hal_audio.h`, `audio_api.h`, the test header,
+  `hal.md`, `hil.md`, `Architecture.md`, `audio-adhan-design.md` and
+  `hal_audio_host_tests/README.md` now state the margin as full scale sitting
+  4.7 dB above the -4.7 dBFS ceiling (~7.4 W demanded of a 2.5 W rail) instead
+  of "4.7 dB over the rail limit".
+- **Docs:** `hal.md`, `hil.md`, `Architecture.md`,
+  `audio-adhan-design.md` (rev 10), `svc_config.h`'s `adhan_volume` comment and
+  `hal_audio_host_tests/README.md` updated in the same change; the refusal
+  follow-up swept the same files plus the `#else` comments in
+  `hal_audio_max98357a.c` and the `audio_play_pcm()` contract in `audio_api.h`.
+- **Build figures: pending** — human to run `pio run -e single_mcu` and
+  `pio run -e single_mcu_rig` (expect no flash change: the same code, one
+  fewer function pointer per table).
+- **Bench:** unchanged -- audible level at 100 / 50 / 0 % still outstanding, and
+  now also the 0 % path through `play()`.
 
 ### Test Harness (v1)
 
@@ -4630,7 +4739,7 @@ this, and is it proven?"
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
-| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` / `audio_apply_volume()` and the ceiling + in-place scaling live in `chronolink_hal` (host-tested, `hal_audio_host_tests`, 120 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
+| 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` and the ceiling + in-place scaling live in `chronolink_hal`, and since 2026-12-24 the scale rides on `audio_play_pcm()` (the `apply_volume` verb and `audio_apply_volume()` were deleted — and a backend that cannot attenuate refuses the write instead of playing unattenuated — host-tested, `hal_audio_host_tests`, 138 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
@@ -4748,7 +4857,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | both are `hal_audio_none.c` stubs: `HAL_ERR_DEV`, and the PCM buffer comes back byte-identical (since 2026-12-23 the rig selects `PDL_AUDIO_BACKEND_NONE`; the MAX98357A driver is V4-only and compiles to nothing there). On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 120 checks; see the 2026-12-22 audio-HAL entries above) |
+| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | the rig selects `PDL_AUDIO_BACKEND_NONE`: the MAX98357A driver is V4-only and compiles to nothing there, so the table's `set_volume()` and `play()` are `hal_audio_none.c` stubs returning `HAL_ERR_DEV` and the PCM buffer comes back byte-identical (those two public `HAL_Audio_*` symbols do not exist on a NONE build — since 2026-12-24 `HAL_Audio_ApplyVolume()` has no vtable slot, and since 2026-12-23 the NONE backend exports the table only). On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 138 checks; see the 2026-12-22 audio-HAL entries and the 2026-12-24 volume-into-play entry above) |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |

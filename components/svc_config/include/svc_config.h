@@ -347,8 +347,9 @@ typedef struct {
        the SD_MODE strap), so the HAL attenuates below a ceiling derived from
        that strap and the rail limit (AUDIO_VOLUME_MAX_Q15 in
        hal_audio_max98357a.c; docs/audio-adhan-design.md section 3.1):
-       HAL_Audio_SetVolume() stores the multiplier and
-       HAL_Audio_ApplyVolume() scales the decoded int16 samples in place.
+       HAL_Audio_SetVolume() stores the multiplier and HAL_Audio_Play()
+       applies it to each buffer it writes (HAL_Audio_ApplyVolume() is that
+       arithmetic; it is not a vtable verb and the HIL has no apply call).
        svc_audio samples this once per playback (design H3). */
     uint8_t  adhan_volume;
     uint8_t  brightness_mode;       /* 0=daylight, 1=evening, 2=calm */
