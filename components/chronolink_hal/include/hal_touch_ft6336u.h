@@ -5,6 +5,10 @@
 #include <stdbool.h>
 #include "hal.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Capacitive touch: FocalTech FT6336U self-capacitance controller.
  *
  * The controller sits on the shared I2C0 bus at 0x38 (SCL 17 / SDA 18, the
@@ -99,5 +103,9 @@ hal_status_t HAL_TOUCH_Read(uint16_t *x, uint16_t *y, hal_touch_event_t *ev);
  * level read, no I2C traffic -- use it to decide whether HAL_TOUCH_Read() is
  * worth the bus time. */
 bool HAL_TOUCH_IsInterruptAsserted(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* CHRONOLINK_HAL_TOUCH_FT6336U_H */

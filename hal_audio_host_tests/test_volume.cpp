@@ -4,18 +4,21 @@
  * Host-side checks for the audio HAL (components/chronolink_hal/src/
  * hal_audio_*.c): the MAX98357A backend's board-derived software-volume
  * ceiling, the percent -> Q15 mapping, the in-place multiply, its
- * output-bring-up order, the PDL_AUDIO_BACKEND_NONE backend of a board with no
- * amplifier driver, and the selector that chooses between them. Design
- * reference: docs/audio-adhan-design.md section 3.1.
+ * output-bring-up order, the ES3C40P rig's ES8311 codec backend (register init
+ * over an I2C seam, the two register traps, the hardware volume register, the
+ * FM8002E gate and its T_D guard), and the selector that chooses between the
+ * two. Design references: docs/audio-adhan-design.md section 3.1 (V4) and
+ * docs/hardware.md section 2.3 (rig).
  *
- * The Makefile compiles the REAL driver (as C) three times -- 12 dB JP1 strap
+ * The Makefile compiles the REAL drivers (as C) three times -- 12 dB JP1 strap
  * (the shipped V4 default), 15 dB strap, and the same V4 map with SD_MODE read
  * as "not under firmware control" (the only build where the volume step fails
- * on a valid buffer) -- plus the ES3C40P rig's hal_audio_none.c, plus ONE
+ * on a valid buffer) -- plus the rig's real hal_audio_es8311.c, plus ONE
  * selector object built for V4, and links them against the doubles
  * below. No ceiling, multiplier or sample loop is re-implemented here: every
- * number asserted comes out of the driver through HAL_Audio_SetVolume() /
- * HAL_Audio_ApplyVolume().
+ * number asserted comes out of a driver -- through HAL_Audio_SetVolume() /
+ * HAL_Audio_ApplyVolume() on V4, and through the captured I2C register writes
+ * on the rig.
  *
  * Since 2026-12-24 the volume is applied INSIDE play(): the apply_volume verb
  * left hal_audio_ops_t (it is the MAX98357A's software-scaling step, not a
@@ -57,6 +60,7 @@
 #include "hal.h"
 #include "hal_audio.h"
 #include "hal_audio_i2s.h"
+#include "hal_i2c.h"       /* the I2C seam the ES8311 backend talks through */
 #include "board_pins.h"
 #include "volume_probe.h"
 #include "driver/i2s_std.h"
@@ -69,6 +73,7 @@ static int      g_chan_new      = 0;   /* i2s_new_channel() calls            */
 static int      g_chan_deleted  = 0;   /* i2s_del_channel() calls            */
 static int      g_chan_enabled  = 0;
 static uint32_t g_got_rate      = 0;   /* clk_cfg.sample_rate_hz the driver  */
+static int      g_got_mclk_multiple = 0; /* clk_cfg.mclk_multiple the driver  */
 static int      g_got_mclk      = -2;  /* asked for, and the pins. mclk/din  */
 static int      g_got_bclk      = -1;  /* are captured into -2 sentinels, not */
 static int      g_got_ws        = -1;  /* -1, because I2S_GPIO_UNUSED IS -1   */
@@ -90,24 +95,42 @@ static int      g_delay_ms      = 0;   /* vTaskDelay() total, via pdMS_TO_TICKS 
 
 static char     g_handle;              /* opaque TX-handle storage            */
 
-/* Call-order log across the I2S/GPIO seam. The bring-up and teardown ORDER is
-   pinned here because the driver owns it: tON (7-7.5 ms, datasheet EC table)
-   is waited out between SD_MODE going high and the first sample, and the
-   amplifier is back in shutdown before the clocks stop. The doubles below
-   therefore record what the driver asked for in the order it asked:
-     A = gpio_set_level(SD_MODE, 1)   a = gpio_set_level(SD_MODE, 0)
+/* Call-order log across the I2S/GPIO/I2C seam. The bring-up and teardown
+   ORDER is pinned here because the drivers own it: on V4 the tON (7-7.5 ms,
+   datasheet EC table) is waited out between SD_MODE going high and the first
+   sample, and the amplifier is back in shutdown before the clocks stop; on the
+   rig the ES8311 probe runs before ANY register write, the DAC is unmuted
+   before the FM8002E is enabled, and the mute is the first thing the teardown
+   does. The doubles below record what the driver asked for in the order it
+   asked:
+     A = gpio_set_level(amp gate, 1)   a = gpio_set_level(amp gate, 0)
      N = i2s_new_channel              I = i2s_channel_init_std_mode
      E = i2s_channel_enable           D = i2s_channel_disable
      X = i2s_del_channel
-   test_output_start_* and test_output_stop_* read the order off this log. */
-static char     g_seq[64];
+     w = HAL_I2C_Write (register write)     r = HAL_I2C_Read (probe)
+     z = vTaskDelay (ms kept in g_seq_ms for that entry)
+   test_output_start_*, test_output_stop_* and the ES8311 tests read the order
+   off this log. */
+#define SEQ_MAX 192
+static char     g_seq[SEQ_MAX];
+static int      g_seq_ms[SEQ_MAX];   /* ms for a 'z' entry, 0 otherwise */
 static int      g_seq_n = 0;
 
 static void seq_mark(char c)
 {
-    if (g_seq_n < (int)sizeof(g_seq) - 1) {
-        g_seq[g_seq_n++] = c;
-        g_seq[g_seq_n]   = '\0';
+    if (g_seq_n < SEQ_MAX - 1) {
+        g_seq_ms[g_seq_n] = 0;
+        g_seq[g_seq_n++]  = c;
+        g_seq[g_seq_n]    = '\0';
+    }
+}
+
+static void seq_mark_delay(int ms)
+{
+    int at = g_seq_n;
+    seq_mark('z');
+    if (at < SEQ_MAX - 1) {
+        g_seq_ms[at] = ms;
     }
 }
 
@@ -116,6 +139,60 @@ static int seq_first(char c)
 {
     for (int i = 0; i < g_seq_n; i++) {
         if (g_seq[i] == c) return i;
+    }
+    return -1;
+}
+
+/* Last position of c in the log, or -1 when the seam never saw it. */
+static int seq_last(char c)
+{
+    for (int i = g_seq_n - 1; i >= 0; i--) {
+        if (g_seq[i] == c) return i;
+    }
+    return -1;
+}
+
+/* The i2c register-write / probe seam. HAL_I2C_Write()/HAL_I2C_Read() are what
+   the ES8311 driver calls (it never calls HAL_I2C_Init(), which is asserted by
+   counting that call). Every write is captured with the address it went to so
+   the suite can check a register VALUE, not only that a write happened; reads
+   are answered from the two chip-id latches below, which the probe tests set
+   to a wrong value on purpose. */
+#define I2C_LOG_MAX 96
+typedef struct {
+    uint8_t addr;
+    uint8_t reg;
+    uint8_t val;      /* write data, or the byte returned for a read */
+    bool    is_read;
+} i2c_log_t;
+
+static i2c_log_t g_i2c[I2C_LOG_MAX];
+static int       g_i2c_n        = 0;
+static int       g_i2c_writes   = 0;
+static int       g_i2c_reads    = 0;
+static int       g_i2c_inits    = 0;   /* HAL_I2C_Init() calls -- must stay 0 */
+static uint8_t   g_i2c_id1      = 0x83;  /* what 0xFD answers */
+static uint8_t   g_i2c_id2      = 0x11;  /* what 0xFE answers */
+static bool      g_i2c_fail     = false; /* fail every transfer (unplugged) */
+
+static void i2c_log(uint8_t addr, uint8_t reg, uint8_t val, bool is_read)
+{
+    if (g_i2c_n < I2C_LOG_MAX) {
+        g_i2c[g_i2c_n].addr    = addr;
+        g_i2c[g_i2c_n].reg     = reg;
+        g_i2c[g_i2c_n].val     = val;
+        g_i2c[g_i2c_n].is_read = is_read;
+    }
+    g_i2c_n++;
+}
+
+/* Last value written to `reg`, or -1 when it was never written. */
+static int i2c_last_write(uint8_t reg)
+{
+    for (int i = g_i2c_n - 1; i >= 0; i--) {
+        if (i < I2C_LOG_MAX && !g_i2c[i].is_read && g_i2c[i].reg == reg) {
+            return (int)g_i2c[i].val;
+        }
     }
     return -1;
 }
@@ -139,6 +216,7 @@ esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t handle,
     (void)handle;
     if (!std_cfg) return ESP_ERR_INVALID_ARG;
     g_got_rate = std_cfg->clk_cfg.sample_rate_hz;
+    g_got_mclk_multiple = std_cfg->clk_cfg.mclk_multiple;
     g_got_mclk = (int)std_cfg->gpio_cfg.mclk;
     g_got_bclk = (int)std_cfg->gpio_cfg.bclk;
     g_got_ws   = (int)std_cfg->gpio_cfg.ws;
@@ -208,7 +286,54 @@ esp_err_t gpio_set_level(gpio_num_t gpio_num, uint32_t level)
 
 void vTaskDelay(TickType_t ticks)
 {
-    g_delay_ms += (int)pdTICKS_TO_MS(ticks);
+    int ms = (int)pdTICKS_TO_MS(ticks);
+    g_delay_ms += ms;
+    seq_mark_delay(ms);
+}
+
+/* The I2C seam (hal_i2c.h). The ES8311 driver talks to the codec ONLY through
+   these two calls -- it must never call HAL_I2C_Init(), so that one is counted
+   and asserted to stay zero. The bus itself (driver installation, pull-ups,
+   the shared-bus mutex) is hal_i2c_esp32.c's and is not modelled here: what
+   this double fakes is the codec at 0x18. */
+hal_status_t HAL_I2C_Init(void)
+{
+    g_i2c_inits++;
+    seq_mark('i');
+    return HAL_OK;
+}
+
+hal_status_t HAL_I2C_Write(uint8_t dev_addr, uint8_t reg, const uint8_t *data,
+                           uint16_t len)
+{
+    g_i2c_writes++;
+    seq_mark('w');
+    if (g_i2c_fail || !data || len == 0) {
+        return HAL_ERR_DEV;
+    }
+    for (uint16_t i = 0; i < len; i++) {
+        i2c_log(dev_addr, (uint8_t)(reg + i), data[i], false);
+    }
+    return HAL_OK;
+}
+
+hal_status_t HAL_I2C_Read(uint8_t dev_addr, uint8_t reg, uint8_t *buf,
+                          uint16_t len)
+{
+    g_i2c_reads++;
+    seq_mark('r');
+    if (g_i2c_fail || !buf || len == 0) {
+        return HAL_ERR_DEV;
+    }
+    for (uint16_t i = 0; i < len; i++) {
+        uint8_t r = (uint8_t)(reg + i);
+        uint8_t v = 0x00;
+        if (r == 0xFD) v = g_i2c_id1;
+        else if (r == 0xFE) v = g_i2c_id2;
+        buf[i] = v;
+        i2c_log(dev_addr, r, v, true);
+    }
+    return HAL_OK;
 }
 
 } /* extern "C" */
@@ -244,6 +369,7 @@ static void reset_doubles(void)
 {
     g_chan_new = g_chan_deleted = g_chan_enabled = 0;
     g_got_rate = 0;
+    g_got_mclk_multiple = 0;
     g_got_mclk = g_got_din = -2;
     g_got_bclk = g_got_ws = g_got_dout = -1;
     g_bytes_written = 0;
@@ -254,6 +380,12 @@ static void reset_doubles(void)
     g_delay_ms = 0;
     g_seq_n = 0;
     g_seq[0] = '\0';
+    g_i2c_n = 0;
+    g_i2c_writes = g_i2c_reads = 0;
+    g_i2c_inits = 0;
+    g_i2c_id1 = 0x83;
+    g_i2c_id2 = 0x11;
+    g_i2c_fail = false;
 }
 
 /* The two ceilings the driver's table holds, as the design document states
@@ -261,6 +393,18 @@ static void reset_doubles(void)
    instead of silently re-defining "correct". */
 static const int CEIL_12DB = 19074;   /* -4.7 dBFS, JP1 1-2 fitted */
 static const int CEIL_15DB = 13503;   /* -7.7 dBFS, JP1 2-3        */
+
+/* The rig's pins, as the ES8311 tests expect them. This translation unit is
+   compiled with -DBOARD_V4 (so pdl_pins.h hands it the V4 map), therefore the
+   rig values cannot come from PDL_PIN_* here -- they are the literals
+   pdl_pins_es3c40p.h golden-asserts (PDL_PIN_I2S_MCLK == 4, PDL_PIN_I2S_BCLK
+   == 5, PDL_PIN_I2S_WS == 7, PDL_PIN_I2S_DOUT == 6, PDL_PIN_AUDIO_AMP_EN == 1),
+   and a mismatch with them fails the firmware build, not this suite. */
+static const int RIG_MCLK_PIN   = 4;
+static const int RIG_BCLK_PIN   = 5;
+static const int RIG_WS_PIN     = 7;
+static const int RIG_DOUT_PIN   = 6;
+static const int RIG_AMP_EN_PIN = 1;   /* FM8002E /SHUTDOWN, ACTIVE LOW */
 
 /* Independent oracle for the driver's ((x * g) + 16384) >> 15. */
 static int oracle(int x, int gain_q15)
@@ -308,6 +452,8 @@ static void test_init_arms_the_ceiling(void)
     check(HAL_Audio_Init() == HAL_OK, "HAL_Audio_Init() returns HAL_OK");
 
     check_eq(g_got_rate, 44100, "I2S clock is 44.1 kHz");
+    check_eq(g_got_mclk_multiple, 256,
+             "V4: the driver names mclk_multiple = 256 (no MCLK pin; the default, stated)");
     check_eq(g_got_bclk, PDL_PIN_I2S_BCLK, "BCLK is the board pin");
     check_eq(g_got_ws,   PDL_PIN_I2S_WS,   "WS is the board pin");
     check_eq(g_got_dout, PDL_PIN_I2S_DOUT, "DOUT is the board pin");
@@ -813,55 +959,309 @@ static void test_gain15_ceiling(void)
     check(gain15_deinit() == HAL_OK, "the 15 dB copy de-initialises");
 }
 
-/* ---- the ES3C40P rig's backend: PDL_AUDIO_BACKEND_NONE --------------------
- * There is ONE selector object in this binary and it was built with -DBOARD_V4,
- * so hal_audio_get_ops() answers MAX98357A. The rig's table (hal_audio_none_ops
- * from hal_audio_none.c, in driver_rig.o) is therefore driven DIRECTLY here --
- * that is also what "the rig has no backend of its own yet" means in code.
+/* ---- the ES3C40P rig's backend: PDL_AUDIO_BACKEND_ES8311 ------------------
+ * The rig's chain is an ES8311 codec (I2C 0x18 on the shared bus) into an
+ * FM8002E amplifier (ACTIVE LOW /SHUTDOWN on GPIO1). hal_audio_es8311.c is
+ * compiled a second time into driver_rig.c (its public symbols renamed rig_*)
+ * because there is ONE selector object in this binary and it was built for V4.
+ * Everything below is driven through those renamed entry points, plus two
+ * checks on the table itself (rig_hal_audio_es8311_ops).
  *
- * Every verb is an honest HAL_ERR_DEV: a stub must not return success
- * (Constitution section 12), and the board has no amplifier driver to drive. */
+ * The I2C seam (HAL_I2C_Write / HAL_I2C_Read doubles) captures every register
+ * write, so what is asserted is the value that would reach the chip -- 0x09 =
+ * 0x0C, DRC_EN = 0, volume = 0xB7 -- and the order: the chip-id probe reads
+ * 0xFD/0xFE before ANY write, the DAC is unmuted before the amplifier is
+ * enabled, and the T_D delay comes after the enable. SHARED-STATICS INVARIANT:
+ * hal_audio_i2s.c is one channel for the whole binary, so every test here
+ * leaves it DOWN again. */
 
-/* One call per verb, and the seam must not have moved: nothing started, no
-   GPIO configured or driven, no channel created, no clock enabled. */
-static void test_none_backend_verbs_are_honest_failures(void)
+/* Probe first, and a mismatch refuses: two wrong answers, each with "no
+   register was written and nothing was driven". The probe is what separates
+   "codec not answering" from "codec answering with the wrong settings", so a
+   driver that wrote its init table anyway would be configuring a codec it had
+   not identified. */
+static void test_es8311_probe_runs_first_and_refuses_on_mismatch(void)
 {
-    static const int16_t src[6] = { 0, 1234, -1234, INT16_MAX, INT16_MIN, 7 };
-    int16_t buf[6];
+    reset_doubles();
+    g_i2c_id1 = 0x00;   /* 0xFD answers the wrong chip id */
+    check(rig_init() == HAL_ERR_DEV,
+          "probe: a wrong chip id at 0xFD is HAL_ERR_DEV");
+    check_eq(g_i2c_writes, 0,
+             "probe: NO register was written after a failed probe");
+    check_eq(g_gpio_set, 0, "probe: the amplifier gate was never driven");
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN,
+          "probe: the I2S channel was released again after the refusal");
+    check(g_i2c_n >= 2 && g_i2c[0].is_read && g_i2c[0].reg == 0xFD &&
+          g_i2c[0].addr == 0x18,
+          "probe: the first transfer is a read of 0xFD at 0x18");
+    check(g_i2c_n >= 2 && g_i2c[1].is_read && g_i2c[1].reg == 0xFE,
+          "probe: the second transfer is a read of 0xFE");
+    {
+        int en_at = seq_first('E');   /* i2s_channel_enable  */
+        int rd_at = seq_first('r');   /* the probe's I2C read */
+        check(en_at >= 0 && rd_at >= 0 && en_at < rd_at,
+              "probe: I2S (and its MCLK) comes up BEFORE the probe reads the codec");
+    }
 
     reset_doubles();
-
-    check(hal_audio_none_ops.name != NULL &&
-          strcmp(hal_audio_none_ops.name, "NONE") == 0,
-          "NONE: the backend table is named NONE");
-    check(hal_audio_none_ops.output_start() == HAL_ERR_DEV,
-          "NONE: output_start is HAL_ERR_DEV (no audio output path)");
-    check(hal_audio_none_ops.output_stop() == HAL_ERR_DEV,
-          "NONE: output_stop is HAL_ERR_DEV");
-
-    check(hal_audio_none_ops.set_volume(50) == HAL_ERR_DEV,
-          "NONE: set_volume is HAL_ERR_DEV (no amplifier to derive a ceiling from)");
-    check(hal_audio_none_ops.set_volume(100) == HAL_ERR_DEV,
-          "NONE: set_volume(100) is HAL_ERR_DEV too");
-
-    memcpy(buf, src, sizeof(buf));
-    check(hal_audio_none_ops.play(buf, 6) == HAL_ERR_DEV,
-          "NONE: play is HAL_ERR_DEV");
-    check(memcmp(buf, src, sizeof(buf)) == 0,
-          "NONE: play leaves the PCM byte-identical (no scaling, no write)");
-
-    check_eq(g_gpio_cfg, 0, "NONE: no SD_MODE pin was configured");
-    check_eq(g_gpio_set, 0, "NONE: no amplifier gate was driven");
-    check_eq(g_chan_new, 0, "NONE: no I2S channel was created");
-    check_eq(g_chan_enabled, 0, "NONE: no I2S clock was enabled");
-    check_eq(g_seq_n, 0, "NONE: the I2S/GPIO seam saw nothing at all");
+    g_i2c_id2 = 0x22;   /* 0xFE answers the wrong chip id */
+    check(rig_init() == HAL_ERR_DEV,
+          "probe: a wrong second chip id at 0xFE is HAL_ERR_DEV too");
+    check_eq(g_i2c_writes, 0, "probe: still no register written");
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN,
+          "probe: the channel is down after the second refusal");
 }
 
-/* There is deliberately no "NONE HAL entry points" test any more: the three
-   stubs it checked (HAL_Audio_Init / _Deinit / _AmpSetEnabled) were removed
-   with their only caller, the HIL wrappers audio_init / audio_deinit /
-   audio_amp_set_enabled, which had zero callers (2026-12-23). hal_audio_none.c
-   exports hal_audio_none_ops and nothing else. */
+/* The init sequence: the derived clock-manager values, the two traps, the
+   power-up registers, the ceiling in 0x32, the unmute in 0x31 -- and the order
+   they land in relative to the I2S/GPIO seam. */
+static void test_es8311_init_writes_the_derived_registers(void)
+{
+    reset_doubles();
+    check(rig_init() == HAL_OK, "ES8311: rig_init() returns HAL_OK");
+
+    /* the clock manager, derived for MCLK = 256 x 44100 = 11 289 600 Hz */
+    check_eq(i2c_last_write(0x01), 0x3F, "0x01 CLKMGR1 = 0x3F (MCLK pin, all branches on)");
+    check_eq(i2c_last_write(0x02), 0x00, "0x02 CLKMGR2 = 0x00 (DIV_PRE = 1, MULT = x1)");
+    check_eq(i2c_last_write(0x03), 0x10, "0x03 CLKMGR3 = 0x10 (ADC single speed, OSR 0x10)");
+    check_eq(i2c_last_write(0x04), 0x10, "0x04 CLKMGR4 = 0x10 (DAC OSR 0x10)");
+    check_eq(i2c_last_write(0x05), 0x00, "0x05 CLKMGR5 = 0x00 (ADC_DIV = DAC_DIV = 1)");
+    check_eq(i2c_last_write(0x06), 0x03, "0x06 CLKMGR6 = 0x03 (BCLK_INV 0, DIV_BCLK = 4 - 1)");
+    check_eq(i2c_last_write(0x07), 0x00, "0x07 CLKMGR7 = 0x00 (LRCK divider 256 - 1: high)");
+    check_eq(i2c_last_write(0x08), 0xFF, "0x08 CLKMGR8 = 0xFF (LRCK divider 256 - 1: low)");
+
+    /* the two traps, explicitly */
+    check_eq(i2c_last_write(0x09), 0x0C, "TRAP 1: 0x09 SDP_IN = 0x0C (16-bit, I2S, left, unmuted)");
+    check_eq(i2c_last_write(0x09) & 0x1C, 0x0C, "0x09 WL (bits 4:2) is 3 = 16-bit");
+    check((i2c_last_write(0x34) & 0x80) == 0, "TRAP 2: 0x34 DRC_EN (bit 7) is 0");
+    check_eq(i2c_last_write(0x34), 0x00, "0x34 written explicitly, not left to a reset default");
+
+    /* power-up, and the volume the init arms */
+    check_eq(i2c_last_write(0x12), 0x00, "0x12 SYS8 = 0x00 (PDN_DAC = 0: DAC on)");
+    check_eq(i2c_last_write(0x0D), 0x01, "0x0D SYS3 = 0x01 (analog powered, VMIDSEL = 1)");
+    check_eq(i2c_last_write(0x13), 0x10, "0x13 SYS9 = 0x10 (HPSW output mode)");
+    check_eq(i2c_last_write(0x32), 0xB7, "0x32 DAC volume = 0xB7 (PROVISIONAL -4.0 dB ceiling)");
+    check_eq(i2c_last_write(0x31), 0x00, "0x31 = 0x00: the DAC is unmuted (last register write)");
+
+    /* 27 register writes (2 park + 24 init + 1 unmute) and 2 probe reads, all
+       of them at 0x18 -- nothing else on the bus */
+    check_eq(g_i2c_writes, 27, "the whole register table landed: 27 writes");
+    check_eq(g_i2c_reads, 2,
+             "the probe read exactly two registers (0xFD, 0xFE) and nothing else");
+    bool all_codec = (g_i2c_n > 2 && g_i2c_n <= I2C_LOG_MAX);
+    for (int i = 0; i < g_i2c_n && i < I2C_LOG_MAX; i++) {
+        if (g_i2c[i].addr != 0x18) all_codec = false;
+    }
+    check(all_codec, "every register access went to the codec at 0x18");
+
+    /* order: the two chip-id reads are the first two transfers, every write
+       follows; the unmute is the last write and the amp is enabled after it */
+    check(g_i2c_n >= 3 && g_i2c[0].is_read && g_i2c[0].reg == 0xFD &&
+          g_i2c[1].is_read && g_i2c[1].reg == 0xFE &&
+          !g_i2c[2].is_read,
+          "order: 0xFD and 0xFE are read FIRST, then the register writes");
+    {
+        int last_w  = seq_last('w');    /* last register write: the unmute  */
+        int amp_at  = seq_last('a');    /* GPIO1 driven LOW: amp enabled    */
+        check(last_w >= 0 && amp_at >= 0 && last_w < amp_at,
+              "order: every register write (the unmute last) precedes the amp enable");
+        int td_ms = 0;
+        for (int i = amp_at + 1; i < g_seq_n; i++) {
+            if (g_seq[i] == 'z') td_ms += g_seq_ms[i];
+        }
+        check(amp_at >= 0 && td_ms >= 100,
+              "order: T_D (>= 100 ms) is waited AFTER the amp is driven LOW");
+    }
+
+    /* the amp gate: ACTIVE LOW, driven once, on the rig's pin */
+    check_eq(g_gpio_pin, RIG_AMP_EN_PIN, "amp gate is PDL_PIN_AUDIO_AMP_EN (GPIO1)");
+    check_eq(g_gpio_level, 0, "amp enable is ACTIVE LOW: enabled by driving 0");
+    check_eq(g_gpio_cfg, 1, "the amp pin was configured once");
+
+    /* the I2S side: MCLK pin and ratio are the codec's facts */
+    check_eq(g_got_rate, 44100, "ES8311: I2S rate 44.1 kHz");
+    check_eq(g_got_mclk, RIG_MCLK_PIN, "ES8311: MCLK is the board pin (GPIO4)");
+    check_eq(g_got_mclk_multiple, 256, "ES8311: mclk_multiple = 256 (MCLK = 256 x fs)");
+    check_eq(g_got_bclk, RIG_BCLK_PIN, "ES8311: BCLK is the board pin (GPIO5)");
+    check_eq(g_got_ws,   RIG_WS_PIN,   "ES8311: WS is the board pin (GPIO7)");
+    check_eq(g_got_dout, RIG_DOUT_PIN, "ES8311: DOUT is the board pin (GPIO6)");
+    check_eq(g_got_din, (int)I2S_GPIO_UNUSED, "ES8311: din unused (playback only)");
+    check_eq(g_i2c_inits, 0,
+             "the driver never calls HAL_I2C_Init(): the HAL's bus owns the init (A8)");
+
+    /* the backend table */
+    check(rig_hal_audio_es8311_ops.name != NULL &&
+          strcmp(rig_hal_audio_es8311_ops.name, "ES8311") == 0,
+          "ES8311: the backend table is named ES8311");
+    check(rig_hal_audio_es8311_ops.output_start != NULL &&
+          rig_hal_audio_es8311_ops.output_stop != NULL &&
+          rig_hal_audio_es8311_ops.play != NULL &&
+          rig_hal_audio_es8311_ops.set_volume != NULL,
+          "ES8311: the table carries all four verbs");
+
+    check(rig_deinit() == HAL_OK, "ES8311: rig_deinit() returns HAL_OK");
+    check_eq(g_chan_deleted, 1, "ES8311: the shared TX channel was released");
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN, "ES8311: channel down again");
+}
+
+/* The percent -> register mapping. 0 % is the 0x31 mute bits (0x32 = 0x00 is
+   -95.5 dB, not silence); 1..100 is floor(pct * ceil_reg / 100) in 0x32, the
+   same floor rule the ceiling uses; 100 % is the PROVISIONAL ceiling 0xB7 =
+   -4.0 dB; above 100 % is clamped to it, never louder. */
+static void test_es8311_volume_mapping(void)
+{
+    reset_doubles();
+    check(rig_init() == HAL_OK, "volume: the rig output comes up first");
+
+    reset_doubles();
+    check(rig_set_volume(0) == HAL_OK, "volume: 0 % is accepted");
+    check_eq(i2c_last_write(0x31), 0x60, "volume: 0 % sets the 0x31 mute bits (DSM | DEM)");
+    check_eq(i2c_last_write(0x32), -1,
+             "volume: 0 % does NOT write 0x32 (0x00 would be -95.5 dB, not silence)");
+
+    reset_doubles();
+    check(rig_set_volume(100) == HAL_OK, "volume: 100 % is accepted");
+    check_eq(i2c_last_write(0x32), 0xB7, "volume: 100 % -> 0x32 = 0xB7 (183)");
+    check_eq(i2c_last_write(0x31), 0x00, "volume: a non-zero volume clears the mute bits");
+    check_eq(i2c_last_write(0x32) * 5 - 955, -40,
+             "volume: 0xB7 decodes to -4.0 dB by reg = (dB + 95.5) * 2 (tenths of a dB)");
+
+    static const int pcts[] = { 1, 5, 10, 25, 33, 50, 66, 75, 90, 99, 100 };
+    bool mapping_ok = true;
+    bool monotone   = true;
+    bool capped     = true;
+    int  prev       = -1;
+    for (size_t i = 0; i < sizeof(pcts) / sizeof(pcts[0]); i++) {
+        int pct = pcts[i];
+        reset_doubles();
+        if (rig_set_volume((uint8_t)pct) != HAL_OK) mapping_ok = false;
+        int reg = i2c_last_write(0x32);
+        if (reg != (pct * 183) / 100) mapping_ok = false;
+        if (reg < prev) monotone = false;
+        if (reg > 0xB7) capped = false;
+        prev = reg;
+    }
+    check(mapping_ok, "volume: each percent maps to floor(pct * 183 / 100) in 0x32");
+    check(monotone, "volume: the register never decreases as the volume rises");
+    check(capped, "volume: no percent reaches above the 0xB7 ceiling");
+
+    /* 50 % is the dB midpoint -49.75 dB -> floored to 91 -> -50.0 dB. */
+    reset_doubles();
+    rig_set_volume(50);
+    check_eq(i2c_last_write(0x32), 91, "volume: 50 % -> 91 = 0x5B (floor of the dB midpoint)");
+    check_eq(i2c_last_write(0x32) * 5 - 955, -500,
+             "volume: 91 decodes to -50.0 dB (the floor rule puts it on the quiet side)");
+
+    /* Above 100 %: clamped, accepted, never louder than the ceiling. */
+    static const int over[] = { 101, 150, 200, 255 };
+    bool clamp_ok = true;
+    for (size_t i = 0; i < sizeof(over) / sizeof(over[0]); i++) {
+        reset_doubles();
+        if (rig_set_volume((uint8_t)over[i]) != HAL_OK) clamp_ok = false;
+        if (i2c_last_write(0x32) != 0xB7) clamp_ok = false;
+    }
+    check(clamp_ok, "volume: 101 / 150 / 200 / 255 all clamp to 0xB7 with HAL_OK");
+
+    /* A failed transfer is reported, never swallowed. */
+    reset_doubles();
+    g_i2c_fail = true;
+    check(rig_set_volume(50) == HAL_ERR_DEV,
+          "volume: a failed register write is HAL_ERR_DEV, not a silent HAL_OK");
+    g_i2c_fail = false;
+
+    check(rig_deinit() == HAL_OK, "volume: the rig output tears down");
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN, "volume: channel down again");
+}
+
+/* play() CARRIES NO SCALING on this backend: the volume is the codec's
+   register, so the samples cross the I2S seam exactly as they were handed in.
+   This is the opposite of the V4 check (test_play_applies_the_stored_volume)
+   and both pin the same contract from the two sides. */
+static void test_es8311_play_leaves_the_samples_untouched(void)
+{
+    enum { N = 8 };
+    static const int16_t src[N] = { 0, 1, -1, 1000, -1000, 12345, INT16_MAX, INT16_MIN };
+    int16_t buf[N];
+
+    reset_doubles();
+    check(rig_init() == HAL_OK, "play: the rig output comes up first");
+    check(rig_set_volume(40) == HAL_OK, "play: 40 % is accepted");
+
+    memcpy(buf, src, sizeof(buf));
+    g_seam_samples = 0;
+    memset(g_seam_buf, 0, sizeof(g_seam_buf));
+    check(rig_play(buf, N) == HAL_OK, "play: succeeds on a mutable buffer");
+    check(memcmp(buf, src, sizeof(buf)) == 0,
+          "play: the caller's buffer is byte-identical afterwards (NO software scaling)");
+    check_eq((int)g_seam_samples, N, "play: the whole buffer crossed the I2S seam");
+    check(memcmp(g_seam_buf, src, sizeof(src)) == 0,
+          "play: what crossed the seam is the input, untouched");
+    check_eq((int)g_bytes_written, (int)(N * sizeof(int16_t)),
+             "play: the byte count is unchanged by the volume");
+    check_eq(i2c_last_write(0x32), (40 * 183) / 100,
+             "play: the level lives in 0x32 (40 % -> 73), not in the samples");
+
+    int16_t s = 12345;
+    check(rig_apply_volume(&s, 1) == HAL_ERR_DEV,
+          "apply_volume: there is no software scaling step on the ES8311 backend");
+    check_eq(s, 12345, "apply_volume: the buffer is left exactly as passed");
+
+    check(rig_deinit() == HAL_OK, "play: the rig output tears down");
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN, "play: channel down again");
+}
+
+/* Output lifecycle on the rig: output_start IS the bring-up sequence (it has
+   no separate copy), and output_stop is the reverse order hardware.md 2.3
+   gives -- mute the DAC, drive the amp enable HIGH, stop I2S. Asserted off the
+   seam log (w = the mute write, A = gate HIGH, D = channel disable, X =
+   channel delete). */
+static void test_es8311_output_stop_order(void)
+{
+    reset_doubles();
+    check(rig_output_start() == HAL_OK,
+          "start: rig_output_start() succeeds (it is the Init sequence)");
+    check_eq(g_gpio_level, 0, "start: the amplifier was enabled (ACTIVE LOW) by the start");
+
+    /* Measure only what the stop does. */
+    reset_doubles();
+
+    check(rig_output_stop() == HAL_OK, "stop: rig_output_stop() returns HAL_OK");
+
+    check_eq(i2c_last_write(0x31), 0x60, "stop: the DAC is muted (0x31 mute bits)");
+    check_eq(g_gpio_pin, RIG_AMP_EN_PIN, "stop: on the amp enable pin");
+    check_eq(g_gpio_level, 1, "stop: the amp gate is left HIGH (shutdown)");
+    check_eq(g_chan_deleted, 1, "stop: the TX channel was released");
+    check_eq(g_i2c_n, 1, "stop: exactly one register write (the mute), nothing else");
+
+    {
+        int mute_at = seq_first('w');   /* the mute write            */
+        int amp_at  = seq_first('A');   /* gate driven HIGH          */
+        int dis_at  = seq_first('D');   /* i2s_channel_disable       */
+        int del_at  = seq_first('X');   /* i2s_del_channel           */
+        check(mute_at >= 0 && amp_at >= 0 && mute_at < amp_at,
+              "stop: the DAC mute precedes driving the amp gate HIGH");
+        check(amp_at >= 0 && del_at >= 0 && amp_at < del_at,
+              "stop: the amp is shut down BEFORE the I2S channel is freed");
+        check(dis_at >= 0 && del_at >= 0 && dis_at < del_at,
+              "stop: the clocks stop before the channel handle is freed");
+    }
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN, "stop: channel down afterwards");
+}
+
+/* An idle stop -- nothing was ever started -- must not touch the codec or the
+   amplifier gate: it reports success for "there is nothing to stop" (the same
+   contract hal_audio_i2s_stop() has), and the seam sees no call at all. */
+static void test_es8311_idle_stop_touches_nothing(void)
+{
+    reset_doubles();
+    check(hal_audio_i2s_state() == HAL_AUDIO_I2S_DOWN,
+          "idle stop: the shared channel is down to begin with");
+    check(rig_output_stop() == HAL_OK,
+          "idle stop: nothing to stop is HAL_OK, not an error");
+    check_eq(g_i2c_writes, 0, "idle stop: no register write (the codec is not touched)");
+    check_eq(g_gpio_set, 0, "idle stop: the amp gate is not driven");
+    check_eq(g_seq_n, 0, "idle stop: the whole seam saw nothing at all");
+}
 
 /* ---- the selector, on the one board it was built for ---------------------
  * hal_audio_get_ops() on V4 must resolve to the MAX98357A table. Two things are
@@ -933,10 +1333,13 @@ static void test_helper_takes_the_callers_mclk(void)
         .ws_pin         = 6,
         .dout_pin       = 7,
         .sample_rate_hz = 48000,
+        .mclk_multiple  = I2S_MCLK_MULTIPLE_512,
     };
     check(hal_audio_i2s_start(&cfg) == HAL_OK,
           "helper: hal_audio_i2s_start() with mclk_pin = 4 returns HAL_OK");
     check_eq(g_got_mclk, 4, "helper: the seam saw mclk = 4, not I2S_GPIO_UNUSED");
+    check_eq(g_got_mclk_multiple, 512,
+             "helper: the seam saw the caller's mclk_multiple (512), not the default 256");
     check_eq(g_got_bclk, 5, "helper: the seam saw the caller's bclk (5)");
     check_eq(g_got_ws,   6, "helper: the seam saw the caller's ws (6)");
     check_eq(g_got_dout, 7, "helper: the seam saw the caller's dout (7)");
@@ -953,9 +1356,10 @@ static void test_helper_takes_the_callers_mclk(void)
 
 int main(void)
 {
-    printf("=== audio HAL (MAX98357A volume, 15 dB, NONE backend, selector, "
+    printf("=== audio HAL (MAX98357A volume, 15 dB, ES8311 backend, selector, "
            "output order, I2S helper) ===\n");
 
+    /* V4 (MAX98357A): software volume below a board-derived ceiling */
     test_ceiling_matches_design();
     test_init_arms_the_ceiling();
     test_percent_mapping();
@@ -972,8 +1376,16 @@ int main(void)
     test_output_start_amp_before_clocks();
     test_output_stop_amp_before_channel();
     test_gain15_ceiling();
-    test_none_backend_verbs_are_honest_failures();
     test_v4_selector_dispatches_to_the_driver();  /* leaves the channel down */
+
+    /* rig (ES8311 codec + FM8002E): hardware volume, register init, probe */
+    test_es8311_probe_runs_first_and_refuses_on_mismatch();  /* leaves it down */
+    test_es8311_init_writes_the_derived_registers();         /* leaves it down */
+    test_es8311_volume_mapping();                            /* leaves it down */
+    test_es8311_play_leaves_the_samples_untouched();         /* leaves it down */
+    test_es8311_output_stop_order();                         /* leaves it down */
+    test_es8311_idle_stop_touches_nothing();                 /* leaves it down */
+
     test_helper_takes_the_callers_mclk();   /* leaves the shared channel down */
 
     printf("\n%s (%d checks, %d failure(s))\n",

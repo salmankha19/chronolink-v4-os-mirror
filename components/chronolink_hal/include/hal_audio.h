@@ -19,7 +19,7 @@ extern "C" {
  *
  * A board has exactly one audio backend. The board header picks it with
  * PDL_AUDIO_BACKEND_* (pdl_pins_v4.h: PDL_AUDIO_BACKEND_MAX98357A;
- * pdl_pins_es3c40p.h: PDL_AUDIO_BACKEND_NONE) and hal_audio_selector.c refuses
+ * pdl_pins_es3c40p.h: PDL_AUDIO_BACKEND_ES8311) and hal_audio_selector.c refuses
  * a build that selects zero or two of them. hal_audio_get_ops() returns the
  * table for the backend this image was built with: a constant address, valid
  * before any Init, never NULL -- so a caller (the HIL adapter audio_api.c)
@@ -47,8 +47,11 @@ extern "C" {
  *
  * The backend tables themselves are selector-internal: they are declared in
  * hal_audio_selector.c and nowhere else. Nothing outside chronolink_hal names
- * one, and a board with no output path (PDL_AUDIO_BACKEND_NONE) supplies the
- * honest stub table from hal_audio_none.c instead. */
+ * one: the MAX98357A backend lives in hal_audio_max98357a.c (V4) and the ES8311
+ * codec + FM8002E backend in hal_audio_es8311.c (the ES3C40P rig). There is no
+ * generic "no audio" backend -- the honest stub the rig used to select
+ * (hal_audio_none.c, PDL_AUDIO_BACKEND_NONE) was deleted on 2026-12-24 with the
+ * ES8311 backend, because no board selected it any more. */
 typedef struct {
     const char *name;                          /* "MAX98357A", "NONE", ...    */
     hal_status_t (*output_start)(void);        /* HAL_Audio_OutputStart       */
@@ -124,14 +127,16 @@ hal_status_t HAL_Audio_Stop(void);
    Return contract:
      HAL_OK       the multiplier is stored; applies from the next
                   HAL_Audio_Play() call.
-     HAL_ERR_DEV  this backend has no volume path -- no amplifier strap to
-                  derive a ceiling from (PDL_PIN_AUDIO_SD_MODE < 0 under the
-                  MAX98357A backend, or a board selecting
-                  PDL_AUDIO_BACKEND_NONE). Nothing was stored -- an honest
-                  failure, never a silent no-op HAL_OK. On such a build
-                  HAL_Audio_Play() then REFUSES (the volume step cannot run, so
-                  no sample is written); it does not fall back to unattenuated
-                  playback. */
+     HAL_ERR_DEV  this backend has no volume path, or the volume write failed:
+                  no amplifier strap to derive a ceiling from
+                  (PDL_PIN_AUDIO_SD_MODE < 0 under the MAX98357A backend), or --
+                  on the ES8311 backend -- the I2C write of DAC register 0x32
+                  was refused (nothing is stored and nothing is retried: the
+                  codec is left at the level it already had). Nothing was
+                  stored -- an honest failure, never a silent no-op HAL_OK. On
+                  a MAX98357A build with no strap HAL_Audio_Play() then REFUSES
+                  (the volume step cannot run, so no sample is written); it
+                  does not fall back to unattenuated playback. */
 hal_status_t HAL_Audio_SetVolume(uint8_t vol);
 
 /* Apply the current software volume to a mono 16-bit PCM buffer IN PLACE.
@@ -156,12 +161,13 @@ hal_status_t HAL_Audio_SetVolume(uint8_t vol);
  *   HAL_OK       buffer scaled in place with the multiplier stored by the last
  *                HAL_Audio_SetVolume() (AUDIO_VOLUME_MAX_Q15 after
  *                HAL_Audio_Init(), i.e. volume 100).
- *   HAL_ERR_DEV  no volume path on this backend (PDL_PIN_AUDIO_SD_MODE < 0, or
- *                a board that selects PDL_AUDIO_BACKEND_NONE) or
- *                pcm == NULL. The buffer is left EXACTLY as passed, and
- *                HAL_Audio_Play() -- the only caller in the driver -- returns
- *                this status WITHOUT writing, so no sample reaches the amplifier
- *                at a level nobody chose.
+ *   HAL_ERR_DEV  no software scaling step on this backend (PDL_PIN_AUDIO_SD_MODE
+ *                < 0 on a MAX98357A build, or the ES8311 backend, whose volume
+ *                is the codec's DAC register and which never scales) or
+ *                pcm == NULL. The buffer is left EXACTLY as passed. On a
+ *                MAX98357A build with no strap HAL_Audio_Play() -- the only
+ *                caller in the driver -- returns this status WITHOUT writing, so
+ *                no sample reaches the amplifier at a level nobody chose.
  *
  * Task context only, and only from the task that owns the playback: the
  * multiplier is plain driver state, not atomic. */
@@ -283,9 +289,15 @@ hal_status_t HAL_Audio_AmpSetEnabled(bool en);
  *                    under firmware control (PDL_PIN_AUDIO_SD_MODE sentinel
  *                    < 0): firmware cannot know whether the part is in
  *                    shutdown, so it refuses rather than play into a silent
- *                    amplifier. A board with no amplifier at all selects
- *                    PDL_AUDIO_BACKEND_NONE, whose output_start() is the
- *                    honest stub in hal_audio_none.c.
+ *                    amplifier.
+ *                  - (ES8311 backend, the ES3C40P rig) the codec did not answer
+ *                    its chip-id probe (0xFD/0xFE) or a register write was
+ *                    refused: the I2S channel is stopped again and the FM8002E
+ *                    gate was never enabled. <br>
+ *                  The same shaped contract holds for the ES8311 backend's
+ *                  bring-up: I2S + MCLK -> probe -> register init -> DAC unmute
+ *                  -> amp enable LOW -> T_D wait (>= 100 ms), and the teardown
+ *                  in reverse (mute, amp HIGH, I2S off).
  *   HAL_ERR_INIT I2S could not be brought up. The amplifier, if this driver
  *                enabled it, has already been released by the call.
  *

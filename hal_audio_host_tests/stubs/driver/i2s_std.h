@@ -40,6 +40,18 @@ typedef enum {
     I2S_SLOT_MODE_STEREO = 2,
 } i2s_slot_mode_t;
 
+/* The MCLK / LRCLK ratios ESP-IDF names. Only the names the audio HAL uses are
+   here: 256 is the default I2S_STD_CLK_DEFAULT_CONFIG fills in and the ratio
+   the ES8311's clock-manager values are derived for, 512 is used by one direct
+   helper check to prove hal_audio_i2s_cfg_t.mclk_multiple reaches the seam. */
+typedef enum {
+    I2S_MCLK_MULTIPLE_128  = 128,
+    I2S_MCLK_MULTIPLE_256  = 256,
+    I2S_MCLK_MULTIPLE_384  = 384,
+    I2S_MCLK_MULTIPLE_512  = 512,
+    I2S_MCLK_MULTIPLE_1024 = 1024,
+} i2s_mclk_multiple_t;
+
 typedef struct {
     i2s_port_t id;
     i2s_role_t role;
@@ -55,10 +67,13 @@ typedef struct {
 
 typedef struct {
     uint32_t sample_rate_hz;
+    int      mclk_multiple;   /* an i2s_mclk_multiple_t value; the double
+                                 records it so the ES8311's 256 x fs
+                                 dependency is visible at the seam */
 } i2s_std_clk_config_t;
 
 #define I2S_STD_CLK_DEFAULT_CONFIG(rate) \
-    { .sample_rate_hz = (uint32_t)(rate) }
+    { .sample_rate_hz = (uint32_t)(rate), .mclk_multiple = I2S_MCLK_MULTIPLE_256 }
 
 typedef struct {
     i2s_data_bit_width_t bit_width;

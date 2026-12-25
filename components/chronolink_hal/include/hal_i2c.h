@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include "hal.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 hal_status_t HAL_I2C_Init(void);
 
 hal_status_t HAL_I2C_Read(uint8_t dev_addr,
@@ -32,5 +36,9 @@ hal_status_t HAL_I2C_TransmitReceive(uint8_t dev_addr,
                                       uint16_t tx_len,
                                       uint8_t *rx_buf,
                                       uint16_t rx_len);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

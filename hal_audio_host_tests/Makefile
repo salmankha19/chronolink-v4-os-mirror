@@ -2,13 +2,14 @@
 #
 #   make test    the REAL components/chronolink_hal/src/hal_audio_max98357a.c,
 #                compiled THREE times (12 dB, 15 dB, and SD_MODE strapped to
-#                -1; all three -DBOARD_V4) plus the rig's hal_audio_none.c
-#                once, plus the board-agnostic I2S plumbing the
-#                driver calls (components/chronolink_hal/src/hal_audio_i2s.c,
-#                compiled ONCE -- it includes no board header, so every driver
-#                copy that uses it shares it, exactly as the firmware does) and
-#                the ONE selector object (hal_audio_selector.c, -DBOARD_V4),
-#                linked against the doubles in test_volume.cpp:
+#                -1; all three -DBOARD_V4) plus the rig's real
+#                hal_audio_es8311.c once (-DBOARD_ES3C40P_RIG), plus the
+#                board-agnostic I2S plumbing the drivers call
+#                (components/chronolink_hal/src/hal_audio_i2s.c, compiled ONCE
+#                -- it includes no board header, so every driver copy that uses
+#                it shares it, exactly as the firmware does) and the ONE
+#                selector object (hal_audio_selector.c, -DBOARD_V4), linked
+#                against the doubles in test_volume.cpp:
 #                  - 12 dB JP1 strap (-DBOARD_V4, the shipped V4 default): the
 #                    ceiling is 19074 (-4.7 dBFS), Init re-arms it, 0 % is
 #                    exactly zero, 50 % is half the ceiling, 100 % is the
@@ -25,10 +26,18 @@
 #                    and play() REFUSES a valid buffer, byte-identical, with
 #                    nothing reaching the I2S seam. This copy is never
 #                    initialised -- hal_audio_i2s.c is one shared channel.
-#                  - the ES3C40P rig's NONE backend (-DBOARD_ES3C40P_RIG,
-#                    driver_rig.c includes hal_audio_none.c): every verb is an
-#                    honest HAL_ERR_DEV, the PCM buffer is byte-identical
-#                    afterwards, and no SD_MODE pin is ever configured or driven
+#                  - the ES3C40P rig's ES8311 backend (-DBOARD_ES3C40P_RIG,
+#                    driver_rig.c includes hal_audio_es8311.c): the I2C seam
+#                    (HAL_I2C_Write / HAL_I2C_Read doubles) captures every
+#                    register write at 0x18, so the suite checks the values the
+#                    codec would receive (0x09 = 0x0C, 0x34 DRC_EN = 0, 0x32 =
+#                    0xB7 ceiling, the clock-manager block 0x01-0x08), that the
+#                    chip-id probe reads 0xFD/0xFE BEFORE any write and refuses
+#                    a mismatch, that the DAC is unmuted before the FM8002E gate
+#                    is driven LOW and that the T_D wait (>= 100 ms) follows it,
+#                    that play() passes the samples through untouched (the
+#                    opposite of the V4 path), the percent -> 0x32 mapping, and
+#                    the stop order (mute, gate HIGH, channel released).
 #   and, for the dispatch layer: hal_audio_get_ops() on V4 resolves to a
 #   non-NULL table named MAX98357A whose entries ARE the public HAL symbols
 #   (pointer identity, no thunks) and whose dispatch agrees with a direct HAL
@@ -111,7 +120,7 @@ $(OUT)/hal_audio_i2s.o: $(HAL)/src/hal_audio_i2s.c | $(OUT); $(CC) $(CFLAGS) -MM
 # MAX98357A table in this binary and the dispatch test has something to call.
 # There is deliberately NO second selector object for the rig -- two would both
 # define hal_audio_get_ops and fail to link. The rig's backend is therefore
-# driven through its table directly (hal_audio_none_ops in driver_rig.c).
+# driven directly (rig_HAL_Audio_* / rig_hal_audio_es8311_ops in driver_rig.c).
 $(OUT)/hal_audio_selector.o: $(HAL)/src/hal_audio_selector.c | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_v4_gain15.o: driver_v4_gain15.c volume_probe.h stubs/gain15/gain_override_15db.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(GAIN15_FLAGS) -MMD -MP -c $< -o $@
 $(OUT)/driver_v4_nosd.o: driver_v4_nosd.c volume_probe.h stubs/nosd/nosd_override.h | $(OUT); $(CC) $(CFLAGS) $(BOARD_FLAGS) $(NOSD_FLAGS) -MMD -MP -c $< -o $@

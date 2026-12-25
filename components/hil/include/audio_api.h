@@ -47,11 +47,14 @@ bool audio_play_mp3(const char *filepath);
    play(), and an ES8311 will use its hardware volume register).
 
    Returns false when this board has no volume path at all: no amplifier strap
-   to derive a ceiling from, or a board that selects PDL_AUDIO_BACKEND_NONE.
-   "No volume" is a capability fact, not a fault, and it is NOT a licence to
-   play: audio_play_pcm() then refuses as well (see above), so a board with an
-   amplifier but no ceiling produces no adhan instead of a 4.7 dB-over-rail
-   one. svc_audio logs this once per playback at DEBUG. */
+   to derive a ceiling from (a MAX98357A build whose SD_MODE is strapped to
+   VDD), or the codec's register write failed (the ES3C40P rig's ES8311, whose
+   volume IS the DAC register 0x32 -- 0 % = the 0x31 mute bits, 100 % = the
+   PROVISIONAL -4.0 dB ceiling 0xB7). "No volume" is a capability fact, not a
+   fault, and it is NOT a licence to play: audio_play_pcm() then refuses as
+   well (see above), so a board with an amplifier but no ceiling produces no
+   adhan instead of a 4.7 dB-over-rail one. svc_audio logs this once per
+   playback at DEBUG. */
 bool audio_set_volume(uint8_t percent_0_100);
 
 /* Output bring-up and teardown ORDER. MAX98357A tON is 7-7.5 ms (datasheet EC
@@ -71,16 +74,19 @@ bool audio_set_volume(uint8_t percent_0_100);
 
    Both are backend verbs: the adapter calls hal_audio_get_ops()->output_start()
    / ->output_stop() (hal_audio.h), so the board header's PDL_AUDIO_BACKEND_*
-   decides what runs and the caller needs no #if. Since 2026-12-23 the ES3C40P
-   rig selects PDL_AUDIO_BACKEND_NONE, whose two verbs are honest HAL_ERR_DEV
-   stubs (one WARN on the start) -- nothing started, I2S untouched.
+   decides what runs and the caller needs no #if. Since 2026-12-24 the ES3C40P
+   rig selects PDL_AUDIO_BACKEND_ES8311: its output_start brings up I2S + MCLK,
+   probes the codec (0xFD/0xFE), writes the register table, unmutes the DAC,
+   drives the FM8002E gate LOW and waits T_D (>= 100 ms); its output_stop is
+   the reverse (mute, gate HIGH, I2S off, then the channel released).
 
    audio_output_start() returns false when the output could not be started:
    the amplifier could not be enabled (nothing was started), I2S could not come
    up (the driver has already released the amplifier), the backend was built
    without a firmware-controlled SD_MODE (the driver refuses rather than play
-   into a part it cannot verify), or the board selects PDL_AUDIO_BACKEND_NONE
-   (no output path at all).
+   into a part it cannot verify), or -- on the rig -- the codec did not answer
+   its chip-id probe or a register write failed (the channel is stopped again
+   and the gate was never enabled).
 
    audio_output_stop() returns false when either step reported a failure (the
    amplifier release is the status returned when both did); both steps always

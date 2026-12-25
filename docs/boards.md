@@ -86,17 +86,20 @@ flag with `build_unflags = -D BOARD_V4` (see "Per-board configuration").
 | Board | Flag | PlatformIO envs | Status | Key differences |
 |-------|------|-----------------|--------|-----------------|
 | ChronoLink V4 | `BOARD_V4` | `single_mcu`, `single_mcu_test` (`platformio.ini`); `single_mcu_debug` (dev-only, `platformio.local.ini`) | Production | MAX98357A I2S amplifier, SD_MODE firmware-owned (GPIO2); DS3231SN RTC + SHT4x + VEML7700 fitted (`PDL_HAS_RTC_DS3231M` / `_SENSOR_SHT4X` / `_SENSOR_VEML7700` = 1); TFT RST GPIO16, BL GPIO8; SD CS GPIO9 (no driver); I2C 17/18; WS2812B GPIO1; touch RST/INT 3/5; RTC INT GPIO6 |
-| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, panel confirmed on the glass since 2026-12-16 and again 2026-12-18 (LVGL bench label, LVGL migration P1 rig gate); panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`); display frame resolved to 480x320 landscape from the board header (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`, 2026-12-16), second bench pass passed 2026-12-16 (full glass, UI reflowed, upright at the rig row `0xE8`) | ES8311 codec + FM8002E amplifier in series (no driver; amp gate `-1`, not firmware-owned); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1`; **display mounted landscape** (`PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, display frame 480x320, landscape MADCTL row `0xE8`) |
+| ES3C40P Rig | `BOARD_ES3C40P_RIG` | `single_mcu_rig`, `single_mcu_rig_test` (`platformio.ini`); `single_mcu_rig_debug` (dev-only, `platformio.local.ini`) | Bring-up; pin map populated 2026-12-14 from ES3C40P spec §4.2 / IO-allocation worksheet / `board_connections`; builds, panel confirmed on the glass since 2026-12-16 and again 2026-12-18 (LVGL bench label, LVGL migration P1 rig gate); panel init fixed 2026-12-16 (CSCON unlock, `BOARD_ES3C40P_RIG` branch of `st7796s_run_init_sequence()`); display frame resolved to 480x320 landscape from the board header (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`, 2026-12-16), second bench pass passed 2026-12-16 (full glass, UI reflowed, upright at the rig row `0xE8`) | ES8311 codec + FM8002E amplifier in series, driven by `hal_audio_es8311.c` since 2026-12-24 (`PDL_AUDIO_BACKEND_ES8311`; MCLK GPIO4, amp gate `PDL_PIN_AUDIO_AMP_EN` GPIO1 ACTIVE LOW); no RTC/sensors fitted (all four `PDL_HAS_*` = 0); TFT DC 46 / BL 45 (strapping pins), RST `-1` (tied to CHIP_PU -> SWRESET); SD CS `-1` (SDIO, stage 2); I2C 15/16; WS2812B GPIO42; touch RST/INT 18/17; RTC INT `-1`; **display mounted landscape** (`PDL_DISPLAY_ORIENTATION_LANDSCAPE 1`, display frame 480x320, landscape MADCTL row `0xE8`) |
 
 Rig pin map (see `pdl_pins_es3c40p.h` for the WHY comments): SPI2 IOMUX
 SCLK/MOSI/MISO/CS `12/11/13/10`, TFT DC `46`, backlight `45`, TFT RST `-1`
 (panel RESET tied to CHIP_PU -- the driver uses SWRESET), SD CS `-1`, I2C
 SCL/SDA `15/16` (the XTAL_32K_P/N pads, no 32 kHz crystal fitted), I2S
-BCLK/WS/DOUT `5/7/6` into the **ES8311** codec (I2C `0x18`, MIC ADC in) whose
-analog output feeds the **FM8002E** amplifier (two chips in series, both
-fitted), amplifier gate `-1` (FM8002E `/SHUTDOWN` on GPIO1, active low, R26
-pull-up, is not firmware-owned), WS2812B DIN `42`, touch RST/INT `18/17`,
-status LED `-1`, RTC INT `-1`, safe-mode button `0` (BOOT key on GPIO0).
+MCLK/BCLK/WS/DOUT `4/5/7/6` into the **ES8311** codec (I2C `0x18`, MIC ADC in)
+whose analog output feeds the **FM8002E** amplifier (two chips in series, both
+fitted; driver `hal_audio_es8311.c`, `PDL_AUDIO_BACKEND_ES8311`), amplifier gate
+`PDL_PIN_AUDIO_AMP_EN` on GPIO1 (**ACTIVE LOW** -- LOW enables, HIGH is
+shutdown, R26 pull-up holds it off at boot; `PDL_PIN_AUDIO_SD_MODE` stays the
+`-1` sentinel because that is the MAX98357A's active-HIGH pin), WS2812B DIN
+`42`, touch RST/INT `18/17`, status LED `-1`, RTC INT `-1`, safe-mode button
+`0` (BOOT key on GPIO0).
 Rig `PDL_HAS_*` are all 0: the RTC/sensor breakout is not fitted.
 
 Display mounting on the rig is **landscape**: the board header sets
@@ -201,7 +204,9 @@ the same non-reconfigure behaviour as editing `REQUIRES` (see the build
 gotchas in `.clinerules`): the root `CMakeLists.txt` mtime is the only trigger
 PlatformIO checks. Applies to the audio-backend work:
 `feat/audio-ops-vtable` added **two** sources (`hal_audio_selector.c`,
-`hal_audio_none.c`), and the ES8311 PR will add one.
+`hal_audio_none.c`), `feat/audio-es8311-backend` added one
+(`hal_audio_es8311.c`) and deleted `hal_audio_none.c` -- bump the root
+`CMakeLists.txt` mtime (or delete `.pio/build/`) after a source-list change.
 
 ## How to Add a New Board (Step-by-Step)
 
@@ -233,8 +238,8 @@ through `pdl_pins.h`; do not re-define it here.
 /* Audio backend: EXACTLY ONE of the PDL_AUDIO_BACKEND_* macros, the one the
    board's amplifier / codec has a driver for. hal_audio_selector.c #errors on
    zero or two, so never define the other as 0 (defined() would count it).
-   PDL_AUDIO_BACKEND_MAX98357A (V4) or PDL_AUDIO_BACKEND_NONE (no driver yet). */
-#define PDL_AUDIO_BACKEND_NONE   1
+   PDL_AUDIO_BACKEND_MAX98357A (V4) or PDL_AUDIO_BACKEND_ES8311 (the rig). */
+#define PDL_AUDIO_BACKEND_ES8311   1
 
 /* Pin definitions (from the board schematic). -1 = function not present. */
 #define PDL_PIN_SPI_SCLK        <GPIO>
@@ -418,7 +423,7 @@ the GPIO reset pulse and issues `SWRESET` when `PDL_PIN_DISPLAY_RST < 0`.
 
 Which audio backend a board links is itself a board-header fact since
 2026-12-23: exactly one `PDL_AUDIO_BACKEND_*` (`PDL_AUDIO_BACKEND_MAX98357A` on
-V4, `PDL_AUDIO_BACKEND_NONE` on the rig), checked by `hal_audio_selector.c`'s
+V4, `PDL_AUDIO_BACKEND_ES8311` on the rig), checked by `hal_audio_selector.c`'s
 `#error` and handed to the HIL through `hal_audio_get_ops()` -- see
 [hal.md](hal.md) "Audio backend selection".
 
@@ -483,7 +488,7 @@ each item:
 
 | Item | State today | What unblocks it |
 |------|-------------|------------------|
-| **ES8311 audio codec** (and the FM8002E amplifier behind it) | No driver for either chip. The rig routes I2S BCLK/WS/DOUT `5/7/6` into the ES8311 (I2C `0x18`, MIC ADC in); the codec's analog output feeds the FM8002E, not the ESP32. `PDL_PIN_AUDIO_SD_MODE = -1` because the FM8002E `/SHUTDOWN` (GPIO1, active low) is not firmware-owned, so `HAL_Audio_AmpSetEnabled()` returns `HAL_ERR_DEV`. Because neither chip has a driver, the rig selects `PDL_AUDIO_BACKEND_NONE` (`hal_audio_none.c`: every verb `HAL_ERR_DEV`, one WARN on `output_start()`) and the `PDL_AUDIO_BACKEND_MAX98357A` driver is V4-only. Bring-up stage 4 is V4 only | An ES8311 HAL driver plus its `hal_audio_ops_t` table, one `#elif` in `hal_audio_selector.c`, and `PDL_AUDIO_BACKEND_ES8311` in `pdl_pins_es3c40p.h` replacing `PDL_AUDIO_BACKEND_NONE`; plus a board-header capability/pin decision for the amp gate -- do not put a GPIO in `PDL_PIN_AUDIO_SD_MODE` without a bench check of the active-low polarity |
+| **ES8311 audio codec** (and the FM8002E amplifier behind it) | **Driver landed 2026-12-24** (`hal_audio_es8311.c`, `PDL_AUDIO_BACKEND_ES8311`): I2S MCLK/BCLK/WS/DOUT `4/5/7/6` into the ES8311 (I2C `0x18`, MIC ADC in, **unused** -- playback only); the codec's analog output feeds the FM8002E (`PDL_PIN_AUDIO_AMP_EN` = GPIO1, ACTIVE LOW, driven by the driver); the codec's DAC register `0x32` is the hardware volume (0 % = `0x31` mute bits, 100 % = the PROVISIONAL -4.0 dB ceiling `0xB7`). `PDL_PIN_AUDIO_SD_MODE` stays `-1` (the MAX98357A's active-HIGH pin) and the V4 MAX98357A driver is V4-only | Bench confirmation of the first sound, the -4.0 dB ceiling against a scope, and the two open items it rests on (U6 marking SC8002B vs FM8002E, JP3 impedance); the ES8311 capture path (MIC ADC) is not implemented -- playback only |
 | **SDIO support** | The rig's microSD slot is wired to SDMMC in 4-bit mode; `PDL_PIN_SD_CS = -1` and no SD driver exists. `/storage` is the internal FATFS partition on both boards; the V4 pin map owns SD CS GPIO9 only as an allocation with no driver | An SD/MMC driver and board-header pins for that slot (stage 2) |
 | **RTC / sensor breakout** | Not fitted on the rig: all four `PDL_HAS_*` = 0, `PDL_PIN_RTC_INT = -1`. The RTC driver still probes `0x68` and soft-fails; the sensor drivers are not registered while their flags are 0 | Wire the breakout to I2C 15/16 and flip the relevant `PDL_HAS_*` flags to 1 in `pdl_pins_es3c40p.h` (a board-header edit, not Kconfig). If the RTC interrupt line is wired, give `PDL_PIN_RTC_INT` a real GPIO and update its golden assert |
 | **Display backend unification** | The panel is still selected at build time by the Kconfig display-backend choice (`CHRONOLINK_HAL_DISPLAY_BACKEND_*`, `components/chronolink_hal/Kconfig`), not by a board header; `PDL_HAS_DISPLAY_ST7796` / `_MAX7219` were deleted as zero-consumer flags. Moving backend selection into the board headers is deferred | A later change that makes the panel a board fact without adding a second switch beside the Kconfig choice |

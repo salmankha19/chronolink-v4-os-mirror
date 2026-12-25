@@ -19,7 +19,7 @@ set(CHRONOLINK_HAL_SRCS
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_audio_i2s.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_audio_selector.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_audio_max98357a.c"
-    "${CMAKE_CURRENT_LIST_DIR}/src/hal_audio_none.c"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hal_audio_es8311.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/hal_ws2812b.c"
     "${CMAKE_CURRENT_LIST_DIR}/src/pdl_board_esp32.c"
 )

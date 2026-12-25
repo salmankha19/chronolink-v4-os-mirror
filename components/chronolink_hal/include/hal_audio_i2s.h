@@ -66,6 +66,18 @@ typedef struct {
     int      ws_pin;          /* I2S word select (WS / LRCLK)                 */
     int      dout_pin;        /* I2S data out    (DOUT -> amplifier input)    */
     uint32_t sample_rate_hz;  /* LRCLK rate; the CHIP decides what is legal   */
+    /* MCLK / LRCLK ratio as an ESP-IDF i2s_mclk_multiple_t value (256 =
+       I2S_MCLK_MULTIPLE_256, 384, 512, ...), or 0 for "whatever
+       I2S_STD_CLK_DEFAULT_CONFIG gives" (256 today). Added 2026-12-24 for the
+       ES8311: that codec DIVIDES MCLK in its clock manager and its register
+       values (0x01-0x08) are derived for one exact ratio, so the ratio is a
+       fact the chip driver must state rather than one the plumbing may assume
+       -- the same reason mclk_pin is a field. I2S_STD_CLK_DEFAULT_CONFIG could
+       only ever express 256, implicitly; a caller asking for anything else had
+       no way to say so. The MAX98357A backend still passes 256 explicitly (it
+       derives its clock from BCLK and has no MCLK pin at all), so both boards
+       now name the value they depend on. */
+    uint32_t mclk_multiple;   /* I2S_MCLK_MULTIPLE_256, or 0 = helper default */
 } hal_audio_i2s_cfg_t;
 
 /* State of the one TX channel. The chip driver needs both facts the two

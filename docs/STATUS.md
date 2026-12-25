@@ -4446,6 +4446,81 @@ same rounding, the same samples written to I2S.
   Human to run `pio run -e single_mcu` / `pio run -e single_mcu_rig` (or accept
   the host suite as sufficient for a comment change).
 
+### ES8311 codec + FM8002E backend: the rig's NONE backend is replaced (2026-12-24, branch `feat/audio-es8311-backend`)
+
+- **First sound on the rig.** New `components/chronolink_hal/src/hal_audio_es8311.c`
+  (behind `#if defined(PDL_AUDIO_BACKEND_ES8311)`), the four-verb table
+  `hal_audio_es8311_ops` (`.name = "ES8311"`), selected by
+  `hal_audio_selector.c` (`PDL_AUDIO_BACKEND_MAX98357A` + `PDL_AUDIO_BACKEND_ES8311`
+  is now the pair it counts; both the rig's old `PDL_AUDIO_BACKEND_NONE` term and
+  `hal_audio_none.c` are **deleted** -- no board selected it, so the selector,
+  `chronolink_hal/CMakeLists.txt`, the host suite, `volume_probe.h` and the CI
+  path list stopped carrying it).
+- **Contract split, deliberately asymmetric.** `set_volume` writes the ES8311's
+  DAC register `0x32` over I2C (hardware volume: 0 % = the `0x31` mute bits,
+  1..100 % = `floor(pct * 183 / 100)`, 100 % = the PROVISIONAL -4.0 dB ceiling
+  `0xB7`, floored not rounded), and `play()` passes the samples to
+  `hal_audio_i2s_write()` **untouched** -- no scaling, the opposite of the
+  MAX98357A path and correct for this part. `HAL_Audio_ApplyVolume()` is kept
+  public and answers `HAL_ERR_DEV` ("no software scaling step here").
+- **Bring-up order (hardware.md 2.3).** I2S + MCLK -> liveness probe (`0xFD`
+  = `0x83`, `0xFE` = `0x11`; mismatch = `HAL_ERR_DEV`, no register written, the
+  channel is released) -> register init -> unmute DAC (`0x31` = `0x00`) ->
+  amp enable **LOW** (GPIO1, ACTIVE LOW) -> wait `T_D` (120 ms; >= 100 ms
+  required). `HAL_Audio_OutputStart()` **is** `HAL_Audio_Init()`; teardown
+  (`OutputStop` = `Deinit`) is mute `0x31` = `0x60`, amp HIGH, stop I2S. An idle
+  teardown touches neither the codec nor the gate.
+- **The two traps, asserted and commented in the driver:** `0x09 SDP_IN = 0x0C`
+  (16-bit, I2S, left, unmuted -- the default 24-bit misreads every frame while
+  I2C still ACKs) and `0x34` DRC_EN (bit 7) **= 0** (or `0x32` stops being a
+  volume); both have `PDL_STATIC_ASSERT`s that pin the field values.
+- **Clock manager 0x01-0x08 derived for MCLK = 256 x 44 100 = 11 289 600 Hz**
+  in a comment block: `0x01` = `0x3F` (MCLK pin, all branches on), `0x02` = `0x00`
+  (DIV_PRE 1, MULT x1), `0x03`/`0x04` = `0x10` (OSR, valid at the 256 x fs ratio),
+  `0x05` = `0x00` (ADC/DAC div 1), `0x06` = `0x03` (BCLK_INV 0, DIV_BCLK 4-1;
+  inert -- the codec is an I2S slave, `MSC` = 0 in `0x00`), `0x07` = `0x00` /
+  `0x08` = `0xFF` (LRCK divider 256 - 1). **Doc gap found and recorded** in
+  hardware.md 2.3: the analog power-up registers (`0x0B`-`0x14`, `0x37`, `0x45`,
+  the reset bytes) are not stated in that section; they are the ESP-IDF
+  `esp_codec_dev` vendor values (`es8311_open` / `es8311_start`), cited in the
+  driver and marked for bench confirmation.
+- **`hal_audio_i2s_cfg_t` gained `mclk_multiple`** (0 = helper default): the
+  helper could only express 256 implicitly through `I2S_STD_CLK_DEFAULT_CONFIG`,
+  and the ES8311's register values depend on that exact ratio. Both drivers now
+  pass `I2S_MCLK_MULTIPLE_256`; the stub records it at the seam.
+- **Board header (rig):** `PDL_AUDIO_BACKEND_ES8311 1` replaces
+  `PDL_AUDIO_BACKEND_NONE`; `PDL_PIN_I2S_MCLK 4` and `PDL_PIN_AUDIO_AMP_EN 1`
+  (documented ACTIVE LOW) landed with their consumer, plus a golden assert for
+  both. `pdl_board_esp32.c` gains both pins in `s_assigned_pins[]` (duplicate
+  audit) and `validate_output_pin(PDL_PIN_AUDIO_AMP_EN)`; the pin is still
+  driven only by the audio driver (R26 holds the amplifier off at boot).
+- **I2C:** every register access goes through `HAL_I2C_Write()` /
+  `HAL_I2C_Read()` at `0x18`; the driver never calls `HAL_I2C_Init()` (the HAL
+  owns the bus -- DEFERRED_WORK A8; asserted by a call counter in the suite).
+- **Host suite: 138 -> 224 checks** (`hal_audio_host_tests`, `make -C
+  hal_audio_host_tests test`). New I2C seam doubles capture every register write
+  and answer the chip-id reads; new tests: probe-first + mismatch refusal, the
+  derived init table (0x01-0x08, `0x09` = `0x0C`, `0x34` bit 7 = 0, `0x32` =
+  `0xB7`, `0x31` = 0x00, order vs the amp gate and the T_D delay), the percent
+  -> `0x32` mapping (0 % mute, 50 % = 91, 100 % = 0xB7, clamping, failed-write
+  honesty), play-through-untouched, stop order (mute -> gate HIGH -> channel),
+  idle stop touches nothing; `test_init_arms_the_ceiling` and
+  `test_helper_takes_the_callers_mclk` also pin `mclk_multiple` (256, 512).
+  `driver_rig.c` now `#include`s the real `hal_audio_es8311.c` with every public
+  symbol renamed `rig_*`.
+- **Docs:** hardware.md 2.3, boards.md, bringup.md, hal.md, hil.md,
+  Architecture.md, audio-adhan-design.md, ROADMAP.md (follow-up B marked
+  landed), `hal_audio_host_tests/README.md`, `audio_test.c` / `audio_test.h`,
+  `.github/workflows/host-tests.yml` (paths swapped to `hal_audio_es8311.c`, plus
+  `hal_i2c.h`).
+- **Build figures: pending** -- human to run `pio run -e single_mcu_rig` and
+  `pio run -e single_mcu` (a new source file is in the component CMakeLists, so
+  a CMake reconfigure is needed: bump the root `CMakeLists.txt` mtime or delete
+  `.pio/build/`).
+- **Bench (first sound):** probe the codec, confirm the register init, confirm
+  the -4.0 dB PROVISIONAL ceiling against a scope, and settle the two open items
+  it rests on (**U6 marking** SC8002B vs FM8002E, **JP3 impedance**).
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -4981,7 +5056,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_SetVolume` / `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | the rig selects `PDL_AUDIO_BACKEND_NONE`: the MAX98357A driver is V4-only and compiles to nothing there, so the table's `set_volume()` and `play()` are `hal_audio_none.c` stubs returning `HAL_ERR_DEV` and the PCM buffer comes back byte-identical (those two public `HAL_Audio_*` symbols do not exist on a NONE build — since 2026-12-24 `HAL_Audio_ApplyVolume()` has no vtable slot, and since 2026-12-23 the NONE backend exports the table only). On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap, `hal_audio_host_tests`, 138 checks; see the 2026-12-22 audio-HAL entries and the 2026-12-24 volume-into-play entry above) |
+| `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | **retired 2026-12-24**: the rig now selects `PDL_AUDIO_BACKEND_ES8311` (`hal_audio_es8311.c`, see the `feat/audio-es8311-backend` entry above) and `PDL_AUDIO_BACKEND_NONE` / `hal_audio_none.c` are gone. On the rig `HAL_Audio_SetVolume()` is a **real** hardware volume (DAC register `0x32` over I2C: 0 % = the `0x31` mute bits, 100 % = the PROVISIONAL -4.0 dB ceiling `0xB7`), `HAL_Audio_Play()` passes the samples through untouched, and `HAL_Audio_ApplyVolume()` is the honest `HAL_ERR_DEV` "no software scaling step here". On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap). `hal_audio_host_tests`, **224 checks** (was 138); bench confirmation of the first sound is still pending |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |

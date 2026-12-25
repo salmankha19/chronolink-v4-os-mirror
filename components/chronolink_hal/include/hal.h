@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     HAL_OK = 0,
     HAL_ERR_INIT = -1,
@@ -13,5 +17,9 @@ typedef enum {
 
 // Global init
 hal_status_t HAL_Init(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

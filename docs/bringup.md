@@ -133,8 +133,10 @@ The first lines of the boot log after the version banner name the target:
 
 **Why the rig build intentionally omits audio, SD and RTC (stage 1).** The
 omissions are board facts, not missing firmware: the rig's audio chain is an
-ES8311 codec feeding an FM8002E amplifier, neither of which has a driver, and
-the FM8002E `/SHUTDOWN` line is not firmware-owned (`PDL_PIN_AUDIO_SD_MODE = -1`);
+ES8311 codec feeding an FM8002E amplifier -- **driven since 2026-12-24**
+(`hal_audio_es8311.c`, `PDL_AUDIO_BACKEND_ES8311`; the amp gate is
+`PDL_PIN_AUDIO_AMP_EN` = GPIO1, ACTIVE LOW, owned by that driver, while
+`PDL_PIN_AUDIO_SD_MODE` stays `-1` because that is the MAX98357A's pin);
 the microSD slot is wired to SDMMC in 4-bit mode with no SD driver
 (`PDL_PIN_SD_CS = -1`); and the RTC/sensor breakout is not fitted (all four
 `PDL_HAS_*` flags are 0, `PDL_PIN_RTC_INT = -1`). The drivers that need a
@@ -190,9 +192,9 @@ Peripheral map for the V4 PCB vs the rig (copy of `pdl_pins_v4.h` /
 | TFT RST | 16 | `-1` (tied to CHIP_PU — the driver uses SWRESET instead) |
 | SD card CS | 9 (allocated, **no driver**) | `-1` (SDIO 4-bit, stage 2, no driver) |
 | I2C SCL / SDA | 17 / 18 | 15 / 16 (the XTAL_32K_P/N pads) |
-| I2S BCLK / WS / DOUT | 47 / 48 / 21 | 5 / 7 / 6 (into the **ES8311 codec**; no driver) |
-| Audio chain | MAX98357A, I2S + SD_MODE on GPIO2 | ESP32-S3 -I2S-> **ES8311** codec (I2C 0x18, MIC ADC in) -analog-> **FM8002E** amp -> speaker. Two different chips in series, **both** fitted (user manual §3.1 items 16/18, §3.2 items 4/16); neither has a driver |
-| MAX98357A SD_MODE | 2 | `-1` (FM8002E `/SHUTDOWN` on GPIO1, active low, R26 pull-up — not firmware-owned) |
+| I2S MCLK / BCLK / WS / DOUT | (none) / 47 / 48 / 21 | 4 / 5 / 7 / 6 (into the **ES8311 codec**; `hal_audio_es8311.c` since 2026-12-24) |
+| Audio chain | MAX98357A, I2S + SD_MODE on GPIO2 | ESP32-S3 -I2S-> **ES8311** codec (I2C 0x18, MIC ADC in) -analog-> **FM8002E** amp -> speaker. Two different chips in series, **both** fitted (user manual §3.1 items 16/18, §3.2 items 4/16); both driven by `hal_audio_es8311.c` since 2026-12-24 (the FM8002E has no control bus: its `/SHUTDOWN` gate is the one line the driver drives) |
+| MAX98357A SD_MODE | 2 | `-1` sentinel -- the FM8002E gate is `PDL_PIN_AUDIO_AMP_EN` (GPIO1, **ACTIVE LOW**: LOW enables, HIGH is shutdown, R26 pull-up holds it off at boot), driven by the ES8311 driver, not by the MAX98357A driver |
 | WS2812B DIN | 1 (through R26, 100 R) | 42 |
 | Touch RST / INT | 3 / 5 | 18 / 17 |
 | RTC INT | 6 (input, pull-up, no consumer) | `-1` (breakout unfitted) |
@@ -204,7 +206,7 @@ Differences that change the *procedure*, not just the pin numbers:
 | Topic | ChronoLink V4 | ES3C40P rig | Consequence for bring-up |
 |---|---|---|---|
 | Display reset | Dedicated `PDL_PIN_DISPLAY_RST` (GPIO16), pulsed by the driver | **None** — `BOARD_LCD_RST` is the `-1` sentinel; the panel's RESET is tied to CHIP_PU | The driver skips the GPIO pulse and, since 2026-12-14, issues a software reset (`SWRESET` 0x01 + the datasheet's 120 ms) after SPI init when `BOARD_LCD_RST < 0`. V4's GPIO pulse path is unchanged. If the rig still shows `Panel ID read failed` / a blank screen after a warm reset, power-cycle it |
-| Audio | MAX98357A, I2S + SD_MODE on GPIO2 | Two chips in series, **both** fitted, **not** one substituted for the other (user manual §3.1 items 16/18, §3.2 items 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 / DOUT 6)-> **ES8311** codec (I2C 0x18 on the shared bus, MIC ADC in) -analog-> **FM8002E** amplifier -> speaker. The codec's analog output feeds the amp (the FM8002E is not on the I2S bus); the FM8002E `/SHUTDOWN` is active low on GPIO1 (LOW enables, HIGH = shutdown; R26 pulls the line up, so the amplifier is disabled until something drives it low) and is **not** firmware-owned (`PDL_PIN_AUDIO_SD_MODE` = `-1` sentinel) | Stage 4 is **V4 only**. There is no ES8311 driver and no FM8002E driver in the tree; on the rig `HAL_Audio_AmpSetEnabled()` answers `HAL_ERR_DEV` ("SD_MODE not under firmware control") instead of driving GPIO1, and `MAX98357A I2S ready` cannot appear. Do not "make it work" by putting a GPIO in `PDL_PIN_AUDIO_SD_MODE` |
+| Audio | MAX98357A, I2S + SD_MODE on GPIO2 | Two chips in series, **both** fitted, **not** one substituted for the other (user manual §3.1 items 16/18, §3.2 items 4/16): ESP32-S3 -I2S (MCLK 4 / BCLK 5 / WS 7 / DOUT 6)-> **ES8311** codec (I2C 0x18 on the shared bus, MIC ADC in) -analog-> **FM8002E** amplifier -> speaker. The codec's analog output feeds the amp (the FM8002E is not on the I2S bus); the FM8002E `/SHUTDOWN` is active low on GPIO1 (LOW enables, HIGH = shutdown; R26 pulls the line up, so the amplifier is disabled until something drives it low) and is driven by the ES8311 driver through `PDL_PIN_AUDIO_AMP_EN` (`PDL_PIN_AUDIO_SD_MODE` stays the `-1` sentinel -- that is the MAX98357A's active-HIGH pin) | Stage 4 on the rig is the ES8311 backend: `HAL_Audio_Init()`/`output_start()` bring I2S + MCLK up, probe the codec (`0xFD` = `0x83`, `0xFE` = `0x11`), write its register table, unmute the DAC, drive the amp enable LOW and wait `T_D` (>= 100 ms). `audio_test` on the rig logs `audio backend: ES8311`. Do not put a GPIO in `PDL_PIN_AUDIO_SD_MODE` |
 | SD storage | None used: FATFS lives on the internal `storage` partition | microSD wired to SDMMC | Ignore it. The firmware has no SD driver and must not grow one for bring-up; `/storage` is the internal FATFS partition on both boards |
 | Console | Native USB-Serial-JTAG (IO19/20, USB-C J1 through U1); **no USB-UART bridge** | Native USB-Serial-JTAG (GPIO19/20) | **Same console path on both boards.** The port re-enumerates on reset, so the monitor may need reconnecting; no baud sensitivity. UART0 (IO43/44) is on **DNI J2**; **USB-Serial-JTAG is the *primary* console on both boards**, so the re-enumeration-on-reset behaviour above applies to both (§0.1) |
 | Strapping pins | GPIO45/46 carry nothing on the board | GPIO45 (`VDD_SPI` select) and GPIO46 (boot mode) are **strapping** — and the rig pin map puts the TFT **backlight** on GPIO45 (LEDC ch0) and the TFT **D/C** line on GPIO46 (ES3C40P spec §4.2) | Neither net may hold the pin at a level that changes the reset-time strap before the first firmware write: GPIO45 high at reset selects 1.8 V VDD_SPI, GPIO46 participates in download-mode selection. `pdl_board_init()` configures DC as an output (idle low) and leaves the backlight pad to LEDC (`HAL_Backlight_Init`, duty 0). Check the reset levels with a scope before trusting a rig that will not boot. GPIO0 and GPIO3 are strapping on both boards |
@@ -236,7 +238,7 @@ these and the per-stage result blocks; the detail lives in each section.
 | 1 | Display / backlight | Panel ACKs, init sequence accepted, orientation recorded, backlight sane | required | required | `display router + ST7796S`; `backlight LEDC` | |
 | 2 | Touch | FT6336U ACKs, DOWN/MOVE/UP behave, rotation x mirror chosen | required | required | `touch FT6336U`; `svc_touch`; the SET button + control page in `ui_producer` | |
 | 3 | Night lamp | LED1 lights correctly (V4 fits one LED — no far end), modes + palette + web round-trip | required | required (one pixel on GPIO42), or N/A if the rig's pixel is not populated | `WS2812B (RMT)`; `svc_led` | |
-| 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | N/A (ES8311 codec + FM8002E amp in series; no driver for either, amp gate not firmware-owned) | `audio MAX98357A` / `svc_audio` — the `audio-adhan-design.md` §7 figures | |
+| 4 | Audio (adhan) | MP3 decodes and plays, volume, amp returns to shutdown | required | ES8311 codec + FM8002E amp in series, `hal_audio_es8311.c` (`PDL_AUDIO_BACKEND_ES8311`; hardware volume in DAC register `0x32`, amp gate `PDL_PIN_AUDIO_AMP_EN` GPIO1 ACTIVE LOW) — **first sound not yet verified on the bench** | `audio ES8311` / `svc_audio` — the `audio-adhan-design.md` §7 figures, plus hardware.md §2.3 for the PROVISIONAL ceiling | |
 | 5 | Sensors / RTC | Probe, plausible values, lux scale, RTC trust + NTP correction | required | attach the breakout to I2C 15/16 and flip the rig `PDL_HAS_*` flags to 1, or N/A | `SHT4x / BME280 / VEML7700`; re-check `RTC DS3231SN` | |
 | 6 | Network / provisioning / OTA | AP join, portal, STA, NTP, token gating, OTA | required | required | `svc_network` (provisioning "hardware verification open"); `svc_http` OTA path | |
 | 7 | Persistence | NVS round-trip, factory reset | required | required | `svc_config` re-check; `boot_manager` factory-reset path | |
@@ -1104,16 +1106,19 @@ configured volume, the amplifier returns to shutdown afterwards, and the
 resource figures in [audio-adhan-design.md](audio-adhan-design.md) §7 stop being
 "pending build". Closes the `audio MAX98357A` / `svc_audio` rows.
 
-> **Not applicable to the ES3C40P rig.** Its audio chain is two different
-> chips in series, **both** fitted (user manual §3.1 items 16/18, §3.2 items
-> 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 / DOUT 6)-> **ES8311** codec (I2C 0x18,
-> MIC ADC in) -analog-> **FM8002E** amplifier -> speaker. Neither chip has a
-> driver in the tree: the FM8002E is fed by the codec's analog output, not by
-> I2S, and its `/SHUTDOWN` is active low on GPIO1 (R26 pull-up) and is not
-> firmware-owned (`PDL_PIN_AUDIO_SD_MODE` = `-1`). `MAX98357A I2S ready`,
-> `SD_MODE ...` and any adhan audio simply cannot happen there. Record
-> **N/A**. Porting the HAL to the ES8311 + FM8002E chain (and owning the amp
-> gate) is a feature, not bring-up.
+> **On the ES3C40P rig the audio backend is the ES8311 codec + FM8002E amp.**
+> Its audio chain is two different chips in series, **both** fitted (user
+> manual §3.1 items 16/18, §3.2 items 4/16): ESP32-S3 -I2S (MCLK 4 / BCLK 5 /
+> WS 7 / DOUT 6)-> **ES8311** codec (I2C 0x18, MIC ADC in) -analog-> **FM8002E**
+> amplifier -> speaker. Since 2026-12-24 `hal_audio_es8311.c`
+> (`PDL_AUDIO_BACKEND_ES8311`) drives both: the codec over I2C (probe, register
+> init, hardware volume in DAC register `0x32`, `play()` passing the samples
+> through untouched) and the FM8002E gate on `PDL_PIN_AUDIO_AMP_EN` (GPIO1,
+> ACTIVE LOW, `T_D` >= 100 ms). The log line is `ES8311 ready ...`, not
+> `MAX98357A I2S ready`; `SD_MODE ...` never appears (that is the V4 part).
+> This stage's MAX98357A acceptance text is V4-only in wording; the rig's
+> audio row is stage 4 with the ES8311 backend and its **first sound is not yet
+> verified on the bench**.
 
 ### Procedure
 

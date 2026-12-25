@@ -5,6 +5,10 @@
 #include <stdbool.h>
 #include "hal.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     uint8_t seconds;   /* 0..59 */
     uint8_t minutes;   /* 0..59 */
@@ -60,5 +64,9 @@ hal_status_t HAL_RTC_SetTime(const hal_time_t *t);
  */
 hal_status_t HAL_RTC_HasLostPower(bool *lost_power);
 hal_status_t HAL_RTC_ClearLostPowerFlag(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // CHRONOLINK_HAL_RTC_H

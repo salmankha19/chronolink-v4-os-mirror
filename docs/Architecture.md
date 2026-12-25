@@ -40,14 +40,15 @@ it -- the public audio contract remains `hal_audio.h` and the HIL adapter
 `hal_audio_selector.c` is the same shape and the same place: not a layer, a
 HAL-internal dispatch file that returns the const `hal_audio_ops_t` table of the
 backend the board header selected (`PDL_AUDIO_BACKEND_MAX98357A` or
-`PDL_AUDIO_BACKEND_NONE`, exactly one, `#error` otherwise). It is the only file
+`PDL_AUDIO_BACKEND_ES8311`, exactly one, `#error` otherwise). It is the only file
 that names a backend table; `hal_audio_get_ops()` is a link-time constant, so
 the HIL adapter (`audio_api.c`) calls `hal_audio_get_ops()->verb()` directly
-with no cached copy and no NULL check. A board with no amplifier driver
-(`PDL_AUDIO_BACKEND_NONE`, the ES3C40P rig) links `hal_audio_none.c`, whose
-verbs are honest `HAL_ERR_DEV` stubs -- no service carries a board `#if` for
-audio. The MAX98357A driver is V4-only hardware and its file is gated on
-`PDL_AUDIO_BACKEND_MAX98357A`.
+with no cached copy and no NULL check. The ES3C40P rig links
+`hal_audio_es8311.c` (ES8311 codec over I2C + FM8002E gate, hardware volume);
+no service carries a board `#if` for audio. The MAX98357A driver is V4-only
+hardware and its file is gated on `PDL_AUDIO_BACKEND_MAX98357A`. (The rig's
+honest-stub `hal_audio_none.c` / `PDL_AUDIO_BACKEND_NONE` was deleted on
+2026-12-24 when the ES8311 backend replaced it.)
 
 The legacy `src/app/*` and `src/svc/*` placeholder tree was **removed**
 (CR S2, 2026-11-18). It was never compiled: `platformio.ini` sets
@@ -128,8 +129,9 @@ components/chronolink_hal/include/
   ownership rule for a fixed board fact: [CONFIGURATION_RULES.md](CONFIGURATION_RULES.md)
   section 1 "Board selection".
 
-The rig build omits audio, SD and RTC by board fact (`PDL_PIN_AUDIO_SD_MODE = -1`,
-`PDL_AUDIO_BACKEND_NONE = 1`, `PDL_PIN_SD_CS = -1`, all `PDL_HAS_*` = 0); the
+The rig build has its own audio backend by board fact (`PDL_AUDIO_BACKEND_ES8311 = 1`,
+`PDL_PIN_I2S_MCLK = 4`, `PDL_PIN_AUDIO_AMP_EN = 1`), omits SD and RTC
+(`PDL_PIN_AUDIO_SD_MODE = -1`, `PDL_PIN_SD_CS = -1`, all `PDL_HAS_*` = 0); the
 deferred work is listed in [boards.md](boards.md) "Stage-2 Deferrals".
 
 ---

@@ -23,7 +23,15 @@
 #include "pdl_partitions.h"
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 esp_err_t pdl_board_init(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 /* Legacy aliases only. The PIN_* family (PIN_I2C_SDA, PIN_DISPLAY_CS,
    etc.) has moved to components/hil/include/pin_config.h -- the sole

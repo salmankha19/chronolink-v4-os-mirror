@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include "hal.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     GPIO_LOW = 0,
     GPIO_HIGH = 1
@@ -12,5 +16,9 @@ typedef enum {
 void HAL_GPIO_Init(void);
 void HAL_GPIO_Write(uint32_t pin, gpio_level_t level);
 gpio_level_t HAL_GPIO_Read(uint32_t pin);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
