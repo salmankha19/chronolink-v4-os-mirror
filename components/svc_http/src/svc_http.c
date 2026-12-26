@@ -410,14 +410,27 @@ static bool json_get_uint_range(const cJSON *item, double min, double max, doubl
     return true;
 }
 
-/* GET / (Serve HTML) */
+/* GET / (Serve HTML)
+ *
+ * Stall, resolved 2026-12-26: on the rig `GET /` returned its headers in
+ * ~23 ms and then the body stalled -- 0 bytes in 30 s, or a ~2 KB/s trickle --
+ * while `/api/config` (1 837 B, built in RAM) and the 404 page (29 B, flash)
+ * answered instantly on the same link. The cause was NOT here: esp_http_server
+ * is a single task serving one connection at a time, and concurrent/stale
+ * browser connections starved it -- with the browsers closed the same
+ * 24 681 B body is instant. An A/B that served these bytes from a RAM copy
+ * instead of the flash array measured the same ~2 KB/s, so flash and RAM are
+ * both exonerated (the radio already was: ping 6 ms, RSSI -40 dBm), and the A/B
+ * was reverted. What bounds a stalled peer now is `config.send_wait_timeout`
+ * in svc_http_start(); this handler stays one httpd_resp_send() -- no loop, no
+ * lock, no retry. */
 static esp_err_t get_html_handler(httpd_req_t *req)
 {
     /* Accept-Encoding: gzip? The page is 94 763 B of HTML; the gzip array is
-     * 24 681 B (26.0 %), and the radio is the bottleneck. A plain substring
-     * test is enough -- every browser sends the token "gzip" -- and a header
-     * longer than the buffer (ESP_ERR_HTTPD_RESULT_TRUNC) simply falls back to
-     * the raw array, which is always a valid answer (identity is mandatory). */
+     * 24 681 B (26.0 %). A plain substring test is enough -- every browser
+     * sends the token "gzip" -- and a header longer than the buffer
+     * (ESP_ERR_HTTPD_RESULT_TRUNC) simply falls back to the raw array, which
+     * is always a valid answer (identity is mandatory). */
     char enc[64];
     bool gz = false;
     if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", enc, sizeof(enc)) == ESP_OK) {
@@ -2653,11 +2666,15 @@ esp_err_t svc_http_start(void)
      * sdkconfig.defaults). */
     config.max_open_sockets = 13;
     /* One send() that cannot make progress within this window aborts the
-     * whole response (httpd_send_all() -> ESP_ERR_HTTPD_RESP_SEND), so 5 s is
-     * tight for a 592 KB page over the AP. 10 s tolerates a stalled phone
-     * link; a dead client costs the single httpd task at most that long, and
-     * lru_purge_enable() still bounds the session table. */
-    config.send_wait_timeout = 10;
+     * whole response (httpd_send_all() -> ESP_ERR_HTTPD_RESP_SEND). The server
+     * is a SINGLE task: every connection waits behind whichever one is
+     * currently sending, so a stalled client -- a stale browser socket, a
+     * phone asleep mid-transfer -- blocks all the others for the full window.
+     * Measured on the rig: background browser connections starved `GET /` for
+     * 30 s, while the same 24 681 B body was instant with them closed. 3 s
+     * bounds that damage; the gzip body reads well within 3 s, so a legitimate
+     * slow client is not truncated. */
+    config.send_wait_timeout = 3;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {

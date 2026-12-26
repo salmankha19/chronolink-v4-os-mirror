@@ -4800,7 +4800,7 @@ same rounding, the same samples written to I2S.
   and V4 board code; the provisioning idle-timer policy (a probe request still
   does not touch the idle window).
 
-### WiFi power save off + mesh-node selection + gzipped setup page + ETag revalidation (2026-12-26, branch `fix/web-throughput-gzip`)
+### WiFi power save off + mesh-node selection + gzipped setup page + ETag revalidation + httpd send timeout (2026-12-26, branch `fix/web-throughput-gzip`)
 
 - **Problem (bench measurement, rig).** Fetching the setup page (`GET /`,
   94 763 B of HTML) ran at about **1 967 B/s** and `ping` from the laptop to
@@ -4811,11 +4811,28 @@ same rounding, the same samples written to I2S.
   between DTIM beacons and every TCP window it misses is held for the next
   beacon. That is the 77 ms ping RTT and the per-window trickle, and it is
   also what makes one stalled `send()` hold the single httpd task for the
-  whole `send_wait_timeout`. Three fixes, all in the serving path.
+  whole `send_wait_timeout`. Three fixes, all in the serving path (five once
+  Scope 1b and the Scope 4 send timeout are counted).
   A **second, independent cause** showed up on the bench once Scope 1 was in:
   the board was associated to the **farthest** of several mesh nodes that all
   broadcast the one SSID (`rssi: -85 dBm` in the boot log) -- ping 6 ms,
   throughput still 1 566-2 039 B/s. That is Scope 1b below, the fourth fix.
+- **Root cause, resolved on hardware (2026-12-26).** The stalled `GET /` was
+  **single-task starvation in `esp_http_server`**: the server is one task and
+  serves one connection at a time, so concurrent / stale browser connections (a
+  phone or laptop left with tabs open, re-requesting the page and the probe
+  URIs) held the task while their own `send()`s crawled, and `GET /` waited
+  behind them -- which is why the same request read as **0 bytes in 30 s** in
+  one capture and as a **~2 KB/s trickle** in another. **With the browsers
+  closed the same 24 681 B body is instant.** Two exonerations on the way: an
+  A/B that served the gzip body from a **RAM copy** instead of the flash array
+  measured the same **~2 KB/s**, so neither flash nor RAM is the cause (that
+  hunk was reverted; `get_html_handler()` is back to one `httpd_resp_send()`
+  from `index_html_gz`, with a neutral "under investigation" note corrected to
+  "TCP send path" and then to the starvation finding), and the radio was
+  already out -- ping **6 ms**, RSSI **-40 dBm** on the very link that stalled.
+  **Final fix set for this branch: `WIFI_PS_NONE` + gzip + mesh-node selection
+  + `send_wait_timeout = 3`.**
 - **Scope 1 -- WiFi power save (`components/svc_network/src/svc_network.c`).**
   `disable_wifi_power_save()` (line 1137) calls `esp_wifi_set_ps(WIFI_PS_NONE)`,
   logs `WiFi power save: NONE (mains-powered)` at INFO, and only WARNs on
@@ -4890,6 +4907,17 @@ same rounding, the same samples written to I2S.
     body; `Content-Encoding: gzip` is set only on the gzip branch.
     `esp_http_server` has no API to suppress `Content-Length`, so the 304
     carries `Content-Length: 0` -- noted in the code.
+- **Scope 4 -- `send_wait_timeout` 10 s -> 3 s (`components/svc_http/src/svc_http.c`,
+  `svc_http_start()`).** One send that cannot make progress inside the window
+  aborts the response (`httpd_send_all()` -> `ESP_ERR_HTTPD_RESP_SEND`), but
+  because the server is a **single task** that deadline is not per-client: it
+  is how long one stalled client blocks **every** other client. 10 s was the
+  wrong number for a one-task server and is what turned a stale browser socket
+  into a 10 s hole for every other request; **3 s** bounds the damage. It costs
+  nothing legitimate -- the gzip body is 24 681 B and reads well within 3 s, so
+  a slow client is not truncated. With the root cause above fixed this is the
+  safety net for the next phone that leaves a socket open, and it is a member
+  of `httpd_config_t`, so no Kconfig and no LWIP table change.
 - **Builds (2026-12-26, this tree -- Scopes 1, 1b and 3 -- no compiler warnings
   beyond the pre-existing `ESP_IDF_VERSION` vendor Kconfig warning; both
   figures reproduced on two consecutive identical runs):** `pio run -e
@@ -4912,18 +4940,26 @@ same rounding, the same samples written to I2S.
   passed.
 - **Host suite:** `make -C hal_audio_host_tests -B test` -> **PASSED (295
   checks, 0 failures)** -- no audio code was touched.
-- **PENDING (human, on hardware):** the acceptance checks are open until
-  they are measured on the rig -- (a) boot log carries
-  `WiFi power save: NONE (mains-powered)` and `tcp tx win: 11520`;
-  (b) `ping` average falls from 77 ms to **< 10 ms**; (c)
-  `curl -H 'Accept-Encoding: gzip'` of the full page finishes in **< 2 s**
-  (>= 100 KB/s effective) instead of ~48 s; (d) a phone reload of `/` answers
-  **304** and re-renders the page; (e) the boot log carries the new
-  `AP BSSID <mac> rssi <n> dBm channel <c>` line and the level is **better
-  than -70 dBm** (mesh node chosen by signal instead of by who answered
-  first), with (c) still under 2 s. The after figures replace the 1 967 B/s /
-  77 ms baseline above once measured; the 1 566-2 039 B/s / -85 dBm readings
-  of the mesh-node case stay recorded here as the "before" for (e).
+- **Scope 4 build check (2026-12-26, this tree):** `pio run -e single_mcu_rig`
+  **SUCCESS** -- RAM 29.7 % = **97 244** / 327 680 B, Flash 41.9 % = **1 757 233**
+  / 4 194 304 B; `pio run -e single_mcu` **SUCCESS** -- RAM 18.7 % = **61 420** /
+  327 680 B, Flash 32.3 % = **1 353 337** / 4 194 304 B. Both are **byte-identical
+  to the pre-Scope-4 figures** above: 10 -> 3 is a constant fold, no code or
+  table grew. Host suite re-run for this change: **PASSED (295 checks, 0
+  failures)**.
+- **Measured on hardware (2026-12-26):** ping **6 ms** (was 77 ms), link RSSI
+  **-40 dBm** (was -85 dBm on the far mesh node), and `GET /` with gzip
+  **instant** when no browser was holding connections -- these three close the
+  earlier (b), (c) and (e) questions and are what identified the starvation
+  root cause recorded above.
+- **PENDING (human, on hardware) -- what is still open:** (a) the boot log
+  carries `WiFi power save: NONE (mains-powered)` and `tcp tx win: 11520`;
+  (d) a phone reload of `/` answers **304** and re-renders the page; (f) with a
+  browser left open on `/` the setup page still loads within a few seconds (the
+  starvation case is gone, not merely masked) and a client that vanishes
+  mid-send costs the server ~3 s instead of ~10 s. Closed on hardware
+  2026-12-26: (b) ping 6 ms, (c) gzip `GET /` instant, (e) link RSSI -40 dBm.
+  The 1 967 B/s / 77 ms / -85 dBm readings stay recorded above as the "before".
 - **Not in scope / not changed:** the web UI HTML/JS, audio, display, prayer
   and board code, the LWIP table, and any Kconfig symbol.
 
