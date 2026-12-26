@@ -3,7 +3,9 @@
  *
  * LVGL_MIGRATION_PLAN.md P1 (the port) and P2a (the face it builds). App band
  * (layer 6): owns the LVGL task, the draw strips, the display driver
- * registration and the 1 ms tick. The LVGL flush callback is the ONLY caller of
+ * registration and the 1 ms tick, and the two screens that task loads -- the
+ * prayer face, and the OOBE WiFi setup screen while svc_network is in AP mode
+ * ("OOBE provisioning screen" below). The LVGL flush callback is the ONLY caller of
  * HAL_Display_BlitRect() on a board that sets PDL_UI_BACKEND_LVGL
  * (pdl_pins_es3c40p.h).
  *
@@ -37,6 +39,7 @@
 
 #if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)
 
+#include <stdio.h>                   /* snprintf: the WiFi QR join string */
 #include <string.h>                  /* memcpy / memset in lvgl_feed_hijri */
 #include <time.h>                    /* timegm / gmtime_r: the Hijri date + 1 */
 #include "freertos/FreeRTOS.h"
@@ -54,6 +57,7 @@
 #include "svc_config.h"              /* svc_config_get(): adhan_mode, place name,
                                         the Hijri pair (2c-4) */
 #include "svc_led.h"                 /* svc_led_get_state(): the lamp indicator */
+#include "svc_network.h"             /* the provisioning AP identity (OOBE setup QR) */
 #include "svc_prayer_engine_service.h"
 #include "svc_time.h"
 #include "ui_prayer_face.h"
@@ -752,6 +756,327 @@ static void lvgl_feed_indicators(bool face_ok, bool *warned_once)
     }
 }
 
+/* --- OOBE provisioning screen (WiFi setup QR) ------------------------------ */
+
+/* The panel is the only screen an installer has before the clock is on a
+ * network. While svc_network is in AP mode -- no credentials stored (first
+ * boot) or a credential lockout, one identity for both since CR #4
+ * (svc_network.h) -- this port loads a dedicated setup screen instead of
+ * drawing the prayer face, and restores the face when the AP goes down.
+ *
+ * Everything here runs on lvgl_task (core 1): LVGL is not thread-safe and this
+ * task is the single owner of the object tree, and the svc_network getters are
+ * mutex-protected snapshot copies that are safe to call from any task (the
+ * same reason lvgl_feed_indicators() reads svc_config here).
+ *
+ * The identity is READ, never cached: the passphrase is a per-entry random
+ * draw that svc_network regenerates at every AP entry and clears in
+ * svc_network_stop() ("read it, do not cache it", svc_network.h). Keeping a
+ * copy in this file would survive a stop/start and show a passphrase the AP no
+ * longer accepts. The screen is deleted the moment is_ap_mode() goes false and
+ * rebuilt from the getters on the next entry, which makes "read on entry" true
+ * by construction rather than by discipline.
+ *
+ * ESP_ERR_INVALID_STATE means the AP is up but its identity has not been
+ * generated yet: the screen shows "Preparing setup..." and the getters are
+ * retried on the next tick, so a half identity is never drawn (the same policy
+ * the legacy AP screen follows, ui_producer.c render_ap_screen()).
+ *
+ * The WiFi credentials are shown in plain text on purpose -- they are what the
+ * fallback is for, next to a QR a phone camera can read. The API token is NOT
+ * shown here: this screen exists to join a network, not to run a web session.
+ */
+
+/* The QR widget is LVGL's lv_qrcode (CONFIG_LV_USE_QRCODE, sdkconfig.defaults).
+ * LVGL's default for that symbol is n, and a missing widget would otherwise be
+ * a link error at best or a silently missing QR at worst -- it is a #error
+ * here, the way ui_prayer_face.c gates its fonts. */
+#if !LV_USE_QRCODE
+#error "lvgl_port.c's setup screen needs CONFIG_LV_USE_QRCODE=y (lv_qrcode_create / lv_qrcode_update) -- add it to sdkconfig.defaults and delete the persisted sdkconfig.<env> so it regenerates"
+#endif
+
+/* 180 px: with the 33x33 module grid a 49-byte join string lands on (version 4,
+ * ECC M) that is 5 px modules and a 7 px quiet zone. The canvas behind it is an
+ * INDEXED_1BIT buffer, ((180+7)>>3) * 180 + 8 B palette = 4,148 B of the 32 KB
+ * LVGL pool, allocated only while the identity is known and freed with the
+ * screen. The face is measured at ~15.4 KB free after it is built
+ * (docs/STATUS.md "LVGL heap after the face is built"). */
+#define LVGL_SETUP_QR_SIZE      180
+#define LVGL_SETUP_QR_Y         44     /* below the title, above the two lines */
+
+/* Buffer caps from svc_network.h: the SSID is "ChronoLink-<MAC4>" (15 chars)
+ * but the API allows a 32-char 802.11 SSID, and the passphrase getter REQUIRES
+ * a 17-byte buffer (16 hex chars + NUL) -- a smaller cap is ESP_ERR_INVALID_ARG,
+ * not a short read. */
+#define LVGL_SETUP_SSID_CAP     33
+#define LVGL_SETUP_PASS_CAP     17
+
+/* "WIFI:T:WPA;S:<ssid>;P:<pass>;;" -- the string a phone camera reads. 80 B is
+ * 13 ("WIFI:T:WPA;S:") + 32 (SSID) + 3 (";P:") + 16 (passphrase) + 2 (";;") + NUL
+ * = 67, rounded up. */
+#define LVGL_SETUP_PAYLOAD_CAP  80
+
+/* The face's palette (ui_prayer_face.c FACE_COLOR_*, not exported by its
+ * header). Restated here so the setup screen and the face are the same panel:
+ * the background and the title match what the screen returns to. */
+#define LVGL_SETUP_COLOR_BG     0x0B101Bu   /* --night   the screen   */
+#define LVGL_SETUP_COLOR_PAPER  0xF8FAFCu   /* --paper   title, SSID  */
+#define LVGL_SETUP_COLOR_GOLD   0xF5B041u   /* --gold    passphrase   */
+#define LVGL_SETUP_COLOR_MUTED  0x93A6C4u   /* --muted   hint, waiting */
+
+/* Screen handles. Non-NULL s_setup_scr IS the "setup owns the panel" flag the
+ * task loop tests (and lvgl_feed_setup()'s return value). s_setup_qr is NULL
+ * until the identity has been read, which is also the "placeholder still on the
+ * glass" flag lvgl_setup_fill() retries against. */
+static lv_obj_t *s_setup_scr  = NULL;
+static lv_obj_t *s_setup_qr   = NULL;
+static lv_obj_t *s_setup_ssid = NULL;
+static lv_obj_t *s_setup_pass = NULL;
+static lv_obj_t *s_setup_wait = NULL;   /* "Preparing setup..." */
+static lv_obj_t *s_face_scr   = NULL;   /* the face's screen, captured on entry */
+
+/* Restore the face and free the setup screen.
+ *
+ * The face screen is loaded FIRST: lv_scr_load() on a deleted screen would
+ * leave the display pointing at freed memory, and deleting the screen that is
+ * still active leaves act_scr dangling in exactly the same way. lv_obj_del()
+ * takes the QR canvas and the four labels with the screen, and the QR's
+ * destructor releases its canvas buffer back to the LVGL heap
+ * (lv_qrcode.c:205), so a stop/start cycle leaks nothing. */
+static void lvgl_setup_teardown(void)
+{
+    if (s_setup_scr == NULL) {
+        return;
+    }
+    if (s_face_scr != NULL) {
+        lv_scr_load(s_face_scr);
+    }
+    lv_obj_del(s_setup_scr);
+    s_setup_scr  = NULL;
+    s_setup_qr   = NULL;
+    s_setup_ssid = NULL;
+    s_setup_pass = NULL;
+    s_setup_wait = NULL;
+    ESP_LOGI(TAG, "setup screen dismissed: provisioning AP down, face restored");
+}
+
+/* Build the setup screen with its placeholder: title, the "Preparing setup..."
+ * line where the QR will go, the two credential lines (created empty so the
+ * layout does not move when they fill) and the portal hint. The QR itself is
+ * built by lvgl_setup_fill() once the identity has been read, so a 4.1 KB
+ * canvas is never allocated for an AP that has not finished starting.
+ *
+ * Returns false when LVGL's heap refuses an object; the half-built screen is
+ * deleted and the caller keeps the face and retries on its next tick. */
+static bool lvgl_setup_build(bool *warned_once)
+{
+    if (s_disp == NULL) {
+        return false;   /* no display registered: nothing to load */
+    }
+
+    lv_obj_t *scr = lv_obj_create(NULL);
+    if (scr == NULL) {
+        if (!*warned_once) {
+            *warned_once = true;
+            ESP_LOGE(TAG, "setup screen not created: LVGL heap exhausted "
+                          "(CONFIG_LV_MEM_SIZE_KILOBYTES=%d)",
+                     (int)CONFIG_LV_MEM_SIZE_KILOBYTES);
+        }
+        return false;
+    }
+    lv_obj_set_style_bg_color(scr, lv_color_hex(LVGL_SETUP_COLOR_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
+
+    lv_obj_t *title = lv_label_create(scr);
+    lv_obj_t *wait  = lv_label_create(scr);
+    lv_obj_t *ssid  = lv_label_create(scr);
+    lv_obj_t *pass  = lv_label_create(scr);
+    lv_obj_t *hint  = lv_label_create(scr);
+    if (title == NULL || wait == NULL || ssid == NULL || pass == NULL ||
+        hint == NULL) {
+        if (!*warned_once) {
+            *warned_once = true;
+            ESP_LOGE(TAG, "setup screen not built: LVGL heap exhausted "
+                          "(CONFIG_LV_MEM_SIZE_KILOBYTES=%d)",
+                     (int)CONFIG_LV_MEM_SIZE_KILOBYTES);
+        }
+        lv_obj_del(scr);   /* takes whatever was created with it */
+        return false;
+    }
+
+    /* Vertical stack on the 480x320 frame: title 8..36, QR 44..224, the two
+       credential lines at 228 / 252, the hint at 286..301. */
+    lv_label_set_text(title, "ChronoLink Setup");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(LVGL_SETUP_COLOR_PAPER),
+                                LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
+
+    lv_label_set_text(wait, "Preparing setup...");
+    lv_obj_set_style_text_font(wait, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(wait, lv_color_hex(LVGL_SETUP_COLOR_MUTED),
+                                LV_PART_MAIN);
+    lv_obj_align(wait, LV_ALIGN_CENTER, 0, -16);
+
+    /* An lv_label defaults to the text "Text", so the empty string is set
+       explicitly; lvgl_setup_fill() writes the real lines. */
+    lv_label_set_text(ssid, "");
+    lv_obj_set_style_text_font(ssid, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(ssid, lv_color_hex(LVGL_SETUP_COLOR_PAPER),
+                                LV_PART_MAIN);
+    lv_obj_align(ssid, LV_ALIGN_TOP_MID, 0, 228);
+
+    lv_label_set_text(pass, "");
+    lv_obj_set_style_text_font(pass, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(pass, lv_color_hex(LVGL_SETUP_COLOR_GOLD),
+                                LV_PART_MAIN);
+    lv_obj_align(pass, LV_ALIGN_TOP_MID, 0, 252);
+
+    /* The portal address is the same literal the legacy AP screen draws
+       (ui_producer.c:1567-1570): svc_network has no getter for the AP's IP
+       (svc_network_get_ip_str() is the STA address, NULL while the AP is up). */
+    lv_label_set_text(hint, "Join this WiFi, then open 192.168.4.1");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hint, lv_color_hex(LVGL_SETUP_COLOR_MUTED),
+                                LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 286);
+
+    /* The screen the face lives on, captured BEFORE the load: lv_scr_load() is
+       what replaces the display's active screen, and this is the pointer the
+       teardown loads back. */
+    s_face_scr   = lv_disp_get_scr_act(s_disp);
+    s_setup_scr  = scr;
+    s_setup_wait = wait;
+    s_setup_ssid = ssid;
+    s_setup_pass = pass;
+    s_setup_qr   = NULL;
+
+    lv_scr_load(scr);
+    ESP_LOGI(TAG, "setup screen loaded: waiting for the AP identity");
+    return true;
+}
+
+/* Read the provisioning AP identity and complete the screen. Returns true once
+ * the QR and both plain-text lines are on the glass; false means "not yet" (the
+ * getters answer ESP_ERR_INVALID_STATE while the identity is being generated)
+ * or a one-shot failure, and the caller retries on its next tick either way.
+ *
+ * The passphrase is read fresh on every attempt and kept nowhere in this file:
+ * it reaches the QR canvas and the passphrase label, both owned by the setup
+ * screen and freed with it. */
+static bool lvgl_setup_fill(bool *warned_once)
+{
+    char ssid[LVGL_SETUP_SSID_CAP] = {0};
+    char pass[LVGL_SETUP_PASS_CAP] = {0};
+
+    const esp_err_t serr = svc_network_get_ap_ssid(ssid, sizeof ssid);
+    if (serr != ESP_OK) {
+        /* ESP_ERR_INVALID_STATE is the documented "not ready yet", expected on
+           the first ticks after the AP comes up. Anything else (a cap too
+           small) is API misuse and worth one log line. */
+        if (serr != ESP_ERR_INVALID_STATE && !*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "svc_network_get_ap_ssid() failed: %s -- the setup "
+                          "screen keeps \"Preparing setup...\" and retries",
+                     esp_err_to_name(serr));
+        }
+        return false;
+    }
+    const esp_err_t perr = svc_network_get_ap_passphrase(pass, sizeof pass);
+    if (perr != ESP_OK) {
+        if (perr != ESP_ERR_INVALID_STATE && !*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "svc_network_get_ap_passphrase() failed: %s -- the "
+                          "setup screen keeps \"Preparing setup...\" and retries",
+                     esp_err_to_name(perr));
+        }
+        return false;
+    }
+
+    /* "WIFI:T:WPA;S:<ssid>;P:<pass>;;" -- what a phone camera reads. The
+       identity svc_network generates is "ChronoLink-<MAC4>" and 16 uppercase
+       hex characters, so no ';' ':' ',' or '"' can appear and the format's
+       escaping has nothing to act on. That is a property of today's identity;
+       an identity that could carry those bytes has to escape them here. */
+    char payload[LVGL_SETUP_PAYLOAD_CAP];
+    const int n = snprintf(payload, sizeof payload, "WIFI:T:WPA;S:%s;P:%s;;",
+                           ssid, pass);
+    if (n <= 0 || (size_t)n >= sizeof payload) {
+        if (!*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "setup QR payload does not fit %u B (ssid %u chars)",
+                     (unsigned)sizeof payload, (unsigned)strlen(ssid));
+        }
+        return false;
+    }
+
+    lv_obj_t *qr = lv_qrcode_create(s_setup_scr, LVGL_SETUP_QR_SIZE,
+                                    lv_color_hex(0x000000u),
+                                    lv_color_hex(0xFFFFFFu));
+    if (qr == NULL) {
+        if (!*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "setup QR not created: LVGL heap exhausted "
+                          "(CONFIG_LV_MEM_SIZE_KILOBYTES=%d)",
+                     (int)CONFIG_LV_MEM_SIZE_KILOBYTES);
+        }
+        return false;
+    }
+    if (lv_qrcode_update(qr, payload, (uint32_t)n) != LV_RES_OK) {
+        /* LV_RES_INV: the string does not fit the canvas at ECC M, or the
+           encoder's own buffers could not be allocated. The object is dropped
+           so a retry next tick cannot pile canvases up. */
+        lv_obj_del(qr);
+        if (!*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "lv_qrcode_update() refused a %d-byte join string",
+                     n);
+        }
+        return false;
+    }
+    lv_obj_align(qr, LV_ALIGN_TOP_MID, 0, LVGL_SETUP_QR_Y);
+
+    lv_label_set_text_fmt(s_setup_ssid, "WiFi: %s", ssid);
+    lv_label_set_text_fmt(s_setup_pass, "Password: %s", pass);
+
+    /* The identity is on the glass: the placeholder goes. */
+    if (s_setup_wait != NULL) {
+        lv_obj_del(s_setup_wait);
+        s_setup_wait = NULL;
+    }
+    s_setup_qr = qr;
+    ESP_LOGI(TAG, "setup QR drawn: %d B join string for SSID %s", n, ssid);
+    return true;
+}
+
+/* Poll the provisioning AP once per tick and keep the screen in step. The
+ * predicate is svc_network's cached bool, read without a lock and documented as
+ * callable at any rate (svc_network.c svc_network_is_ap_mode()), so this costs
+ * nothing on the 10 ms loop; the passphrase getter is only reached while the QR
+ * is still missing, i.e. for the first ticks of an AP session.
+ *
+ * Returns true while the setup screen owns the panel: the task loop then skips
+ * every face feed, so nothing redraws under or over it. */
+static bool lvgl_feed_setup(bool *warned_once)
+{
+    if (!svc_network_is_ap_mode()) {
+        if (s_setup_scr != NULL) {
+            lvgl_setup_teardown();
+        }
+        return false;
+    }
+
+    if (s_setup_scr == NULL) {
+        if (!lvgl_setup_build(warned_once)) {
+            return false;   /* heap refused it: the face stays, retried next tick */
+        }
+    }
+    if (s_setup_qr == NULL) {
+        (void)lvgl_setup_fill(warned_once);   /* not ready: retried next tick */
+    }
+    return true;
+}
+
 /* --- Task ----------------------------------------------------------------- */
 
 static void lvgl_task(void *arg)
@@ -778,27 +1103,40 @@ static void lvgl_task(void *arg)
     bool prayer_warned = false;
     bool sensor_warned = false;
     bool indicator_warned = false;
+    bool setup_warned = false;
 
     for (;;) {
-        /* Prayer times first: lvgl_feed_prayers() drains the signal queue and
-           applies a snapshot, lvgl_feed_clock() then re-derives the status line
-           from the fresh snapshot in the same pass. Both are throttled on their
-           own clocks, so most iterations do nothing here. Every one of these
-           calls is on this task (core 1): nothing on core 0 touches LVGL. */
-        lvgl_feed_prayers(face_ok, &prayer_warned);
+        /* The OOBE setup screen first, and it owns the pass when it is up: a
+           provisioning AP replaces the face with the WiFi QR, and the feeds
+           below are skipped so nothing redraws under or over it. Both edges
+           happen here -- the screen is loaded on the tick the AP comes up and
+           deleted on the tick it goes down, before the feeds run, so the face
+           resumes in the same iteration the panel is handed back. */
+        const bool setup = lvgl_feed_setup(&setup_warned);
 
-        /* Before the handler, so a second that has just turned is drawn in
-           this iteration rather than the next one. */
-        lvgl_feed_clock(face_ok, &clock_warned);
+        if (!setup) {
+            /* Prayer times first: lvgl_feed_prayers() drains the signal queue
+               and applies a snapshot, lvgl_feed_clock() then re-derives the
+               status line from the fresh snapshot in the same pass. Both are
+               throttled on their own clocks, so most iterations do nothing
+               here. Every one of these calls is on this task (core 1): nothing
+               on core 0 touches LVGL. */
+            lvgl_feed_prayers(face_ok, &prayer_warned);
 
-        /* Sensor chips, 5 s throttle; hidden for every false (see the function). */
-        lvgl_feed_sensors(face_ok, &sensor_warned);
+            /* Before the handler, so a second that has just turned is drawn in
+               this iteration rather than the next one. */
+            lvgl_feed_clock(face_ok, &clock_warned);
 
-        /* Speaker + night-lamp indicators (Phase 2c-2): the same core-1 poll
-           path, lamp every 1 s (100 ms getter timeout), adhan config every
-           10 s (1 s getter timeout); each hidden until its source reports a
-           live feature. */
-        lvgl_feed_indicators(face_ok, &indicator_warned);
+            /* Sensor chips, 5 s throttle; hidden for every false (see the
+               function). */
+            lvgl_feed_sensors(face_ok, &sensor_warned);
+
+            /* Speaker + night-lamp indicators (Phase 2c-2): the same core-1 poll
+               path, lamp every 1 s (100 ms getter timeout), adhan config every
+               10 s (1 s getter timeout); each hidden until its source reports a
+               live feature. */
+            lvgl_feed_indicators(face_ok, &indicator_warned);
+        }
 
         /* The only LVGL entry point called from this task. Returns once the
            timers that are due have run, which includes any pending flush --

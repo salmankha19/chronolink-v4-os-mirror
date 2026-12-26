@@ -4963,6 +4963,117 @@ same rounding, the same samples written to I2S.
 - **Not in scope / not changed:** the web UI HTML/JS, audio, display, prayer
   and board code, the LWIP table, and any Kconfig symbol.
 
+### OOBE WiFi QR setup screen (LVGL) (2026-12-26, branch `feat/oobe-wifi-qr-screen`)
+
+**What it is.** While `svc_network` is in AP mode the rig's panel shows a
+dedicated setup screen instead of the prayer face: the title
+"ChronoLink Setup", a **180 x 180** dark-on-light QR encoding
+`WIFI:T:WPA;S:<ssid>;P:<pass>;;`, the SSID and the passphrase in plain text
+under it, and the portal hint "Join this WiFi, then open 192.168.4.1". The
+moment the AP goes down (phone saved home credentials, or the provisioning
+idle/absolute timeout fired) the screen is deleted and the face screen is
+loaded back -- in the same `lvgl_task` iteration, before the feeds run.
+
+- **Files:**
+  - `components/ui_lvgl/src/lvgl_port.c` -- new "OOBE provisioning screen"
+    section (`lvgl_setup_teardown()` :844, `lvgl_setup_build()` :869,
+    `lvgl_setup_fill()` :965, `lvgl_feed_setup()` :1058) and its call at the
+    top of the loop (:1113). While `lvgl_feed_setup()` returns true the four
+    face feeds (`prayers`, `clock`, `sensors`, `indicators`) are **skipped**,
+    which is what keeps the face from redrawing under or over the setup
+    screen; they resume on the tick the panel is handed back (their throttles
+    only ever make them more due, never less).
+  - `components/ui_lvgl/CMakeLists.txt` -- `svc_network` added to `REQUIRES`
+    (app band -> service, the downward direction; header only on V4, where
+    all three objects are empty, so the V4 link line reorders at most).
+  - `sdkconfig.defaults` -- **`CONFIG_LV_USE_QRCODE=y`** (see the Kconfig note
+    below).
+- **Identity: read on entry, never cached.** `svc_network_get_ap_ssid()` (cap
+  33: 32-char 802.11 SSID + NUL) and `svc_network_get_ap_passphrase()` (cap
+  **17**, the getter's own `AP_PASS_BUF_LEN`: a smaller buffer is
+  `ESP_ERR_INVALID_ARG`, not a short read) are read on the LVGL task (core 1)
+  and kept nowhere in this file. The passphrase is a per-entry random draw that
+  `svc_network` clears in `svc_network_stop()`, so no copy survives a
+  stop/start: the screen is deleted when `svc_network_is_ap_mode()` goes false
+  and rebuilt from the getters on the next entry. Only two places hold it --
+  the QR canvas and the passphrase label -- both children of the setup screen.
+- **Not ready yet:** `ESP_ERR_INVALID_STATE` is the documented "AP up, identity
+  not generated" and the expected answer on the first ticks of an AP session.
+  The screen shows **"Preparing setup..."** and `lvgl_setup_fill()` is retried
+  every tick, so no half identity is ever drawn (the legacy
+  `render_ap_screen()` policy). Any other error is logged once. The 4.1 KB QR
+  canvas is only created once both getters have answered.
+- **Auto-dismiss, no leak:** teardown loads the face screen **first**
+  (`lv_scr_load(s_face_scr)`, captured with `lv_disp_get_scr_act()` before the
+  setup screen is loaded), then `lv_obj_del()`s the setup screen, which takes
+  the QR canvas, the four labels and the placeholder with it; `lv_qrcode.c`'s
+  destructor frees the canvas buffer back to the LVGL pool. A build that fails
+  part-way deletes what it created before returning, so a retry cannot pile
+  objects up. `lv_scr_load()` is used, never `lv_scr_load_anim(..., auto_del)`
+  -- the face screen must survive.
+- **What it does NOT show:** the API token. This screen exists to join a WiFi
+  network, not to start a web session. The WiFi credentials are shown in plain
+  text on purpose (they are the fallback the QR exists for).
+- **Two literals restated, both documented in the code:** the palette
+  (`LVGL_SETUP_COLOR_*`, mirroring `ui_prayer_face.c`'s private `FACE_COLOR_*`)
+  and the portal address `192.168.4.1` (the same literal the legacy AP screen
+  draws, `ui_producer.c:1567-1570`; `svc_network` has no getter for the AP's IP
+  -- `svc_network_get_ip_str()` is the STA address and is NULL while the AP is
+  up).
+- **Kconfig (change checklist a-c-e):** `CONFIG_LV_USE_QRCODE` is a build-time
+  feature gate (a). Intent source `sdkconfig.defaults` (this change);
+  resolution point LVGL's own Kconfig -> `sdkconfig.h` ->
+  `lv_conf_internal.h:2165-2169` (`LV_USE_QRCODE`); consumers
+  `managed_components/lvgl__lvgl/src/extra/libs/qrcode/lv_qrcode.c` (compiled
+  only when on) and `lvgl_port.c:793` (`#error` gate) / `:1011` / `:1023` (the
+  calls). Effective value **n -> y** in both build trees. LVGL's default for it
+  is n and both persisted configs said `# CONFIG_LV_USE_QRCODE is not set`, so
+  the line was mirrored into `sdkconfig.single_mcu` and
+  `sdkconfig.single_mcu_rig` (git-ignored; a fresh clone regenerates it from
+  the defaults -- the same one-line mirror used for the LWIP symbols).
+  `LV_USE_CANVAS`, which the QR widget's base class needs, is LVGL's
+  default-on and was already `y` in both files; not pinned.
+- **LVGL heap:** the QR canvas is an `INDEXED_1BIT` buffer,
+  `((180+7)>>3) * 180 + 8` palette = **4,148 B**, plus ~1 KB of objects. The
+  face is measured at 15,484 B free / 15,364 B biggest block after it is built
+  (see "LVGL heap after the face is built" above), so the setup screen fits
+  with roughly 10 KB still free.
+- **Builds (2026-12-26, this tree, branch `feat/oobe-wifi-qr-screen`, both
+  after a forced CMake reconfigure -- `REQUIRES` and `sdkconfig.defaults`
+  both changed, so LVGL and the framework rebuilt):**
+  `pio run -e single_mcu_rig` **SUCCESS** -- RAM **97,280** / 327,680 B
+  (29.7 %), Flash **1,767,961** / 4,194,304 B (42.2 %); baseline on `main`
+  97,244 / 1,757,233, so **+36 B RAM / +10,728 B flash** (the QR encoder
+  `qrcodegen` + `lv_qrcode` + the setup screen). `pio run -e single_mcu`
+  **SUCCESS** -- RAM **61,404** / 327,680 B (18.7 %), Flash **1,353,329** /
+  4,194,304 B (32.3 %); baseline 61,420 / 1,353,337, so **-16 B RAM / -8 B
+  flash** (link order only; the three `ui_lvgl` objects stay empty). The V4
+  gate holds: `nm firmware.elf` is **EMPTY** for
+  `\blv_|dm_refuse|ui_prayer_face|ui_face_`, and `lv_qrcode*` is absent from
+  the V4 image. Rig `nm` carries `lv_qrcode_create`, `lv_qrcode_update`,
+  `qrcodegen_encodeBinary` and the four `lvgl_setup_*`/`lvgl_feed_setup`
+  symbols. No new compiler warnings (only the pre-existing
+  `ESP_IDF_VERSION` Kconfig warning).
+  Environment note: the first rig build died with `internal compiler error:
+  Segmentation fault` in the framework's `esp_lcd_panel_rgb.c:741` during the
+  full rebuild; the identical retry succeeded -- a gcc crash, not this code.
+- **Host suite:** `make -C hal_audio_host_tests -B test` -> **PASSED (295
+  checks, 0 failures)** -- no audio code touched. `make` is not on the default
+  PATH on this machine; it is `D:\tools\msys64\usr\bin\make.exe`.
+- **PENDING (human, on hardware):** factory-reset the rig -> the panel shows
+  the QR plus the SSID and passphrase lines; a phone camera scan joins the AP
+  `ChronoLink-<MAC4>`; entering the home WiFi -> the AP goes down and the panel
+  auto-returns to the clock face. Boot log expected in order: `setup screen
+  loaded: waiting for the AP identity` -> `setup QR drawn: <n> B join string
+  for SSID ChronoLink-<MAC4>` -> (after credentials) `setup screen dismissed:
+  provisioning AP down, face restored`. Also unmeasured on hardware: the
+  screen's own LVGL heap cost after a teardown/entry round trip (read the
+  `lvgl heap:` line -- the face's build-time line should be the same before
+  and after).
+- **Not in scope / not changed:** `ui_producer.c` (the legacy AP screen is
+  untouched and still serves the V4 path), the HTTP portal and the API token,
+  the audio / prayer / scheduler / network services, and any git operation.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
