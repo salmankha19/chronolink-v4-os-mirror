@@ -312,31 +312,83 @@ carried while neither chip had a driver -- that file is deleted. Sources named
 per fact: the LCDWiki `4.0inch_ESP32-S3_Display` page, the ES3C40P user manual
 (section numbers as cited), the board schematic, the **FM8002E datasheet**
 (gain, power, wake time, coupling caps) and the **ES8311 datasheet** (DAC
-output level, register traps, clock manager). The driver's register table and
-its clock-divider arithmetic are commented register by register in
-`components/chronolink_hal/src/hal_audio_es8311.c`.
+output level, register traps, clock manager).
+
+**THE CODEC SEQUENCE IS THE VENDOR'S SINCE 2026-12-26.** The hand-rolled
+register table (park + reset hold, a clock manager derived for MCLK = 256 x fs,
+the two-stage VMID charge, a read-back proof of every byte written, the asserted
+trap bytes and the percent -> `0x32` mapping) is **REMOVED** -- it never
+produced sound on the rig. The ES8311 is driven by **espressif/esp_codec_dev**
+(1.x, a managed component: `components/chronolink_hal/idf_component.yml`), the
+same stack a working project on the **identical board** runs -- same ES8311,
+same FM8002E, same pins, same I2C address:
+
+> <https://github.com/rooyster/es3c40p-rtsp-viewer/blob/main/main/audio.c>
+
+`hal_audio_es8311.c` now owns only the parts the vendor does not: the I2S
+channel and its pins, the chip-id probe, the FM8002E gate with its `T_D` wait,
+the chunking / cooperative stop of a mono buffer, the volume percentage call and
+the bring-up / teardown order. Everything about the codec's registers is the
+vendor driver's (`es8311_codec_new` / `esp_codec_dev_open` /
+`esp_codec_dev_write` / `esp_codec_dev_set_out_vol` / `esp_codec_dev_close`).
+Two deliberate differences from the reference are recorded at the end of this
+section (the `pa_pin` and `ctrl_if` decisions).
 
 | Signal | GPIO | Source / note |
 |---|---|---|
 | Amp enable (`/SHUTDOWN`) | **1** | LCDWiki *ESP32 Pin Parameters*: amp enable, **ACTIVE LOW**. Manual §3.2 item 4 (p12): "SHUTDOWN ... 低电平使能，默认状态为高电平" -- **LOW enables, HIGH is shutdown**, and HIGH is the part's default state. R26 pulls the net up, so the amplifier is **disabled at boot** while firmware leaves GPIO1 alone. `PDL_PIN_AUDIO_AMP_EN` (GPIO1, ACTIVE LOW, golden assert in the board header); the driver drives it LOW to enable, and `PDL_PIN_AUDIO_SD_MODE` stays the `-1` sentinel because the MAX98357A driver models active-HIGH SD_MODE (wrong polarity for this part) |
-| I2S MCLK | **4** | LCDWiki pin table. `PDL_PIN_I2S_MCLK`, read by `hal_audio_es8311.c`; the driver asks `hal_audio_i2s_cfg_t` for `mclk_pin = 4` and `mclk_multiple = 256` (`MCLK = 256 x fs = 11 289 600 Hz`), the ratio its clock-manager values are derived for |
+| I2S MCLK | **4** | LCDWiki pin table. `PDL_PIN_I2S_MCLK`, read by `hal_audio_es8311.c`; the driver creates the channel itself (`i2s_new_channel` + `i2s_channel_init_std_mode`) with `mclk = 4` and `mclk_multiple = 256` (`MCLK = 256 x fs = 11 289 600 Hz`), the ratio the vendor's coefficient table has a row for at 44.1 kHz |
 | I2S BCLK | 5 | `PDL_PIN_I2S_BCLK` |
-| I2S DOUT | 6 | `PDL_PIN_I2S_DOUT` -- ESP32 to codec |
+| I2S DOUT | **8** | `PDL_PIN_I2S_DOUT` -- ESP32 TX -> ES8311 **DSDIN** (the codec's DAC data IN). Fixed 2026-12-26: the manual's "I2S_DI = 8" is named from the codec's side (direction note below) |
 | I2S WS (LRCLK) | 7 | `PDL_PIN_I2S_WS`; **high = right channel** |
-| I2S DIN | 8 | **unused** in this firmware: playback only, no capture path |
+| I2S DIN | **6** | `PDL_PIN_I2S_DIN` -- ES8311 **ASDOUT** (the codec's mic ADC data OUT), the manual's codec-side "I2S_DO = 6"; **unused** in this firmware (playback only, the driver passes `I2S_GPIO_UNUSED`) |
 | I2C SCL / SDA | 15 / 16 | `PDL_PIN_I2C_SCL` / `PDL_PIN_I2C_SDA` (the shared bus, §5) |
 
+**DOUT / DIN direction (2026-12-26).** The ES3C40P manual's I2S_DO = 6 /
+I2S_DI = 8 are named from the **ES8311's** perspective: the codec's data
+output (ASDOUT, mic ADC) lands on ESP32 GPIO6 and its data input (DSDIN, DAC
+data) on ESP32 GPIO8, so the ESP32 **transmits on GPIO8** and would receive on
+GPIO6. Authority: LCDWiki's own xiaozhi package, `board quandong-s3-dev/config.h`
+(`AUDIO_I2S_GPIO_DOUT = 8`, `AUDIO_I2S_GPIO_DIN = 6`, identical in v1.7.6 /
+v2.0.2 / v2.1.0), corroborated by the LCDWiki ES3C40P page and ESP-IDF issue
+19052 comment 18 (the identical silence symptom, fixed by the swap).
+Counter-evidence on record so it is not re-litigated blind:
+rooyster/es3c40p-rtsp-viewer `board_pins.h` uses DOUT = 6 / DIN = 8.
+**The acceptance gate for this change is SOUND AT BOOT on the rig, not a green
+suite**: with the pair swapped the ESP32 TX feeds the codec's data output pin
+and the codec's data input is undriven -- silence with no error anywhere.
+
+**Slot layout (2026-12-26).** The channel is 16-bit Philips slots with
+`slot_mode = I2S_SLOT_MODE_MONO`, 44.1 kHz, MCLK = 256 x fs, `auto_clear` on --
+the reference's configuration. The firmware's PCM is mono (the MP3 path
+downmixes) and stays mono end to end: `esp_codec_dev_write()` takes the mono
+buffer unchanged and the vendor data interface narrows a 1-channel stream to
+the **LEFT** slot, which is the one `0x09` `SDP_IN_SEL` = 0 feeds the DAC from.
+There is no STEREO-slot arrangement on this board, so neither `hal_audio_i2s.c`
+nor its mono contract is touched for it: the rig creates its own channel and the
+helper stays V4-only. The V4 MAX98357A keeps MONO slots, where the ESP32-S3 TX
+peripheral repeats the active slot on the inactive one.
+
 **Bring-up order the driver implements** (`HAL_Audio_Init()`, which
-`HAL_Audio_OutputStart()` is): I2S + MCLK up -> liveness probe (`0xFD` = `0x83`,
-`0xFE` = `0x11`; a mismatch is `HAL_ERR_DEV` and **no register is written**)
--> register init -> unmute the DAC (`0x31` = `0x00`) -> drive the amp enable
-**LOW** -> wait `T_D` (>= 100 ms; 120 ms used). Teardown is the reverse: mute
-the DAC (`0x31` = `0x60`), amp enable **HIGH**, stop I2S. Volume is the
-hardware DAC register `0x32` (below): 0 % is the `0x31` mute bits (since
-`0x32` = `0x00` is only -95.5 dB, not silence) and 1..100 % maps to
-`floor(pct * 183 / 100)` in `0x32`, so 100 % is the PROVISIONAL ceiling `0xB7`
-= -4.0 dB and `play()` passes the samples through **untouched** (the opposite
-of the V4 software-volume path).
+`HAL_Audio_OutputStart()` is): I2S channel + MCLK up (16-bit MONO slots,
+44.1 kHz, 256 x fs, pins from the PDL, `din` unused) -> liveness probe (`0xFD` =
+`0x83`, `0xFE` = `0x11`; a mismatch is `HAL_ERR_DEV` and the vendor stack is
+**never created**, so not one register of its sequence is written) ->
+`es8311_codec_new()` (the vendor's power-up and clock sequence), the I2S data
+interface, `esp_codec_dev_new()` -> `esp_codec_dev_open()` (16-bit, 1 channel,
+44.1 kHz: the channel is enabled, the codec enabled and its DAC unmuted) ->
+the init level armed (`esp_codec_dev_set_out_vol(80)`, the reference-proven
+level) while the amplifier is still in shutdown -> drive the amp enable
+**LOW** -> wait `T_D` (>= 100 ms;
+120 ms used). Teardown is the reverse: mute the DAC
+(`esp_codec_dev_set_out_mute(true)`), amp enable **HIGH**,
+`esp_codec_dev_close()` (which also disables the channel), free the vendor
+objects, delete the channel handle. Volume is the hardware DAC register `0x32`
+(below), written by the vendor driver: 0 % also sets the `0x31` mute bits (the
+vendor's `0x32` floor is `0x00` = -95.5 dB, not silence), 1..100 % is handed to
+`esp_codec_dev_set_out_vol()` unchanged and clamped at 100, and `play()` passes
+the samples through **untouched** (the opposite of the V4 software-volume
+path).
 
 - **Codec: ES8311 at I2C `0x18`** (manual §3.2 item 16, p20), on the **same
   I2C0 bus** as the FT6336U touch controller at **`0x38`** (manual §3.2 item 3,
@@ -347,7 +399,12 @@ of the V4 software-volume path).
   The eager callers today are the boot path (`hal_init.c:118`, non-fatal: "continuing
   without RTC/sensors") and `HAL_TOUCH_Init()` (`hal_touch_ft6336u.c:170`). The
   codec driver must therefore use `HAL_I2C_*` and must not perform its own bus
-  init -- see the OPEN design question below about who owns that init.
+  init -- see the OPEN design question below about who owns that init. Since
+  2026-12-26 that rule covers the VENDOR codec driver too: it reaches the bus
+  only through the `audio_codec_ctrl_if_t` adapter in `hal_audio_es8311.c`
+  (`es8311_ctrl_read_reg` / `es8311_ctrl_write_reg` -> `HAL_I2C_Read` /
+  `HAL_I2C_Write`), so every register access it makes is still behind the HAL's
+  bus mutex and error mapping.
 - **Amp gain (FM8002E datasheet, 功能说明 / 桥路设置 -- the BTL output stage):**
   **`A_VD = 2 x (Rf / Ri)`**. With the rig's **R24 = R25 = R28 = 20K**
   (schematic PDF), `Rf / Ri = 20K / 20K = 1`, so **`A_VD = 2` (+6 dB) -- NOT
@@ -412,37 +469,79 @@ of the V4 software-volume path).
   §7, "DAC Analog Output") -> **1.0 Vrms at AVDD 3.3 V**. The table does not say
   whether that is per pin or differential -- **that is the remaining ambiguity**,
   and it is the one assumption the provisional ceiling below turns on.
-- **ES8311 driver traps -- each one passes every I2C ACK, so nothing in a log
-  says it is wrong:**
-  - **`SDP_IN_WL` (`0x09` bits 4:2) defaults to 24-bit.** We feed 16-bit I2S, so
-    without `WL = 3` every frame is misread while every register write ACKs
-    cleanly. 16-bit I2S, **left** channel, unmuted: **`0x09 = 0x0C`**.
-  - **`DRC_EN` (`0x34` bit 7) must stay 0.** If it is set, `DAC_VOLUME` stops
-    being the volume and becomes the DRC maximum gain -- the slider silently
-    stops doing anything.
+- **What the vendor driver writes, and what the hand-rolled table had chosen
+  differently (2026-12-26).** The traps below were the hand-rolled driver's; they
+  are **no longer asserted anywhere**, because the writes are the vendor's. They
+  are kept here as the record of what CHANGED, and the last one is a correction
+  of a conclusion this document used to state:
+  - **`SDP_IN_WL` (`0x09` bits 4:2) defaults to 24-bit**, so 16-bit I2S needs
+    `WL = 3`. The vendor driver sets it per stream in `es8311_set_bits_per_sample`
+    (called from `es8311_set_fs` at `esp_codec_dev_open`, 16-bit from our
+    `fs.bits_per_sample`) -- same value the hand-rolled table wrote (`0x0C`),
+    reached a different way.
+  - **`DRC_EN` (`0x34` bit 7)**: the hand-rolled table wrote `0x34 = 0x00` to
+    keep it 0. The vendor driver does **not write `0x34` at all** -- it relies on
+    the reset default (`0x00`). Untested-by-us, untested-by-them; watch it if the
+    volume slider is ever suspected.
+  - **`HPSW` (`0x13` bit 4) -- the hand-rolled "trap 3" was WRONG.** That table
+    wrote `0x13 = 0x00` on the reasoning that `HPSW = 1` feeds only the headphone
+    driver and silences the line-out pins the FM8002E sits on. **The vendor
+    driver writes `0x13 = 0x10`** (`es8311_open`), and the reference on the
+    identical board runs the vendor driver unmodified -- so `0x10` is what a
+    working ES3C40P build uses, and the `0x00` this tree insisted on is the most
+    likely reason the hand-rolled sequence was silent. `0x13 = 0x10` stands until
+    a bench measurement says otherwise; the `0x00` hypothesis is withdrawn.
+  - **`0x0D` analog power-up:** the hand-rolled two-stage VMID charge
+    (`0x37` -> 100 ms -> `0x36`) is the vendor's `es8311_start` value **`0x01`**
+    now (no two stages, no explicit wait). `0x12` is written `0x00` in DAC mode
+    (the hand-rolled table used `0x01`); `0x14` is written `0x1A` (capture-path
+    value the hand-rolled table deliberately overwrote with `0x00`); `0x0C` is
+    written `0x00`; `0x44` (GPIO) is written twice plus `0x58` for the internal
+    reference. All of that is the vendor's, including the parts this document
+    once recorded as "deliberately not written".
   - **Liveness probe: `0xFD` = `0x83`, `0xFE` = `0x11`.** Read both **before**
-    configuring anything: that is what separates "codec not answering" from
-    "codec answering with the wrong settings".
+    the vendor stack is created: that is what separates "codec not answering"
+    from "codec answering with the wrong settings". **The vendor driver does
+    NOT probe**: `es8311_open()` reads `0x0D`, writes its sequence and reports
+    success on anything that ACKs at `0x18` (`"Work in Slave mode"`). This is
+    the one codec-side check that stayed in `hal_audio_es8311.c`, and the host
+    suite pins that a mismatched id means the vendor stack is never created.
 - **Bench supply:** the wiki rates the module **600 mA / 3 W** with display +
   speaker + charging; manual §3.3 warns about Type-C cable current limits.
 
-**PROVISIONAL rig ceiling -- an assumption set, not an answer.** Worst case:
-full scale is **1.0 Vrms per pin -> 2.0 Vrms differential** (the ambiguity
-above), **`A_VD = 2`**, **4 ohm** on JP3. 1.6 W into 4 ohm at 1 % THD needs
+**THE CEILING IS THE VENDOR'S HARDWARE-GAIN TERM SINCE 2026-12-26 -- PROVISIONAL,
+an assumption set, not an answer.** `es8311_codec_cfg_t.hw_gain` is set to
+**`pa_voltage = 5.0 V`** (the FM8002E rail) and **`codec_dac_voltage = 3.3 V`**
+(AVDD), `pa_gain = 0`. The vendor turns that into
+`hw_gain = 20 log10(3.3 / 5.0) = -3.6 dB` (`esp_codec_dev_col_calc_hw_gain`) and
+subtracts it from the requested level in `es8311_set_vol`, so:
+**100 % = 0 dB requested -> +3.6 dB on the DAC -> `0x32` = `0xC6` (198)**,
+0 % = `0x00` (-95.5 dB, plus the mute bits for real silence), linear in dB
+between (0.5 dB per register step; `esp_codec_dev`'s curve is -50 dB .. 0 dB).
+The old hand-derived **-4.0 dB / `0xB7`** ceiling is **superseded** -- it was a
+software cap the hand-rolled driver applied, and with the vendor stack 100 %
+lands **7.6 dB above** it.
+
+That is not 7.6 dB more sound: `0x32` is a *requested* DAC gain, and the ES8311
+saturates at its own full-scale output (~1.0 Vrms, AVDD/3.3), so what 100 %
+really means is "drive the DAC into its limit and let the analog stage clip".
+The electrical basis of the old figure still bounds what the SPEAKER may see --
+full scale **1.0 Vrms per pin -> 2.0 Vrms differential** (the ambiguity above),
+**`A_VD = 2`**, **4 ohm** on JP3: 1.6 W into 4 ohm at 1 % THD needs
 `sqrt(1.6 x 4) = 2.53 Vrms` at the load -> `2.53 / 2 = 1.27 Vrms` from the codec
--> `20 log10(1.27 / 2.0) = -4.0 dB` -> **`0x32` = `0xB7` at 100 %**. At 8 ohm
-(1.1 W) the need is only **-2.6 dB** -> **-3.0 dB**, **`0xB9` = 185**
-(0.4 dB of margin). **`0xBA` = 186 is -2.5 dB -- 0.1 dB *louder* than the
-requirement**, so it is not a ceiling. **Rounding rule: a ceiling rounds toward
-*more* attenuation** -- floor the register value, never round to the nearest
-step -- because `reg = (dB + 95.5) * 2` rises with volume, so rounding up puts
-the cap above the limit it encodes. `0xB7` = 183 is **exactly -4.0 dB**, so the
-value this design uses carries no rounding error, and **-4 dB covers both
-impedances**. **The 1.1 W / 1.6 W figures are 标准值 (typical): the datasheet
-gives no MIN output power**, so this ceiling rests on typical performance, not
-on a guaranteed floor. **Marked PROVISIONAL pending the U6 marking** (SC8002B
-vs FM8002E -- every amp number here is the FM8002E's) **and the JP3
-impedance**; relax it after a bench measurement.
+-> `20 log10(1.27 / 2.0) = -4.0 dB` -> `0x32` = `0xB7`. At 8 ohm (1.1 W) the
+need is only **-2.6 dB**. **The 1.1 W / 1.6 W figures are 标准值 (typical): the
+datasheet gives no MIN output power.** So the open question is a *measurement*:
+at 100 % (`0xC6`) does the rig's speaker stay inside its rated power and the
+FM8002E inside 1 % THD? If not, cap it in software -- a percentage ceiling in
+`HAL_Audio_SetVolume` or a `esp_codec_dev_set_vol_curve` on the device. **Marked
+PROVISIONAL pending the U6 marking** (SC8002B vs FM8002E -- every amp number
+here is the FM8002E's), **the JP3 impedance** and **a bench measurement at
+100 %**. Until that measurement, `HAL_Audio_Init()` arms **80 %**
+(`ES8311_VOL_INIT_PCT`) -- the reference project's own level on the identical
+board, reference-proven -- and 100 % stays the API clamp ceiling
+(`ES8311_VOL_CEIL_PCT`), which maps to ~+3.6 dB via `hw_gain{5.0, 3.3}`,
+7.6 dB above the old -4.0 dB ceiling and unverified against the FM8002E rail.
 
 **OPEN, bench -- these still gate the rig ceiling (the provisional figure above
 is an assumption set, not a closure):**
@@ -475,6 +574,9 @@ open (it follows the lazy path):**
   `HAL_I2C_Write()` / `HAL_I2C_Read()` and it **never calls `HAL_I2C_Init()`**
   (the host suite asserts that call count stays zero), so the codec rides the
   lazy path and has no touch dependency; it does not re-init the bus, per A8.
+  Since 2026-12-26 the register accesses are the vendor driver's and reach the
+  HAL through the control adapter described above, which preserves both
+  properties (no `HAL_I2C_Init()`, one route through the HAL's bus).
 - **What happens to audio when touch fails.** The latch is narrow today:
   `i2c_disabled` is set **only** by pin validation (`hal_i2c_esp32.c:95-97`), so
   a bad pin configuration disables the bus for everyone -- including the codec
@@ -488,18 +590,54 @@ open (it follows the lazy path):**
   `HAL_ERR_DEV` and nothing is left running (the channel is stopped, the
   amplifier never enabled).
 
-**Register values the driver writes that this section does NOT state (a doc gap,
-filled from the ES8311 datasheet and the vendor driver -- espressif
-`esp_codec_dev` `es8311.c`: `es8311_open` + `es8311_start` +
-`es8311_config_sample` -- and re-stated, with asserts, in
-`hal_audio_es8311.c`):** the analog power-up set `0x0B`, `0x0C`, `0x0D`
-(`0xFA` park then `0x01`), `0x0E` (`0x02`), `0x10` (`0x1F`), `0x11` (`0x7F`),
-`0x12` (`0x00`), `0x13` (`0x10`), `0x14` (`0x1A`), `0x37` (`0x08`), `0x45`
-(`0x00`), the reset bytes `0x00` = `0x1F` (assert, 5 ms) then `0x80` (CSM on,
-`MSC` = 0 = I2S slave), the clock manager `0x01-0x08` (derived in the driver
-for MCLK = 256 x fs) and the `0x34` DRC-off value `0x00`. The two traps and the
-probe above ARE stated here and are the values the host suite pins; the rest
-needs a bench confirmation on the first sound test.
+**The write sequence is the vendor's now and lives in esp_codec_dev
+(`device/es8311/es8311.c`: `es8311_open` + `es8311_start` +
+`es8311_config_sample`), NOT in this tree.** The hand-rolled table that this
+section used to list step by step (park + 5 ms reset hold, clock manager
+`0x01`-`0x08` derived for MCLK = 256 x fs, `0x00` = `0x80` last so the state
+machine started on a complete tree, two-stage VMID charge, `0x34` = `0x00`,
+`0x32` = `0xB7`, `0x31` = `0x00`, "`0x0C` / `0x0E` / `0x0A` deliberately not
+written") was **REMOVED on 2026-12-26** with its read-back proof and its
+`PDL_STATIC_ASSERT`ed trap bytes. The bytes that changed with the switch are
+listed in the "what the vendor driver writes" bullet above; the rest --
+including the capture-path registers this section once listed as deliberately
+not written -- is the vendor's business, and the vendor reference on the
+identical board uses all of it.
+
+**The host suite no longer asserts any codec register value.** It cannot: the
+register sequence is not compiled into that binary. What it asserts is the
+contract this tree still owns -- the codec configuration handed to
+`es8311_codec_new()`, the stream handed to `esp_codec_dev_open()`, the volume
+percentage handed to `esp_codec_dev_set_out_vol()`, the mono buffer handed to
+`esp_codec_dev_write()`, the order of the probe / codec / open / volume / amp /
+`T_D` sequence and of the teardown, the idle-stop and failure refusals, and the
+control adapter's routing to `HAL_I2C_Write()` / `HAL_I2C_Read()`.
+
+**TWO DELIBERATE DIFFERENCES FROM THE REFERENCE (2026-12-26):**
+
+1. **`pa_pin = -1`, not GPIO1.** The reference hands the FM8002E's `/SHUTDOWN`
+   to the vendor driver (`es8311_codec_cfg_t.pa_pin`, `pa_reverted = true`),
+   which drives it inside `es8311_pa_power` with no `T_D` wait and *before* it
+   unmutes the DAC (`es8311_enable`: `es8311_pa_power(ES_PA_ENABLE)` then
+   `es8311_set_mute(false)`). This tree keeps the gate in
+   `HAL_Audio_AmpSetEnabled()` -- it owns the `T_D` >= 100 ms wait and the
+   "codec unmuted, then amplifier" order above, and it is a public HAL call.
+   Two owners for GPIO1 is not an option, so the vendor side is off and
+   `gpio_if` is `NULL`; `pa_reverted = true` stays as the recorded polarity.
+2. **`ctrl_if` is a local `audio_codec_ctrl_if_t` adapter, not
+   `audio_codec_new_i2c_ctrl()`.** `hal_i2c_esp32.c` owns I2C0 with the LEGACY
+   IDF driver (`driver/i2c.h`): a port and a bus mutex, no
+   `i2c_master_bus_handle_t`. There is therefore no bus handle to hand to the
+   vendor's I2C control interface, and its alternatives were both wrong here --
+   a new-driver handle would mean migrating every HAL I2C client, and
+   `CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE` talks to the raw port *behind* the
+   HAL's mutex. The adapter (`es8311_ctrl_read_reg` / `es8311_ctrl_write_reg`)
+   forwards to `HAL_I2C_Read()` / `HAL_I2C_Write()` and reports the 7-bit
+   address `0x18` on port 0, so the codec has exactly one route to the bus.
+
+Both are the kind of thing to revisit if the rig ever needs the vendor's PA
+timing or a shared new-driver bus; until then they are the two places where
+this tree's documented hardware rules beat the reference's configuration.
 
 ---
 

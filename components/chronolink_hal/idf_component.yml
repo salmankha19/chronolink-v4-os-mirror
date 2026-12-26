@@ -1,0 +1,27 @@
+## ESP Component Manager manifest for chronolink_hal.
+##
+## espressif/esp_codec_dev: the vendor audio-codec stack the ES3C40P rig's
+## ES8311 backend (src/hal_audio_es8311.c) is built on since 2026-12-26 -- its
+## ES8311 driver replaces the hand-rolled register table that never produced
+## sound on the rig. "^1.3.0" is the 1.x line: the 2.0 releases are a rewrite
+## with a different API surface (and a usb_host_uac dependency on this target),
+## so the 1.x minor line is the real choice, not a preference.
+##
+## UNCONDITIONAL, like ui_lvgl's lvgl dependency: the board switch is the header
+## macro PDL_AUDIO_BACKEND_ES8311 in components/chronolink_hal/include/
+## pdl_pins_es3c40p.h, not this file -- no -D BOARD_* build flag reaches CMake,
+## so a manifest `rules:` block would have nothing to key on. On V4
+## hal_audio_es8311.c is one harmless typedef (the whole file is behind
+## `#if defined(PDL_AUDIO_BACKEND_ES8311)`), no archive member of the component
+## is linked, and the V4 image is unchanged.
+##
+## The component manager adds the dependency to this component's requirements
+## itself, so CMakeLists.txt's REQUIRES is untouched -- the same arrangement
+## svc_http uses for espressif/cjson.
+##
+## Licence: Apache-2.0 (Espressif). The component manager fetches it into
+## managed_components/ (git-ignored); dependencies.lock, which IS committed,
+## pins the exact resolved version.
+dependencies:
+  idf: ">=5.4"
+  espressif/esp_codec_dev: "^1.3.0"

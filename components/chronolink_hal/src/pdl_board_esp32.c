@@ -334,6 +334,9 @@ static const pdl_pin_owner_t s_assigned_pins[] = {
 #ifdef PDL_PIN_I2S_DOUT
     { PDL_PIN_I2S_DOUT,      "I2S_DOUT"      },
 #endif
+#ifdef PDL_PIN_I2S_DIN
+    { PDL_PIN_I2S_DIN,       "I2S_DIN"       },
+#endif
 #ifdef PDL_PIN_RTC_INT
     { PDL_PIN_RTC_INT,       "RTC_INT"       },
 #endif

@@ -369,7 +369,7 @@ HAL/HIL log line.
     A strap with no row fails to build (`#error` in `hal_audio_max98357a.c`), so the ceiling cannot drift from the fitted resistor. `floor()` because the limit is hard: the rounding error falls on the quiet side. `AUDIO_VOLUME_MAX_Q15` is that ceiling, so volume 100 is **not** digital full scale.
   - **Where the arithmetic lives (rev 6):** `HAL_Audio_SetVolume(percent)` clamps to 100 and stores `percent x AUDIO_VOLUME_MAX_Q15 / 100`; it is state only (no I2S call, valid before or after `HAL_Audio_Init()`) and `HAL_Audio_Init()` re-arms it to the ceiling so a playback never inherits the previous one's level. `HAL_Audio_ApplyVolume(pcm, samples)` scales **in place** — the caller's buffer is the only storage, so no buffer is added anywhere — as `((int32_t)sample * q15 + 16384) >> 15`. The `+16384` makes a sample and its negation differ by at most one count, and since the multiplier is always < 32768 no sample can leave `int16_t` range: no clamp and no branch per sample. HIL: `audio_set_volume()` / `audio_apply_volume()`. `svc_audio` calls the setter once per playback (step 6b of §4.1) and scales nothing itself; it holds no Q15 constant. *(Rev 10: the separate applier call is gone too — `HAL_Audio_Play()` calls `HAL_Audio_ApplyVolume()` on every buffer it writes, so `audio_play_pcm()` is the one call per decoded buffer.)*
   - **No volume path on a board with no amplifier (rev 6):** the ES3C40P rig has `PDL_PIN_AUDIO_SD_MODE = -1`, no strap and therefore no ceiling. `HAL_Audio_SetVolume()` and `HAL_Audio_ApplyVolume()` both return `HAL_ERR_DEV` there (the honest-stub rule), the PCM buffer stays byte-identical, and `svc_audio` logs one DEBUG note per playback and plays unattenuated — a capability fact, not a fault. *(Rev 10: the rig selects `PDL_AUDIO_BACKEND_NONE`, whose `play()` is `HAL_ERR_DEV` as well, so nothing is written at all — and since rev 10's second half, `play()` refuses whenever the volume step fails, so "no volume path" never means "play it anyway".)* **(Rev 11, 2026-12-24: the rig no longer has "no volume path". `PDL_AUDIO_BACKEND_ES8311` replaced `PDL_AUDIO_BACKEND_NONE` — `hal_audio_es8311.c` gives the rig a REAL hardware volume: `HAL_Audio_SetVolume()` writes DAC register `0x32` over I2C (0 % = the `0x31` mute bits, 1..100 % = `floor(pct * 183 / 100)`, 100 % = the PROVISIONAL -4.0 dB ceiling `0xB7`, floored not rounded) and `HAL_Audio_Play()` passes the samples through untouched. The rev-6/rev-10 sentences above describe the historical builds; `hal_audio_none.c` is deleted. The V4 MAX98357A path in §3.1 is unchanged.)**
-  - **Host coverage:** `hal_audio_host_tests/` (**224 checks**, was 138) builds the real driver three times — shipped 12 dB, 15 dB, and SD_MODE strapped to -1, each through a force-included override of the one board fact — plus the rig's real `hal_audio_es8311.c` and one selector object, and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, (rev 9) the selector: `hal_audio_get_ops()` is non-NULL, named `MAX98357A`, its entries are the public `HAL_Audio_*` symbols and a table call agrees with a direct one, and (rev 10) `test_play_applies_the_stored_volume()`: `HAL_Audio_Play()` scales the buffer in place, consumes it, and the **scaled** samples (not the input) are what the I2S seam double was handed — 0 % arrives there as silence — plus `test_play_refuses_when_the_volume_step_fails()`: a failed volume step returns its status with zero bytes at the seam, while a control play on the same channel succeeds, plus `test_play_refuses_a_valid_buffer_without_a_volume_path()` on the SD_MODE-strapped build: `set_volume()` and `play()` on a valid buffer are `HAL_ERR_DEV`, the buffer is byte-identical and the I2S/GPIO seam saw no call at all. (Rev 11 replaced the NONE-backend checks with the ES8311 set: an I2C seam capturing the register writes, the chip-id probe first and its refusal, the derived register table `0x01-0x08` + `0x09` = `0x0C` + `0x34` DRC_EN = 0 + `0x32` = `0xB7`, the percent -> register mapping, play-through-untouched, the stop order and an idle stop that touches nothing.)
+  - **Host coverage:** `hal_audio_host_tests/` (**295 checks**, was 224) builds the real driver three times — shipped 12 dB, 15 dB, and SD_MODE strapped to -1, each through a force-included override of the one board fact — plus the rig's real `hal_audio_es8311.c` and one selector object, and checks the ceiling, the Init re-arm, the percent mapping (0 % exactly zero, monotone, 100 % = the ceiling, > 100 clamped), the in-place multiply against `floor(x * g / 32768 + 0.5)` on edges and 3000 random samples, negative symmetry, guard samples around the batch, the null / zero-length arguments, (rev 7) the output order: `OutputStart` enables the amplifier before `i2s_channel_enable()`, `OutputStop` disables it before `i2s_del_channel()`, (rev 9) the selector: `hal_audio_get_ops()` is non-NULL, named `MAX98357A`, its entries are the public `HAL_Audio_*` symbols and a table call agrees with a direct one, and (rev 10) `test_play_applies_the_stored_volume()`: `HAL_Audio_Play()` scales the buffer in place, consumes it, and the **scaled** samples (not the input) are what the I2S seam double was handed — 0 % arrives there as silence — plus `test_play_refuses_when_the_volume_step_fails()`: a failed volume step returns its status with zero bytes at the seam, while a control play on the same channel succeeds, plus `test_play_refuses_a_valid_buffer_without_a_volume_path()` on the SD_MODE-strapped build: `set_volume()` and `play()` on a valid buffer are `HAL_ERR_DEV`, the buffer is byte-identical and the I2S/GPIO seam saw no call at all. (Rev 11 replaced the NONE-backend checks with the ES8311 set: an I2C seam capturing the register writes, the chip-id probe first and its refusal, the derived register table `0x01-0x08` + `0x09` = `0x0C` + `0x34` DRC_EN = 0 + `0x32` = `0xB7`, the percent -> register mapping, play-through-untouched, the stop order and an idle stop that touches nothing. **Rev 12 (2026-12-26) supersedes the register-table half of rev 11:** the rig's ES8311 backend now runs the vendor `espressif/esp_codec_dev` stack on its own MONO-slot channel, so the suite fakes the vendor API (`esp_codec_dev_open` / `_write` / `set_out_vol` / `set_out_mute` / `_close`) instead of asserting codec register values — the I2C seam still covers the chip-id probe (`0xFD`/`0xFE`) and its refusal before ANY vendor call, and the volume checks are now the vendor percentages (0 % = the vendor mute call, 100 % = the vendor ceiling, > 100 clamped).)
 - **Stereo (rev 3):** a stereo stream is **downmixed to mono by averaging L/R**
   before scaling, because the I2S channel is mono. Upload-time stereo
   rejection (§1.3) belongs to the deferred endpoint PR; until then a stereo
@@ -725,6 +725,49 @@ under firmware control: 0.6 uA shutdown instead of 340-400 uA standby. A failed
 disable is logged, not swallowed: the HAL keeps `s_amp_enabled` set and its own
 `HAL_Audio_Deinit()` retries the release on the next line.
 
+### 4.6 Manual (bench) trigger -- `svc_audio_play_asset()`
+
+A second entrance into the same playback body exists for bench work:
+`esp_err_t svc_audio_play_asset(const char *path)` (`svc_audio.h`). It is the
+**trigger seam only** -- the caller names the asset -- so it does **not**
+introduce per-prayer asset selection (§1.2 still blocks that) and the scheduler
+path keeps playing `/storage/adhan.mp3` alone. When per-prayer files land, the
+prayer-id -> path resolution belongs in `handle_event()`, the one place that
+still holds both a prayer id and an asset path.
+
+- **One body, two callers.** The sequence of §4.1 lives in
+  `playback_run(const playback_request_t *)` (`asset_path`, `prayer_id`,
+  `scheduled_epoch`, `manual`), reached through `play_asset()`, which owns the
+  `s_playing` flag and clears it on **every** early return. `handle_event()`
+  (scheduler) and `audio_task()` (bench) both call it, so the two cannot drift.
+- **Posting, not playing.** The API copies the path into a one-slot
+  `s_manual_queue`; `audio_task()` drains it and runs the playback **on that
+  task**, so §5-I2 is not weakened by the new entrance: the caller's task never
+  decodes and never touches I2S. The task's wait on `s_queue` is bounded for
+  this reason only (`AUDIO_IDLE_POLL_MS` = 100 ms, 10 wakeups/s at idle, none
+  during a playback); `s_queue` still carries `event_t` items from
+  `event_bus_subscribe()` and nothing else.
+- **Refusals.** `ESP_ERR_INVALID_ARG` for a NULL or empty path, and for one
+  longer than `SVC_AUDIO_PATH_MAX` - 1 (refused, never truncated -- a truncated
+  path is a different file). `ESP_ERR_INVALID_STATE` while a playback is
+  active, while a request is already queued, or before `svc_audio_start()`: the
+  playback in flight is left alone, because v1 has no pre-emption (§1.2, §4.2).
+  `ESP_OK` means **queued**, not played -- the events and the log lines report
+  the outcome.
+- **`adhan_mode` OFF does not silence a manual trigger** (`manual` = true): OFF
+  is a scheduling policy and is also what a fresh `svc_config` starts with, so
+  honouring it would make the bench command a no-op out of the box. The
+  configured `adhan_volume` is still used and the run is FULL. A manual playback
+  publishes `EVENT_AUDIO_STARTED` / `_COMPLETED` (or `_ERROR`) with
+  `prayer_id = SVC_AUDIO_PRAYER_MANUAL` (0xFF) and `scheduled_epoch = 0`; a
+  missing asset is still class 1 (log + skip, no event). The log lines name it
+  `Manual` through `prayer_name()`.
+- **Who uses it:** `audio_test`'s console commands `play_adhan` and `play_fajr`
+  (`CONFIG_AUDIO_TEST_ENABLE` builds only), with the bench literals
+  `/storage/adhan.mp3` and `/storage/fajr.mp3`. Those literals are replaced by
+  `svc_audio`'s own constants when per-prayer selection lands.
+
+## 5. Invariants that must survive refactoring
 ## 5. Invariants that must survive refactoring
 
 **I1 — `adhan_mode` is read on every playback, from live `svc_config`, never cached at service start.**
@@ -903,7 +946,7 @@ Build:
 - [ ] **Payload size check:** `_Static_assert(sizeof(payload) <= sizeof(event_t.data))` for **each of the two** audio payloads, plus the exact-size asserts (`== 16`, `== 8`); build passes. (Rev 3: two structs, three events — the earlier "three audio payloads" counted events.)
 - [ ] **Two-payload check (rev 3):** `audio_play_payload_t` is shared by `EVENT_AUDIO_STARTED` and `EVENT_AUDIO_COMPLETED`; no third struct exists.
 - [ ] `HAL_Init()` logs no `MAX98357A I2S ready` at boot; the line appears at the first adhan.
-- [ ] `make -C hal_audio_host_tests test` -> **138 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB and SD_MODE strapped to -1, plus the rig's `hal_audio_none.c` and one V4 selector object; includes the rev-7 output-order checks, the rev-8 helper boundary: V4 `MCLK = I2S_GPIO_UNUSED`, `din` unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` seen as 4, the rev-9 NONE-backend and selector-dispatch checks, the rev-10 `play()`-applies-the-volume checks against the seam double's copy of the written samples, and the rev-10 `play()`-refuses-when-the-volume-step-fails checks: error status, zero bytes at the seam, plus the same refusal on a VALID buffer in the SD_MODE-strapped build); CI job `hal-audio-host-tests`.
+- [ ] `make -C hal_audio_host_tests test` -> **295 checks, 0 failures** (the real driver compiled three times: shipped 12 dB, 15 dB and SD_MODE strapped to -1, plus the rig's `hal_audio_es8311.c` against a stubbed `espressif/esp_codec_dev` and one V4 selector object; includes the rev-7 output-order checks, the rev-8 helper boundary: V4 `MCLK = I2S_GPIO_UNUSED`, `din` unused, and a direct `hal_audio_i2s_start()` with `mclk_pin = 4` seen as 4, the rev-9 selector-dispatch checks, the rev-10 `play()`-applies-the-volume checks against the seam double's copy of the written samples, and the rev-10 `play()`-refuses-when-the-volume-step-fails checks: error status, zero bytes at the seam, plus the same refusal on a VALID buffer in the SD_MODE-strapped build); CI job `hal-audio-host-tests`.
 
 Hardware:
 - [ ] **SD_MODE (GPIO2) level checked FIRST (§7.1 e):** with the device idle
@@ -980,6 +1023,12 @@ matching docs. No other HAL surface moved: still no resampling and no stop hook.
 
 ## 10. Open items / follow-ups
 - Upload endpoint + §1.3 cap (follow-up PR) — it must reject stereo and non-44.1 kHz at parse time, which is now also enforced at playback time (§3.2).
+- **Per-prayer asset selection (Fajr -> `/storage/fajr.mp3`) is still open
+  (§1.2).** The bench trigger `svc_audio_play_asset()` (§4.6) names the file
+  from outside, so it decided nothing about the mapping: when the mapping
+  lands it belongs in `handle_event()`, and the two bench literals in
+  `components/audio_test/src/audio_test.c` are replaced by `svc_audio`'s
+  constants.
 - **ID3v2 tag larger than 64 KB** (embedded cover art): aborts as class 2c
   because it exceeds the AM6 scan budget (§3.3). Documented, not fixed: the
   operator re-saves the asset without the image. A follow-up may parse the

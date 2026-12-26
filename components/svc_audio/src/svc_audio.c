@@ -94,6 +94,21 @@ static const char *TAG = "svc_audio";
 /* The one asset. Per-prayer files are v2 (design section 1.2). */
 #define AUDIO_ASSET_PATH "/storage/adhan.mp3"
 
+/* One queued bench trigger (svc_audio_play_asset): the path the caller named,
+   copied so the request outlives the caller's stack frame. One slot -- a
+   second request while one is pending is refused by the API, not queued (v1
+   has no pre-emption, design section 1.2). */
+typedef struct {
+    char path[SVC_AUDIO_PATH_MAX];
+} audio_manual_req_t;
+
+/* Idle wait of the audio task, in ms. Bounded so a bench trigger posted while
+   the event queue is empty is picked up within 100 ms: the task blocks on
+   s_queue and on nothing else (see audio_task), so the manual queue needs a
+   wake path, and a 100 ms poll is the cheapest one that keeps s_queue's
+   contract with event_bus_subscribe untouched. */
+#define AUDIO_IDLE_POLL_MS 100
+
 /* Owned subscriber queue. Length 4 is enough for the worst case: one event
    being handled plus a handful that arrive during a 3-minute adhan, all of
    which are dropped as stale afterwards. */
@@ -203,12 +218,28 @@ static const char *const kPrayerNames[SVC_CONFIG_PRAYER_COUNT] = {
 };
 
 static QueueHandle_t      s_queue   = NULL;  /* owned by this service      */
+/* Bench triggers posted by svc_audio_play_asset(), length 1. A SEPARATE queue
+   from s_queue on purpose: s_queue carries event_t items the kernel's
+   event_bus_subscribe() fan-out writes, and this one carries a path the event
+   bus never sees. The audio task drains it between events (AUDIO_IDLE_POLL_MS
+   below). */
+static QueueHandle_t      s_manual_queue = NULL;
 static TaskHandle_t       s_task    = NULL;
 static bool               s_started = false;
+/* True while the audio task is inside a playback; read by
+   svc_audio_play_asset() to refuse a second trigger instead of disturbing the
+   one in flight. Written ONLY by play_asset() on the audio task. */
+static volatile bool      s_playing = false;
 static audio_decode_ctx_t *s_ctx    = NULL;  /* touched only by audio_task */
 
+/* SVC_AUDIO_PRAYER_MANUAL (0xFF) is the bench trigger's id: no prayer asked
+   for that playback, and printing "?" for it would read like an upstream bug
+   in the log lines that name the prayer. */
 static const char *prayer_name(uint8_t id)
 {
+    if (id == (uint8_t)SVC_AUDIO_PRAYER_MANUAL) {
+        return "Manual";
+    }
     return (id < SVC_CONFIG_PRAYER_COUNT) ? kPrayerNames[id] : "?";
 }
 
@@ -707,11 +738,28 @@ static void silence_flush(audio_decode_ctx_t *ctx)
     }
 }
 
-/* One adhan request, start to finish. The output lifecycle (one
-   audio_output_start() / audio_output_stop() pair) and the decoder lifecycle
-   both live entirely inside this function, so no other task can ever race a
-   stop against a write (design section 5-I2). */
-static void play_adhan(const prayer_time_event_t *req)
+/* What one playback needs from whoever asked for it. The scheduler path fills
+   it from prayer_time_event_t (handle_event), the bench path from
+   svc_audio_play_asset() (audio_task). Everything after this -- config, open,
+   buffers, decoder, output, events -- is the ONE sequence below, so the two
+   callers cannot drift apart. */
+typedef struct {
+    const char *asset_path;      /* resolved by the caller; never NULL         */
+    uint8_t     prayer_id;       /* 0..SVC_CONFIG_PRAYER_COUNT-1, or MANUAL    */
+    int64_t     scheduled_epoch; /* 0 for a manual trigger                     */
+    bool        manual;          /* bench trigger: adhan_mode OFF does not
+                                    silence it -- see step (1) below          */
+} playback_request_t;
+
+/* One playback request, start to finish (steps 1-11 of the design). The
+   output lifecycle (one audio_output_start() / audio_output_stop() pair) and
+   the decoder lifecycle both live entirely inside this function, so no other
+   task can ever race a stop against a write (design section 5-I2).
+
+   Callers: handle_event() (a prayer time) and audio_task() (a queued bench
+   trigger), both through play_asset(), which owns the s_playing flag. Never
+   call this directly. */
+static void playback_run(const playback_request_t *req)
 {
     svc_config_t cfg;
     audio_decode_ctx_t *ctx;
@@ -735,9 +783,18 @@ static void play_adhan(const prayer_time_event_t *req)
 
     mode = (uint8_t)cfg.adhan_mode;
     if (mode == SVC_AUDIO_MODE_OFF) {
-        ESP_LOGI(TAG, "%s adhan due -- adhan_mode is OFF, nothing to play",
-                 prayer_name(req->prayer_id));
-        return;                        /* no I2S, no event */
+        if (!req->manual) {
+            ESP_LOGI(TAG, "%s adhan due -- adhan_mode is OFF, nothing to play",
+                     prayer_name(req->prayer_id));
+            return;                    /* no I2S, no event */
+        }
+        /* A bench trigger names THIS FILE, so adhan_mode OFF -- a scheduling
+           policy for prayer times, and the value a fresh svc_config starts
+           with -- must not silence a command an operator typed. The volume is
+           still the configured one, and the run is FULL: SHORT is a policy
+           too. */
+        ESP_LOGI(TAG, "manual trigger: adhan_mode is OFF -- playing FULL");
+        mode = SVC_AUDIO_MODE_FULL;
     }
     if (mode != SVC_AUDIO_MODE_FULL && mode != SVC_AUDIO_MODE_SHORT) {
         ESP_LOGW(TAG, "unknown adhan_mode %u -- treating as FULL",
@@ -752,10 +809,10 @@ static void play_adhan(const prayer_time_event_t *req)
              (unsigned)volume, (unsigned)esp_get_free_heap_size());
 
     /* (2) Open. Class 1: log + skip, NO event and nothing acquired yet. */
-    f = fopen(AUDIO_ASSET_PATH, "rb");
+    f = fopen(req->asset_path, "rb");
     if (!f) {
         ESP_LOGW(TAG, "%s is absent or unreadable -- adhan skipped",
-                 AUDIO_ASSET_PATH);
+                 req->asset_path);
         return;
     }
 
@@ -871,6 +928,20 @@ static void play_adhan(const prayer_time_event_t *req)
              (unsigned)uxTaskGetStackHighWaterMark(NULL), AUDIO_TASK_STACK);
 }
 
+/* The ONE gate into playback_run(), and the owner of s_playing -- the flag
+   svc_audio_play_asset() reads to refuse a second trigger. Set here and
+   cleared on EVERY exit of playback_run(), including the class 1 (asset
+   absent) and class 3a (output start failed) early returns: that is why it is
+   a wrapper and not a pair of assignments at the top and bottom of the body.
+   A flag left set by an early return would refuse every bench trigger for the
+   rest of the uptime. */
+static void play_asset(const playback_request_t *req)
+{
+    s_playing = true;
+    playback_run(req);
+    s_playing = false;
+}
+
 /* Drop everything that queued up while we were playing.
  *
  * Playback blocks this task for the whole adhan, so the kernel dispatcher
@@ -910,7 +981,20 @@ static void handle_event(const event_t *evt)
         return;
     }
 
-    play_adhan(&req);
+    {
+        /* The scheduler path. The asset is the one v1 asset: which file a
+           prayer gets (Fajr -> fajr.mp3) is decided in a separate PR, and
+           when it lands the resolution belongs HERE -- the one place that
+           still knows a prayer id and an asset path together. */
+        playback_request_t preq;
+
+        memset(&preq, 0, sizeof(preq));
+        preq.asset_path      = AUDIO_ASSET_PATH;
+        preq.prayer_id       = req.prayer_id;
+        preq.scheduled_epoch = req.scheduled_epoch;
+        preq.manual          = false;
+        play_asset(&preq);
+    }
 }
 
 static void audio_task(void *arg)
@@ -922,9 +1006,34 @@ static void audio_task(void *arg)
 
     for (;;) {
         event_t evt;
+        audio_manual_req_t mreq;
 
-        if (xQueueReceive(s_queue, &evt, portMAX_DELAY) != pdTRUE) {
-            continue;                  /* defensive: only a stop frees us */
+        /* A bench trigger first. svc_audio_play_asset() already validated the
+           path and refused while a playback is active, so a request found
+           here is always playable. It runs through the same play_asset() as
+           an adhan, on THIS task -- the caller's task never decodes and never
+           owns I2S (design section 5-I2). */
+        if (xQueueReceive(s_manual_queue, &mreq, 0) == pdTRUE) {
+            playback_request_t preq;
+
+            memset(&preq, 0, sizeof(preq));
+            preq.asset_path = mreq.path;
+            preq.prayer_id  = (uint8_t)SVC_AUDIO_PRAYER_MANUAL;
+            preq.manual     = true;      /* scheduled_epoch stays 0 */
+            play_asset(&preq);
+            drain_stale_requests();
+            continue;
+        }
+
+        /* The idle wait is bounded (AUDIO_IDLE_POLL_MS) for one reason: a
+           bench trigger posted while the event queue is empty must be picked
+           up, and this task blocks on s_queue alone. 10 wakeups/s at idle,
+           none while a playback runs (the task is inside play_asset()). A
+           queue set would add a third kernel object and a second wake path
+           for a bench-only trigger; s_queue's contract with
+           event_bus_subscribe() is untouched either way. */
+        if (xQueueReceive(s_queue, &evt, pdMS_TO_TICKS(AUDIO_IDLE_POLL_MS)) != pdTRUE) {
+            continue;                  /* idle poll: re-check the manual queue */
         }
 
         handle_event(&evt);
@@ -953,11 +1062,23 @@ esp_err_t svc_audio_start(void)
         return ESP_ERR_NO_MEM;
     }
 
+    /* One slot: one pending bench trigger. Created BEFORE the task, like
+       s_queue, so audio_task cannot dequeue from a NULL handle. */
+    s_manual_queue = xQueueCreate(1, sizeof(audio_manual_req_t));
+    if (!s_manual_queue) {
+        ESP_LOGE(TAG, "failed to create manual request queue");
+        vQueueDelete(s_queue);
+        s_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
     if (xTaskCreatePinnedToCore(audio_task, "svc_audio", AUDIO_TASK_STACK,
                                 NULL, AUDIO_TASK_PRIO, &s_task,
                                 AUDIO_TASK_CORE) != pdPASS) {
         ESP_LOGE(TAG, "failed to create task");
         s_task = NULL;
+        vQueueDelete(s_manual_queue);
+        s_manual_queue = NULL;
         vQueueDelete(s_queue);
         s_queue = NULL;
         return ESP_ERR_NO_MEM;
@@ -974,5 +1095,52 @@ esp_err_t svc_audio_start(void)
 
     s_started = true;
     ESP_LOGI(TAG, "started");
+    return ESP_OK;
+}
+
+/* Bench trigger (svc_audio.h has the contract). The caller's task does two
+   things and returns: validate, and hand the path to the audio task. It never
+   opens the asset, never touches I2S and never decodes -- design section 5-I2
+   gives the audio task the whole lifecycle, and a second task calling
+   audio_output_start() would race the stop against a write. */
+esp_err_t svc_audio_play_asset(const char *path)
+{
+    audio_manual_req_t req;
+    size_t len;
+
+    if (!path || path[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_started || !s_manual_queue) {
+        return ESP_ERR_INVALID_STATE;  /* svc_audio_start() has not run */
+    }
+
+    len = strlen(path);
+    if (len >= sizeof(req.path)) {
+        /* Refused, never truncated: a truncated path is a different file. */
+        ESP_LOGE(TAG, "asset path too long (%u chars, max %u): %s",
+                 (unsigned)len, (unsigned)(sizeof(req.path) - 1), path);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Refuse rather than disturb: v1 has no pre-emption (design section 1.2),
+       so a second trigger while one plays -- or while one is already queued --
+       leaves the playback in flight completely alone. */
+    if (s_playing || uxQueueMessagesWaiting(s_manual_queue) > 0) {
+        ESP_LOGW(TAG, "playback already active -- manual trigger for %s refused", path);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    memset(&req, 0, sizeof(req));
+    memcpy(req.path, path, len);       /* the rest is already NUL */
+
+    if (xQueueSend(s_manual_queue, &req, 0) != pdTRUE) {
+        /* Lost a race with a concurrent caller: the slot filled between the
+           check above and here. Same answer as "active". */
+        ESP_LOGW(TAG, "manual trigger queue is full -- %s refused", path);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_LOGI(TAG, "manual playback queued: %s", req.path);
     return ESP_OK;
 }

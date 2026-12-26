@@ -27,23 +27,29 @@
 #                    nothing reaching the I2S seam. This copy is never
 #                    initialised -- hal_audio_i2s.c is one shared channel.
 #                  - the ES3C40P rig's ES8311 backend (-DBOARD_ES3C40P_RIG,
-#                    driver_rig.c includes hal_audio_es8311.c): the I2C seam
-#                    (HAL_I2C_Write / HAL_I2C_Read doubles) captures every
-#                    register write at 0x18, so the suite checks the values the
-#                    codec would receive (0x09 = 0x0C, 0x34 DRC_EN = 0, 0x32 =
-#                    0xB7 ceiling, the clock-manager block 0x01-0x08), that the
-#                    chip-id probe reads 0xFD/0xFE BEFORE any write and refuses
-#                    a mismatch, that the DAC is unmuted before the FM8002E gate
-#                    is driven LOW and that the T_D wait (>= 100 ms) follows it,
-#                    that play() passes the samples through untouched (the
-#                    opposite of the V4 path), the percent -> 0x32 mapping, and
-#                    the stop order (mute, gate HIGH, channel released).
+#                    driver_rig.c includes hal_audio_es8311.c). Since 2026-12-26
+#                    the codec is the VENDOR stack (espressif/esp_codec_dev), so
+#                    stubs/esp_codec_dev*.h + the doubles in test_volume.cpp
+#                    stand that whole API in and the suite pins the WRAPPER: the
+#                    chip-id probe reads 0xFD/0xFE before the vendor stack is
+#                    created and a mismatch creates none of it; the codec
+#                    configuration (DAC, pa_pin -1, use_mclk, hw_gain 5.0/3.3),
+#                    the open stream (16 bit / 1 channel / 44100 / 256), the
+#                    channel the driver creates itself (pins, 44.1 kHz, MONO
+#                    slots, left disabled); the order probe -> codec -> data
+#                    interface -> open -> ceiling -> amp LOW -> T_D (>= 100 ms);
+#                    the volume percentage passed through and clamped, refused
+#                    while the output is closed, 0 % muting too; the mono buffer
+#                    written unchanged and chunked (no scaling, no upmix); the
+#                    control adapter routing every vendor register access to
+#                    HAL_I2C_Write() / HAL_I2C_Read(); and the stop order (mute,
+#                    gate HIGH, close, free, delete the channel).
 #   and, for the dispatch layer: hal_audio_get_ops() on V4 resolves to a
 #   non-NULL table named MAX98357A whose entries ARE the public HAL symbols
 #   (pointer identity, no thunks) and whose dispatch agrees with a direct HAL
-#   call; for the shared plumbing: V4 hands it mclk_pin = I2S_GPIO_UNUSED and
-#   din stays unused, while a direct hal_audio_i2s_start() with mclk_pin = 4 is
-#   seen as 4 at the seam.
+#   call; for the shared plumbing: V4 hands it mclk_pin = I2S_GPIO_UNUSED,
+#   din stays unused and the slots are MONO, while a direct
+#   hal_audio_i2s_start() with mclk_pin = 4 is seen as 4 at the seam.
 #   make clean
 #
 # Two things are double-covered here, both at the I2S/GPIO seam: the doubles
@@ -51,8 +57,11 @@
 # HAL_Audio_ApplyVolume() itself never reaches them -- the volume path is pure
 # C arithmetic inside the driver.
 #
-# stubs/ supplies only what ESP-IDF would: esp_err.h, esp_log.h, driver/gpio.h,
-# driver/i2s_std.h, freertos/{FreeRTOS,task}.h, and a sdkconfig.h that defines
+# stubs/ supplies only what ESP-IDF / the managed components would: esp_err.h,
+# esp_log.h, driver/gpio.h, driver/i2s_std.h, freertos/{FreeRTOS,task}.h, the
+# espressif/esp_codec_dev 1.x headers the rig driver includes (esp_codec_dev.h,
+# esp_codec_dev_defaults.h, esp_codec_dev_types.h, esp_codec_dev_vol.h,
+# es8311_codec.h, audio_codec_*_if.h), and a sdkconfig.h that defines
 # NOTHING -- this path reads no CONFIG_* symbol, and a fake one would let the
 # suite pass with a configuration the firmware does not build.
 #

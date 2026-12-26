@@ -4448,6 +4448,11 @@ same rounding, the same samples written to I2S.
 
 ### ES8311 codec + FM8002E backend: the rig's NONE backend is replaced (2026-12-24, branch `feat/audio-es8311-backend`)
 
+> **SUPERSEDED IN PART 2026-12-26** (vendor-stack entry below): the hand-rolled
+> register table, its read-back proof and its asserted trap bytes are removed;
+> the ceiling is the vendor hw_gain term now, not -4.0 dB / `0xB7`; the rig no
+> longer goes through `hal_audio_i2s.c` at all. Kept as history.
+
 - **First sound on the rig.** New `components/chronolink_hal/src/hal_audio_es8311.c`
   (behind `#if defined(PDL_AUDIO_BACKEND_ES8311)`), the four-verb table
   `hal_audio_es8311_ops` (`.name = "ES8311"`), selected by
@@ -4520,6 +4525,179 @@ same rounding, the same samples written to I2S.
 - **Bench (first sound):** probe the codec, confirm the register init, confirm
   the -4.0 dB PROVISIONAL ceiling against a scope, and settle the two open items
   it rests on (**U6 marking** SC8002B vs FM8002E, **JP3 impedance**).
+
+### Bench console: trigger an adhan from the console (2026-12-24, branch `feat/audio-playback-trigger`)
+
+- **One new public verb: `esp_err_t svc_audio_play_asset(const char *path)`.** It
+  is the trigger seam and nothing else -- the caller names the file, the service
+  plays it. It does **not** decide which file per prayer: Fajr -> `fajr.mp3` is a
+  separate PR (ROADMAP Phase 3, audio-adhan-design 1.2), so the scheduler path
+  still plays the one v1 asset and the API header says so.
+- **One playback body, two callers.** `play_adhan(const prayer_time_event_t *)`
+  became `playback_run(const playback_request_t *)` -- `asset_path` +
+  `prayer_id` + `scheduled_epoch` + a `manual` flag -- reached through a new
+  `play_asset()` wrapper that owns the new `s_playing` flag. `handle_event()`
+  (scheduler) and `audio_task()` (bench) both go through it, so the two cannot
+  drift. The wrapper clears the flag on every early return (class 1 asset-absent
+  and class 3a output-start-failed included), which assignments inside the body
+  would not: a stuck flag would refuse every trigger until reboot.
+- **The API posts, it never plays.** `svc_audio_play_asset()` validates and then
+  `xQueueSend()`s the path into a new one-slot `s_manual_queue`; the audio task
+  drains it and runs the same `audio_output_start()` -> `audio_play_pcm()` ->
+  `audio_output_stop()` sequence on its own task (design 5-I2). Refusals:
+  `ESP_ERR_INVALID_ARG` for NULL/empty/`>= SVC_AUDIO_PATH_MAX` (**64 B**, refused
+  never truncated -- a truncated path is a different file),
+  `ESP_ERR_INVALID_STATE` when a playback is active, a request is already
+  queued, or `svc_audio_start()` has not run; the playback in flight is not
+  disturbed (v1 has no pre-emption).
+- **`adhan_mode` OFF does not silence a manual trigger** (`manual` flag): OFF is
+  a scheduling policy and is also what a fresh `svc_config` starts with, so
+  honouring it here would make the command a no-op out of the box. The
+  configured `adhan_volume` is still used and the run is FULL (SHORT is a policy
+  too). A manual playback publishes `EVENT_AUDIO_STARTED` / `_COMPLETED` (or
+  `_ERROR`) with `prayer_id = SVC_AUDIO_PRAYER_MANUAL` (0xFF) and
+  `scheduled_epoch = 0`, and logs as `Manual` (`prayer_name()`).
+- **The audio task's idle wait is bounded** (`AUDIO_IDLE_POLL_MS` = 100):
+  `xQueueReceive(s_queue, ..., 100 ms)` replaces `portMAX_DELAY` so a queued bench
+  trigger is picked up within 100 ms -- 10 wakeups/s at idle, none during a
+  playback. `s_queue`'s contract with `event_bus_subscribe()` is untouched; a
+  queue set was rejected as a third kernel object for a bench-only wake path.
+- **`audio_test` registers the two console commands** (`play_adhan`,
+  `play_fajr`; `CONFIG_AUDIO_TEST_ENABLE` builds only) from the new
+  `audio_test_console_start()`: an `esp_console` REPL over **USB-Serial-JTAG**
+  (`esp_console_new_repl_usb_serial_jtag`, the console this board actually has),
+  `esp_console_register_help_command()` so `help` lists them, prompt
+  `chronolink>`, no history file (no second writer on `/storage`). Each command
+  calls `svc_audio_play_asset()` with a **bench literal** (`/storage/adhan.mp3`,
+  `/storage/fajr.mp3`) and prints "already playing" on `ESP_ERR_INVALID_STATE`.
+  `audio_test` `REQUIRES` gained `svc_audio` + `console`.
+- **What `audio_test` does at boot is unchanged** (commands only): with the gate
+  ON `app_main()` runs `audio_test_init()` -- HARDWARE mode calls
+  `audio_output_start()` and leaves it started -- then plays a 440 Hz 1 s tone
+  and the 3-beep sequence; the REPL starts after them so the prompt is last.
+  Removing the tones is a separate decision. The left-on output does not break a
+  following playback: both backends guard a second start, and the playback's own
+  `audio_output_stop()` then tears the output down.
+- **Kconfig:** `CONFIG_AUDIO_TEST_ENABLE=y` in `sdkconfig.single_mcu_rig` ONLY
+  (`# CONFIG_AUDIO_TEST_SIMULATION is not set` beside it); `sdkconfig.single_mcu`
+  and the shared defaults stay OFF.
+- **Host suite: 295 checks, 0 failures** (`make -C hal_audio_host_tests -B
+  test`) -- the suite is HAL-level; `svc_audio` has no host tests. **Builds:**
+  `single_mcu` (gate OFF, no console) and `single_mcu_rig` both SUCCESS -- see
+  the figures in the 2026-12-26 entry below.
+
+### ES8311: the vendor stack replaces the hand-rolled register table (2026-12-26, branch `feat/audio-es8311-rig-clean`)
+
+- **Why.** The hand-rolled table never produced sound on the rig. A working
+  project on the **identical board** (same ES8311, same FM8002E, same pins, same
+  I2C address) runs espressif/esp_codec_dev:
+  <https://github.com/rooyster/es3c40p-rtsp-viewer/blob/main/audio.c>. Adopted
+  it; the register table, its read-back proof and its `PDL_STATIC_ASSERT` trap
+  bytes are **removed** (the `0x13` HPSW = 0 "trap 3" hypothesis is withdrawn in
+  `docs/hardware.md` 2.3 -- the reference runs the vendor's `0x13 = 0x10`
+  unmodified).
+- **New:** `components/chronolink_hal/idf_component.yml` pins
+  `espressif/esp_codec_dev: "^1.3.0"` (the 1.x line -- 2.0 is a rewrite with a
+  different API and a `usb_host_uac` dependency on this target); the manager
+  resolved **1.6.2**, which `dependencies.lock` records with its hash.
+  `hal_audio_es8311.c` is rewritten around `es8311_codec_new` /
+  `esp_codec_dev_open(bits 16, channel 1, 44100)` / `esp_codec_dev_write` /
+  `esp_codec_dev_set_out_vol` / `esp_codec_dev_set_out_mute` /
+  `esp_codec_dev_close`; the SAME four verbs and the same public `HAL_Audio_*`
+  entry points. `es8311_regs.h` is reduced to the I2C address (`0x18`) and the
+  chip-id pair (`0xFD`/`0xFE` + the two expected values) -- the datasheet facts
+  the HAL and the bench `audio_peek` still use.
+- **What the driver still owns** (the vendor has no equivalent): its own I2S
+  channel (`i2s_new_channel` + `i2s_channel_init_std_mode`, 16-bit **MONO**
+  slots, 44.1 kHz, `mclk_multiple` 256 = 11 289 600 Hz, `din` unused, left for
+  `esp_codec_dev_open()` to enable, `tx_handle` handed to the vendor data
+  interface), the chip-id probe (esp_codec_dev's ES8311 does NOT probe -- it
+  writes its sequence and reports success on anything that ACKs at 0x18), the
+  FM8002E gate + `T_D` (120 ms), the `HAL_AUDIO_CHUNK_SAMPLES` chunking and the
+  cooperative stop flag in `play()`, the volume percentage, and the bring-up
+  order probe -> codec stack -> open -> init volume -> amp LOW -> `T_D`.
+  **`hal_audio_i2s.c` / `hal_audio_i2s.h` are V4-only again and byte-identical to
+  `main`** on this branch (the helper gained no field here); so are
+  `hal_audio_max98357a.c` and `pdl_pins_v4.h`.
+- **Two deliberate differences from the reference:** `pa_pin = -1` (the gate,
+  its `T_D` and the "codec unmuted before amp" order stay in
+  `HAL_Audio_AmpSetEnabled()`; the vendor's `es8311_enable` would enable the PA
+  first and wait nothing), and `ctrl_if` is a local `audio_codec_ctrl_if_t`
+  adapter over `HAL_I2C_Write()` / `HAL_I2C_Read()` -- there is **no bus handle
+  to expose**: `hal_i2c_esp32.c` owns I2C0 with the legacy `driver/i2c.h`, so
+  `audio_codec_new_i2c_ctrl` would need either a new-driver handle (a full HAL
+  migration) or `CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE` (raw port behind the HAL
+  mutex). The adapter keeps the HAL's mutex and A8.
+- **Behaviour changes:** `HAL_Audio_SetVolume()` on the rig now needs the output
+  open (`HAL_ERR_DEV` otherwise -- the vendor refuses a write on a closed
+  device); 0 % also calls `esp_codec_dev_set_out_mute(true)`; 100 % is the
+  vendor's hw_gain term (`pa_voltage` 5.0 V / `codec_dac_voltage` 3.3 V =
+  +3.6 dB -> `0x32` = `0xC6`), superseding the hand-derived -4.0 dB / `0xB7`
+  ceiling -- the PROVISIONAL ceiling note and its bench gate are kept in
+  `docs/hardware.md` 2.3. `HAL_Audio_Init()` arms `ES8311_VOL_INIT_PCT` = **80**
+  (the reference-proven level on this board); a failed step logs
+  `bring-up step N (<name>) failed` with its code.
+
+- **Observability (2026-12-26):** `audio_test` gained `audio_peek <reg_hex>` --
+  READ-ONLY `HAL_I2C_Read` at 0x18, full 0x00-0xFF range (0xFA/0xFC/0xFD/0xFE
+  included), never writes, 0xFC bits 6:4 decoded as `FLAG_CSM_CHIP -> Sn`,
+  registered in the console `help`. `audio_output_start()` and every
+  `audio_play_pcm()` call log their return code; `main.c` no longer discards
+  `audio_test_play_beep_sequence()`'s return. `HAL_Audio_Init()` prints one
+  bring-up summary line (`es8311_codec_new` / `esp_codec_dev_new` /
+  `esp_codec_dev_open` / `set_out_vol(80)` codes + `gpio_get_level()` read-back
+  of amp GPIO1).
+
+- **ES3C40P I2S DOUT/DIN swap (2026-12-26):** `PDL_PIN_I2S_DOUT` is **GPIO8**
+  (ESP32 TX -> ES8311 DSDIN) and a new `PDL_PIN_I2S_DIN` is **GPIO6** (ES8311
+  ASDOUT, mic, unused -- the driver still passes `I2S_GPIO_UNUSED`). The manual's
+  `I2S_DO = 6` / `I2S_DI = 8` are the **codec's** pin names, not the ESP32's.
+  Authority: LCDWiki's own xiaozhi package `board quandong-s3-dev/config.h`
+  (`AUDIO_I2S_GPIO_DOUT = 8`, `AUDIO_I2S_GPIO_DIN = 6`, identical in v1.7.6 /
+  v2.0.2 / v2.1.0), corroborated by the LCDWiki ES3C40P page and ESP-IDF issue
+  19052 comment 18; counter-evidence on record (rooyster/es3c40p-rtsp-viewer
+  `board_pins.h` uses DOUT = 6 / DIN = 8) so it is not re-litigated blind.
+  Golden asserts: DOUT == 8, guarded `#if defined(DIN)` DIN == 6 and DOUT != DIN;
+  `PDL_PIN_I2S_DIN` is in `pdl_board_esp32.c`'s pin-owner table (the duplicate
+  check now covers GPIO6). `HAL_Audio_AmpSetEnabled()` configures the amp gate
+  **`GPIO_MODE_INPUT_OUTPUT`** so the bring-up summary's `gpio_get_level()`
+  read-back reports the real pad, not a disabled input buffer (one new host
+  check). `audio_test` no longer prints the hard-coded "Channel: BOTH (mono
+  duplicated)" line -- **dropped, not flipped**: the HIL exposes no channel/slot
+  fact to derive it from. Docs: `docs/hardware.md` 2.3, `docs/boards.md`,
+  `docs/bringup.md`, `hal_audio_host_tests/README.md`. **Acceptance gate for
+  this change: SOUND AT BOOT on the rig -- not a green host suite.**
+
+- **Host suite:** the esp_codec_dev API is stubbed
+  (`hal_audio_host_tests/stubs/esp_codec_dev*.h` + doubles in `test_volume.cpp`);
+  the rig tests pin the wrapper -- probe first and its refusal before any vendor
+  call, codec configuration, open stream, the volume percentage (0 % = the mute
+  call, 100 % = the ceiling, > 100 clamped), mono passthrough + chunking,
+  bring-up/teardown order, idle stop, the control adapter's routing to the I2C
+  seam. **295 checks, 0 failures** (was 224 on `main`), no compiler warnings.
+- **Builds (2026-12-25, this tree):** `pio run -e single_mcu_rig` **SUCCESS**
+  (RAM 29.6 % = 96 860 / 327 680 B, Flash 41.2 % = 1 727 381 / 4 194 304 B) and
+  `pio run -e single_mcu` **SUCCESS** (RAM 18.6 % = 61 036 / 327 680 B, Flash
+  31.6 % = 1 324 509 / 4 194 304 B); no compiler warnings. One benign vendor
+  Kconfig warning: `espressif__esp_codec_dev/Kconfig:4` names
+  `option env="ESP_IDF_VERSION"` and the environment variable is not set.
+- **Docs updated in the same change:** `docs/hardware.md` 2.3 (switch recorded
+  with the reference URL, hand-rolled table marked removed, ceiling note
+  rewritten around hw_gain 5.0/3.3), `docs/hal.md` (ES8311 backend row, host-test
+  count), `docs/Architecture.md`, `docs/boards.md`, `docs/bringup.md`,
+  `docs/ROADMAP.md` (follow-up B), `docs/audio-adhan-design.md` (bench trigger,
+  host-coverage note), `hal_audio_host_tests/README.md` + Makefile.
+- **Still open / PENDING (human, on hardware):** **SOUND AT BOOT on the rig**
+  (flash `single_mcu_rig`, listen -- the acceptance gate for the DOUT/DIN swap),
+  `audio_peek fd` -> `0x83` and `audio_peek fe` -> `0x11` (plus `audio_peek fc`),
+  `play_adhan` / `play_fajr` from the USB-Serial-JTAG console with
+  `/storage/adhan.mp3` on the card, and the 100 % ceiling against the FM8002E
+  rail (bench gate in `docs/hardware.md` 2.3).
+- **Deferred:** the V4 vs `main` RAM/Flash delta for the added managed component
+  is not diffed (only the absolute figures above are recorded); the
+  `ESP_IDF_VERSION` Kconfig env warning from the vendor component; the
+  `wifi:m f null` console log storm seen on the rig during bring-up (unrelated
+  to audio, own ticket).
 
 ### Test Harness (v1)
 
@@ -5056,7 +5234,7 @@ see the sections above.
 |---|---|
 | MAX7219 display backend | returns `HAL_ERR_DEV`, draws nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
 | Remote display backend | returns `HAL_ERR_DEV`, sends nothing; Kconfig-gated behind `ALLOW_STUB_BACKENDS` |
-| `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | **retired 2026-12-24**: the rig now selects `PDL_AUDIO_BACKEND_ES8311` (`hal_audio_es8311.c`, see the `feat/audio-es8311-backend` entry above) and `PDL_AUDIO_BACKEND_NONE` / `hal_audio_none.c` are gone. On the rig `HAL_Audio_SetVolume()` is a **real** hardware volume (DAC register `0x32` over I2C: 0 % = the `0x31` mute bits, 100 % = the PROVISIONAL -4.0 dB ceiling `0xB7`), `HAL_Audio_Play()` passes the samples through untouched, and `HAL_Audio_ApplyVolume()` is the honest `HAL_ERR_DEV` "no software scaling step here". On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap). `hal_audio_host_tests`, **224 checks** (was 138); bench confirmation of the first sound is still pending |
+| `HAL_Audio_ApplyVolume` **on the ES3C40P rig** | **retired 2026-12-24**, rewritten on the vendor stack **2026-12-26**: the rig selects `PDL_AUDIO_BACKEND_ES8311` (`hal_audio_es8311.c`, see the two audio entries above) and `PDL_AUDIO_BACKEND_NONE` / `hal_audio_none.c` are gone. The codec is espressif/esp_codec_dev's ES8311 driver; on the rig `HAL_Audio_SetVolume()` is a **real** hardware volume (`esp_codec_dev_set_out_vol(pct)` + `set_out_mute` at 0 %; Init arms 80 % = the reference-proven level, 100 % = the vendor's hw_gain 5.0 V / 3.3 V term, `0x32` = `0xC6`, PROVISIONAL), it needs the output open, `HAL_Audio_Play()` passes the mono samples through untouched, and `HAL_Audio_ApplyVolume()` is the honest `HAL_ERR_DEV` "no software scaling step here". On the shipped V4 PCB both are real (ceiling Q15 **19074** from the 12 dB strap). `hal_audio_host_tests`, **295 checks** (was 224); bench confirmation of the first sound is still pending |
 | `display_set_brightness` | always returns `false` |
 | `audio_play_mp3` (HIL) | always returns `false` — the HIL has no decoder. Adhan playback goes through `svc_audio` + libhelix-mp3 + `audio_play_pcm()`; this stub stays so no caller believes the HIL decodes files |
 | ST7796S `write_text` | not implemented in backend. (The backend correctly declines text; the font layer is the sanctioned path for both panel families, mono for 1-bit panels and RGB565 for colour panels.) |

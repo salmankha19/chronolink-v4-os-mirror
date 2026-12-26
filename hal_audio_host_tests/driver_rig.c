@@ -66,6 +66,11 @@ hal_status_t rig_apply_volume(int16_t *pcm, size_t samples)
     return rig_HAL_Audio_ApplyVolume(pcm, samples);
 }
 
+hal_status_t rig_stop(void)
+{
+    return rig_HAL_Audio_Stop();
+}
+
 hal_status_t rig_output_start(void)
 {
     return rig_HAL_Audio_OutputStart();

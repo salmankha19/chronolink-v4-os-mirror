@@ -371,10 +371,23 @@ void app_main(void)
         
         /* Play beep sequence */
         vTaskDelay(pdMS_TO_TICKS(500));
-        audio_test_play_beep_sequence();
+        err = audio_test_play_beep_sequence();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to play beep sequence: %s", esp_err_to_name(err));
+        }
         
     } else {
         ESP_LOGE(TAG, "Audio test initialization failed: %s", esp_err_to_name(err));
+    }
+
+    /* Bench console, AFTER the self-test tones so the REPL prompt is the last
+       thing on the console instead of being buried under them. Commands only:
+       play_adhan / play_fajr call svc_audio_play_asset(); the boot-time
+       self-test above is unchanged by this PR. Non-fatal -- a missing REPL
+       leaves every service running (it is a bench tool, not a service). */
+    esp_err_t console_err = audio_test_console_start();
+    if (console_err != ESP_OK) {
+        ESP_LOGE(TAG, "Bench console unavailable: %s", esp_err_to_name(console_err));
     }
 #endif
 

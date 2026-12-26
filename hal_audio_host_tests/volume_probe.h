@@ -56,6 +56,8 @@ hal_status_t rig_play(int16_t *pcm, size_t samples);
 hal_status_t rig_apply_volume(int16_t *pcm, size_t samples);
 hal_status_t rig_output_start(void);
 hal_status_t rig_output_stop(void);
+/* HAL_Audio_Stop(): the cooperative stop flag play() checks between chunks. */
+hal_status_t rig_stop(void);
 
 #ifdef __cplusplus
 }
