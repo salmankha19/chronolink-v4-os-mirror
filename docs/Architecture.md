@@ -770,6 +770,24 @@ driver before `start()` runs again; without that the retry would die on
   `/api/factory-reset`, `/api/config/preset` and `/api/timetable/regenerate`
   (the last two because `uri_path_equals()` matches a full path, not a
   sub-path).
+- OOBE captive portal (2026-12-26) -- **AP mode only**, two halves that must
+  stay together. `svc_network`'s `captive_dns.c` (private header beside it,
+  not in the public API) owns a UDP/53 task that answers every A-record query
+  with the AP's own IPv4 address (read from the AP netif at entry), so the OS
+  probe hostnames resolve to the device; it is started in `start_ap_mode()`
+  for both entry paths and stopped in `svc_network_stop()`, the only teardown
+  path, so it can never outlive the AP. `svc_http.c` registers one handler for
+  the probe URIs (`/generate_204`, `/gen_204`, `/hotspot-detect.html`,
+  `/library/test/success.html`, `/connecttest.txt`, `/ncsi.txt`, `/redirect`)
+  that answers `302 Found` + `Location: http://192.168.4.1/` with a small HTML
+  body (iOS only treats a probe answer as a portal if it carries content),
+  plus the httpd **404 error handler** as the catch-all for any other
+  unmatched GET. Both halves gate on `svc_network_is_ap_mode()`; in STA mode
+  each probe URI returns the stock 404 and closes the socket exactly as an
+  unregistered path would, and the error handler falls through to the stock
+  404 page. The catch-all costs no `max_uri_handlers` slot and
+  `uri_match_fn` stays `NULL`, so matching for the existing routes is
+  unchanged.
 - Auth model to keep in mind while reading the two service bullets above:
   **reads are open, writes require auth.** No GET handler calls
   `require_auth()`, so `/`,

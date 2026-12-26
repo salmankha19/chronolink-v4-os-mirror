@@ -39,6 +39,9 @@
 
 #include "event_bus.h"
 #include "network_events.h"
+/* OOBE captive portal: DNS hijack that lives exactly as long as the
+ * provisioning AP (private to this component, see captive_dns.h). */
+#include "captive_dns.h"
 
 static const char *TAG = "svc_network";
 
@@ -1197,6 +1200,24 @@ static void start_ap_mode(ap_mode_t mode)
                  recovery ? "recovery" : "setup");
     }
 
+    /* OOBE captive portal, started for BOTH entry paths (setup and recovery)
+       and BEFORE the recovery branch returns below. The DNS hijack is what
+       makes a phone raise its "Sign in to network" sheet on this AP, so it is
+       part of the AP, not a feature alongside it: it comes up here and goes
+       down in svc_network_stop(), which is the only teardown path. The answer
+       is read from the AP netif rather than hard-coded, so it stays correct if
+       the softAP address ever moves. A failure is logged and the AP still
+       stands -- the portal stays reachable at the printed IP, just without the
+       automatic prompt. */
+    esp_netif_ip_info_t ap_ip_info;
+    if (s_ap_netif == NULL ||
+        esp_netif_get_ip_info(s_ap_netif, &ap_ip_info) != ESP_OK ||
+        ap_ip_info.ip.addr == 0) {
+        ESP_LOGE(TAG, "captive DNS not started: AP IPv4 address unknown");
+    } else if (captive_dns_start(ap_ip_info.ip) != ESP_OK) {
+        ESP_LOGE(TAG, "captive DNS hijack failed to start");
+    }
+
     if (recovery) {
         /* Unchanged: the entry worker arms the timeout after this returns, and
            rolls back to STA when s_recovery_mode stayed false. */
@@ -1553,6 +1574,12 @@ esp_err_t svc_network_stop(void)
     if (s_bringup_retry_timer) {
         esp_timer_stop(s_bringup_retry_timer);
     }
+
+    /* OOBE captive portal: out with the AP, before the Wi-Fi stack and the
+       netif it answers on are dismantled. Non-blocking -- the DNS task closes
+       its own socket on its next 250 ms tick -- so the AP exit workers and
+       the setup re-entry path never wait on it. Safe when no AP was up. */
+    captive_dns_stop();
 
     esp_wifi_stop();
     esp_wifi_deinit();
