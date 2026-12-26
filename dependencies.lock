@@ -19,6 +19,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.7.19~2
+  espressif/esp_codec_dev:
+    component_hash: 4779f31a3ba3f9b38aee1afe6ccb9ba8f6108dc3a6e77d39d7d714e9a215371b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.6.2
   idf:
     source:
       type: idf
@@ -33,8 +43,9 @@ dependencies:
 direct_dependencies:
 - chmorgan/esp-libhelix-mp3
 - espressif/cjson
+- espressif/esp_codec_dev
 - idf
 - lvgl/lvgl
-manifest_hash: f9719fae4a4a89f18c123b0878e87aa85ccd6c72618a73d37dabe871539245c0
+manifest_hash: c489560ee43aa8e987928a58d51a06690799f67b205d7bd0b34cdc2d65fb7b33
 target: esp32s3
 version: 2.0.0

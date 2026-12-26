@@ -187,28 +187,33 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
   through `hal_audio_get_ops()`, and `hal_audio_max98357a.c` is gated on its
   backend macro. The slot for a real second backend therefore exists: one new
   term in the selector's count check, one extern, one `#elif` branch.
-- **B. ES8311 backend reusing the helper — landed 2026-12-24
-  (`feat/audio-es8311-backend`).** The rig's chain is ES8311 (codec,
+- **B. ES8311 backend — landed 2026-12-24 (`feat/audio-es8311-backend`);
+  vendor codec stack adopted 2026-12-26
+  (`feat/audio-es8311-rig-clean`).** The rig's chain is ES8311 (codec,
   I2C 0x18 on the shared bus) → analog → FM8002E amplifier.
   `hal_audio_es8311.c` implements the four-verb table (hardware volume in DAC
   register `0x32`, `play()` passes the samples through untouched), the chip-id
-  probe (`0xFD`/`0xFE` before any write), the register init (clock manager
-  `0x01-0x08` derived for MCLK = 256 × fs, `0x09` = `0x0C`, `0x34` DRC_EN = 0),
-  the FM8002E gate (`PDL_PIN_AUDIO_AMP_EN`, ACTIVE LOW, `T_D` ≥ 100 ms) and the
-  I2S + MCLK request through `hal_audio_i2s.c` (`mclk_multiple` is now a
-  `hal_audio_i2s_cfg_t` field because the helper could only express 256
-  implicitly). `PDL_AUDIO_BACKEND_ES8311` replaced the rig's
+  probe (`0xFD`/`0xFE` before any write), the FM8002E gate
+  (`PDL_PIN_AUDIO_AMP_EN`, ACTIVE LOW, `T_D` ≥ 100 ms) and its OWN I2S channel
+  (MONO slots, 44.1 kHz, MCLK = 256 × fs). The codec's register sequence is no
+  longer written in this tree: since 2026-12-26 it is the vendor
+  `espressif/esp_codec_dev` stack (`components/chronolink_hal/idf_component.yml`,
+  resolved 1.6.2 in `dependencies.lock`), reached through a local
+  `audio_codec_ctrl_if_t` adapter over `HAL_I2C_Read()` / `HAL_I2C_Write()`. The
+  hand-rolled register table (clock manager `0x01-0x08`, `0x09` = `0x0C`,
+  `0x34` DRC_EN = 0, the `0xB7` ceiling) is gone with it, and the rig no longer
+  calls `hal_audio_i2s.c` — the V4 MAX98357A backend still does, unchanged.
+  `PDL_AUDIO_BACKEND_ES8311` replaced the rig's
   `PDL_AUDIO_BACKEND_NONE` in `pdl_pins_es3c40p.h`, `PDL_PIN_I2S_MCLK` (4) and
   `PDL_PIN_AUDIO_AMP_EN` (1) landed with the driver, and `hal_audio_none.c` was
-  deleted (no board selected it). The host suite gained an I2C seam and the
-  ES8311 check set (224 checks). The original scope note, kept for its facts:
-  its table and
-  `hal_audio_es8311.c` calls `hal_audio_i2s_start()` / `_write()` / `_stop()`
-  unchanged and adds only what is the codec's: the MCLK pin (already a cfg
-  field, `mclk_pin`; the rig pin table still needs the GPIO4 entry), register
-  init over the existing I2C HAL, its own start/stop order. If
-  the codec needs a different slot format or a second data line, that is
-  a field in `hal_audio_i2s_cfg_t` — never an `#if` inside the helper.
+  deleted (no board selected it). The host suite gained an I2C seam, an
+  `esp_codec_dev` stand-in and the ES8311 check set (295 checks). The original
+  scope note, kept for its facts: the codec's own table and register init over
+  the existing I2C HAL, the MCLK pin already a cfg field (`mclk_pin`, the rig
+  table's GPIO4 entry), and the rule that a codec needing a different slot
+  format or a second data line gets a cfg field — never an `#if` inside the
+  helper (the vendor stack's own `tx_handle` channel is that field taken to its
+  conclusion).
   - **Prerequisites (bench, before any code).** Confirm the **U6 marking** —
     the schematic says **SC8002B**, the manual and the wiki say **FM8002E**
     (different parts, different power ratings; every amp number recorded is the
@@ -217,9 +222,11 @@ Goal: the adhan plays at prayer time. **Implemented (v1).**
     figures). The **ES8311 full-scale output** is now sourced: **AVDD /
     3.3 Vrms -> 1.0 Vrms**, with the per-pin-vs-differential ambiguity still
     open and worth a scope check. A **PROVISIONAL** ceiling exists for planning
-    only (worst case -4.0 dB -> `0x32` = `0xB7` at 100 %, which also covers
-    8 ohm); it is an assumption set, not a closure, and must be relaxed after
-    measurement. Facts and sources: [hardware.md](hardware.md) §2.3.
+    only — since 2026-12-26 it is the vendor `hw_gain` term (`pa_voltage`
+    5.0 V / `codec_dac_voltage` 3.3 V = +3.6 dB, `0x32` = `0xC6` at 100 %),
+    which superseded the hand-derived -4.0 dB / `0xB7`; it is an assumption
+    set, not a closure, and must be relaxed after measurement. Facts and
+    sources: [hardware.md](hardware.md) §2.3.
   - **FM8002E timing, and pop control by sequencing.** `T_D` = **100 ms**
     wake-up from `/SHUTDOWN` low (over ten times the MAX98357A `tON`), so
     `output_start()` waits **>= 100 ms**, use 120-150 ms of margin, and the

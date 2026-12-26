@@ -121,22 +121,32 @@ hal_status_t HAL_Audio_Stop(void);
    H3) and applied by HAL_Audio_Play() to every buffer it writes (there is no
    separate apply call in the contract -- see hal_audio_ops_t above).
 
-   HAL_Audio_SetVolume() is state only: no I2S call, no dependency on
-   HAL_Audio_Init(), valid at any time before the next HAL_Audio_Play().
+   HAL_Audio_SetVolume() is state only on the MAX98357A backend: no I2S call,
+   no dependency on HAL_Audio_Init(), valid at any time before the next
+   HAL_Audio_Play(). ON THE ES8311 BACKEND (rig) IT IS A REGISTER WRITE: the
+   percentage goes to esp_codec_dev_set_out_vol(), which needs the codec to be
+   open, so a set_volume() BEFORE HAL_Audio_OutputStart() is refused (HAL_ERR_DEV,
+   nothing stored). svc_audio's order -- audio_output_start() first,
+   audio_set_volume() second -- already respects that, and HAL_Audio_Init()
+   arms 100 % itself, so an output that is started and never set is at the
+   ceiling. On the ES8311, 0 % ALSO sets the codec's mute (the vendor's 0x32
+   floor is -95.5 dB, not silence) and any value above 0 % clears it.
 
    Return contract:
-     HAL_OK       the multiplier is stored; applies from the next
-                  HAL_Audio_Play() call.
+     HAL_OK       the multiplier is stored (MAX98357A); applies from the next
+                  HAL_Audio_Play() call. On the ES8311 the codec's DAC volume
+                  register now holds the new level.
      HAL_ERR_DEV  this backend has no volume path, or the volume write failed:
                   no amplifier strap to derive a ceiling from
                   (PDL_PIN_AUDIO_SD_MODE < 0 under the MAX98357A backend), or --
-                  on the ES8311 backend -- the I2C write of DAC register 0x32
-                  was refused (nothing is stored and nothing is retried: the
-                  codec is left at the level it already had). Nothing was
-                  stored -- an honest failure, never a silent no-op HAL_OK. On
-                  a MAX98357A build with no strap HAL_Audio_Play() then REFUSES
-                  (the volume step cannot run, so no sample is written); it
-                  does not fall back to unattenuated playback. */
+                  on the ES8311 backend -- the output is not open, or the vendor
+                  call (esp_codec_dev_set_out_vol() / _set_out_mute()) was
+                  refused (nothing is stored and nothing is retried: the codec
+                  is left at the level it already had). Nothing was stored -- an
+                  honest failure, never a silent no-op HAL_OK. On a MAX98357A
+                  build with no strap HAL_Audio_Play() then REFUSES (the volume
+                  step cannot run, so no sample is written); it does not fall
+                  back to unattenuated playback. */
 hal_status_t HAL_Audio_SetVolume(uint8_t vol);
 
 /* Apply the current software volume to a mono 16-bit PCM buffer IN PLACE.
@@ -291,13 +301,17 @@ hal_status_t HAL_Audio_AmpSetEnabled(bool en);
  *                    shutdown, so it refuses rather than play into a silent
  *                    amplifier.
  *                  - (ES8311 backend, the ES3C40P rig) the codec did not answer
- *                    its chip-id probe (0xFD/0xFE) or a register write was
- *                    refused: the I2S channel is stopped again and the FM8002E
- *                    gate was never enabled. <br>
+ *                    its chip-id probe (0xFD/0xFE), or the vendor codec stack
+ *                    (espressif/esp_codec_dev) could not be created, opened or
+ *                    given its volume: the I2S channel is released again and the
+ *                    FM8002E gate was never enabled. <br>
  *                  The same shaped contract holds for the ES8311 backend's
- *                  bring-up: I2S + MCLK -> probe -> register init -> DAC unmute
- *                  -> amp enable LOW -> T_D wait (>= 100 ms), and the teardown
- *                  in reverse (mute, amp HIGH, I2S off).
+ *                  bring-up: I2S + MCLK -> chip-id probe -> vendor codec stack
+ *                  (esp_codec_dev: its power-up sequence and DAC unmute at open)
+ *                  -> ceiling (100 %) armed -> amp enable LOW -> T_D wait
+ *                  (>= 100 ms), and the teardown in reverse (mute, amp HIGH,
+ *                  esp_codec_dev_close, free the vendor objects, delete the
+ *                  channel).
  *   HAL_ERR_INIT I2S could not be brought up. The amplifier, if this driver
  *                enabled it, has already been released by the call.
  *

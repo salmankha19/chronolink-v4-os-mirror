@@ -9,6 +9,10 @@
 #include "audio_test.h"
 #include "audio_api.h"   /* HIL: audio_output_start / audio_play_pcm / ...  */
 #include "hal_audio.h"   /* hal_audio_get_ops()->name, a log line only       */
+#include "svc_audio.h"   /* svc_audio_play_asset(), the bench console commands */
+#include "esp_console.h" /* console REPL over USB-Serial-JTAG (commands only)  */
+#include "hal_i2c.h"     /* HAL_I2C_Read: the `audio_peek` bench command (read-only) */
+#include "es8311_regs.h" /* ES8311_I2C_ADDR (0x18): same header the codec driver uses */
 
 #define TAG "AUDIO_TEST"
 
@@ -89,7 +93,16 @@ static void fill_sweep(int16_t *out, size_t count, double f0, double f1)
    backend's play(), and a software-volume backend (MAX98357A) scales them in
    place before the write. The buffers this file passes are malloc'd by
    audio_test_play_tone() / audio_test_play_sweep(), so that is legal; no
-   static const tone table may be passed here. */
+   static const tone table may be passed here.
+
+   The buffer is MONO, and stays mono: the SLOTS are the plumbing's. Since
+   2026-12-26 the rig's ES8311 backend runs the VENDOR codec stack
+   (espressif/esp_codec_dev) on its own MONO-slot channel, so its play() hands
+   these mono samples to esp_codec_dev_write() unchanged and the vendor data
+   interface narrows them to the LEFT slot -- the one 0x09 SDP_IN_SEL = 0 feeds
+   the DAC from. On V4 the MAX98357A keeps MONO slots too, and the ESP32-S3 TX
+   peripheral repeats the active slot on the inactive one. Duplicating here
+   would put TWO frames in for every sample and halve the pitch on both boards. */
 static esp_err_t play_buffer_chunked(int16_t *buf, size_t count)
 {
     size_t offset = 0;
@@ -104,13 +117,23 @@ static esp_err_t play_buffer_chunked(int16_t *buf, size_t count)
         /* HIL, not HAL: audio_play_pcm() dispatches through the selected
            backend's table, so this component runs on any board and reports an
            honest failure (a bring-up that did not finish, a refused volume
-           write) instead of failing to link. The HAL's own failure detail
-           (which error, which chunk) is logged by the backend / reported by
-           svc_audio; here only the offset matters. */
-        if (!audio_play_pcm(buf + offset, chunk)) {
-            ESP_LOGE(TAG, "audio_play_pcm failed at offset %u", (unsigned)offset);
+           write) instead of failing to link. The return code is the HIL's
+           bool (the backend's hal_status_t is folded into it in audio_api.c;
+           the backend itself logs the detail), so it is logged here with the
+           offset and chunk size on failure and at DEBUG on success. */
+        bool played = audio_play_pcm(buf + offset, chunk);
+        if (!played) {
+            /* The return code IS the status the HIL exposes (bool; the
+               backend's hal_status_t is folded into it inside audio_api.c),
+               so it is logged as-is and the caller gets ESP_FAIL: nothing
+               downstream may claim the tone completed. */
+            ESP_LOGE(TAG, "audio_play_pcm(chunk at offset %u, %u samples) returned %d (false) "
+                          "-- playback FAILED, the tone is NOT complete",
+                     (unsigned)offset, (unsigned)chunk, (int)played);
             return ESP_FAIL;
         }
+        ESP_LOGD(TAG, "audio_play_pcm(chunk at offset %u, %u samples) returned %d (true)",
+                 (unsigned)offset, (unsigned)chunk, (int)played);
         offset += chunk;
     }
     return ESP_OK;
@@ -149,18 +172,23 @@ esp_err_t audio_test_init(void) {
     ESP_LOGI(TAG, "========================================");
     /* HIL, not HAL: audio_output_start() calls the selected backend's
        output_start(), which owns the bring-up order -- the MAX98357A's
-       amplifier-before-clocks sequence and its tON guard on V4, I2S + MCLK,
-       the ES8311 probe and register init, the DAC unmute, the FM8002E gate and
-       its T_D wait on the rig. A false return is an honest failure of that
-       bring-up (nothing started), never a missing symbol. (No
+       amplifier-before-clocks sequence and its tON guard on V4; on the rig
+       I2S + MCLK, the ES8311 chip-id probe, the vendor codec stack
+       (esp_codec_dev: power-up, open, DAC unmute), the ceiling, then the
+       FM8002E gate and its T_D wait. A false return is an honest failure of
+       that bring-up (nothing started), never a missing symbol. (No
        audio_test_deinit() exists, so the output is not stopped at the end of a
        test run -- same as before.) */
-    if (!audio_output_start()) {
-        ESP_LOGE(TAG, "audio_output_start failed -- no audio output path on this board");
+    bool started = audio_output_start();
+    if (!started) {
+        ESP_LOGE(TAG, "audio_output_start() returned %d (false) -- no audio output path on this board",
+                 (int)started);
         return ESP_FAIL;
     }
     s_is_playing = false;
     s_stop_requested = false;
+    ESP_LOGI(TAG, "audio_output_start() returned %d (true) -- backend %s up",
+             (int)started, hal_audio_get_ops()->name);
     ESP_LOGI(TAG, "Audio test initialized (backend %s up)",
              hal_audio_get_ops()->name);
     return ESP_OK;
@@ -172,7 +200,6 @@ esp_err_t audio_test_play_tone(uint32_t freq, uint32_t duration_ms) {
     ESP_LOGI(TAG, "PLAYING TEST TONE");
     ESP_LOGI(TAG, "   Frequency: %u Hz", (unsigned)freq);
     ESP_LOGI(TAG, "   Duration:  %u ms", (unsigned)duration_ms);
-    ESP_LOGI(TAG, "   Channel:   RIGHT (mono)");
 
 #if CONFIG_AUDIO_TEST_SIMULATION
     ESP_LOGI(TAG, "   [SIMULATION] Tone playing...");
@@ -198,6 +225,9 @@ esp_err_t audio_test_play_tone(uint32_t freq, uint32_t duration_ms) {
 
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "   Tone complete");
+    } else {
+        ESP_LOGE(TAG, "   Tone NOT complete (play_buffer_chunked -> %s)",
+                 esp_err_to_name(err));
     }
     return err;
 #endif
@@ -206,7 +236,6 @@ esp_err_t audio_test_play_tone(uint32_t freq, uint32_t duration_ms) {
 esp_err_t audio_test_play_beep_sequence(void) {
     ESP_LOGI(TAG, "");
     ESP_LOGI(TAG, "PLAYING BEEP SEQUENCE");
-    ESP_LOGI(TAG, "   Channel: RIGHT (mono)");
 
     int beep_durations[] = {200, 200, 200};
     int pause_durations[] = {300, 300, 0};
@@ -235,7 +264,6 @@ esp_err_t audio_test_play_sweep(void) {
     ESP_LOGI(TAG, "PLAYING FREQUENCY SWEEP");
     ESP_LOGI(TAG, "   Range: 200Hz -> 2000Hz");
     ESP_LOGI(TAG, "   Duration: 3000ms");
-    ESP_LOGI(TAG, "   Channel: RIGHT (mono)");
 
 #if CONFIG_AUDIO_TEST_SIMULATION
     ESP_LOGI(TAG, "   [SIMULATION] Sweep playing...");
@@ -261,6 +289,9 @@ esp_err_t audio_test_play_sweep(void) {
 
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "   Sweep complete");
+    } else {
+        ESP_LOGE(TAG, "   Sweep NOT complete (play_buffer_chunked -> %s)",
+                 esp_err_to_name(err));
     }
     return err;
 #endif
@@ -277,4 +308,187 @@ esp_err_t audio_test_stop(void) {
 
 bool audio_test_is_playing(void) {
     return s_is_playing;
+}
+
+/* ---------------------------------------------------------------------------
+ * Bench console (CONFIG_AUDIO_TEST_ENABLE only)
+ *
+ * Three commands, registered on the ESP-IDF console (`console` component) and
+ * served by a REPL over USB-Serial-JTAG -- the board's only populated serial
+ * path (main.c #errors when CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is off; that
+ * symbol is what defines esp_console_dev_usb_serial_jtag_config_t at all):
+ *
+ *   play_adhan   -> svc_audio_play_asset("/storage/adhan.mp3")
+ *   play_fajr    -> svc_audio_play_asset("/storage/fajr.mp3")
+ *   audio_peek   -> READ ONE ES8311 register at 0x18, full 0x00-0xFF range,
+ *                   never writes; 0xFC bits 6:4 decoded as FLAG_CSM_CHIP
+ *
+ * There is deliberately NO register-write command: the ES8311's register state
+ * belongs to the vendor stack (espressif/esp_codec_dev), so writing a register
+ * from the bench would corrupt its state behind its back (a later
+ * esp_codec_dev_set_out_vol() would be fighting an unknown value).
+ *
+ * The trigger goes through svc_audio, never through the HAL directly: the
+ * service owns the ONE audio task and the whole output lifecycle
+ * (docs/audio-adhan-design.md section 5-I2), so a second task calling
+ * audio_output_start() / audio_play_pcm() would race that task's stop against
+ * its write. svc_audio_play_asset() queues the request and the audio task
+ * runs the same sequence a scheduled adhan runs; this file only reports what
+ * the API answered.
+ *
+ * The two paths are BENCH LITERALS. Per-prayer asset selection (Fajr ->
+ * fajr.mp3) is a separate PR (docs/ROADMAP.md Phase 3,
+ * docs/audio-adhan-design.md section 1.2); when it lands, svc_audio owns the
+ * mapping and these two literals are replaced by its constants.
+ * ------------------------------------------------------------------------ */
+#define AUDIO_TEST_ADHAN_ASSET "/storage/adhan.mp3"
+#define AUDIO_TEST_FAJR_ASSET  "/storage/fajr.mp3"
+
+static int bench_play_asset(const char *path) {
+    esp_err_t err = svc_audio_play_asset(path);
+
+    if (err == ESP_OK) {
+        printf("playback queued: %s\n", path);
+        return 0;
+    }
+    if (err == ESP_ERR_INVALID_STATE) {
+        /* Already playing or already queued: svc_audio refused rather than
+           disturbed the playback in flight -- v1 has no pre-emption (design
+           section 1.2). Friendly, not an error code the operator has to
+           look up. */
+        printf("already playing -- %s not started; wait for it to finish\n", path);
+        return 1;
+    }
+    /* ESP_ERR_INVALID_ARG: NULL/empty/over-long path -- a bug in the literal
+       above, not an operator mistake, so name the code. */
+    printf("playback refused (%s): %s\n", esp_err_to_name(err), path);
+    return 1;
+}
+
+static int cmd_play_adhan(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    return bench_play_asset(AUDIO_TEST_ADHAN_ASSET);
+}
+
+static int cmd_play_fajr(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    return bench_play_asset(AUDIO_TEST_FAJR_ASSET);
+}
+
+/* `audio_peek <reg_hex>`: READ ONE ES8311 register at 0x18 and print the value.
+   READ-ONLY at every address -- the whole of this console writes no register.
+   The FULL byte range 0x00-0xFF is accepted, including the chip-id / status
+   area (0xFA..0xFE): reading those is the whole point (0xFD/0xFE = chip id,
+   0xFC = FLAG_CSM_CHIP). 0xFC bits 6:4 are decoded as FLAG_CSM_CHIP -> S0..S7.
+   The bus is the HAL's: HAL_I2C_Read self-initialises it, so this never calls
+   HAL_I2C_Init(). */
+#define AUDIO_PEEK_CSM_REG 0xFC
+
+static int cmd_audio_peek(int argc, char **argv) {
+    if (argc != 2) {
+        printf("usage: audio_peek <reg_hex>   (e.g. audio_peek fd)\n");
+        return 1;
+    }
+
+    char *end = NULL;
+    unsigned long reg = strtoul(argv[1], &end, 16);
+    if (end == argv[1] || *end != '\0' || reg > 0xFF) {
+        printf("audio_peek: register '%s' is not a hex byte\n", argv[1]);
+        return 1;
+    }
+
+    uint8_t r = 0;
+    hal_status_t st = HAL_I2C_Read(ES8311_I2C_ADDR, (uint8_t)reg, &r, 1);
+    if (st != HAL_OK) {
+        printf("audio_peek: read 0x%02lX failed (%d)\n", reg, (int)st);
+        return 1;
+    }
+
+    printf("audio_peek: 0x%02lX = 0x%02X\n", reg, (unsigned)r);
+    if (reg == AUDIO_PEEK_CSM_REG) {
+        printf("audio_peek: 0xFC FLAG_CSM_CHIP (bits 6:4) = S%u\n",
+               ((unsigned)r >> 4) & 0x7u);
+    }
+    return 0;
+}
+
+/* The command table. Static + const: esp_console_cmd_register() copies the
+   struct but keeps the string pointers, so `command` and `help` must stay
+   valid for the life of the REPL -- these do. */
+static const esp_console_cmd_t s_play_adhan_cmd = {
+    .command = "play_adhan",
+    .help    = "Play the adhan MP3 file for bench testing",
+    .hint    = NULL,
+    .func    = &cmd_play_adhan,
+};
+
+static const esp_console_cmd_t s_play_fajr_cmd = {
+    .command = "play_fajr",
+    .help    = "Play the fajr MP3 file for bench testing",
+    .hint    = NULL,
+    .func    = &cmd_play_fajr,
+};
+
+static const esp_console_cmd_t s_audio_peek_cmd = {
+    .command = "audio_peek",
+    .help    = "audio_peek <reg_hex>: READ one ES8311 register (0x18), 0x00-0xFF, never writes",
+    .hint    = NULL,
+    .func    = &cmd_audio_peek,
+};
+
+esp_err_t audio_test_console_start(void) {
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    esp_console_dev_usb_serial_jtag_config_t hw_config =
+        ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    esp_err_t err;
+
+    /* No history file: history_save_path stays NULL from the default macro.
+       /storage is FATFS owned by the services (svc_timetable writes it), and
+       a bench REPL does not get to add a second writer for a nicety. */
+    repl_config.prompt = "chronolink>";
+    repl_config.max_cmdline_length = 128;
+
+    err = esp_console_new_repl_usb_serial_jtag(&hw_config, &repl_config, &repl);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "console REPL (USB-Serial-JTAG) failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    /* `help` is what makes the commands discoverable -- without it the
+       REPL answers nothing to the first command an operator tries. A failure
+       here is logged and the commands still register. */
+    err = esp_console_register_help_command();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "console help command not registered: %s", esp_err_to_name(err));
+    }
+
+    err = esp_console_cmd_register(&s_play_adhan_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "play_adhan not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_console_cmd_register(&s_play_fajr_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "play_fajr not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_console_cmd_register(&s_audio_peek_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_peek not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_console_start_repl(repl);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "console REPL start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek");
+    return ESP_OK;
 }

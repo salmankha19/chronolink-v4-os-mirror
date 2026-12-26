@@ -37,6 +37,9 @@ typedef struct {
 
 esp_err_t gpio_config(const gpio_config_t *cfg);
 esp_err_t gpio_set_level(gpio_num_t gpio_num, uint32_t level);
+/* Read back the pad level: the ES8311 driver's bring-up summary reads the
+   amplifier gate (GPIO1) after driving it LOW. */
+int gpio_get_level(gpio_num_t gpio_num);
 
 #ifdef __cplusplus
 }

@@ -164,10 +164,27 @@
 /* --- Audio: ES8311 codec -> FM8002E amplifier -> speaker ---
  * The rig's audio chain is two different chips in series, both fitted (user
  * manual 3.1 items 16/18, 3.2 items 4/16): ESP32-S3 -I2S (BCLK 5 / WS 7 /
- * DOUT 6, MCLK 4)-> ES8311 codec (I2C 0x18 on the shared bus, MIC ADC in)
+ * DOUT 8, MCLK 4)-> ES8311 codec (I2C 0x18 on the shared bus, MIC ADC in)
  * -analog-> FM8002E amplifier -> speaker. The FM8002E is fed by the codec's
  * analog output, not by the ESP32; it has no control bus, so its /SHUTDOWN
  * gate is the one line the firmware drives.
+ *
+ * DOUT / DIN DIRECTION (2026-12-26): the manual's I2S_DO = 6 / I2S_DI = 8 are
+ * named FROM THE ES8311's PERSPECTIVE, not the ESP32's. The codec's DO
+ * (ASDOUT, its ADC/mic data) is an OUTPUT and lands on ESP32 GPIO6; the
+ * codec's DI (DSDIN, its DAC data) is an INPUT and lands on ESP32 GPIO8. So
+ * this board's PDL_PIN_I2S_DOUT (the pad the ESP32 TRANSMITS on) is GPIO8,
+ * and PDL_PIN_I2S_DIN (the pad the ESP32 receives on) is GPIO6. Authority:
+ * LCDWiki's own xiaozhi package, board quandong-s3-dev/config.h, identical in
+ * v1.7.6 / v2.0.2 / v2.1.0 (AUDIO_I2S_GPIO_DOUT = 8, AUDIO_I2S_GPIO_DIN = 6),
+ * corroborated by the LCDWiki ES3C40P page and ESP-IDF issue 19052 comment 18
+ * (the identical silence symptom, fixed by this swap). Counter-evidence on
+ * record so nobody re-litigates this blind: rooyster/es3c40p-rtsp-viewer
+ * board_pins.h carries DOUT = 6 / DIN = 8 -- that project's own config, while
+ * the xiaozhi package is the manufacturer's. The gate is SOUND AT BOOT on the
+ * bench, not a green suite: with the pair swapped the ESP32 TX drives the
+ * codec's data OUTPUT pin and the codec's data INPUT sees no driver, which
+ * is silence with no error anywhere.
  *
  * Driver: hal_audio_es8311.c (2026-12-24, branch feat/audio-es8311-backend),
  * selected by PDL_AUDIO_BACKEND_ES8311 below. The three macros that driver
@@ -191,7 +208,17 @@
 #define PDL_PIN_I2S_MCLK         4
 #define PDL_PIN_I2S_BCLK         5
 #define PDL_PIN_I2S_WS           7
-#define PDL_PIN_I2S_DOUT         6
+#define PDL_PIN_I2S_DOUT         8   /* ESP32 TX -> ES8311 DSDIN (the codec's
+                                        data IN). The manual's "I2S_DI = 8" is
+                                        the codec's name for this pad; see the
+                                        direction note above */
+#define PDL_PIN_I2S_DIN          6   /* ES8311 ASDOUT (codec mic ADC data OUT)
+                                        -> ESP32 RX. The manual's "I2S_DO = 6"
+                                        is the codec's name for this pad.
+                                        UNUSED in this firmware: playback only,
+                                        the driver passes I2S_GPIO_UNUSED.
+                                        Defined so the pad is owned and the
+                                        duplicate check covers GPIO6 */
 #define PDL_PIN_AUDIO_AMP_EN     1   /* FM8002E /SHUTDOWN, ACTIVE LOW: LOW
                                         enables, HIGH is shutdown (manual 3.2
                                         item 4, p12); R26 pulls it HIGH, so the
@@ -267,8 +294,12 @@ PDL_STATIC_ASSERT(PDL_PIN_I2C_SCL == 15 && PDL_PIN_I2C_SDA == 16,
 PDL_STATIC_ASSERT(PDL_PIN_TOUCH_RST == 18 && PDL_PIN_TOUCH_INT == 17,
                   "Rig touch must be RST=18, INT=17");
 PDL_STATIC_ASSERT(PDL_PIN_I2S_BCLK == 5 && PDL_PIN_I2S_WS == 7 &&
-                  PDL_PIN_I2S_DOUT == 6 && PDL_PIN_AUDIO_SD_MODE == -1,
-                  "Rig I2S must be BCLK=5, WS=7, DOUT=6; the MAX98357A SD_MODE sentinel stays -1 (this board has no MAX98357A)");
+                  PDL_PIN_I2S_DOUT == 8 && PDL_PIN_AUDIO_SD_MODE == -1,
+                  "Rig I2S must be BCLK=5, WS=7, DOUT=GPIO8 (ESP32 TX -> ES8311 DSDIN; the manual's codec-side 'I2S_DI = 8'); the MAX98357A SD_MODE sentinel stays -1 (this board has no MAX98357A)");
+#if defined(PDL_PIN_I2S_DIN)
+PDL_STATIC_ASSERT(PDL_PIN_I2S_DIN == 6 && PDL_PIN_I2S_DOUT != PDL_PIN_I2S_DIN,
+                  "Rig I2S DIN must be GPIO6 (ES8311 ASDOUT -> ESP32 RX) and must not share the DOUT pad");
+#endif
 PDL_STATIC_ASSERT(PDL_PIN_I2S_MCLK == 4 && PDL_PIN_AUDIO_AMP_EN == 1,
                   "Rig ES8311 chain must be MCLK=GPIO4 and FM8002E /SHUTDOWN=GPIO1 (ACTIVE LOW, R26 pull-up)");
 PDL_STATIC_ASSERT(PDL_PIN_WS2812B_DIN == 42,

@@ -81,6 +81,33 @@ esp_err_t audio_test_stop(void);
  */
 bool audio_test_is_playing(void);
 
+/**
+ * @brief Register the bench console commands and start the REPL (bench only)
+ *
+ * Registers `play_adhan`, `play_fajr` and `audio_peek` on the ESP-IDF console
+ * and starts a REPL over USB-Serial-JTAG -- the board's only populated serial
+ * path (main.c #errors when CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is off).
+ * play_adhan / play_fajr call svc_audio_play_asset() with the file named in
+ * audio_test.c, so an operator can hear the asset without waiting for a prayer
+ * time; audio_peek is the READ-ONLY single-register peek over the full
+ * 0x00-0xFF range (0xFC bits 6:4 decoded as FLAG_CSM_CHIP). Nothing here
+ * WRITES a codec register: the vendor stack (espressif/esp_codec_dev) owns the
+ * ES8311's register state, so a bench write would be a second owner.
+ *
+ * COMMANDS ONLY: this adds no boot-time playback and changes nothing about
+ * audio_test_init() or the self-test tones app_main() plays when
+ * CONFIG_AUDIO_TEST_ENABLE is set.
+ *
+ * The trigger goes through svc_audio, not the HAL: the service owns the one
+ * audio task and the whole output lifecycle (docs/audio-adhan-design.md
+ * section 5-I2). The two asset paths are bench literals; per-prayer asset
+ * selection is a later PR (docs/ROADMAP.md Phase 3) and replaces them with
+ * svc_audio's own constants.
+ *
+ * @return ESP_OK once the REPL is running, else the first esp_console error
+ */
+esp_err_t audio_test_console_start(void);
+
 #ifdef __cplusplus
 }
 #endif

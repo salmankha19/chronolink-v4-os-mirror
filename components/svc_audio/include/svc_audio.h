@@ -90,6 +90,55 @@ extern "C" {
  */
 esp_err_t svc_audio_start(void);
 
+/* prayer_id sentinel for a playback that no prayer asked for
+   (svc_audio_play_asset()). It is NOT a svc_config_prayer_t value: 0..4 are
+   the prayers, and the audio payloads carry this byte straight through, so a
+   bench session is distinguishable from a scheduled adhan on the event bus.
+   The service prints it as "Manual" in its log lines. */
+#define SVC_AUDIO_PRAYER_MANUAL 0xFFu
+
+/* Longest asset path svc_audio_play_asset() accepts, including the NUL.
+   The request is copied into a one-slot queue item, so the path must fit a
+   fixed buffer; a longer path is refused, never truncated (a truncated path
+   would fopen SOME OTHER file). */
+#define SVC_AUDIO_PATH_MAX 64
+
+/*
+ * Bench / test trigger: play `path` now, on the svc_audio task, as a FULL
+ * playback.
+ *
+ * THIS IS THE TRIGGER SEAM ONLY. It does not decide which file belongs to
+ * which prayer: per-prayer asset selection (Fajr -> fajr.mp3) is a separate
+ * PR (docs/ROADMAP.md Phase 3, docs/audio-adhan-design.md section 1.2), and
+ * until it lands the scheduler path still plays the one v1 asset
+ * (/storage/adhan.mp3). The caller names the file; the service plays it.
+ *
+ * The playback runs on the svc_audio task, never on the caller's: the request
+ * is queued (one slot) and the task runs the SAME sequence as a scheduled
+ * prayer request -- svc_config (volume; adhan_mode OFF does NOT silence a
+ * manual trigger, because OFF is a scheduling policy and it is also the
+ * default in a fresh svc_config), fopen, decode, audio_output_start(), stream,
+ * silence flush, audio_output_stop(). The scheduled path and this one share
+ * one function, so they cannot drift.
+ *
+ * Events published for a manual playback carry prayer_id =
+ * SVC_AUDIO_PRAYER_MANUAL and scheduled_epoch = 0: EVENT_AUDIO_STARTED (98) /
+ * EVENT_AUDIO_COMPLETED (99), or EVENT_AUDIO_ERROR (100) on a class 2/3
+ * failure. A missing asset stays class 1 (log + skip, no event), exactly as
+ * for an adhan.
+ *
+ * Returns:
+ *   ESP_OK                request queued. This is NOT "it played": success or
+ *                         failure is reported by the events and the log.
+ *   ESP_ERR_INVALID_ARG   path is NULL, empty, or >= SVC_AUDIO_PATH_MAX bytes.
+ *   ESP_ERR_INVALID_STATE svc_audio_start() has not run, a playback is already
+ *                         active, or a request is already pending. The active
+ *                         playback is NOT disturbed -- v1 has no pre-emption
+ *                         (adhan<->jamat pre-emption is the jamat-alert PR,
+ *                         docs/audio-adhan-design.md section 1.2).
+ */
+esp_err_t svc_audio_play_asset(const char *path);
+
 #ifdef __cplusplus
 }
 #endif
