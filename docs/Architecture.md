@@ -654,8 +654,10 @@ flowchart TB
     RETRYO -->|"total < 24: backoff 1 s to 30 s"| STA
     RETRYA -->|"auth >= 5: 250 ms trigger"| RECOVERY["AP_UP (WPA2-PSK, ChronoLink-MAC4)"]
     RETRYO -->|"total >= 24: 250 ms trigger"| RECOVERY
-    SETUP -->|"idle 15 min OR absolute 30 min"| HOLDDOWN["link down 10 min (counters frozen)"]
-    HOLDDOWN -->|"re-entry worker: stop then start, new passphrase"| SETUP
+    SETUP -->|"idle 15 min OR absolute 30 min, no credentials"| REBOOT["esp_restart()"]
+    REBOOT -->|"clean boot: first-boot SETUP path, new passphrase"| SETUP
+    SETUP -->|"idle 15 min OR absolute 30 min, credentials stored"| HOLDDOWN["link down 10 min (counters frozen)"]
+    HOLDDOWN -->|"re-entry worker: stop then start (STA branch)"| STA
     RECOVERY -->|"idle 15 min OR absolute 30 min"| EXIT["stop then start; arm 10 min cooldown"]
     EXIT -->|STA_CONNECT| STA
 ```
@@ -667,12 +669,21 @@ in whether one exists: since Setup-AP timeout parity both nodes arm the same
 to `STA_CONNECT` with the possibly corrected credentials plus the 10 min
 cooldown, while `SETUP` — which has no credentials to return to — holds the link
 down for the same `SVC_NETWORK_COOLDOWN_US` (10 min, both failure counters
-frozen) and is then re-entered by the `s_setup_reentry_timer` worker through
-`svc_network_stop()` + `svc_network_start()` with a rotated passphrase. Calling
+frozen) when credentials were stored during the session (the portal's
+`/api/wifi`), and is then handed to STA by the `s_setup_reentry_timer` worker
+through `svc_network_stop()` + `svc_network_start()`. Calling
 `svc_network_start()` directly on that exit would re-raise the AP on the spot
 (the empty-SSID branch), i.e. an entry/exit loop, so re-entry is deferred to the
-timer; a stray `start()` during the cooldown defers the same way. Power-cycling
-clears all of it, because no recovery state is persisted.
+timer; a stray `start()` during the cooldown defers the same way.
+A `SETUP` exit with **still no credentials stored** does not cycle the link in
+place at all: `recovery_exit_worker()` calls `esp_restart()` instead (2026-12-26).
+The in-place `stop()` + `start()` cycle runs the full `esp_wifi_stop()` /
+`esp_wifi_deinit()` / `esp_wifi_init()` teardown each time, and after a few
+cycles the driver's event-buffer allocation fails (`alloc eb len=752 type=4
+fail`) and the WiFi task dereferences the NULL it was handed: `LoadProhibited`.
+A clean boot rebuilds the driver from an unfragmented heap and lands on the
+first-boot `SETUP` path -- which is untouched -- with a rotated passphrase.
+Power-cycling clears all of the rest, because no recovery state is persisted.
 
 `AP_UP` covers both "no credentials at boot" and "an empty SSID stored" -- an
 empty SSID can never associate, so `svc_network_start()` treats it as

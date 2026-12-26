@@ -1401,8 +1401,12 @@ mode", [Architecture.md](Architecture.md) §4.3,
    up.
 7. **Timeouts.** With the AP up and no HTTP traffic it exits after 15 minutes
    idle; with steady traffic it still exits at 30 minutes absolute. On the setup
-   path the link then stays down for 10 minutes and re-enters the AP with a
-   **rotated** passphrase; on the recovery path it returns to STA. Verify the
+   path with **still no credentials stored** the device reboots (`esp_restart()`,
+   log: `setup AP timed out with no credentials stored; rebooting for a clean
+   setup AP`) and comes back with a **rotated** passphrase -- it does not cycle
+   the link in place; when credentials WERE stored during the session the link
+   stays down for 10 minutes and the re-entry worker's `start()` then takes STA.
+   On the recovery path it returns to STA. Verify the
    power-cycle escape hatch: pulling power clears the counters, so the AP comes
    back in ~30 s on a still-wrong password.
 8. **NTP endpoint.** On a `single_mcu_test` / `single_mcu_debug` image,

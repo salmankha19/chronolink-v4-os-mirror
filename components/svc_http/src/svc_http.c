@@ -2737,3 +2737,34 @@ esp_err_t svc_http_start(void)
     ESP_LOGI(TAG, "HTTP Server started on port 80");
     return ESP_OK;
 }
+
+/* Public accessor for the API token (svc_http.h). The bench console prints the
+ * value over USB-Serial-JTAG so an operator can paste it into the web UI's
+ * Setup Authentication field without dumping NVS or rebooting for the
+ * one-time boot print; the future Device Info screen is meant to read it the
+ * same way.
+ *
+ * Read-only by construction: s_api_token is written only by
+ * load_or_generate_api_token() inside svc_http_start(), and nothing here
+ * regenerates, rotates or logs it. The copy is deliberately NOT constant-time
+ * -- this is an accessor, not a comparison; require_auth() keeps ct_str_eq().
+ *
+ * ESP_ERR_INVALID_STATE needs BOTH guards. s_api_token is filled only from
+ * inside svc_http_start(), so an empty buffer means start() never ran; s_server
+ * is non-NULL only after httpd_start() succeeded, so a NULL handle covers the
+ * start() that loaded a token and then failed. Neither state can be reached
+ * after a successful start(), and there is no stop path for the server. */
+esp_err_t svc_http_get_api_token(char *out, size_t cap)
+{
+    if (out == NULL || cap < sizeof(s_api_token)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_server == NULL || s_api_token[0] == '\0') {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* sizeof(s_api_token) includes the terminator, so this always NUL-terminates
+       a token that passed the exact-length check in load_or_generate_api_token(). */
+    memcpy(out, s_api_token, sizeof(s_api_token));
+    return ESP_OK;
+}

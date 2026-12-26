@@ -192,16 +192,28 @@ On the **lockout path** the exit worker runs `svc_network_stop()` followed by
 and arms the cooldown. Nothing is rebooted and timekeeping never stops --
 `svc_time` keeps ticking and the display returns to the clock face.
 
-On the **setup path** there are no credentials to return to, and the
-empty-SSID branch of `svc_network_start()` would raise the setup AP again on
-the spot -- an exit/entry loop. The exit worker therefore does **not** call
-`start()`. It holds the link down for a deterministic 10 min
+On the **setup path** with **still no credentials stored**, the exit worker does
+not tear the link down and re-raise it: it calls `esp_restart()` (2026-12-26).
+The earlier chain (`svc_network_stop()` -> 10 min cooldown -> re-entry worker ->
+`svc_network_start()`) runs the full `esp_wifi_stop()` / `esp_wifi_deinit()` /
+`esp_wifi_init()` sequence on every cycle, and a few cycles in the driver's
+event-buffer allocation fails (`alloc eb len=752 type=4 fail`) before the WiFi
+task dereferences the NULL it was handed (`LoadProhibited`). A clean boot
+rebuilds the driver from an unfragmented heap and lands back on the first-boot
+setup AP -- a stable AP with a fresh passphrase. Net effect: an unconfigured
+clock shows the setup screen for at most 15 min of inactivity (30 min absolute)
+and then reboots back into it. The first-boot path itself (no credentials in NVS
+-> `AP_MODE_SETUP` in `svc_network_start()`) is unchanged.
+
+On the **setup path** with credentials stored during the session (the installer
+used the portal's `/api/wifi` but did not reboot), there is nothing to return to
+by clockwork and the empty-SSID branch of `svc_network_start()` would raise the
+setup AP again on the spot -- an exit/entry loop. The exit worker therefore does
+**not** call `start()`. It holds the link down for a deterministic 10 min
 (`SVC_NETWORK_COOLDOWN_US`, armed as `s_setup_reentry_timer`, with both failure
 counters frozen while it runs); when that one-shot fires, a worker calls
-`svc_network_stop()` + `svc_network_start()` and the setup AP comes back with a
-rotated passphrase. Net effect: an unconfigured clock shows the setup screen
-for at most 15 min of inactivity (30 min absolute), is off the air for 10 min,
-then returns. That is a timer rather than "let STA fail until the 24-strike
+`svc_network_stop()` + `svc_network_start()` and the STA branch runs with the
+stored credentials. That is a timer rather than "let STA fail until the 24-strike
 slow path" because an empty SSID cannot associate: the only STA outcomes are a
 config rejection or a `NO_AP_FOUND` storm, and neither is a predictable
 countdown. `svc_network_start()` checks the same flag, so a stray start during

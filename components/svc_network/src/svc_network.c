@@ -33,7 +33,8 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_timer.h"
-#include "esp_system.h"   /* esp_get_free_heap_size() -- bring-up failure logs */
+#include "esp_system.h"   /* esp_get_free_heap_size() -- bring-up failure logs;
+                             esp_restart() -- setup-AP timeout with no creds */
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -566,7 +567,10 @@ static void bringup_retry_cb(void *arg)
  * The exit worker calls this after a setup AP times out instead of calling
  * svc_network_start(): with no credentials that start() would take the
  * empty-SSID branch and raise the AP again on the spot, turning every exit
- * into a 1 s entry/exit loop.
+ * into a 1 s entry/exit loop. (A setup exit with NO credentials at all does
+ * not come through here any more: recovery_exit_worker() reboots instead, so
+ * the driver is not re-initialised in place on a heap that cannot take it.
+ * This path is for credentials stored during the session.)
  *
  * Deliberately a timer and not "let STA fail until the 24-strike slow path":
  * an empty SSID cannot associate, so the only STA outcomes are a config
@@ -734,9 +738,11 @@ static void recovery_entry_worker(void *arg)
 /* Design section 6.6 -- exit worker. Runs when the idle window or the absolute
  * cap expires (for either AP), and is the only writer of the cooldowns (D5).
  * A recovery exit returns to STA with the possibly corrected credentials; a
- * setup exit has no credentials to return to, so it holds the link down for
- * SVC_NETWORK_COOLDOWN_US and lets the re-entry timer raise the AP again
- * (setup-AP timeout parity). */
+ * setup exit whose credentials were stored during the session holds the link
+ * down for SVC_NETWORK_COOLDOWN_US and lets the re-entry timer raise the AP
+ * again / hand over to STA (setup-AP timeout parity). A setup exit with STILL
+ * no credentials stored reboots instead of cycling in place -- see the block
+ * at the top of the function. */
 static void recovery_exit_worker(void *arg)
 {
     (void)arg;
@@ -746,6 +752,43 @@ static void recovery_exit_worker(void *arg)
        AP is up, so s_started is true and no worker can be inside
        start_ap_mode() rewriting it. */
     bool setup_ap = s_setup_mode;
+
+    /* Setup AP that timed out with STILL no credentials stored: reboot, do not
+       re-raise the AP in place.
+     *
+     * The old chain was stop -> 10 min cooldown -> re-entry worker
+     * (svc_network_stop() + svc_network_start()). Every cycle runs the full
+     * teardown (esp_wifi_stop() + esp_wifi_deinit() + the netif destroys) and
+     * then esp_wifi_init() again, and after a few cycles the driver's internal
+     * event-buffer allocation fails ("alloc eb len=752 type=4 fail") and the
+     * WiFi task goes on to dereference the NULL it was handed: LoadProhibited
+     * panic. An unconfigured clock left on the bench therefore died instead of
+     * staying a usable provisioning AP. A clean boot rebuilds the driver from
+     * an unfragmented heap and lands on the first-boot AP path, which is stable
+     * and hands out a fresh passphrase.
+     *
+     * Scope: ONLY this timeout exit. The first-boot path (svc_network_start()
+     * with no credentials -> AP_MODE_SETUP) is untouched, so a device with
+     * nothing in NVS still boots straight into the setup AP. A Recovery exit is
+     * untouched too -- it has credentials to return to and goes to STA.
+     *
+     * Checked BEFORE svc_network_stop(): there is nothing to tear down for a
+     * reboot that is about to happen, and the heap is already the suspect here.
+     *
+     * Not reached when credentials were stored during the session (the
+     * installer used the portal, /api/wifi): then the cooldown + re-entry path
+     * below runs and the re-entry worker's start() takes the STA branch. */
+    if (setup_ap) {
+        char ssid[WIFI_SSID_MAX_LEN + 1] = {0};
+        char pass[WIFI_PASS_MAX_LEN + 1] = {0};
+        esp_err_t cred_err = read_credentials(ssid, sizeof(ssid),
+                                              pass, sizeof(pass));
+        if (cred_err != ESP_OK || ssid[0] == '\0') {
+            ESP_LOGW(TAG, "setup AP timed out with no credentials stored; "
+                          "rebooting for a clean setup AP");
+            esp_restart();
+        }
+    }
 
     svc_network_stop();          /* clears s_recovery_mode / s_setup_mode FIRST, under the mutex */
     s_recovery_active = false;   /* invariant 3: after stop() returns, before start() */
