@@ -23,4 +23,16 @@ idf_component_register(
         # console: esp_console + the USB-Serial-JTAG REPL the commands are
         # registered on (CONFIG_AUDIO_TEST_ENABLE builds only).
         console
+        # svc_network: the `wifi_set <ssid> <pass>` bench command stores the
+        # credentials through svc_network_set_credentials() and reboots. The
+        # bench bypass for the whole OOBE/AP/QR path -- the console never
+        # reconnects WiFi itself; the reboot applies what was stored.
+        svc_network
+        # svc_http: the `api_token` bench command reads the X-Chronolink-Auth
+        # token back through svc_http_get_api_token() (read-only accessor) so an
+        # operator can paste it into the web UI without dumping NVS. Rig-only,
+        # like the rest of this file: no cycle, svc_http requires nothing from
+        # audio_test and audio_test requires nothing svc_http requires except
+        # svc_network, which is already listed above.
+        svc_http
 )

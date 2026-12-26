@@ -152,6 +152,18 @@ CONFIG_LV_COLOR_DEPTH_16=y
 # CONFIG_LV_TICK_CUSTOM is not set
 CONFIG_LV_MEM_SIZE_KILOBYTES=32
 CONFIG_LV_USE_LABEL=y
+#
+# LV_USE_QRCODE is the OOBE setup screen's QR widget (2026-12-26, branch
+# feat/oobe-wifi-qr-screen): lvgl_port.c calls lv_qrcode_create(..., 180, dark,
+# light) + lv_qrcode_update() with the WiFi join string while svc_network is in
+# AP mode, and fails the build with a #error when the symbol is off, so the
+# widget can never go silently missing. LVGL's default for it is n -- this line
+# is the only place it is turned on. It also needs LV_USE_CANVAS (the QR widget
+# IS an lv_canvas): that is LVGL's own default-on and already y in every
+# persisted config, so it is left unpinned here. The canvas is an INDEXED_1BIT
+# buffer -- ((180+7)>>3) * 180 + 8 B palette = 4,148 B of the 32 KB LVGL pool,
+# allocated only while the setup screen is up and freed with it.
+CONFIG_LV_USE_QRCODE=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y

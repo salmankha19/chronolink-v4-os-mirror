@@ -13,6 +13,9 @@
 #include "esp_console.h" /* console REPL over USB-Serial-JTAG (commands only)  */
 #include "hal_i2c.h"     /* HAL_I2C_Read: the `audio_peek` bench command (read-only) */
 #include "es8311_regs.h" /* ES8311_I2C_ADDR (0x18): same header the codec driver uses */
+#include "svc_network.h" /* svc_network_set_credentials(): the `wifi_set` bench command */
+#include "esp_system.h"  /* esp_restart(): `wifi_set` applies the credentials by rebooting */
+#include "svc_http.h"    /* svc_http_get_api_token(): the `api_token` bench command */
 
 #define TAG "AUDIO_TEST"
 
@@ -313,7 +316,7 @@ bool audio_test_is_playing(void) {
 /* ---------------------------------------------------------------------------
  * Bench console (CONFIG_AUDIO_TEST_ENABLE only)
  *
- * Three commands, registered on the ESP-IDF console (`console` component) and
+ * Five commands, registered on the ESP-IDF console (`console` component) and
  * served by a REPL over USB-Serial-JTAG -- the board's only populated serial
  * path (main.c #errors when CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is off; that
  * symbol is what defines esp_console_dev_usb_serial_jtag_config_t at all):
@@ -322,6 +325,18 @@ bool audio_test_is_playing(void) {
  *   play_fajr    -> svc_audio_play_asset("/storage/fajr.mp3")
  *   audio_peek   -> READ ONE ES8311 register at 0x18, full 0x00-0xFF range,
  *                   never writes; 0xFC bits 6:4 decoded as FLAG_CSM_CHIP
+ *   wifi_set     -> svc_network_set_credentials(ssid, pass) + esp_restart():
+ *                   the bench bypass for the whole OOBE path (no AP, no QR,
+ *                   no portal) -- see cmd_wifi_set()
+ *   api_token    -> svc_http_get_api_token(): print the X-Chronolink-Auth
+ *                   token (the web UI's "Bearer" secret) -- see cmd_api_token()
+ *
+ * Trust model for the two secret-touching commands: physical access to the
+ * USB-Serial-JTAG console IS the credential. `wifi_set` therefore writes the
+ * home-WiFi credentials and `api_token` reads the HTTP token back out, with no
+ * further proof of identity -- same model as holding the board and the cable.
+ * Neither command exists in the production image: audio_test.c is compiled
+ * only when CONFIG_AUDIO_TEST_ENABLE is set (the rig), never on V4.
  *
  * There is deliberately NO register-write command: the ES8311's register state
  * belongs to the vendor stack (espressif/esp_codec_dev), so writing a register
@@ -414,6 +429,89 @@ static int cmd_audio_peek(int argc, char **argv) {
     return 0;
 }
 
+/* `wifi_set <ssid> <pass>`: store home-WiFi credentials in NVS and reboot.
+   The bench bypass for the whole OOBE path: no AP to join, no QR to scan and
+   no portal page -- one line on the USB-Serial-JTAG console and the board
+   boots into STA.
+
+   svc_network_set_credentials() only WRITES NVS (svc_network.h: "Does NOT
+   reconnect"), so esp_restart() is what applies them: the next boot reaches
+   svc_network_start() (main.c), which reads the keys back and takes the STA
+   path. A reboot is also the only way to apply them safely from here -- the
+   console task would otherwise have to drive svc_network_stop()/start() against
+   the network service's own workers.
+
+   The password goes to argv[2], so esp_console's own quoting applies for a
+   passphrase with spaces: wifi_set MyNet "my pass phrase". An open network
+   needs the empty string: wifi_set MyNet "". */
+static int cmd_wifi_set(int argc, char **argv) {
+    if (argc != 3) {
+        printf("usage: wifi_set <ssid> <pass>   (quote a passphrase with spaces)\n");
+        return 1;
+    }
+
+    esp_err_t err = svc_network_set_credentials(argv[1], argv[2]);
+    if (err != ESP_OK) {
+        /* ESP_ERR_INVALID_ARG: empty SSID, or over the 802.11 limits (ssid <=
+           32, pass <= 64). Anything else is the NVS write itself. Nothing was
+           stored, so do NOT reboot -- the clock keeps its previous state. */
+        printf("wifi_set: refused (%s) -- nothing stored, not rebooting\n",
+               esp_err_to_name(err));
+        return 1;
+    }
+
+    /* esp_restart() does not return. The newline-terminated printf is flushed
+       by the line-buffered console stdout before the reset. */
+    printf("creds saved, rebooting to STA\n");
+    esp_restart();
+    return 0; /* not reached */
+}
+
+/* `api_token`: print the device API token -- the "Bearer" secret the web UI
+   sends as X-Chronolink-Auth on every state-changing request -- on the
+   USB-Serial-JTAG console.
+
+   Read-only and side-effect free: svc_http_get_api_token() only copies the
+   value svc_http_start() already loaded/generated, so this can neither rotate
+   the token nor lock an installer out.
+
+   Bench-only, and the trust model is the same as `wifi_set`: whoever can type
+   here already holds the board and the cable, which is exactly the proof the
+   token exists to stand in for (see the console block comment above).
+   audio_test.c is not compiled on V4 (CONFIG_AUDIO_TEST_ENABLE is rig-only), so
+   the production image has no such command. The token is printed once at first
+   boot (generated) or on every boot with CHRONOLINK_DEBUG_PRINT_TOKEN; this
+   command is how to read it again without a reboot.
+
+   Takes no arguments: there is one token, and a stray argument is a typo, not
+   something to guess at. */
+static int cmd_api_token(int argc, char **argv) {
+    (void)argv;
+    if (argc != 1) {
+        printf("usage: api_token   (no arguments)\n");
+        return 1;
+    }
+
+    /* The token is 16 hex chars + NUL today (17 B); 64 leaves headroom for a
+       longer token without touching this call site. Initialised so nothing is
+       ever printed from an unwritten buffer. */
+    char tok[64] = {0};
+    esp_err_t err = svc_http_get_api_token(tok, sizeof(tok));
+    if (err != ESP_OK) {
+        /* ESP_ERR_INVALID_STATE: svc_http_start() has not run or failed, so
+           there is no token in memory yet (main.c starts HTTP before the
+           console, so this means the HTTP server itself is down).
+           ESP_ERR_INVALID_ARG cannot happen with a 64-byte buffer -- it would
+           be a bug in this file, not an operator mistake. */
+        printf("api_token: unavailable (%s) -- HTTP server not up\n",
+               esp_err_to_name(err));
+        return 1;
+    }
+
+    printf("api token: %s\n", tok);
+    return 0;
+}
+
 /* The command table. Static + const: esp_console_cmd_register() copies the
    struct but keeps the string pointers, so `command` and `help` must stay
    valid for the life of the REPL -- these do. */
@@ -436,6 +534,20 @@ static const esp_console_cmd_t s_audio_peek_cmd = {
     .help    = "audio_peek <reg_hex>: READ one ES8311 register (0x18), 0x00-0xFF, never writes",
     .hint    = NULL,
     .func    = &cmd_audio_peek,
+};
+
+static const esp_console_cmd_t s_wifi_set_cmd = {
+    .command = "wifi_set",
+    .help    = "wifi_set <ssid> <pass>: store WiFi credentials in NVS, then reboot into STA",
+    .hint    = NULL,
+    .func    = &cmd_wifi_set,
+};
+
+static const esp_console_cmd_t s_api_token_cmd = {
+    .command = "api_token",
+    .help    = "api_token: print the X-Chronolink-Auth token (read-only, no arguments)",
+    .hint    = NULL,
+    .func    = &cmd_api_token,
 };
 
 esp_err_t audio_test_console_start(void) {
@@ -483,12 +595,24 @@ esp_err_t audio_test_console_start(void) {
         return err;
     }
 
+    err = esp_console_cmd_register(&s_wifi_set_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_set not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_console_cmd_register(&s_api_token_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "api_token not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
     err = esp_console_start_repl(repl);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "console REPL start failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek");
+    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek / wifi_set / api_token");
     return ESP_OK;
 }

@@ -366,7 +366,7 @@ is hardware verification only — see "Open verification" in that ledger.
 
 | Item | Scope | Status |
 |---|---|---|
-| **Setup AP timeout parity** | One `arm_ap_timeout()` gives the Setup **and** Recovery AP the same bounds — 15 min idle (any exempted HTTP request restarts the window) or 30 min absolute, whichever first. A Setup exit holds the link down for a deterministic 10 min (`SVC_NETWORK_COOLDOWN_US`, both failure counters frozen) and then re-enters through `svc_network_stop()` + `svc_network_start()` with a rotated passphrase, instead of looping or staying up forever. Details: §`svc_network` below, `docs/Architecture.md` §4.3, `docs/boot.md` | ✅ DONE 2026-11-22 |
+| **Setup AP timeout parity** | One `arm_ap_timeout()` gives the Setup **and** Recovery AP the same bounds — 15 min idle (any exempted HTTP request restarts the window) or 30 min absolute, whichever first. A Setup exit holds the link down for a deterministic 10 min (`SVC_NETWORK_COOLDOWN_US`, both failure counters frozen) and then re-enters through `svc_network_stop()` + `svc_network_start()` with a rotated passphrase, instead of looping or staying up forever. A Setup exit with still no credentials stored reboots (`esp_restart()`) instead of re-entering in place — 2026-12-26 crash fix. Details: §`svc_network` below, `docs/Architecture.md` §4.3, `docs/boot.md` | ✅ DONE 2026-11-22 |
 | **Quick Setup city presets** | Nine-city `k_city_presets[]` in `svc_config.c` (Horsham, Crawley, London, Lahore, Bahawalpur, Penang, Jeddah, Toronto, New Jersey); Horsham, UK is the factory default, so an erased board boots with `location_valid == true` and `location_name == "Horsham, UK"`. The "Quick Setup: Select Your City" dropdown in `www/index.html` fills the form client-side (nine mirrored entries) and then calls `POST /api/config/preset`. Details: the bullet below and `docs/prayer-times-model.md` §5 | ✅ DONE 2026-11-22 |
 | Power-cut slow path (PR #158) | `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` 8 -> 24, so an ordinary outage no longer strands the clock on the provisioning AP while the router is still booting | ✅ DONE 2026-11-21 |
 | CR #4 unified provisioning AP (PR #159) | WPA2-PSK for both entry paths, 16-char API token, reason `205` in the auth-class set | ✅ DONE 2026-11-22 |
@@ -4963,6 +4963,227 @@ same rounding, the same samples written to I2S.
 - **Not in scope / not changed:** the web UI HTML/JS, audio, display, prayer
   and board code, the LWIP table, and any Kconfig symbol.
 
+### OOBE WiFi QR setup screen (LVGL) (2026-12-26, branch `feat/oobe-wifi-qr-screen`)
+
+**What it is.** While `svc_network` is in AP mode the rig's panel shows a
+dedicated setup screen instead of the prayer face: the title
+"ChronoLink Setup", a **180 x 180** dark-on-light QR encoding
+`WIFI:T:WPA;S:<ssid>;P:<pass>;;`, the SSID and the passphrase in plain text
+under it, and the portal hint "Join this WiFi, then open 192.168.4.1". The
+moment the AP goes down (phone saved home credentials, or the provisioning
+idle/absolute timeout fired) the screen is deleted and the face screen is
+loaded back -- in the same `lvgl_task` iteration, before the feeds run.
+
+- **Files:**
+  - `components/ui_lvgl/src/lvgl_port.c` -- new "OOBE provisioning screen"
+    section (`lvgl_setup_teardown()` :844, `lvgl_setup_build()` :869,
+    `lvgl_setup_fill()` :965, `lvgl_feed_setup()` :1058) and its call at the
+    top of the loop (:1113). While `lvgl_feed_setup()` returns true the four
+    face feeds (`prayers`, `clock`, `sensors`, `indicators`) are **skipped**,
+    which is what keeps the face from redrawing under or over the setup
+    screen; they resume on the tick the panel is handed back (their throttles
+    only ever make them more due, never less).
+  - `components/ui_lvgl/CMakeLists.txt` -- `svc_network` added to `REQUIRES`
+    (app band -> service, the downward direction; header only on V4, where
+    all three objects are empty, so the V4 link line reorders at most).
+  - `sdkconfig.defaults` -- **`CONFIG_LV_USE_QRCODE=y`** (see the Kconfig note
+    below).
+- **Identity: read on entry, never cached.** `svc_network_get_ap_ssid()` (cap
+  33: 32-char 802.11 SSID + NUL) and `svc_network_get_ap_passphrase()` (cap
+  **17**, the getter's own `AP_PASS_BUF_LEN`: a smaller buffer is
+  `ESP_ERR_INVALID_ARG`, not a short read) are read on the LVGL task (core 1)
+  and kept nowhere in this file. The passphrase is a per-entry random draw that
+  `svc_network` clears in `svc_network_stop()`, so no copy survives a
+  stop/start: the screen is deleted when `svc_network_is_ap_mode()` goes false
+  and rebuilt from the getters on the next entry. Only two places hold it --
+  the QR canvas and the passphrase label -- both children of the setup screen.
+- **Not ready yet:** `ESP_ERR_INVALID_STATE` is the documented "AP up, identity
+  not generated" and the expected answer on the first ticks of an AP session.
+  The screen shows **"Preparing setup..."** and `lvgl_setup_fill()` is retried
+  every tick, so no half identity is ever drawn (the legacy
+  `render_ap_screen()` policy). Any other error is logged once. The 4.1 KB QR
+  canvas is only created once both getters have answered.
+- **Auto-dismiss, no leak:** teardown loads the face screen **first**
+  (`lv_scr_load(s_face_scr)`, captured with `lv_disp_get_scr_act()` before the
+  setup screen is loaded), then `lv_obj_del()`s the setup screen, which takes
+  the QR canvas, the four labels and the placeholder with it; `lv_qrcode.c`'s
+  destructor frees the canvas buffer back to the LVGL pool. A build that fails
+  part-way deletes what it created before returning, so a retry cannot pile
+  objects up. `lv_scr_load()` is used, never `lv_scr_load_anim(..., auto_del)`
+  -- the face screen must survive.
+- **What it does NOT show:** the API token. This screen exists to join a WiFi
+  network, not to start a web session. The WiFi credentials are shown in plain
+  text on purpose (they are the fallback the QR exists for).
+- **Two literals restated, both documented in the code:** the palette
+  (`LVGL_SETUP_COLOR_*`, mirroring `ui_prayer_face.c`'s private `FACE_COLOR_*`)
+  and the portal address `192.168.4.1` (the same literal the legacy AP screen
+  draws, `ui_producer.c:1567-1570`; `svc_network` has no getter for the AP's IP
+  -- `svc_network_get_ip_str()` is the STA address and is NULL while the AP is
+  up).
+- **Kconfig (change checklist a-c-e):** `CONFIG_LV_USE_QRCODE` is a build-time
+  feature gate (a). Intent source `sdkconfig.defaults` (this change);
+  resolution point LVGL's own Kconfig -> `sdkconfig.h` ->
+  `lv_conf_internal.h:2165-2169` (`LV_USE_QRCODE`); consumers
+  `managed_components/lvgl__lvgl/src/extra/libs/qrcode/lv_qrcode.c` (compiled
+  only when on) and `lvgl_port.c:793` (`#error` gate) / `:1011` / `:1023` (the
+  calls). Effective value **n -> y** in both build trees. LVGL's default for it
+  is n and both persisted configs said `# CONFIG_LV_USE_QRCODE is not set`, so
+  the line was mirrored into `sdkconfig.single_mcu` and
+  `sdkconfig.single_mcu_rig` (git-ignored; a fresh clone regenerates it from
+  the defaults -- the same one-line mirror used for the LWIP symbols).
+  `LV_USE_CANVAS`, which the QR widget's base class needs, is LVGL's
+  default-on and was already `y` in both files; not pinned.
+- **LVGL heap:** the QR canvas is an `INDEXED_1BIT` buffer,
+  `((180+7)>>3) * 180 + 8` palette = **4,148 B**, plus ~1 KB of objects. The
+  face is measured at 15,484 B free / 15,364 B biggest block after it is built
+  (see "LVGL heap after the face is built" above), so the setup screen fits
+  with roughly 10 KB still free.
+- **Builds (2026-12-26, this tree, branch `feat/oobe-wifi-qr-screen`, both
+  after a forced CMake reconfigure -- `REQUIRES` and `sdkconfig.defaults`
+  both changed, so LVGL and the framework rebuilt):**
+  `pio run -e single_mcu_rig` **SUCCESS** -- RAM **97,280** / 327,680 B
+  (29.7 %), Flash **1,767,961** / 4,194,304 B (42.2 %); baseline on `main`
+  97,244 / 1,757,233, so **+36 B RAM / +10,728 B flash** (the QR encoder
+  `qrcodegen` + `lv_qrcode` + the setup screen). `pio run -e single_mcu`
+  **SUCCESS** -- RAM **61,404** / 327,680 B (18.7 %), Flash **1,353,329** /
+  4,194,304 B (32.3 %); baseline 61,420 / 1,353,337, so **-16 B RAM / -8 B
+  flash** (link order only; the three `ui_lvgl` objects stay empty). The V4
+  gate holds: `nm firmware.elf` is **EMPTY** for
+  `\blv_|dm_refuse|ui_prayer_face|ui_face_`, and `lv_qrcode*` is absent from
+  the V4 image. Rig `nm` carries `lv_qrcode_create`, `lv_qrcode_update`,
+  `qrcodegen_encodeBinary` and the four `lvgl_setup_*`/`lvgl_feed_setup`
+  symbols. No new compiler warnings (only the pre-existing
+  `ESP_IDF_VERSION` Kconfig warning).
+  Environment note: the first rig build died with `internal compiler error:
+  Segmentation fault` in the framework's `esp_lcd_panel_rgb.c:741` during the
+  full rebuild; the identical retry succeeded -- a gcc crash, not this code.
+- **Host suite:** `make -C hal_audio_host_tests -B test` -> **PASSED (295
+  checks, 0 failures)** -- no audio code touched. `make` is not on the default
+  PATH on this machine; it is `D:\tools\msys64\usr\bin\make.exe`.
+- **PENDING (human, on hardware):** factory-reset the rig -> the panel shows
+  the QR plus the SSID and passphrase lines; a phone camera scan joins the AP
+  `ChronoLink-<MAC4>`; entering the home WiFi -> the AP goes down and the panel
+  auto-returns to the clock face. Boot log expected in order: `setup screen
+  loaded: waiting for the AP identity` -> `setup QR drawn: <n> B join string
+  for SSID ChronoLink-<MAC4>` -> (after credentials) `setup screen dismissed:
+  provisioning AP down, face restored`. Also unmeasured on hardware: the
+  screen's own LVGL heap cost after a teardown/entry round trip (read the
+  `lvgl heap:` line -- the face's build-time line should be the same before
+  and after).
+- **Not in scope / not changed:** `ui_producer.c` (the legacy AP screen is
+  untouched and still serves the V4 path), the HTTP portal and the API token,
+  the audio / prayer / scheduler / network services, and any git operation.
+
+### Setup-AP timeout crash fix + `wifi_set` / `api_token` bench commands (2026-12-26, branch `feat/oobe-wifi-qr-screen`)
+
+**What it is.** Three bench-facing changes for the OOBE path: one crash fix and
+two serial-console commands; no new device feature surface.
+
+- **Crash fix — a setup AP with no credentials reboots instead of
+  re-initialising WiFi in place.** When the provisioning idle (15 min) /
+  absolute (30 min) timeout expired on a device that still had nothing in NVS
+  `wifi`, `recovery_exit_worker()` ran the documented chain:
+  `svc_network_stop()` -> 10 min cooldown -> `s_setup_reentry_timer` ->
+  `setup_reentry_worker()` `stop()` + `start()`. Every cycle is a full
+  `esp_wifi_stop()` / `esp_wifi_deinit()` / `esp_netif_destroy_default_wifi()`
+  teardown followed by `esp_wifi_init()`, and after a few cycles the driver's
+  internal event-buffer allocation failed (`alloc eb len=752 type=4 fail`)
+  before the WiFi task dereferenced the NULL it had been handed:
+  `LoadProhibited`. `recovery_exit_worker()` now reads NVS first, and when it is
+  still empty calls `esp_restart()` (log: `setup AP timed out with no credentials
+  stored; rebooting for a clean setup AP`) before any teardown. A clean boot
+  rebuilds the driver from an unfragmented heap and lands on the first-boot
+  setup AP, so the bench gets a stable AP with a fresh passphrase instead of a
+  panic.
+  - **Unchanged on purpose:** the first-boot AP path in `svc_network_start()`
+    (no credentials -> `AP_MODE_SETUP`); the Recovery exit (it has credentials
+    to return to -> STA); and the Setup exit that DID get credentials during the
+    session (the portal's `/api/wifi` -> cooldown + re-entry, whose `start()`
+    takes the STA branch).
+  - File: `components/svc_network/src/svc_network.c` -- `recovery_exit_worker()`,
+    plus the `esp_system.h` include comment (now naming `esp_restart()`) and the
+    `arm_setup_reentry()` comment (a setup exit with no credentials no longer
+    comes through it).
+
+- **`wifi_set <ssid> <pass>` -- serial provisioning for the bench.** New command
+  on the existing `audio_test` console (USB-Serial-JTAG REPL):
+  `svc_network_set_credentials(argv[1], argv[2])` then `esp_restart()`, printing
+  `creds saved, rebooting to STA` on success. It is the bench bypass for the
+  whole OOBE path -- no AP to join, no QR to scan, no portal -- and it applies
+  the credentials by rebooting, because `svc_network_set_credentials()` only
+  writes NVS (`svc_network.h`: "Does NOT reconnect") and the console must not
+  drive `svc_network_stop()` / `svc_network_start()` against the network
+  service's own workers. On `ESP_ERR_INVALID_ARG` (empty SSID, ssid > 32,
+  pass > 64) or an NVS write failure it prints
+  `wifi_set: refused (<code>) -- nothing stored, not rebooting` and does **not**
+  reboot. A passphrase with spaces uses the console's own quoting
+  (`wifi_set MyNet "my pass phrase"`); an open network is the empty string
+  (`wifi_set MyNet ""` -- `esp_console_split_argv()` yields a real empty argv
+  entry for `""`).
+  - Files: `components/audio_test/src/audio_test.c` (includes `svc_network.h` +
+    `esp_system.h`, `cmd_wifi_set()`, `s_wifi_set_cmd`, its registration, and the
+    `bench console up` line, which now lists all five commands),
+    `components/audio_test/CMakeLists.txt` (`svc_network` added to `REQUIRES`
+    with a comment; `esp_system` is an implicit common requirement, which is why
+    `svc_http.c` can call `esp_restart()` without listing it).
+- **`svc_http_get_api_token(char *out, size_t cap)` -- the token readout.**
+  New public accessor (`svc_http.h`, defined at the end of `svc_http.c`): copies
+  the 16-hex API token out NUL-terminated. `ESP_ERR_INVALID_ARG` for a NULL
+  `out` or `cap < 17` (a token that does not fit is never truncated, same rule
+  as `svc_audio_play_asset()`), `ESP_ERR_INVALID_STATE` when
+  `s_server == NULL || s_api_token[0] == '\0'` -- i.e. `svc_http_start()` never
+  ran or failed at `httpd_start()`; both `s_api_token` and `s_server` are
+  written only inside `svc_http_start()`. Read-only by construction: it never
+  generates, rotates or logs the token, so it cannot lock an installer out.
+  `memcpy` of `sizeof(s_api_token)` includes the terminator. The copy is not
+  constant-time on purpose -- this is an accessor, not a comparison;
+  `require_auth()` keeps `ct_str_eq()`. This is also the seam the future Device
+  Info screen will read.
+- **`api_token` -- print it on the bench console.** `argv`-less command on the
+  same `audio_test` REPL (`argc != 1` -> `usage: api_token   (no arguments)`),
+  reads into a 64-byte buffer and prints `api token: <16 hex>`; on error prints
+  `api_token: unavailable (<code>) -- HTTP server not up` and returns 1 (never
+  prints an unwritten buffer, never crashes). `main.c` starts `svc_http_start()`
+  before `audio_test_console_start()`, so `INVALID_STATE` here means the HTTP
+  server itself is down.
+  - **Trust model:** physical access to the USB-Serial-JTAG console IS the
+    credential -- same as `wifi_set`, and the same physical-possession argument
+    the provisioning AP relies on. Bench-only: `audio_test.c` is compiled only
+    with `CONFIG_AUDIO_TEST_ENABLE` (rig), never on V4, so the production image
+    has no such command. `audio_test` `REQUIRES` gained `svc_http` (comment in
+    `CMakeLists.txt`; no cycle -- `svc_http` requires nothing from `audio_test`).
+- **Builds (2026-12-26, this tree, after the root `CMakeLists.txt` mtime bump --
+  the `audio_test` `REQUIRES` change needs a CMake reconfigure):**
+  `pio run -e single_mcu_rig` **SUCCESS** -- RAM **97,276** / 327,680 B
+  (29.7 %), Flash **1,769,113** / 4,194,304 B (42.2 %); before this change
+  97,260 / 1,767,181, so **+16 B RAM / +1,932 B flash**. `pio run -e single_mcu`
+  **SUCCESS** -- RAM **61,408** / 327,680 B (18.7 %), Flash **1,353,509** /
+  4,194,304 B (32.3 %); before 61,424 / 1,352,197, so **-16 B RAM / +1,312 B
+  flash**. Rig `nm` carries `cmd_api_token`, `s_api_token_cmd`,
+  `cmd_wifi_set`, `s_wifi_set_cmd`, `svc_network_set_credentials` and
+  `svc_http_get_api_token`. V4 `nm` carries **none** of the console symbols
+  (`cmd_api_token`, `s_api_token_cmd`, `cmd_wifi_set`, `s_wifi_set_cmd`):
+  `audio_test.c` is not compiled there (`CONFIG_AUDIO_TEST_ENABLE` is n), and
+  `svc_http_get_api_token` is dropped by `--gc-sections` because nothing
+  references it on that image (`svc_network_set_credentials` stays -- the web
+  portal's `POST /api/wifi` uses it). No new
+  compiler warnings (only the pre-existing `ESP_IDF_VERSION` Kconfig warning).
+- **Host suite:** `make -C hal_audio_host_tests test` -> **PASSED (295 checks, 0
+  failures)** -- no host-testable code touched.
+- **Docs updated in the same change:** `docs/Architecture.md` §4.3 (mermaid +
+  prose), `docs/boot.md` (setup-exit paragraphs), `docs/bringup.md` (item 7,
+  timeout expectations), `docs/STATUS.md` (this section, the Setup AP timeout
+  parity row, the `svc_network` timeout bullet).
+- **PENDING (human, on hardware):** on the rig, factory-reset -> let the setup AP
+  time out with nothing stored -> the serial log shows
+  `setup AP timed out with no credentials stored; rebooting for a clean setup AP`,
+  the board comes back with the setup screen and a new passphrase, and no
+  `alloc eb len=752` / `LoadProhibited` appears; then `wifi_set <ssid> <pass>` in
+  the console -> `creds saved, rebooting to STA` -> the next boot connects as
+  STA. And `api_token` in the console -> `api token: <16 hex>` matching the value
+  in NVS / the web UI's Setup Authentication field; a `POST /api/reboot` with
+  that token as `X-Chronolink-Auth: Bearer <token>` answers 200.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -5193,15 +5414,23 @@ escape hatch: `docs/boot.md`.
   `recovery_timeout_cb()` then spawns the shared exit worker, which resolves the
   two modes differently. A Recovery exit calls `svc_network_start()` (STA with
   the possibly corrected credentials) and arms the 10 min cooldown. A Setup exit
-  does **not** call `start()`: with no credentials the empty-SSID branch would
-  raise the AP again on the spot, i.e. a 1 s entry/exit loop. It snapshots
-  `s_setup_mode` before `stop()`, sets `s_setup_cooldown_active` (which freezes
-  both failure counters) and arms `s_setup_reentry_timer` for
-  `SVC_NETWORK_COOLDOWN_US`; that timer's worker clears the flag and calls
-  `svc_network_stop()` + `svc_network_start()`, which re-enters the Setup AP.
-  So an unconfigured device shows the setup screen for at most 15 min idle /
-  30 min absolute, goes link-down for a deterministic 10 min, then returns with
-  a rotated passphrase. It is a timer rather than "let STA fail until the
+  with **still no credentials stored** calls `esp_restart()` instead of cycling
+  the link in place (2026-12-26 crash fix: the `stop()` -> re-entry `start()`
+  round trip ran the full `esp_wifi_stop()` / `esp_wifi_deinit()` /
+  `esp_wifi_init()` sequence every cycle and a few cycles in the driver's
+  event-buffer allocation failed -- `alloc eb len=752 type=4 fail` -- before the
+  WiFi task dereferenced the NULL, `LoadProhibited`; a clean boot lands back on
+  the unchanged first-boot setup AP with a fresh passphrase). A Setup exit whose
+  credentials WERE stored during the session (the portal's `/api/wifi`) does
+  **not** call `start()`: the empty-SSID branch would raise the AP again on the
+  spot, i.e. a 1 s entry/exit loop. It snapshots `s_setup_mode` before `stop()`,
+  sets `s_setup_cooldown_active` (which freezes both failure counters) and arms
+  `s_setup_reentry_timer` for `SVC_NETWORK_COOLDOWN_US`; that timer's worker
+  clears the flag and calls `svc_network_stop()` + `svc_network_start()`, which
+  takes the STA branch with the stored credentials. So an unconfigured device
+  shows the setup screen for at most 15 min idle / 30 min absolute and then
+  either reboots back into it (no credentials) or hands over to STA (credentials
+  stored). It is a timer rather than "let STA fail until the
   24-strike slow path" because an empty SSID cannot associate: the only STA
   outcomes are a config rejection or a `NO_AP_FOUND` storm, and neither is a
   predictable countdown. `svc_network_start()` checks the same flag in its

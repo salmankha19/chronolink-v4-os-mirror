@@ -65,6 +65,16 @@
 # prefixes; the V4 byte band (STATUS.md "V4 gate -- reformed 2026-12-19")
 # covers whatever link-order move it causes.
 #
+# `svc_network` is the OOBE setup screen (2026-12-26, branch
+# feat/oobe-wifi-qr-screen): lvgl_port.c reads the provisioning AP identity
+# (svc_network_is_ap_mode / svc_network_get_ap_ssid / _get_ap_passphrase) on
+# the LVGL task and draws it as a QR plus two plain-text lines. App band ->
+# service, the downward direction the layer order allows, the same shape as the
+# svc_time / svc_config / svc_led reads above. Header only on V4, where all
+# three objects are empty: this entry reorders the V4 link line at most (`nm`
+# stays empty for the four gate prefixes; the byte band covers the move --
+# docs/STATUS.md "V4 gate -- reformed 2026-12-19").
+#
 # The managed dependency is declared in idf_component.yml beside this file
 # (lvgl/lvgl ~8.3, unconditional). It is NOT switched per board: no -D BOARD_*
 # build flag reaches CMake's configure step on either PlatformIO env, so a
@@ -94,6 +104,7 @@ idf_component_register(
         nvs_flash
         svc_config
         svc_led
+        svc_network
         svc_prayer_engine_service
         svc_time
 )
