@@ -4800,6 +4800,169 @@ same rounding, the same samples written to I2S.
   and V4 board code; the provisioning idle-timer policy (a probe request still
   does not touch the idle window).
 
+### WiFi power save off + mesh-node selection + gzipped setup page + ETag revalidation + httpd send timeout (2026-12-26, branch `fix/web-throughput-gzip`)
+
+- **Problem (bench measurement, rig).** Fetching the setup page (`GET /`,
+  94 763 B of HTML) ran at about **1 967 B/s** and `ping` from the laptop to
+  the device averaged **77 ms** (max ~120 ms, drifting sawtooth), although the
+  link was on a fast PHY rate and the LWIP window was already 11 520 B. The
+  ceiling was not LWIP and not the page size alone: `esp_wifi` starts in
+  **modem sleep** (`WIFI_PS_MIN_MODEM`), the default, so the radio sleeps
+  between DTIM beacons and every TCP window it misses is held for the next
+  beacon. That is the 77 ms ping RTT and the per-window trickle, and it is
+  also what makes one stalled `send()` hold the single httpd task for the
+  whole `send_wait_timeout`. Three fixes, all in the serving path (five once
+  Scope 1b and the Scope 4 send timeout are counted).
+  A **second, independent cause** showed up on the bench once Scope 1 was in:
+  the board was associated to the **farthest** of several mesh nodes that all
+  broadcast the one SSID (`rssi: -85 dBm` in the boot log) -- ping 6 ms,
+  throughput still 1 566-2 039 B/s. That is Scope 1b below, the fourth fix.
+- **Root cause, resolved on hardware (2026-12-26).** The stalled `GET /` was
+  **single-task starvation in `esp_http_server`**: the server is one task and
+  serves one connection at a time, so concurrent / stale browser connections (a
+  phone or laptop left with tabs open, re-requesting the page and the probe
+  URIs) held the task while their own `send()`s crawled, and `GET /` waited
+  behind them -- which is why the same request read as **0 bytes in 30 s** in
+  one capture and as a **~2 KB/s trickle** in another. **With the browsers
+  closed the same 24 681 B body is instant.** Two exonerations on the way: an
+  A/B that served the gzip body from a **RAM copy** instead of the flash array
+  measured the same **~2 KB/s**, so neither flash nor RAM is the cause (that
+  hunk was reverted; `get_html_handler()` is back to one `httpd_resp_send()`
+  from `index_html_gz`, with a neutral "under investigation" note corrected to
+  "TCP send path" and then to the starvation finding), and the radio was
+  already out -- ping **6 ms**, RSSI **-40 dBm** on the very link that stalled.
+  **Final fix set for this branch: `WIFI_PS_NONE` + gzip + mesh-node selection
+  + `send_wait_timeout = 3`.**
+- **Scope 1 -- WiFi power save (`components/svc_network/src/svc_network.c`).**
+  `disable_wifi_power_save()` (line 1137) calls `esp_wifi_set_ps(WIFI_PS_NONE)`,
+  logs `WiFi power save: NONE (mains-powered)` at INFO, and only WARNs on
+  failure (the link still works, it just keeps the old latency profile). It is
+  called from **both** `esp_wifi_start()` success paths -- the AP path in
+  `start_ap_mode()` (line 1223) and the STA path in `svc_network_start()`
+  (line 1560) -- because the setup page is served in AP mode. It must come
+  after `esp_wifi_start()` (the driver rejects `esp_wifi_set_ps()` before the
+  interface exists). Rationale in one line: this is a wall clock on mains and
+  never on a battery, so link latency beats modem sleep. `CONFIG_PM_ENABLE`
+  stays off; no Kconfig entry was added -- the setting is a runtime call, not a
+  build option.
+- **Scope 1b -- mesh-node selection (same file, `svc_network.c`).** The
+  STA config left `wifi_sta_config_t.scan_method` at `WIFI_FAST_SCAN` (the
+  enum's zero value, and what `memset` gives): the scan ends at the **first**
+  beacon whose SSID matches, so with one SSID across several mesh nodes the
+  station associates to whichever node answers first, not the strongest --
+  and `sort_method` never gets the chance to rank anything. The config now sets
+  `scan_method = WIFI_ALL_CHANNEL_SCAN` and
+  `sort_method = WIFI_CONNECT_AP_BY_SIGNAL` (line 1532), so every channel is
+  scanned and the matching BSSIDs are ranked by signal. Note
+  `WIFI_CONNECT_AP_BY_SIGNAL` is also the zero value of its enum, so
+  `scan_method` is the effective change; the sort is spelled out to keep the
+  intent visible across a future enum reorder. `threshold.rssi` is
+  **deliberately left unset**: a floor makes the station refuse an AP it can
+  hear, and in a weak-signal home that trades a slow link for no link at all;
+  the connect decision stays "any matching node", only the order changed. New
+  INFO line in the GOT_IP handler (line 1095) -- `AP BSSID <mac> rssi <n> dBm
+  channel <c>` via `esp_wifi_sta_get_ap_info()` -- once per link that reaches
+  an IP, so the node choice is visible in a field log; a failed read is a WARN,
+  never a link problem. It is read at GOT_IP rather than at
+  `WIFI_EVENT_STA_CONNECTED` because the connected event carries the BSSID but
+  **no RSSI**. No Kconfig entry and no build flag: both are `wifi_config_t`
+  members. Cost: a full scan visits every channel before associating, so the
+  first connect after boot (or after a disconnect) takes one scan pass longer
+  than the fast scan did -- a one-off per connect, not per packet, and it
+  happens before GOT_IP so no traffic is delayed by it.
+- **Scope 2 -- LWIP: verified, nothing to change.** `sdkconfig.defaults`
+  lines 205-208 already hold `CONFIG_LWIP_MAX_SOCKETS=16`,
+  `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520`, `CONFIG_LWIP_TCP_WND_DEFAULT=11520`,
+  `CONFIG_LWIP_TCP_RECVMBOX_SIZE=10`, and the persisted (gitignored)
+  `sdkconfig.single_mcu`, `sdkconfig.single_mcu_rig` and
+  `sdkconfig.single_mcu_rig_debug` already carry 11 520 for both the send
+  buffer and the window, so the effective value in the built image is 11 520.
+  The `tcp tx win: 5760` line in `logs/cap.txt` is an old capture, not the
+  current config. No `sdkconfig.defaults` edit, so **no `sdkconfig.*` delete and
+  no full rebuild is needed for this branch**.
+- **Scope 3 -- gzip + revalidation.**
+  - `tools/gzip_index.py` (new, stdlib only -- `gzip`, `pathlib`, `argparse`;
+    `compresslevel=9`, `mtime=0` so the same page always produces the same
+    bytes and the ninja cache stays warm) turns `www/index.html` into an
+    `index_html_gz[]` array plus `index_html_gz_len` and the two ETag strings.
+    Measured on the current page: **94 763 B raw -> 24 681 B gzip (26.0 %)**;
+    the script self-checks the `gzip.decompress` round trip.
+  - `components/svc_http/CMakeLists.txt` runs that script at **CMake configure
+    time** into the component build directory (never committed, so it cannot go
+    stale in the tree) and adds the generated `.c` to `SRCS`. It is NOT an
+    `add_custom_command`, for two reasons recorded in the file: the early
+    expansion pass includes component CMakeLists in script mode
+    (`CMAKE_BUILD_EARLY_EXPANSION`, where `add_custom_command` is not
+    scriptable), and component `SRCS` are made absolute while CMake's Ninja
+    generator writes a custom command output as a build-root-relative path --
+    ninja then has no rule for the object's source. A `file(GLOB ...
+    CONFIGURE_DEPENDS)` on the page and the script re-runs CMake (and so
+    re-gzips) whenever either changes.
+  - `components/svc_http/src/svc_http.c` -- `get_html_handler()` (line 414):
+    substring test for `gzip` in `Accept-Encoding` (64-byte buffer; a truncated
+    or absent header falls back to the raw array, which is always a valid
+    answer); `Cache-Control: no-cache`, `Vary: Accept-Encoding` and an `ETag`
+    (`"94763-bef7f470"` raw, `"94763-bef7f470-gz"` gzip) on both forms;
+    `If-None-Match` (exact or `*`) answers `304 Not Modified` with an empty
+    body; `Content-Encoding: gzip` is set only on the gzip branch.
+    `esp_http_server` has no API to suppress `Content-Length`, so the 304
+    carries `Content-Length: 0` -- noted in the code.
+- **Scope 4 -- `send_wait_timeout` 10 s -> 3 s (`components/svc_http/src/svc_http.c`,
+  `svc_http_start()`).** One send that cannot make progress inside the window
+  aborts the response (`httpd_send_all()` -> `ESP_ERR_HTTPD_RESP_SEND`), but
+  because the server is a **single task** that deadline is not per-client: it
+  is how long one stalled client blocks **every** other client. 10 s was the
+  wrong number for a one-task server and is what turned a stale browser socket
+  into a 10 s hole for every other request; **3 s** bounds the damage. It costs
+  nothing legitimate -- the gzip body is 24 681 B and reads well within 3 s, so
+  a slow client is not truncated. With the root cause above fixed this is the
+  safety net for the next phone that leaves a socket open, and it is a member
+  of `httpd_config_t`, so no Kconfig and no LWIP table change.
+- **Builds (2026-12-26, this tree -- Scopes 1, 1b and 3 -- no compiler warnings
+  beyond the pre-existing `ESP_IDF_VERSION` vendor Kconfig warning; both
+  figures reproduced on two consecutive identical runs):** `pio run -e
+  single_mcu_rig` **SUCCESS** (RAM 29.7 % = 97 244 / 327 680 B, Flash 41.9 % =
+  1 757 233 / 4 194 304 B; the OOBE entry's figures for the same tree were
+  97 228 / 1 731 497, so **+16 B RAM / +25 736 B flash**) and `pio run -e
+  single_mcu` **SUCCESS** (RAM 18.7 % = 61 420 / 327 680 B, Flash 32.3 % =
+  1 353 337 / 4 194 304 B; baseline 61 408 / 1 325 505, so **+12 B RAM /
+  +27 832 B flash**). The flash growth is the second copy of the page
+  (24 681 B gzip array beside the 94 763 B raw one -- the raw copy stays,
+  identity fallback for clients without gzip); Scope 1b adds +808 B (rig) /
+  +796 B (V4) of that -- the new BSSID/RSSI log line and the `esp_wifi_sta_
+  get_ap_info()` call -- and no static RAM. The gzip-only tree measured
+  1 756 425 / 1 352 541.
+  Environment note from this session: the first `single_mcu` configure failed
+  with `managed_components/lvgl__lvgl/demos/music/assets/
+  img_lv_demo_music_btn_list_pause.c does not exist` after the component
+  manager re-fetched `managed_components/`; deleting `managed_components/`
+  (generated, gitignored) and rebuilding fetched a complete copy and the build
+  passed.
+- **Host suite:** `make -C hal_audio_host_tests -B test` -> **PASSED (295
+  checks, 0 failures)** -- no audio code was touched.
+- **Scope 4 build check (2026-12-26, this tree):** `pio run -e single_mcu_rig`
+  **SUCCESS** -- RAM 29.7 % = **97 244** / 327 680 B, Flash 41.9 % = **1 757 233**
+  / 4 194 304 B; `pio run -e single_mcu` **SUCCESS** -- RAM 18.7 % = **61 420** /
+  327 680 B, Flash 32.3 % = **1 353 337** / 4 194 304 B. Both are **byte-identical
+  to the pre-Scope-4 figures** above: 10 -> 3 is a constant fold, no code or
+  table grew. Host suite re-run for this change: **PASSED (295 checks, 0
+  failures)**.
+- **Measured on hardware (2026-12-26):** ping **6 ms** (was 77 ms), link RSSI
+  **-40 dBm** (was -85 dBm on the far mesh node), and `GET /` with gzip
+  **instant** when no browser was holding connections -- these three close the
+  earlier (b), (c) and (e) questions and are what identified the starvation
+  root cause recorded above.
+- **PENDING (human, on hardware) -- what is still open:** (a) the boot log
+  carries `WiFi power save: NONE (mains-powered)` and `tcp tx win: 11520`;
+  (d) a phone reload of `/` answers **304** and re-renders the page; (f) with a
+  browser left open on `/` the setup page still loads within a few seconds (the
+  starvation case is gone, not merely masked) and a client that vanishes
+  mid-send costs the server ~3 s instead of ~10 s. Closed on hardware
+  2026-12-26: (b) ping 6 ms, (c) gzip `GET /` instant, (e) link RSSI -40 dBm.
+  The 1 967 B/s / 77 ms / -85 dBm readings stay recorded above as the "before".
+- **Not in scope / not changed:** the web UI HTML/JS, audio, display, prayer
+  and board code, the LWIP table, and any Kconfig symbol.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.

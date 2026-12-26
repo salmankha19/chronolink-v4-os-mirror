@@ -56,6 +56,13 @@
 
 extern const unsigned char index_html[];
 extern const size_t index_html_len;
+/* Gzip form of the same page, generated at build time by tools/gzip_index.py
+ * (see components/svc_http/CMakeLists.txt); the two ETags differ by a "-gz"
+ * suffix so a cached compressed copy never validates against the raw one. */
+extern const unsigned char index_html_gz[];
+extern const size_t index_html_gz_len;
+extern const char index_html_etag[];
+extern const char index_html_gz_etag[];
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -403,11 +410,58 @@ static bool json_get_uint_range(const cJSON *item, double min, double max, doubl
     return true;
 }
 
-/* GET / (Serve HTML) */
+/* GET / (Serve HTML)
+ *
+ * Stall, resolved 2026-12-26: on the rig `GET /` returned its headers in
+ * ~23 ms and then the body stalled -- 0 bytes in 30 s, or a ~2 KB/s trickle --
+ * while `/api/config` (1 837 B, built in RAM) and the 404 page (29 B, flash)
+ * answered instantly on the same link. The cause was NOT here: esp_http_server
+ * is a single task serving one connection at a time, and concurrent/stale
+ * browser connections starved it -- with the browsers closed the same
+ * 24 681 B body is instant. An A/B that served these bytes from a RAM copy
+ * instead of the flash array measured the same ~2 KB/s, so flash and RAM are
+ * both exonerated (the radio already was: ping 6 ms, RSSI -40 dBm), and the A/B
+ * was reverted. What bounds a stalled peer now is `config.send_wait_timeout`
+ * in svc_http_start(); this handler stays one httpd_resp_send() -- no loop, no
+ * lock, no retry. */
 static esp_err_t get_html_handler(httpd_req_t *req)
 {
+    /* Accept-Encoding: gzip? The page is 94 763 B of HTML; the gzip array is
+     * 24 681 B (26.0 %). A plain substring test is enough -- every browser
+     * sends the token "gzip" -- and a header longer than the buffer
+     * (ESP_ERR_HTTPD_RESULT_TRUNC) simply falls back to the raw array, which
+     * is always a valid answer (identity is mandatory). */
+    char enc[64];
+    bool gz = false;
+    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", enc, sizeof(enc)) == ESP_OK) {
+        gz = (strstr(enc, "gzip") != NULL);
+    }
+
+    /* no-cache = "store it, but revalidate every time": an OTA that ships a
+     * new page is picked up on the next load, while an unchanged page answers
+     * 304 and costs one round trip instead of 24 KB. Vary stops a proxy from
+     * handing the gzip body to a client that did not ask for it. */
+    const char *etag = gz ? index_html_gz_etag : index_html_etag;
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    httpd_resp_set_hdr(req, "ETag", etag);
+
+    char inm[96];
+    if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
+        (strcmp(inm, etag) == 0 || strcmp(inm, "*") == 0)) {
+        /* 304, headers only. esp_http_server always writes a Content-Length
+         * header and has no API to suppress it, so this sends
+         * "Content-Length: 0"; every client ignores the body of a 304. */
+        httpd_resp_set_status(req, "304 Not Modified");
+        return httpd_resp_send(req, NULL, 0);
+    }
+
     httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, (const char *)index_html, index_html_len);
+    if (!gz) {
+        return httpd_resp_send(req, (const char *)index_html, index_html_len);
+    }
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
 }
 
 /* GET /api/config */
@@ -2612,11 +2666,15 @@ esp_err_t svc_http_start(void)
      * sdkconfig.defaults). */
     config.max_open_sockets = 13;
     /* One send() that cannot make progress within this window aborts the
-     * whole response (httpd_send_all() -> ESP_ERR_HTTPD_RESP_SEND), so 5 s is
-     * tight for a 592 KB page over the AP. 10 s tolerates a stalled phone
-     * link; a dead client costs the single httpd task at most that long, and
-     * lru_purge_enable() still bounds the session table. */
-    config.send_wait_timeout = 10;
+     * whole response (httpd_send_all() -> ESP_ERR_HTTPD_RESP_SEND). The server
+     * is a SINGLE task: every connection waits behind whichever one is
+     * currently sending, so a stalled client -- a stale browser socket, a
+     * phone asleep mid-transfer -- blocks all the others for the full window.
+     * Measured on the rig: background browser connections starved `GET /` for
+     * 30 s, while the same 24 681 B body was instant with them closed. 3 s
+     * bounds that damage; the gzip body reads well within 3 s, so a legitimate
+     * slow client is not truncated. */
+    config.send_wait_timeout = 3;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {

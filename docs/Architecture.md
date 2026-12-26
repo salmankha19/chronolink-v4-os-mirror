@@ -788,6 +788,26 @@ driver before `start()` runs again; without that the retry would die on
   404 page. The catch-all costs no `max_uri_handlers` slot and
   `uri_match_fn` stays `NULL`, so matching for the existing routes is
   unchanged.
+- Setup page delivery and link latency (2026-12-26,
+  `fix/web-throughput-gzip`) -- `GET /` serves `www/index.html` in two forms:
+  the committed raw array (`src/index_html.c`, 94 763 B) and a gzip array
+  (24 681 B, 26.0 %) that `tools/gzip_index.py` writes into the component
+  build directory at CMake configure time (never committed, so it cannot go
+  stale; a `file(GLOB ... CONFIGURE_DEPENDS)` on the page and the script
+  re-runs the configure when either changes). `get_html_handler()` chooses
+  gzip on an `Accept-Encoding: gzip` substring, sends `Vary: Accept-Encoding`
+  and an `ETag` per form, and answers a matching `If-None-Match` (exact or
+  `*`) with `304 Not Modified`. Separately, modem sleep is off device-wide:
+  `disable_wifi_power_save()` in `svc_network.c` calls
+  `esp_wifi_set_ps(WIFI_PS_NONE)` after every successful `esp_wifi_start()`
+  (AP and STA paths) -- this is a mains-powered wall clock, so link latency
+  beats DTIM sleep. The STA config also sets `scan_method =
+  WIFI_ALL_CHANNEL_SCAN` with `sort_method = WIFI_CONNECT_AP_BY_SIGNAL`: one
+  SSID is broadcast by several mesh nodes, and the default fast scan ends at
+  the first matching beacon, so the station used to associate to whichever node
+  answered first instead of the strongest (no `threshold.rssi` floor -- a weak
+  link is better than no link). The GOT_IP handler logs the node it landed on:
+  `AP BSSID <mac> rssi <n> dBm channel <c>`.
 - Auth model to keep in mind while reading the two service bullets above:
   **reads are open, writes require auth.** No GET handler calls
   `require_auth()`, so `/`,
