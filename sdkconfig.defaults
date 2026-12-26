@@ -163,3 +163,46 @@ CONFIG_LV_FONT_MONTSERRAT_8=y
 CONFIG_LV_FONT_MONTSERRAT_10=y
 CONFIG_LV_FONT_MONTSERRAT_12=y
 CONFIG_LV_FONT_MONTSERRAT_24=y
+
+# ---------------------------------------------------------------------------
+# OOBE captive portal + the EAGAIN send fix (2026-12-26,
+# branch feat/oobe-captive-portal).
+#
+# Why: the setup page (components/svc_http/src/index_html.c, ~592 KB) is
+# streamed by esp_http_server through one blocking send() loop, and the stock
+# LWIP / httpd limits aborted it mid-page -- log:
+# `httpd_sock_err: error in send : 11`, i.e. EAGAIN, a send() that could not
+# make progress inside the socket's SO_SNDTIMEO (httpd `send_wait_timeout`).
+# The page then half-renders in the phone browser.
+#
+#   CONFIG_LWIP_MAX_SOCKETS 10 -> 16
+#     httpd_start() refuses max_open_sockets + 3 > LWIP_MAX_SOCKETS. The
+#     httpd session table is 13 in svc_http.c (was 7): a phone opens several
+#     connections at once (OS captive probes + page + favicon), and
+#     LRU-purging them mid-transfer is what truncates the page.
+#   CONFIG_LWIP_TCP_SND_BUF_DEFAULT 5760 -> 11520 (8 x MSS)
+#     Send buffer per connection. 592 KB in 5760-byte pieces is ~100
+#     window-limited round trips; doubling the buffer halves the stalls.
+#   CONFIG_LWIP_TCP_WND_DEFAULT 5760 -> 11520
+#     Receive window, symmetric: governs the browser->device uploads
+#     (POST /api/timetable, POST /api/ota).
+#   CONFIG_LWIP_TCP_RECVMBOX_SIZE 6 -> 10
+#     The Kconfig help's own formula, WND/MSS + 2 = 11520/1436 + 2 ~= 10.
+#
+# Reviewed and left alone: CONFIG_HTTPD_MAX_REQ_HDR_LEN (1024) and
+# CONFIG_HTTPD_MAX_URI_LEN (512) -- the probe requests are ~30 bytes; the
+# httpd task stack (8192) is a httpd_config_t field in svc_http.c, not
+# Kconfig; CONFIG_LWIP_TCP_MSL (60000) -- a TIME_WAIT shortage shows as a
+# refused or queued connection, not as a send EAGAIN.
+#
+# Cost: ~0.4 KB of static socket table plus httpd's session table
+# (13 x ~80 B); the TCP buffers are allocated per connection on demand.
+#
+# Mirrored into every persisted sdkconfig.<env> (the persisted file wins over
+# this one -- .clinerules "Build gotchas"); a deleted sdkconfig.<env> is
+# regenerated from these lines.
+# ---------------------------------------------------------------------------
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_LWIP_TCP_WND_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=10

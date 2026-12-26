@@ -2555,7 +2555,10 @@ Kconfig symbol; it survives only as a legacy alias in the
 `#if defined(...) || defined(...)` guards, never as a second source).
 `hil_display_diag.c` compiles to an empty translation unit in production, and
 `max_uri_handlers` is 18 only in the hooked build (16, unchanged, otherwise).
-`svc_http`'s `REQUIRES` gained `hil`.
+`svc_http`'s `REQUIRES` gained `hil`. *(2026-12-26: both counts gained the 7
+captive-portal probe routes -- 25 hooked / 22 production, two slots of headroom
+each; the captive catch-all is a 404 error handler and costs no slot. See the
+OOBE captive-portal entry below.)*
 
 Gate (pending, human): `pio run -e single_mcu` (expect **no** `debug/panel`
 string in the ELF -- CI greps for it), `pio run -e single_mcu_rig` and
@@ -4699,6 +4702,104 @@ same rounding, the same samples written to I2S.
   `wifi:m f null` console log storm seen on the rig during bring-up (unrelated
   to audio, own ticket).
 
+### OOBE captive portal + the EAGAIN send fix (2026-12-26, branch `feat/oobe-captive-portal`)
+
+- **Problem.** With no saved credentials the device raised the provisioning AP
+  (`ChronoLink-<MAC4>`, WPA2) and served the portal at `192.168.4.1`, but a
+  phone that joined it only ever showed **"Connected, no internet"**: nothing
+  answered UDP/53 (so the OS probe hostnames did not resolve) and nothing
+  answered the probe URLs, so the sign-in sheet never appeared and the
+  installer had to type the IP by hand. The ~592 KB setup page
+  (`index_html.c`) also half-rendered under load with
+  `httpd_sock_err: error in send : 11` (EAGAIN).
+- **DNS hijack -- `components/svc_network/src/captive_dns.c` + `.h`** (private
+  header beside the source, not in the public `svc_network.h` API). A UDP/53
+  task answers EVERY A-record query with the provisioning AP's own IPv4
+  address -- read from `s_ap_netif` at AP entry, not a literal -- so
+  `captive.apple.com`, `connectivitycheck.gstatic.com`,
+  `www.msftconnecttest.com` and anything typed land on the device. Modeled on
+  the ESP-IDF example `examples/protocols/http_server/captive_portal`
+  (`dns_server.c`) with three deliberate differences: no name table (this
+  device has one useful answer, itself) and the QNAME is echoed rather than
+  parsed; non-A questions get an empty NOERROR instead of silence; stop is
+  **cooperative** (SO_RCVTIMEO 250 ms + a flag, the task closes its own
+  socket) because the example `vTaskDelete()`s the task from the caller, which
+  can land between `socket()` and `recvfrom()` and leak the fd. The task is
+  created once (4 KB stack, prio 5) and parked between AP sessions.
+- **Owner / placement.** `svc_network` owns the AP's lifetime: the hijack
+  starts in `start_ap_mode()` after the mode is published (so BOTH entry paths
+  get it, including the recovery branch that returns right after) and stops in
+  `svc_network_stop()` before `esp_wifi_stop()` -- the one teardown path, so
+  it cannot outlive the AP. `svc_network`'s `REQUIRES` gained `lwip`
+  (`lwip/sockets.h`; `esp_netif` only requires it privately). The HTTP probe
+  handlers live in `svc_http` because they need its `httpd_handle_t`.
+- **HTTP side (`svc_http.c`), AP mode only.** One handler
+  (`captive_redirect_handler`) is registered for the seven OS probe URIs --
+  `/generate_204`, `/gen_204` (Android), `/hotspot-detect.html`,
+  `/library/test/success.html` (iOS), `/connecttest.txt`, `/ncsi.txt`
+  (Windows), `/redirect` -- and answers `302 Found` + `Location:
+  http://192.168.4.1/` **with a small HTML body** (iOS only treats the answer
+  as a portal when it carries content). The catch-all (any unmatched GET in AP
+  mode -- Firefox's `/success.txt`, a favicon, a typed name) is registered as
+  the httpd **404 error handler**, not a wildcard URI: it costs no
+  `max_uri_handlers` slot and `uri_match_fn` stays `NULL`, so matching for the
+  existing routes is unchanged. Both are gated on `svc_network_is_ap_mode()`
+  exactly like `provisioning_exempt()`: outside AP mode a probe URI sends the
+  stock 404 and returns `ESP_FAIL` (socket closed), and the error handler falls
+  through to the stock 404 page -- **STA operation is unchanged**.
+  `max_uri_handlers` 16 -> **22** production / 18 -> **25** hooked (20 / 23
+  routes used, two slots of headroom each).
+- **EAGAIN fix.** In `httpd_config_t` (`svc_http.c`): `max_open_sockets`
+  7 -> **13** (a phone opens several connections at once -- OS probes, the
+  page, favicon, a re-request -- and the stock 7-session table LRU-purges them
+  mid-transfer, which is the truncated page) and `send_wait_timeout`
+  5 -> **10 s** (one `send()` that makes no progress inside the window aborts
+  the whole response: `httpd_send_all()` -> `ESP_ERR_HTTPD_RESP_SEND`). In
+  Kconfig (`sdkconfig.defaults`, mirrored into the persisted
+  `sdkconfig.single_mcu`, `sdkconfig.single_mcu_rig` and
+  `sdkconfig.single_mcu_rig_debug` -- the persisted file wins):
+  `CONFIG_LWIP_MAX_SOCKETS` 10 -> **16** (`httpd_start()` refuses
+  `max_open_sockets + 3 > LWIP_MAX_SOCKETS`),
+  `CONFIG_LWIP_TCP_SND_BUF_DEFAULT` 5760 -> **11520**,
+  `CONFIG_LWIP_TCP_WND_DEFAULT` 5760 -> **11520**,
+  `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 6 -> **10** (the Kconfig help's own
+  formula, WND/MSS + 2). Reviewed and left alone:
+  `CONFIG_HTTPD_MAX_REQ_HDR_LEN` (1024) and `CONFIG_HTTPD_MAX_URI_LEN` (512)
+  -- the probes are ~30 bytes; the httpd task stack (8192) is a
+  `httpd_config_t` field, not Kconfig; `CONFIG_LWIP_TCP_MSL` (60000) -- a
+  TIME_WAIT shortage shows as a refused or queued connection, not as a send
+  EAGAIN.
+- **Builds (2026-12-26, this tree, no compiler warnings):**
+  `pio run -e single_mcu_rig` **SUCCESS** (RAM 29.7 % = 97 228 / 327 680 B,
+  Flash 41.3 % = 1 731 497 / 4 194 304 B; the 2026-12-25 figures for `main`
+  were 96 860 / 1 727 381, so **+368 B RAM / +4 116 B flash**) and
+  `pio run -e single_mcu` **SUCCESS** (RAM 18.7 % = 61 408 / 327 680 B, Flash
+  31.6 % = 1 325 505 / 4 194 304 B; baseline measured on this branch's `main`,
+  `fa277ea`: 61 024 / 1 324 357, so **+384 B RAM / +1 148 B flash**). The V4
+  board files were not touched (`pdl_pins_v4.h`, `hal_audio_max98357a.c`,
+  `hal_audio_i2s.c` byte-identical to `main`); the V4 delta is the shared
+  `svc_http` / `svc_network` code plus the LWIP table growth, and the captive
+  code is compiled in but inert on the site WiFi. ELF string check: the probe
+  URIs are present in both images; `debug/panel` and `debug/ntp` remain absent
+  from the production images.
+- **Host suite:** `make -C hal_audio_host_tests -B test` -> **PASSED (295
+  checks, 0 failures)** -- unchanged, no audio code was touched.
+- **Docs in the same change:** `docs/bringup.md` Stage 6 (join AP -> the sheet
+  opens the portal by itself; two new risk points; a "Sign in to network"
+  record row), `docs/Architecture.md` 4.3 (one bullet: the two halves and the
+  AP-mode gate), this entry, the `svc_network` section, the ownership-matrix
+  rows for `svc_network` / `svc_http`, and the stale `max_uri_handlers`
+  counts in the 2026-12-16 panel-harness entry.
+- **PENDING (human, on hardware):** flash the rig, boot with no saved WiFi ->
+  AP up -> a phone joins `ChronoLink-<MAC4>` -> "Sign in to network" prompt
+  appears by itself -> tap it -> the setup page opens -> enter the home WiFi ->
+  the device reconnects as STA and syncs NTP -> **no**
+  `httpd_sock_err: error in send : 11` while the page loads. Plus the STA
+  negative check on the V4 image: the probe URIs still 404 on the site WiFi.
+- **Not in scope / not changed:** the web UI HTML/JS, audio, display, prayer
+  and V4 board code; the provisioning idle-timer policy (a probe request still
+  does not touch the idle window).
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -4981,6 +5082,15 @@ escape hatch: `docs/boot.md`.
   reading.
 - `ui_producer` draws one provisioning screen (SSID + passphrase) for both
   entry paths, keyed on `svc_network_is_ap_mode()` alone.
+- OOBE captive portal (2026-12-26): while the AP is up, `captive_dns.c`
+  (private to this component) answers every A query on UDP/53 with the AP's
+  own IPv4 address, and `svc_http` 302-redirects the OS probe URIs and any
+  other unmatched GET to `http://192.168.4.1/` -- so a phone raises its
+  "Sign in to network" sheet instead of showing "Connected, no internet".
+  Started in `start_ap_mode()` (both entry paths), stopped in
+  `svc_network_stop()`; inert while the device is a station. Hardware
+  verification **PENDING** -- see the OOBE captive-portal entry under
+  "Implemented".
 - Provisioning accessors: `svc_network_is_ap_mode()`,
   `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`
   (`ESP_ERR_INVALID_ARG` for a too-small buffer, `ESP_ERR_INVALID_STATE` when
@@ -5108,14 +5218,14 @@ this, and is it proven?"
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
 | 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake). `core_os_init()` / `core_os_start()` return `esp_err_t`: queue failure `ESP_ERR_NO_MEM` (fatal, pre-bus), heartbeat timer create/start degraded to `ESP_LOGW` + `ESP_OK`, task-create failure `ESP_FAIL` with the task named. All four tasks subscribe themselves to the IDF task watchdog from inside their loops and `core_os_start()` ends by reconfiguring it (5 s, `trigger_panic = true`, fed only at each task's work-completion point, both dispatchers bounded at 1 s) — **arming and the trip itself are unverified on hardware** (bench item; see "Task watchdog on the kernel tasks"). Called by `boot_manager` only |
 | 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 11 rules live since Phase 2b, see the event-bus bullet above), evict-oldest on full. `event_bus_subscribe()` fails only on a NULL queue or a full table, both boot-time impossibilities asserted in `event_bus.h` (budget 11 + 5 headroom, `_Static_assert`); no caller escalates a `false` — see "Event-bus subscribe failure policy" |
-| 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns |
+| 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns. OOBE captive DNS hijack (`captive_dns.c`, AP mode only): built, **pending** on hardware |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
 | 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys (incl. `led_palette[4]`, `led_cycle_period_s`), `touch_rotation` / `touch_mirror_x` / `touch_mirror_y` |
 | 5 | `svc_prayer_engine` | yes | verified — host tests, +/-30 s vs AlAdhan |
 | 5 | `svc_prayer_engine_service` | yes | verified — three-tier snapshot, byte-identical log check |
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
-| 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth |
+| 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth. OOBE captive-portal probe redirects + AP-mode 404 catch-all: built, **pending** on hardware (sheet auto-open, no `httpd_sock_err: error in send : 11` on the ~592 KB setup page) |
 | 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` and the ceiling + in-place scaling live in `chronolink_hal`, and since 2026-12-24 the scale rides on `audio_play_pcm()` (the `apply_volume` verb and `audio_apply_volume()` were deleted — and a backend that cannot attenuate refuses the write instead of playing unattenuated — host-tested, `hal_audio_host_tests`, 138 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
@@ -5647,7 +5757,7 @@ readers.
 The design intent is that all user configuration goes through a web UI.
 
 - **`svc_http` (PR 4.1):** HTTP server on port 80 with JSON REST APIs.
-- **AP Setup Mode (PR 4.2; #131 removed fallback; PR #157 empty-SSID):** If no WiFi credentials are saved **or the saved SSID is empty**, `svc_network` drops into Access Point mode (`ChronoLink-<MAC4>`, WPA2-PSK, IP `192.168.4.1`). An empty SSID can never associate, so it is treated as unconfigured rather than fed to the STA ladder; an empty password with a non-empty SSID stays a valid open network. `ui_producer` displays these setup instructions on the screen instead of the clock. **(CR #2, implemented — hardware verification checklist in the design doc is still open; see `docs/sessions/cr2-wifi-lockout-design.md`; CR #4 unified both APs into one)** The same provisioning AP is also entered after `SVC_NETWORK_AUTH_FAIL_THRESHOLD` (5) consecutive auth-class disconnects (reason 2/15/202/204/205) with no guard active, **or after `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` (24) consecutive disconnects of any reason** (PR #157 slow path, so a router that is off or out of range also ends in a reachable AP). Implemented in `svc_network`: the state machine, the four workers (entry, exit, bring-up retry, setup re-entry), the five timers (entry trigger, idle/absolute timeout, bring-up retry, cooldown, setup re-entry), the bring-up retry ladder, and the accessors `svc_network_is_ap_mode()`, `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`, `svc_network_touch_provisioning_idle_timeout()`. **httpd exemption implemented (step 2, widened by CR #4):** `svc_http.c` has a static `provisioning_exempt()`, called first from `require_auth()`. While the provisioning AP is up it lets `/api/wifi`, `/api/config`, `/api/timetable` and `/api/reboot` through without the `X-Chronolink-Auth` token; on those paths a non-GET request must also carry a `Content-Type` of `application/json` (strict, case-sensitive; a `<form>` cannot produce it, so form-based CSRF stays blocked), and an exempt request then touches the provisioning idle timer (either AP). GET is exempt from the content-type requirement because a GET must be side-effect free and no browser attaches one. **Reads are open, writes require auth:** no GET handler calls `require_auth()` at all, so `/`, `/api/config`, `/api/timetable`, `/api/prayers` and `/debug/ntp` answer without the token in every mode, not only in AP mode — the method guard in `provisioning_exempt()` is defensive only. Every write outside that list — `/api/ota`, `/api/factory-reset`, `/api/config/preset`, `/api/timetable/regenerate` — still requires the token (the two sub-paths are not covered: `uri_path_equals()` matches a full path only), and no AP mode means no exemption at all. **Timing (both APs, Setup-AP timeout parity):** every provisioning AP exits after 15 min idle / 30 min absolute, whichever comes first, and an exempted HTTP request restarts the idle window. A recovery exit returns to STA with the (possibly corrected) credentials and then observes a 10 min cooldown during which failures are not counted; a setup exit instead holds the link down for the same 10 min with both failure counters frozen, then re-enters the setup AP deterministically from `s_setup_reentry_timer()`, so an unconfigured clock cycles screen -> 10 min down -> screen instead of staying in setup mode until a power cycle. **Provisioning screen (step 3, unified by CR #4):** `ui_producer` has a single `svc_network_is_ap_mode()` branch — there is no second predicate any more, because both entry paths share one identity. It draws a 9-command screen (clear, then `WiFi Provisioning Mode`, `Connect to:` + SSID, `Password:` + passphrase, `Open Browser:` + `192.168.4.1`, `Auto-exits when idle`). The identity is re-read every 250 ms through `svc_network_get_ap_ssid()` / `svc_network_get_ap_passphrase()` and folded into the draw key `AP_<ssid>_<8 hex digits>` (since B8, 2026-12-09, into `s_panel_hash` instead, with no key string and no retained buffer), where the digits are an FNV-1a hash of the passphrase: the draw key recorded *that* the credential rotated without retaining it, and since B8 that hash IS the panel state, so no retained buffer holds the passphrase at all and a rotation on re-entry still forces a redraw; a failed getter — AP mode ended between the predicate and the read — skips the frame rather than drawing stale or partial strings, and the state is only recorded after a successful submit. Leaving AP mode re-runs the full clear-and-redraw path, so none of the AP lines survive under the clock. The passphrase is still never logged and never exposed over HTTP (the single exception is the bench-only `CHRONOLINK_DEBUG_PRINT_TOKEN` build flag described above, which is absent from shipped images), and no API token has to be shown on the panel any more: the exemption covers every commissioning endpoint, so nothing now remains between a lockout and a working setup session.
+- **AP Setup Mode (PR 4.2; #131 removed fallback; PR #157 empty-SSID):** If no WiFi credentials are saved **or the saved SSID is empty**, `svc_network` drops into Access Point mode (`ChronoLink-<MAC4>`, WPA2-PSK, IP `192.168.4.1`). An empty SSID can never associate, so it is treated as unconfigured rather than fed to the STA ladder; an empty password with a non-empty SSID stays a valid open network. `ui_producer` displays these setup instructions on the screen instead of the clock. **(CR #2, implemented — hardware verification checklist in the design doc is still open; see `docs/sessions/cr2-wifi-lockout-design.md`; CR #4 unified both APs into one)** The same provisioning AP is also entered after `SVC_NETWORK_AUTH_FAIL_THRESHOLD` (5) consecutive auth-class disconnects (reason 2/15/202/204/205) with no guard active, **or after `SVC_NETWORK_UNREACHABLE_FAIL_THRESHOLD` (24) consecutive disconnects of any reason** (PR #157 slow path, so a router that is off or out of range also ends in a reachable AP). Implemented in `svc_network`: the state machine, the four workers (entry, exit, bring-up retry, setup re-entry), the five timers (entry trigger, idle/absolute timeout, bring-up retry, cooldown, setup re-entry), the bring-up retry ladder, and the accessors `svc_network_is_ap_mode()`, `svc_network_get_ap_ssid()`, `svc_network_get_ap_passphrase()`, `svc_network_touch_provisioning_idle_timeout()`. **httpd exemption implemented (step 2, widened by CR #4):** `svc_http.c` has a static `provisioning_exempt()`, called first from `require_auth()`. While the provisioning AP is up it lets `/api/wifi`, `/api/config`, `/api/timetable` and `/api/reboot` through without the `X-Chronolink-Auth` token; on those paths a non-GET request must also carry a `Content-Type` of `application/json` (strict, case-sensitive; a `<form>` cannot produce it, so form-based CSRF stays blocked), and an exempt request then touches the provisioning idle timer (either AP). GET is exempt from the content-type requirement because a GET must be side-effect free and no browser attaches one. **Reads are open, writes require auth:** no GET handler calls `require_auth()` at all, so `/`, `/api/config`, `/api/timetable`, `/api/prayers` and `/debug/ntp` answer without the token in every mode, not only in AP mode — the method guard in `provisioning_exempt()` is defensive only. Every write outside that list — `/api/ota`, `/api/factory-reset`, `/api/config/preset`, `/api/timetable/regenerate` — still requires the token (the two sub-paths are not covered: `uri_path_equals()` matches a full path only), and no AP mode means no exemption at all. **Timing (both APs, Setup-AP timeout parity):** every provisioning AP exits after 15 min idle / 30 min absolute, whichever comes first, and an exempted HTTP request restarts the idle window. A recovery exit returns to STA with the (possibly corrected) credentials and then observes a 10 min cooldown during which failures are not counted; a setup exit instead holds the link down for the same 10 min with both failure counters frozen, then re-enters the setup AP deterministically from `s_setup_reentry_timer()`, so an unconfigured clock cycles screen -> 10 min down -> screen instead of staying in setup mode until a power cycle. **Provisioning screen (step 3, unified by CR #4):** `ui_producer` has a single `svc_network_is_ap_mode()` branch — there is no second predicate any more, because both entry paths share one identity. It draws a 9-command screen (clear, then `WiFi Provisioning Mode`, `Connect to:` + SSID, `Password:` + passphrase, `Open Browser:` + `192.168.4.1`, `Auto-exits when idle`). The identity is re-read every 250 ms through `svc_network_get_ap_ssid()` / `svc_network_get_ap_passphrase()` and folded into the draw key `AP_<ssid>_<8 hex digits>` (since B8, 2026-12-09, into `s_panel_hash` instead, with no key string and no retained buffer), where the digits are an FNV-1a hash of the passphrase: the draw key recorded *that* the credential rotated without retaining it, and since B8 that hash IS the panel state, so no retained buffer holds the passphrase at all and a rotation on re-entry still forces a redraw; a failed getter — AP mode ended between the predicate and the read — skips the frame rather than drawing stale or partial strings, and the state is only recorded after a successful submit. Leaving AP mode re-runs the full clear-and-redraw path, so none of the AP lines survive under the clock. The passphrase is still never logged and never exposed over HTTP (the single exception is the bench-only `CHRONOLINK_DEBUG_PRINT_TOKEN` build flag described above, which is absent from shipped images), and no API token has to be shown on the panel any more: the exemption covers every commissioning endpoint, so nothing now remains between a lockout and a working setup session. **OOBE captive portal (2026-12-26):** the AP now also carries the phone's captive-portal handshake (UDP/53 DNS hijack in `svc_network`'s `captive_dns.c` + 302 redirects for the OS probe URIs and any other unmatched GET in `svc_http`, both gated on `svc_network_is_ap_mode()`), so joining the AP raises the phone's "Sign in to network" sheet and the setup page opens without a typed URL -- **hardware verification PENDING**, see the OOBE captive-portal entry under "Implemented".
 - **Web UI (PR 4.3, extended PR 5.1b):** Embedded HTML portal (`components/svc_http/www/index.html`) served at `GET /`. Provides forms for WiFi, Location, Calculation Method, live Prayer Times (`GET /api/prayers`), and a Factory Reset button. Includes reboot (`POST /api/reboot`) and factory-reset (`POST /api/factory-reset`) endpoints. **PR 5.1b additions:** editable jamat configuration — adhan safety margins per prayer, seasonal jamat table (5 prayers × winter/summer anchor + offset + rounding), season transition dates, and — since 2026-11-22 — a **Quick Setup: Select Your City** dropdown at the top of the card (`#quick-setup-city`) that fills latitude, longitude, method, high-lat rule, madhab and Hijri options client-side and then calls `POST /api/config/preset`, which also applies that city's POSIX timezone. Presets never touch jamat or adhan margins, so mosque times are still entered and saved separately. Full prayer-times configuration is now settable from the browser without
 recompiling. The Prayer Timetable card asks the operator to save the
 configuration **before** uploading a custom calendar and states that any

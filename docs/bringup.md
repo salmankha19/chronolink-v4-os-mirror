@@ -1361,12 +1361,24 @@ mode", [Architecture.md](Architecture.md) §4.3,
    (`AP passphrase (bench debug): <16 hex>`) right after
    `Starting provisioning AP (SSID: ChronoLink-XXXX)`. On a board with a panel,
    read it off the provisioning screen instead.
-2. **Join the AP.** SSID `ChronoLink-<last two STA MAC bytes>`, WPA2-PSK on
-   channel 1, up to 4 clients, passphrase 16 uppercase hex characters generated
-   per entry. Browse to `http://192.168.4.1/`. Pass: the page loads, the
-   provisioning screen and the portal agree on SSID/passphrase/address, and
-   `GET /api/config` answers **without** any token (reads are open in every
-   mode).
+2. **Join the AP -- the setup page opens by itself.** SSID `ChronoLink-<last
+   two STA MAC bytes>`, WPA2-PSK on channel 1, up to 4 clients, passphrase 16
+   uppercase hex characters generated per entry. **OOBE captive portal
+   (2026-12-26):** the phone raises its **"Sign in to network"** sheet within a
+   second or two of joining -- the OS connectivity probe is answered twice
+   over: UDP/53 hijack (`components/svc_network/src/captive_dns.c`, every A
+   record -> the AP's own address, so the probe hostnames resolve to the
+   device) and a 302 to `http://192.168.4.1/` for the probe URIs
+   (`/generate_204`, `/gen_204`, `/hotspot-detect.html`,
+   `/library/test/success.html`, `/connecttest.txt`, `/ncsi.txt`,
+   `/redirect`) plus any other unmatched GET (`svc_http.c`). Tapping the sheet
+   lands on the portal with no URL typed. Both halves are **AP-mode only**
+   (`svc_network_is_ap_mode()`): on the site WiFi the same requests still get
+   the stock 404. Browse to `http://192.168.4.1/` by hand if the sheet does
+   not appear. Pass: the page loads **and does not half-render** (see the
+   `httpd_sock_err` risk point below), the provisioning screen and the portal
+   agree on SSID/passphrase/address, and `GET /api/config` answers **without**
+   any token (reads are open in every mode).
 3. **Write gating in AP mode.** `POST /api/wifi` (and `/api/config`,
    `/api/timetable`, `/api/reboot`) must work **without** the
    `X-Chronolink-Auth` header but **only** with `Content-Type: application/json`;
@@ -1451,6 +1463,25 @@ W (...) svc_http: OTA rejected: shared token still set to default
   the primary gate, the OTA token is defence in depth.
 - **Channel 1 congestion** — the AP is fixed to channel 1; several boards flapping
   on one bench can look like an auth failure.
+- **`httpd_sock_err: error in send : 11` (EAGAIN) during the page load** — the
+  setup page is ~592 KB and the httpd streams it through one blocking `send()`
+  loop, so a send that cannot make progress inside the socket's send timeout
+  aborts the response and the page half-renders. Since 2026-12-26 the session
+  table is 13 (was 7), `send_wait_timeout` is 10 s (was 5), and
+  `sdkconfig.defaults` raises `CONFIG_LWIP_MAX_SOCKETS` 10 -> 16,
+  `CONFIG_LWIP_TCP_SND_BUF_DEFAULT` / `CONFIG_LWIP_TCP_WND_DEFAULT`
+  5760 -> 11520 and `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 6 -> 10. A persisted
+  `sdkconfig.<env>` wins over the defaults: the shipped
+  `sdkconfig.single_mcu*` files carry the same four values, and a fresh clone
+  regenerates them. If the error still appears, capture the log line and the
+  phone model before touching the numbers again.
+- **Captive portal needs BOTH halves.** A phone only raises the sign-in sheet
+  if the DNS answer resolves the probe hostname **and** the HTTP probe is
+  redirected; if the sheet does not appear, check for
+  `captive_dns: captive DNS hijack up: every A query -> 192.168.4.1` on the
+  console (a `bind(UDP/53) failed` line means another listener owns the port)
+  and that `svc_network_is_ap_mode()` is true at that moment. The AP still
+  answers at `http://192.168.4.1/` either way.
 - **Timers are RAM-only** — a power cycle clears counters, cooldowns and guards,
   so "it recovered on its own after I pulled the plug" is expected, not a bug.
 - **Do not run the test harness and the OTA test at once** — the harness owns the
@@ -1464,6 +1495,7 @@ W (...) svc_http: OTA rejected: shared token still set to default
 | Result (PASS / FAIL / N/A) | | |
 | Date / operator | | |
 | AP SSID / channel / clients | | |
+| "Sign in to network" sheet auto-appeared (Y/N) | | |
 | Portal reachable at 192.168.4.1 (Y/N) | | |
 | STA IP / time to `Got IP` | | |
 | Recovery path entered after (s) | | |

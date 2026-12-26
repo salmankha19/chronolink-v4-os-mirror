@@ -2502,6 +2502,81 @@ static esp_err_t post_debug_panel_handler(httpd_req_t *req)
 }
 #endif /* CONFIG_CHRONOLINK_TEST_HOOKS || CHRONOLINK_TEST_HOOKS */
 
+/* -------------------------------------------------------------------------
+ * OOBE captive portal (AP mode ONLY).
+ *
+ * A phone that joins the provisioning AP decides whether the network is
+ * "captive" by fetching a fixed probe URL: Android /generate_204 (or
+ * /gen_204), iOS /hotspot-detect.html and /library/test/success.html,
+ * Windows /connecttest.txt and /ncsi.txt. It expects a specific body; any
+ * HTTP redirect makes the OS show its "Sign in to network" sheet, which is
+ * what carries the user to the setup page without anyone typing a URL.
+ * svc_network's captive DNS answers the probe hostnames with the AP address,
+ * so the probes arrive here; these handlers answer them (and any other
+ * unmatched GET -- Firefox's /success.txt, a favicon, a hand-typed name) with
+ * a 302 to the portal.
+ *
+ * Gated on svc_network_is_ap_mode() exactly like provisioning_exempt(). In
+ * STA mode -- the shipped clock on the site WiFi -- each handler sends the
+ * same 404 the httpd would have sent for an unregistered path and closes the
+ * socket the same way, so station operation is unchanged.
+ * ------------------------------------------------------------------------- */
+
+/* The provisioning AP's static gateway (ESP-IDF softAP netif default, printed
+ * on the provisioning screen -- see ui_producer.c). httpd wants a string for
+ * the Location header, so the literal lives here; the DNS side reads the same
+ * address from the netif. */
+#define CAPTIVE_PORTAL_URL   "http://192.168.4.1/"
+#define CAPTIVE_PORTAL_BODY  \
+    "<html><body>ChronoLink setup: <a href=\"" CAPTIVE_PORTAL_URL "\">" \
+    CAPTIVE_PORTAL_URL "</a></body></html>"
+
+/* 302 to the setup page, AP mode only; otherwise the stock 404. One handler
+ * body serves all seven probe URIs. */
+static esp_err_t captive_redirect_handler(httpd_req_t *req)
+{
+    if (!svc_network_is_ap_mode()) {
+        /* Not provisioning: behave exactly like an unregistered URI. The
+         * default 404 path sends the error page and returns ESP_FAIL so the
+         * socket is closed; do both here. */
+        (void)httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
+        return ESP_FAIL;
+    }
+    /* 302, not 303: the OS probes are GETs and 302 is what both the Android
+     * and iOS detectors expect. The body matters -- iOS only treats the
+     * answer as a portal if it carries content; Location alone is not enough. */
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", CAPTIVE_PORTAL_URL);
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, CAPTIVE_PORTAL_BODY, HTTPD_RESP_USE_STRLEN);
+}
+
+/* Catch-all: any unmatched GET while the AP is up goes to the setup page.
+ * Registered as the httpd 404 error handler rather than a wildcard URI: it
+ * costs no max_uri_handlers slot and needs no uri_match_fn=wildcard, which
+ * would change URI matching for every existing route. Other methods and
+ * every STA-mode request get the stock 404 response. */
+static esp_err_t captive_not_found_handler(httpd_req_t *req, httpd_err_code_t err)
+{
+    if (err == HTTPD_404_NOT_FOUND && svc_network_is_ap_mode() &&
+        req->method == HTTP_GET) {
+        return captive_redirect_handler(req);
+    }
+    (void)httpd_resp_send_err(req, err, NULL);
+    return ESP_FAIL;   /* stock 404 path: response sent, socket closed */
+}
+
+/* URIs the OS probes hit (path only -- the httpd matches on the path). */
+static const char *const s_captive_probe_uris[] = {
+    "/generate_204",                 /* Android */
+    "/gen_204",                      /* Android (google.com/gen_204) */
+    "/hotspot-detect.html",          /* iOS */
+    "/library/test/success.html",    /* iOS */
+    "/connecttest.txt",              /* Windows */
+    "/ncsi.txt",                     /* Windows (legacy NCSI) */
+    "/redirect",                     /* Windows / generic */
+};
+
 esp_err_t svc_http_start(void)
 {
     if (s_server) return ESP_OK;
@@ -2515,19 +2590,33 @@ esp_err_t svc_http_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
-    /* 13 production routes. The test-hook env adds /debug/ntp, /debug/audio and
-     * /debug/panel (16 used), so it gets two slots of headroom on top; the
-     * production image keeps 16 untouched (docs/STATUS.md, "V4 is not
-     * affected by test-hook work"). */
+    /* 13 production routes + the 7 captive-portal probe URIs = 20, and the
+     * test-hook env adds /debug/ntp, /debug/audio and /debug/panel = 23, each
+     * with two slots of headroom. The captive catch-all is the 404 error
+     * handler below, not a route, so it costs no slot. */
 #if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)
-    config.max_uri_handlers = 18;
+    config.max_uri_handlers = 25;
 #else
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 22;
 #endif
     /* OTA handler calls esp_ota_* which needs more stack than a JSON
      * handler. 8192 is conservative; default 4096 has no margin for a
      * streaming upload with abort paths. */
     config.stack_size = 8192;
+    /* EAGAIN fix (httpd_sock_err: error in send : 11). A phone opens several
+     * connections at once (OS probes, the 592 KB setup page, favicon, a
+     * re-request) and the stock 7-session table starts LRU-purging them
+     * mid-transfer, which is the half-rendered page. 13 leaves room for two
+     * phones plus the probes; httpd_start() requires
+     * CONFIG_LWIP_MAX_SOCKETS >= max_open_sockets + 3 (16, see
+     * sdkconfig.defaults). */
+    config.max_open_sockets = 13;
+    /* One send() that cannot make progress within this window aborts the
+     * whole response (httpd_send_all() -> ESP_ERR_HTTPD_RESP_SEND), so 5 s is
+     * tight for a 592 KB page over the AP. 10 s tolerates a stalled phone
+     * link; a dead client costs the single httpd task at most that long, and
+     * lru_purge_enable() still bounds the session table. */
+    config.send_wait_timeout = 10;
 
     esp_err_t err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {
@@ -2565,6 +2654,26 @@ esp_err_t svc_http_start(void)
         if (r != ESP_OK) {
             ESP_LOGE(TAG, "register %s failed: %s", handlers[i].uri, esp_err_to_name(r));
         }
+    }
+
+    /* OOBE captive portal: the OS probe URIs (each redirected in AP mode, 404
+     * in STA mode) and the 404 catch-all. Registered unconditionally -- the
+     * AP comes and goes at runtime, so the gate is inside the handlers. */
+    for (size_t i = 0; i < sizeof(s_captive_probe_uris) / sizeof(s_captive_probe_uris[0]); i++) {
+        httpd_uri_t probe = {
+            .uri     = s_captive_probe_uris[i],
+            .method  = HTTP_GET,
+            .handler = captive_redirect_handler,
+        };
+        esp_err_t r = httpd_register_uri_handler(s_server, &probe);
+        if (r != ESP_OK) {
+            ESP_LOGE(TAG, "register %s failed: %s", probe.uri, esp_err_to_name(r));
+        }
+    }
+    esp_err_t err_catch = httpd_register_err_handler(s_server, HTTPD_404_NOT_FOUND,
+                                                    captive_not_found_handler);
+    if (err_catch != ESP_OK) {
+        ESP_LOGE(TAG, "register 404 handler failed: %s", esp_err_to_name(err_catch));
     }
 
     ESP_LOGI(TAG, "HTTP Server started on port 80");
