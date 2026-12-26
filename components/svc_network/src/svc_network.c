@@ -1075,6 +1075,31 @@ static void ip_event_handler(void *arg, esp_event_base_t base,
         }
 
         ESP_LOGI(TAG, "Got IP: %s", s_ip_str);
+
+        /* Which mesh node carries this link (see the scan_method comment in
+           svc_network_start()): one SSID, several BSSIDs, so "Got IP" alone
+           cannot tell the field whether the station picked the near radio or
+           the far one. One INFO line per established link -- this is the
+           GOT_IP path, so it prints once per association that actually
+           carries traffic, not once per failed attempt.
+
+           Read here rather than in WIFI_EVENT_STA_CONNECTED for a second
+           reason: wifi_event_sta_connected_t carries the BSSID but no RSSI.
+           esp_wifi_sta_get_ap_info() is the only way to get the level of the
+           AP currently in use, and it is a diagnostic: a failure loses the
+           line, never the link. */
+        {
+            wifi_ap_record_t ap;
+            memset(&ap, 0, sizeof(ap));
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                ESP_LOGI(TAG, "AP BSSID " MACSTR " rssi %d dBm channel %u",
+                         MAC2STR(ap.bssid), (int)ap.rssi,
+                         (unsigned)ap.primary);
+            } else {
+                ESP_LOGW(TAG, "esp_wifi_sta_get_ap_info failed");
+            }
+        }
+
         publish_connected(s_ip_str);
     }
 }
@@ -1094,6 +1119,31 @@ typedef enum {
     AP_MODE_RECOVERY = 1,  /* auth-class / unreachable lockout:
                               ChronoLink-<MAC4>, WPA2-PSK, passphrase shown  */
 } ap_mode_t;
+
+/* WiFi power save OFF -- one helper for BOTH `esp_wifi_start()` call sites
+ * (the STA path in svc_network_start() and the AP path in start_ap_mode()).
+ *
+ * WIFI_PS_MIN_MODEM (the IDF default) lets the modem sleep between DTIM
+ * beacons, so every TCP window the sleeping radio misses is held until the
+ * next beacon: measured on a healthy LAN as ping avg 77 ms / max 120 ms with a
+ * drifting sawtooth, and one stalled `send()` then blocks the single httpd
+ * task for the whole `send_wait_timeout`. This device has a wall clock on
+ * mains -- it never runs on a battery -- so link latency beats modem sleep;
+ * the radio stays awake and power save is disabled outright.
+ *
+ * Called only AFTER `esp_wifi_start()` returned ESP_OK: the driver rejects
+ * esp_wifi_set_ps() before the interface exists. A failure is logged, never
+ * fatal -- the link still works, it just keeps the old latency profile. */
+static void disable_wifi_power_save(void)
+{
+    esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "WiFi power save: NONE (mains-powered)");
+    } else {
+        ESP_LOGW(TAG, "esp_wifi_set_ps(WIFI_PS_NONE) failed: %s",
+                 esp_err_to_name(err));
+    }
+}
 
 static void start_ap_mode(ap_mode_t mode)
 {
@@ -1167,6 +1217,10 @@ static void start_ap_mode(ap_mode_t mode)
         ESP_LOGE(TAG, "Failed to start AP mode: %s", esp_err_to_name(err));
         return;
     }
+
+    /* AP bring-up path: same power-save policy as the STA path -- the setup
+     * page is served over this AP, so it gets the same latency fix. */
+    disable_wifi_power_save();
 
     s_ap_mode = true;
     s_started = true;
@@ -1460,6 +1514,24 @@ esp_err_t svc_network_start(void)
     memcpy(wcfg.sta.password, pass, strnlen(pass, sizeof(wcfg.sta.password)));
     wcfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
 
+    /* Mesh-node selection. One SSID is broadcast by several mesh nodes, and
+       the default (WIFI_FAST_SCAN, the zero value of the enum) stops the scan
+       at the FIRST beacon whose SSID matches: the driver then associates to
+       whichever node answered first, not to the nearest one. Bench evidence
+       2026-12-26: the board landed on the farthest mesh node at rssi -85 dBm
+       and moved 1.5-2.0 KB/s while ping was 6 ms. Scanning every channel lets
+       the driver see all matching BSSIDs so sort_method can rank them; the
+       previous default, WIFI_CONNECT_AP_BY_SIGNAL, is also the zero value, so
+       scan_method is the value that actually changes here -- sort_method is
+       spelled out so the intent survives a future enum reorder.
+
+       threshold.rssi is deliberately left 0 (no floor): a floor makes the
+       station refuse an AP it can hear, and in a weak-signal home that turns
+       a slow link into no link at all. The connect decision stays "any
+       matching node", only the ORDER is now best-signal-first. */
+    wcfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wcfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+
     err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err == ESP_OK) {
         err = esp_wifi_set_config(WIFI_IF_STA, &wcfg);
@@ -1482,6 +1554,10 @@ esp_err_t svc_network_start(void)
         arm_bringup_retry();
         return ESP_FAIL;
     }
+
+    /* STA path: turn modem sleep off for the life of this interface, before
+     * the first connect -- see disable_wifi_power_save(). */
+    disable_wifi_power_save();
 
     s_started = true;
 

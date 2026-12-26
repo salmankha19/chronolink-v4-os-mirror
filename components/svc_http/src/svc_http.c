@@ -56,6 +56,13 @@
 
 extern const unsigned char index_html[];
 extern const size_t index_html_len;
+/* Gzip form of the same page, generated at build time by tools/gzip_index.py
+ * (see components/svc_http/CMakeLists.txt); the two ETags differ by a "-gz"
+ * suffix so a cached compressed copy never validates against the raw one. */
+extern const unsigned char index_html_gz[];
+extern const size_t index_html_gz_len;
+extern const char index_html_etag[];
+extern const char index_html_gz_etag[];
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -406,8 +413,42 @@ static bool json_get_uint_range(const cJSON *item, double min, double max, doubl
 /* GET / (Serve HTML) */
 static esp_err_t get_html_handler(httpd_req_t *req)
 {
+    /* Accept-Encoding: gzip? The page is 94 763 B of HTML; the gzip array is
+     * 24 681 B (26.0 %), and the radio is the bottleneck. A plain substring
+     * test is enough -- every browser sends the token "gzip" -- and a header
+     * longer than the buffer (ESP_ERR_HTTPD_RESULT_TRUNC) simply falls back to
+     * the raw array, which is always a valid answer (identity is mandatory). */
+    char enc[64];
+    bool gz = false;
+    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", enc, sizeof(enc)) == ESP_OK) {
+        gz = (strstr(enc, "gzip") != NULL);
+    }
+
+    /* no-cache = "store it, but revalidate every time": an OTA that ships a
+     * new page is picked up on the next load, while an unchanged page answers
+     * 304 and costs one round trip instead of 24 KB. Vary stops a proxy from
+     * handing the gzip body to a client that did not ask for it. */
+    const char *etag = gz ? index_html_gz_etag : index_html_etag;
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    httpd_resp_set_hdr(req, "ETag", etag);
+
+    char inm[96];
+    if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
+        (strcmp(inm, etag) == 0 || strcmp(inm, "*") == 0)) {
+        /* 304, headers only. esp_http_server always writes a Content-Length
+         * header and has no API to suppress it, so this sends
+         * "Content-Length: 0"; every client ignores the body of a 304. */
+        httpd_resp_set_status(req, "304 Not Modified");
+        return httpd_resp_send(req, NULL, 0);
+    }
+
     httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, (const char *)index_html, index_html_len);
+    if (!gz) {
+        return httpd_resp_send(req, (const char *)index_html, index_html_len);
+    }
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
 }
 
 /* GET /api/config */
