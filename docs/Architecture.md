@@ -19,7 +19,7 @@ it, through their public headers.
 | 3 | HIL - Hardware Independent Layer | `hil` | Thin `bool`-returning adapters over the HAL, for services (`display_api`, `rtc_api`, `sensor_api`, `audio_api`, `gpio_api`, `i2c_api`, `spi_api`) |
 | 4 | Kernel | `core_os`, `event_bus` | FreeRTOS tasks, queues, event bus, safe-mode handling |
 | 5 | Services | `state_manager`, `svc_network`, `svc_time`, `svc_config`, `svc_prayer_engine`, `svc_prayer_engine_service`, `svc_timetable`, `svc_scheduler`, `svc_http`, `svc_touch`, `svc_audio`, `svc_led`, `svc_backlight`, `remote_bridge` | Logic and engines. New services use the `svc_` prefix. |
-| 6 | Application | `ui_producer`, `ui_lvgl`, `display_faces`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). `display_faces` is the display-face component: geometry, bake pages and tick frame for a clock face, plus its generated assets. It fills `dm_frame_t` descriptors and links no HAL and no `display_manager`, which is what keeps it host-testable. `ui_lvgl` is the LVGL v8 port: the LVGL task, the draw strips, the display-driver registration and the 1 ms tick, drawing through `HAL_Display_BlitRect()`. It compiles only when the board header sets `PDL_UI_BACKEND_LVGL` (the ES3C40P rig today); on V4 it is an empty translation unit. |
+| 6 | Application | `ui_producer`, `ui_lvgl`, `display_faces`, `display_manager`, `font_engine`, `font`, `main/` | UI and display logic. The app band consumes services and never calls the HAL directly (see section 5). `display_faces` is the display-face component: geometry, bake pages and tick frame for a clock face, plus its generated assets. It fills `dm_frame_t` descriptors and links no HAL and no `display_manager`, which is what keeps it host-testable. `ui_lvgl` is the LVGL v8 port: the LVGL task, the draw strips, the display-driver registration and the 1 ms tick, drawing through `HAL_Display_BlitRect()`. It compiles only when the board header sets `PDL_UI_BACKEND_LVGL` (the ES3C40P rig today); on V4 it is an empty translation unit. Its four rig-only sources are the port (`lvgl_port.c`, which also owns the OOBE setup screen and the touch feed), the prayer face (`ui_prayer_face.c`), the face-mode NVS store (`ui_face_mode.c`) and the touch menu overlay with its Device Info page (`ui_menu.c`, an object on LVGL's top layer, opened by a long-press or a tap in the top-right corner). |
 | — | Managed library | `chmorgan/esp-libhelix-mp3`, `lvgl/lvgl` | Fixed-point Helix MP3 decoder, fetched by the ESP component manager (declared in `components/svc_audio/idf_component.yml`) and used only by `svc_audio`; LVGL 8.3.x (declared in `components/ui_lvgl/idf_component.yml`, MIT), used only by `ui_lvgl`. Neither is a layer and neither is a `components/` directory: they touch no hardware. Licence for the decoder: RPSL 1.0 / RCSL 1.0 on the decoder sources, Apache-2.0 on the packaging. |
 
 `boot_manager` is **not a layer**. It is the startup orchestrator that
@@ -168,6 +168,7 @@ flowchart TB
         PES[svc_prayer_engine_service]
         SCH[svc_scheduler]
         TCH[svc_touch]
+        HTTP[svc_http]
         AUD[svc_audio]
         LED[svc_led]
         BL[svc_backlight]
@@ -217,6 +218,13 @@ flowchart TB
     UIP --> DF
     UIP --> DM
     UL --> HALC
+    UL --> EB
+    UL --> CFG
+    UL --> LED
+    UL --> NET
+    UL --> BL
+    UL --> AUD
+    UL --> HTTP
     TIME --> EB
     HILC --> HALC
     HILC --> FE
@@ -265,13 +273,14 @@ flowchart TB
   the caller (`boot_manager`) then reports the stage as failed instead of
   claiming `READY`. Subscriber fan-out (queue-forward) exists as of PR 5b-1:
   `event_bus_dispatch()` forwards matching events to registered
-  subscriber queues (16 slots since 2026-11-29; 11 rules are live since Phase 2b,
-  which added `ui_lvgl`'s `EVENT_PRAYER_TIMES_UPDATED` on the rig). `svc_time`
+  subscriber queues (16 slots since 2026-11-29; 12 rules are live since the
+  touch menu added `ui_lvgl`'s `EVENT_TOUCH_INPUT` on the rig, 2026-12-26 --
+  `EVENT_PRAYER_TIMES_UPDATED` was the 11th, Phase 2b). `svc_time`
   registers the first subscriber (`EVENT_NETWORK_CONNECTED`, PR 5b-2).
   `event_bus_subscribe()` has exactly two failure modes -- a NULL queue and a
   full table -- and `event_bus.h` makes both boot-time impossibilities: the
-  eleven boot registrations are budgeted there
-  (`EVENT_BUS_BOOT_SUBSCRIPTIONS`, plus five spare slots) and a `_Static_assert`
+  twelve boot registrations are budgeted there
+  (`EVENT_BUS_BOOT_SUBSCRIPTIONS`, plus four spare slots) and a `_Static_assert`
   keeps the capacity at exactly budget
   plus headroom, so a trimmed table fails the build instead of silently
   deafening one service at boot. Nothing escalates a `false`: each service has

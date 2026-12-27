@@ -34,9 +34,16 @@ extern "C" {
 
 /* Coordinate bounds the HAL clamps to. Must stay equal to HAL_TOUCH_MAX_X/Y in
    hal_touch_ft6336u.h: a consumer hit-tests against these, so a silent drift
-   between the two would put the touch targets off by one panel edge. */
-#define HIL_TOUCH_MAX_X       479u
-#define HIL_TOUCH_MAX_Y       319u
+   between the two would put the touch targets off by one panel edge.
+
+   320 x 480 is the PANEL's own frame -- the bonded FT6336U reports in the
+   native portrait axes, measured on the ES3C40P rig 2026-12-26
+   (docs/hardware.md 5.1), not in the 480x320 the ST7796S is driven in. It is
+   therefore an input frame, not the published one: `svc_touch` turns it by
+   `svc_config.touch_rotation` (rot 1, no mirror on the rig -> 480x320) before
+   publishing. */
+#define HIL_TOUCH_MAX_X       319u
+#define HIL_TOUCH_MAX_Y       479u
 
 /* Resets and probes the controller (RST low 10 ms, high, 300 ms settle, then up
    to three I2C probes). Blocks for ~310 ms, so call it from a task at service

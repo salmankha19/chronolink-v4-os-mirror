@@ -1011,7 +1011,7 @@ static void load_from_nvs_unlocked(void)
     // Hijri offset
     int8_t h_off = 0;
     if (nvs_get_i8(s_nvs, NVS_KEY_HIJRI_OFFSET, &h_off) == ESP_OK) {
-        if (h_off >= -3 && h_off <= 3) {
+        if (h_off >= SVC_CONFIG_HIJRI_OFFSET_MIN && h_off <= SVC_CONFIG_HIJRI_OFFSET_MAX) {
             s_cache.hijri_offset_days = h_off;
         } else {
             ESP_LOGW(TAG, "stored hijri_offset_days %d out of range -- using 0", h_off);
@@ -2070,7 +2070,8 @@ esp_err_t svc_config_set_custom_angles(double fajr, double isha)
 esp_err_t svc_config_set_hijri_offset(int8_t offset_days)
 {
     if (!s_lock) return ESP_ERR_INVALID_STATE;
-    if (offset_days < -3 || offset_days > 3) return ESP_ERR_INVALID_ARG;
+    if (offset_days < SVC_CONFIG_HIJRI_OFFSET_MIN ||
+        offset_days > SVC_CONFIG_HIJRI_OFFSET_MAX) return ESP_ERR_INVALID_ARG;
 
     if (!lock_take()) return ESP_ERR_TIMEOUT;
 

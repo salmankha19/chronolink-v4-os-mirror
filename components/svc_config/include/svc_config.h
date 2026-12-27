@@ -197,6 +197,13 @@ typedef enum {
 #define SVC_CONFIG_BACKLIGHT_PERCENT_MIN       0u
 #define SVC_CONFIG_BACKLIGHT_PERCENT_MAX       100u
 
+/* Hijri date offset (hijri_offset_days, -3..+3 days). ONE statement of the
+   range: the setter (svc_config_set_hijri_offset), the NVS loader, svc_http's
+   POST /api/config validation and the panel's Hijri row (ui_menu.c) all read
+   these two numbers, so a range change cannot leave one of them behind. */
+#define SVC_CONFIG_HIJRI_OFFSET_MIN            (-3)
+#define SVC_CONFIG_HIJRI_OFFSET_MAX            3
+
 /* Display face selection and style (components/display_faces, layer 6).
    These are the persisted form of display_face_id_t / display_face_paper_t /
    display_face_highlight_t / display_face_dial_t and are duplicated here

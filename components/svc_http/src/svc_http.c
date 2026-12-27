@@ -935,10 +935,13 @@ static esp_err_t post_config_handler(httpd_req_t *req)
     cJSON *hijri_off = cJSON_GetObjectItem(root, "hijri_offset_days");
     if (hijri_off) {
         double v;
-        if (json_get_uint_range(hijri_off, -3, 3, &v)) {
+        if (json_get_uint_range(hijri_off, SVC_CONFIG_HIJRI_OFFSET_MIN,
+                                SVC_CONFIG_HIJRI_OFFSET_MAX, &v)) {
             APPLY(svc_config_set_hijri_offset((int8_t)v));
         } else {
-            ESP_LOGW(TAG, "rejected hijri_offset_days: not integral in [-3,3]");
+            ESP_LOGW(TAG, "rejected hijri_offset_days: not integral in [%d,%d]",
+                     (int)SVC_CONFIG_HIJRI_OFFSET_MIN,
+                     (int)SVC_CONFIG_HIJRI_OFFSET_MAX);
             if (first_err == ESP_OK) first_err = ESP_ERR_INVALID_ARG;
         }
     }

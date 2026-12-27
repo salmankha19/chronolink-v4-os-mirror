@@ -174,7 +174,7 @@ development/recovery only.
 
 | Need | Where | Why |
 |---|---|---|
-| DEBUG log lines (`ESP_LOGD`, e.g. the touch `DOWN raw -> display` line) | `CONFIG_LOG_MAXIMUM_LEVEL=4` in `sdkconfig.single_mcu` | the persisted value is **3** (INFO), so `ESP_LOGD` is compiled out; `esp_log_level_set()` cannot bring it back at runtime |
+| DEBUG log lines (`ESP_LOGD`) | `CONFIG_LOG_MAXIMUM_LEVEL=4` in `sdkconfig.single_mcu` | the persisted value is **3** (INFO), so `ESP_LOGD` is compiled out; `esp_log_level_set()` cannot bring it back at runtime. The touch `DOWN raw -> display` line is **INFO** since 2026-12-26 and does not need this |
 | At least 240 MHz and a known clock | `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y` in `sdkconfig.defaults`, then delete `sdkconfig.single_mcu` | the persisted file still says 160 until it is regenerated; record which is in force in stage 0 |
 | A test tone instead of an MP3 | `CONFIG_AUDIO_TEST_ENABLE=y` (real Kconfig entry in `components/audio_test/Kconfig`) | bench harness only, off by default, not shipped |
 
@@ -841,34 +841,51 @@ recorded in [hardware.md](hardware.md) §5 and in `STATUS.md`.
    continuing without touch` (HAL, once), then `svc_touch_init failed: ...
    -- continuing without touch` (main). A missing panel is non-fatal by design:
    the clock still runs, there is just no touch.
-2. **Turn the debug line on.** `svc_touch` logs its raw -> published pair at
-   **debug** level, and `ESP_LOGD` is compiled out at the persisted
-   `CONFIG_LOG_MAXIMUM_LEVEL=3`. Set it to **4** in `sdkconfig.single_mcu`,
-   rebuild, reflash. `esp_log_level_set()` alone cannot bring the line back.
+2. **Read the raw -> published pair.** `svc_touch` logs it at **info** level, once
+   per press (since 2026-12-26; it was `ESP_LOGD`, which the persisted
+   `CONFIG_LOG_MAXIMUM_LEVEL=3` compiles out of the shipped image, so nothing on
+   the bench could see it without a sdkconfig edit and a full rebuild). No
+   filter and no rebuild needed -- it prints on a stock build.
 3. Tap once and read `DOWN raw (%u,%u) -> display (%u,%u)`. The left pair is what
-   the panel reported (clamped to 479/319); the right pair is what every consumer
-   sees. `DOWN` is logged once per press, not per resting sample; a press whose
-   first sample was a `MOVE` logs `DOWN (from MOVE) raw ...` instead.
-4. **The sweep.** For each of the 16 cells (4 rotations x 4 mirror combinations):
-   save the values from the portal's **Touch Panel card** (Device tab) or
-   `POST /api/config`, wait ~1 s (the orientation is re-read once a second, no
-   reboot), then tap the four corners and the centre and mark whether the logged
-   `display (x,y)` corresponds to the finger. Fill the grid below.
+   the panel reported (clamped to the panel's own frame, **319/479**); the right
+   pair is what every consumer sees. `DOWN` is logged once per press, not per
+   resting sample; a press whose first sample was a `MOVE` logs
+   `DOWN (from MOVE) raw ...` instead.
+   **The frame is settled (2026-12-26): the bonded FT6336U reports the panel's
+   native 320x480 portrait, so `raw` runs x 0..319, y 0..479** — the measurement
+   and the four taps that prove it are in [hardware.md](hardware.md) §5.1. On
+   the rig the clamp `W` line
+   (`press (raw_x,raw_y) clamped to (x,y) by the 320x480 panel frame`) is now a
+   regression guard: a line on a tap at the very rim of the glass is the edge
+   noise the clamp exists for and means nothing; a line on a tap **in the middle
+   of the glass** means a different panel or a different bonding in the build —
+   re-measure, and move `HAL_TOUCH_MAX_X/Y` and `HIL_TOUCH_MAX_X/Y` together
+   (`touch_api.c` `_Static_assert`s they are equal). Do not answer it with a
+   rotation: rotations cannot change the frame size.
+4. **The orientation sweep** — only needed for a new panel or a new display
+   orientation, because on the rig the answer is already recorded: **rotation 1,
+   no mirror** publishes `(479 - raw_y, raw_x)`, i.e. 480x320, which is the frame
+   the ST7796S is driven in. To re-run it anyway: for each of the 16 cells (4
+   rotations x 4 mirror combinations) save the values from the portal's **Touch
+   Panel card** (Device tab) or `POST /api/config`, wait ~1 s (the orientation is
+   re-read once a second, no reboot), then tap the four corners and the centre
+   and mark whether the logged `display (x,y)` corresponds to the finger.
 
    | rotation | no mirror | `touch_mirror_x` | `touch_mirror_y` | both |
    |---|---|---|---|---|
    | 0 | | | | |
-   | 1 (90 CW) | | | | |
+   | 1 (90 CW) | **rig: correct** | | | |
    | 2 (180) | | | | |
    | 3 (270 CW) | | | | |
 
    Published frame size is part of the result: rotations 0 and 2 publish
-   **480x320**, rotations 1 and 3 publish **320x480** (`HIL_TOUCH_MAX_X/Y` is
-   479/319 and the frame is derived from it, not from the display driver).
+   **320x480**, rotations 1 and 3 publish **480x320** (`HIL_TOUCH_MAX_X/Y` is
+   319/479 and the frame is derived from it, not from the display driver). Only
+   a rotation whose published frame matches the display's (480x320 on the rig)
+   can be right at all.
 5. Record the winner: rotation, both mirror flags, the frame size it publishes,
-   and the four corner values. Put it in [hardware.md](hardware.md) §5
-   ("Unverified on hardware" (a) and (b)) and clear the `svc_touch` /
-   FT6336U rows in `STATUS.md`.
+   and the four corner values. It lives in [hardware.md](hardware.md) §5.1
+   ("Measured on hardware") and in `STATUS.md`.
 6. Edge-table behaviour, with the winner in place:
    - one tap -> exactly one `DOWN` and one `UP` reaching the consumer (a single
      lamp-mode toggle in `ui_producer`, no double toggle);
@@ -883,10 +900,16 @@ recorded in [hardware.md](hardware.md) §5 and in `STATUS.md`.
 
 ```
 I (...) HAL_TOUCH: FT6336U present at 0x38: vendor ID 0x.., chip ID 0x.. (probe 1/3; ...)
-I (...) svc_touch: initialised (panel frame 480x320 -> publishes 480x320, rot=0 ...)
-I (...) svc_touch: orientation rot=1 mirror_x=0 mirror_y=0 -> publishes 320x480
-D (...) svc_touch: DOWN raw (123,45) -> display (200,160)      <- needs LOG level 4
+I (...) HAL_TOUCH: 320 x 480 clamp, INT on GPIO17, polled (no GPIO ISR)
+I (...) svc_touch: initialised (panel frame 320x480 -> publishes 320x480, rot=0 ...)
+I (...) svc_touch: orientation rot=1 mirror_x=0 mirror_y=0 -> publishes 480x320
+I (...) svc_touch: DOWN raw (53,135) -> display (344,53)
+W (...) HAL_TOUCH: press (340,467) clamped to (319,467) by the 320x480 panel frame: edge noise, or this panel reports another frame ...
 ```
+
+On the rig the frame starts at `rot=0` (the stored default) and the menu's
+`DOWN raw -> display` pair is transposed until `touch_rotation` is set to 1; that
+first pairing is how the frame was measured (hardware.md §5.1).
 
 The `orientation ...` line is printed every time the stored rotation or a mirror
 flag actually changes — i.e. about one second after each save in step 4, without
@@ -902,8 +925,10 @@ controller never ACKs at all.
 ### Pass criteria
 
 - ACK at 0x38 on the first probe (or a recorded reason why it took three).
-- All 16 cells of the grid marked, one marked as the winner, and that winner
-  committed to `hardware.md` §5 + `STATUS.md`.
+- The orientation recorded: on the ES3C40P rig that is **rotation 1, no mirror**
+  (measured 2026-12-26, `hardware.md` §5.1); for a new panel or display
+  orientation, all 16 cells of the grid marked and the winner committed to
+  `hardware.md` §5.1 + `STATUS.md`.
 - With the winner set: all four corners and the centre land under the finger, the
   face's SET button opens the control page from anywhere inside its zone, a tap
   outside it changes nothing, and a save applies within ~1 s with no reboot.
@@ -911,11 +936,15 @@ controller never ACKs at all.
 
 ### Known risk points
 
-- **Frame mismatch is the whole point of this stage.** The display is
-  **320 wide x 480 high** and the touch HIL clamps to a **480x320 landscape**
-  frame. One of the two is wrong for the fitted module and this sweep settles
-  which. Do not "fix" it by editing `HIL_TOUCH_MAX_X/Y` before the grid is
-  filled — a swapped clamp changes what every cell means.
+- **The frame is measured, the orientation is a setting.** The bonded FT6336U
+  reports the panel's own **320x480 portrait** axes (`HAL_TOUCH_MAX_X/Y` =
+  319/479, `docs/hardware.md` §5.1) while the ST7796S is driven **480x320**;
+  `touch_rotation` is what turns one into the other, and on the rig it is 1. Do
+  not "fix" a tap that lands in the wrong place by editing
+  `HIL_TOUCH_MAX_X/Y`: a wrong rotation cannot be repaired by the clamp, and a
+  wrong clamp cannot be repaired by a rotation. The HAL's clamp warning (step 3)
+  is the guard for the second case: it firing mid-glass means the panel in the
+  build is not the one that was measured.
 - **Shared I2C0** — the FT6336U, the DS3231SN and all sensors share SCL 17 /
   SDA 18. The bus runs at **400 kHz** (`HAL_I2C_FREQ_HZ` in
   `hal_i2c_esp32.c`); `CONFIG_PDL_I2C_FREQ_HZ` / `PIN_I2C_FREQ_HZ` (100 kHz) are
@@ -935,6 +964,89 @@ controller never ACKs at all.
   (reached through `pdl_pins.h`; the board headers are the only pin source). Do
   not add a second pin header or a Kconfig pin entry.
 
+### Rig only — the LVGL touch menu (`ui_menu.c`)
+
+On the ES3C40P rig the same touch feed drives an overlay over the clock face
+(the legacy path's equivalent is the SET button + control page in
+`ui_producer.c`; on this board `ui_producer` never starts):
+
+1. **Open.** Long-press the clock face for >= 500 ms, or tap the **top-right
+   50 x 50 px corner**. Both log `ui_menu: menu opened (long-press)` /
+   `(corner tap)` -- ending `bg opa 240/255 (94%), 7 rows` (LVGL's opacity scale
+   is 0..255; it was 204/255 = 80 % until the 2026-12-26 bench asked for a
+   darker sheet) -- followed by `menu open: lvgl heap free ...`; the
+   near-opaque "Settings" sheet appears over the face and the clock keeps
+   ticking faintly behind it. A tap elsewhere on the face, and a drag of more
+   than 24 px, open nothing.
+2. **Controls.** `-` / `+` on **Backlight** and **Adhan volume** (10 % per tap,
+   `ui_menu: backlight -> N%` / `adhan volume -> N%`), the **Adhan: OFF / FULL /
+   SHORT** button cycles the mode (`adhan mode -> SHORT`), the **Night lamp**
+   row's `Lamp: OFF / MANUAL / AUTO` button cycles the strip's `led_mode`
+   (`night lamp -> MANUAL`; OFF -> MANUAL -> AUTO -> OFF, the enum's own order),
+   the **Hijri date** row's `-` / `+` step `hijri_offset_days` by one day
+   (`hijri offset -> +1`, clamped to +-3, and the row's own date changes with it),
+   **Test adhan** queues
+   a full playback of `/storage/adhan.mp3` (`test adhan queued`), **Device info**
+   swaps the page, **Close** dismisses.
+   Every press logs its hit test before it acts:
+   `ui_menu: touch DOWN (x,y) -> <name> (btn N, settings page)`, where `<name>`
+   is `background` (btn -1) or one of `backlight -`, `backlight +`,
+   `adhan volume -`, `adhan volume +`, `adhan mode`, `night lamp`,
+   `hijri date -`, `hijri date +`, `test adhan`, `device info`, `close`, `back`;
+   the page word is `device info` on the second page. **A tap on the bare sheet,
+   in the 4 px between two rows or outside the 480 x 320 frame must print
+   `background` and change nothing** -- `menu_run_action()` is only reached for a
+   real button. Read the printed
+   pair back against where the finger was: coordinates that do not match the
+   spot touched mean `touch_rotation` / `touch_mirror_x` / `touch_mirror_y` in
+   `POST /api/config` are wrong for this board, not a hit-test fault. The panel's
+   own frame is no longer a suspect: it is measured at 320x480
+   (`HIL_TOUCH_MAX_X/Y` = 319/479) and the rig's installed setting is rotation 1,
+   no mirror. `svc_touch`'s `DOWN raw (x,y) -> display (x,y)` line (INFO, one per
+   press) is the other half of the comparison: `display` must be
+   `(479 - raw_y, raw_x)` on this rig.
+3. **Night lamp.** The row's label and the `night lamp -> <MODE>` log must agree
+   with `GET /api/config`'s `led_mode` (0 OFF / 1 MANUAL / 2 AUTO) and survive a
+   reboot. **MANUAL is the "on" state and it is the manual window that lights
+   the strip** (`led_manual_on_min`..`led_manual_off_min`, default 20:00-07:00
+   local): the status line prints the window it will be lit in
+   (`night lamp MANUAL: on 20:00-07:00`), so a strip that stays dark on a
+   daytime bench is the window, not a fault -- set the window over the web UI
+   (or run the check in the evening) to see the LED come on. `svc_led_set_mode()`
+   wakes `svc_led`, so the change lands in well under a second, not on the 30 s
+   tick. AUTO is Maghrib -> sunrise plus the lux test: with no VEML7700 fitted
+   (`PDL_HAS_SENSOR_VEML7700` is 0 on the rig) the read fails and `svc_led`
+   holds the lamp dark -- a missing sensor is never read as darkness
+   (`svc_led.c` compute_want()) -- so **MANUAL is the state to watch on the
+   rig**; AUTO lights only with the sensor wired and a trusted clock.
+4. **Hijri date.** The row prints `--` while the clock is untrusted (the same
+   `valid && !rtc_untrusted` gate as the prayer rows) and a date such as
+   `15 Dhul Hijjah 1448` once it is trusted. Each `+` tap moves the date one day
+   forward and the status line repeats it (`Hijri 16 Dhul Hijjah 1448 (offset
+   +1)`); the log prints `ui_menu: hijri offset -> +1`. The value must equal
+   `GET /api/config`'s `hijri_offset_days`, survive a reboot, stay inside
+   -3 .. +3 (a tap at the limit prints `Hijri offset is already at its limit`
+   and logs nothing), and the clock face's own Hijri line must agree with the
+   row within one 10 s poll (`lvgl_port.c` `lvgl_feed_hijri()`). Check with
+   offset 0 that the row and the face still match the AlAdhan reference for
+   today -- the offset is applied once, inside `svc_config_get_hijri_date()`,
+   and applied twice would show as a two-day gap at +1.
+5. **Device info.** The page shows `IP: <addr>` (or `IP: not connected`),
+   `Firmware: <version>` + `Build: <date> <time>` from the app descriptor, the
+   16-hex API token and a QR encoding `CHRONOLINK_TOKEN:<token>`. Scan it with a
+   phone and check the text equals the token the web UI's Setup Authentication
+   field shows; the token is the same value `api_token` prints on the bench
+   console.
+6. **Auto-dismiss.** With the sheet open and no touch for 10 s the log shows
+   `auto-dismiss: no touch for 10 s` and then `menu closed (auto-dismiss)`; the
+   face is back and no button was pressed. Any touch restarts the 10 s.
+7. **Heap.** The `menu closed: lvgl heap free ...` figure must equal the face's
+   build-time `lvgl heap: free ...` figure (ui_prayer_face.c) -- the overlay
+   allocates nothing that outlives it.
+8. **Setup screen wins.** If the provisioning AP comes up while the menu is open
+   the port closes it (`menu closed (provisioning AP up)`) and the setup QR is
+   not covered by a sheet.
+
 ### Record
 
 | Field | V4 | ES3C40P rig |
@@ -946,6 +1058,7 @@ controller never ACKs at all.
 | Published frame (480x320 or 320x480) | | |
 | Corner error at the winner (px) | | |
 | Real `UP` ever seen? (Y/N) | | |
+| Hijri row offset round-trip (-3..+3, row = face = `GET /api/config`) | | |
 | Notes (MOVE rate, read failures) | | |
 
 ---

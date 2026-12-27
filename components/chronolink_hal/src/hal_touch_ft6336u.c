@@ -54,6 +54,14 @@ static const char *TAG = "HAL_TOUCH";
 static bool s_inited = false;
 
 #if TOUCH_PINS_PRESENT
+/* One clip warning per press (see HAL_TOUCH_Read). Cleared on every sample that
+   is not clipped, so a gesture that stays outside the frame logs its first
+   clipped sample only and one that leaves the frame starts over. Single writer:
+   the one task that polls HAL_TOUCH_Read(). Inside the pin guard: a board with
+   no touch pins must not carry an unused static (the read path here is the only
+   user, and it is inside the same guard). */
+static bool s_clip_logged = false;
+
 /* Single forwarding wrapper, the same shape as hal_sensor_bme280.c: one place
    that knows the device address, and nothing below it knows the bus.
    Only reads are used. The controller's MODE / G_MODE / power registers are
@@ -253,6 +261,7 @@ hal_status_t HAL_TOUCH_Read(uint16_t *x, uint16_t *y, hal_touch_event_t *ev)
 
     if ((buf[0] & 0x0Fu) == 0u) {
         *ev = HAL_TOUCH_NONE;
+        s_clip_logged = false;   /* a lift ends the press the flag belonged to */
         return HAL_OK;   /* *x / *y untouched: the last position stays readable */
     }
 
@@ -268,11 +277,40 @@ hal_status_t HAL_TOUCH_Read(uint16_t *x, uint16_t *y, hal_touch_event_t *ev)
     const uint16_t raw_x = (uint16_t)(((uint16_t)(buf[1] & 0x0Fu) << 8) | buf[2]);
     const uint16_t raw_y = (uint16_t)(((uint16_t)(buf[3] & 0x0Fu) << 8) | buf[4]);
 
-    /* Clamp to the active frame. A controller that reports outside it (stray
+    /* Clamp to the panel's own frame (320x480 portrait, measured -- see
+       hal_touch_ft6336u.h). A controller that reports outside it (stray
        capacitance at the panel edge) would otherwise hand a consumer a
        coordinate that cannot be hit-tested against anything. */
-    *x = (raw_x > HAL_TOUCH_MAX_X) ? (uint16_t)HAL_TOUCH_MAX_X : raw_x;
-    *y = (raw_y > HAL_TOUCH_MAX_Y) ? (uint16_t)HAL_TOUCH_MAX_Y : raw_y;
+    const bool clip_x = raw_x > HAL_TOUCH_MAX_X;
+    const bool clip_y = raw_y > HAL_TOUCH_MAX_Y;
+    *x = clip_x ? (uint16_t)HAL_TOUCH_MAX_X : raw_x;
+    *y = clip_y ? (uint16_t)HAL_TOUCH_MAX_Y : raw_y;
+
+    /* A clipped press is the one thing this clamp must not hide: it is the only
+       place a reported coordinate is destroyed, so without a line for it a
+       reported y of 470 and a reported y of 319 arrive upstairs as the same
+       319 and nothing downstream can tell the two apart. So a press that lost a
+       coordinate says so, once -- s_clip_logged keeps it to the first clipped
+       sample of a press whether or not a DOWN event was seen (svc_touch
+       handles a press whose DOWN was missed, so a MOVE-only gesture must still
+       report), and a press inside the frame logs nothing.
+
+       The frame itself is settled (docs/hardware.md 5.1): the bonded FT6336U
+       reports 320x480 portrait and these bounds are that frame, so a line on a
+       press at the rim of the glass is the edge noise the clamp exists for, and
+       a line on a press in the middle of the glass means a different panel (or
+       a different bonding) in the build -- re-measure before touching
+       HAL_TOUCH_MAX_X/Y, and move HIL_TOUCH_MAX_X/Y with them (touch_api.h). */
+    const bool clipped = clip_x || clip_y;
+    if (clipped && !s_clip_logged) {
+        ESP_LOGW(TAG, "press (%u,%u) clamped to (%u,%u) by the %ux%u panel frame: "
+                      "edge noise, or this panel reports another frame "
+                      "(docs/hardware.md 5.1)",
+                 (unsigned)raw_x, (unsigned)raw_y,
+                 (unsigned)*x, (unsigned)*y,
+                 (unsigned)HAL_TOUCH_MAX_X + 1u, (unsigned)HAL_TOUCH_MAX_Y + 1u);
+    }
+    s_clip_logged = clipped;
     return HAL_OK;
 #else
     return HAL_ERR_INIT;
@@ -298,6 +336,7 @@ hal_status_t HAL_TOUCH_Deinit(void)
     }
     ESP_LOGI(TAG, "FT6336U held in reset (RST GPIO%d low)",
              (int)PDL_PIN_TOUCH_RST);
+    s_clip_logged = false;   /* next init starts with a clean warning gate */
 #endif
 
     s_inited = false;

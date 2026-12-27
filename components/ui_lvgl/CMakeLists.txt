@@ -1,12 +1,14 @@
 # components/ui_lvgl/CMakeLists.txt
 #
-# App-band LVGL v8 owner (layer 6, LVGL_MIGRATION_PLAN.md P1/P2). Three sources:
-# lvgl_port.c (the port: task, draw strips, display driver, tick),
-# ui_prayer_face.c (the product face, P2a/P2b/P2c-1/P2c-2) and ui_face_mode.c (Phase
-# 2c-1: the boot-time NVS read of the face layout and the pure ui_face_cmd()
-# dispatcher -- no LVGL call, no transport). Each has its whole body under the
+# App-band LVGL v8 owner (layer 6, LVGL_MIGRATION_PLAN.md P1/P2). Four sources:
+# lvgl_port.c (the port: task, draw strips, display driver, tick, the OOBE setup
+# screen and the touch feed), ui_prayer_face.c (the product face,
+# P2a/P2b/P2c-1/P2c-2), ui_face_mode.c (Phase 2c-1: the boot-time NVS read of the
+# face layout and the pure ui_face_cmd() dispatcher -- no LVGL call, no
+# transport) and ui_menu.c (the touch menu overlay and its Device Info page,
+# 2026-12-26). Each has its whole body under the
 # board guard `#if defined(PDL_UI_BACKEND_LVGL) && (PDL_UI_BACKEND_LVGL)` (set
-# only in pdl_pins_es3c40p.h), so on V4 all three are empty translation units,
+# only in pdl_pins_es3c40p.h), so on V4 all four are empty translation units,
 # lvgl_port_start() is never called, nothing references any of the objects and
 # the link pulls no member of the LVGL archive -- no LVGL code enters the V4 image.
 # (Measured in Phase 2a: the V4 image still moved by +1,824 B flash / -16 B RAM
@@ -65,6 +67,12 @@
 # prefixes; the V4 byte band (STATUS.md "V4 gate -- reformed 2026-12-19")
 # covers whatever link-order move it causes.
 #
+# ui_menu.c's night-lamp row (2026-12-26, same branch as the touch menu) also
+# calls svc_led_set_mode() -- the setter that persists through svc_config and
+# wakes svc_led's task -- and no entry was added for it: the header and its
+# include path are already here for lvgl_port.c's indicator poll. Nothing in
+# this list changed for that row.
+#
 # `svc_network` is the OOBE setup screen (2026-12-26, branch
 # feat/oobe-wifi-qr-screen): lvgl_port.c reads the provisioning AP identity
 # (svc_network_is_ap_mode / svc_network_get_ap_ssid / _get_ap_passphrase) on
@@ -74,6 +82,26 @@
 # three objects are empty: this entry reorders the V4 link line at most (`nm`
 # stays empty for the four gate prefixes; the byte band covers the move --
 # docs/STATUS.md "V4 gate -- reformed 2026-12-19").
+#
+# `svc_touch` is the touch menu (2026-12-26, branch
+# feat/touch-menu-device-info): lvgl_port.c includes svc_touch.h for
+# touch_event_payload_t (the 6-byte payload of EVENT_TOUCH_INPUT it copies out
+# of its subscriber queue) -- header only, no service call: svc_touch.h
+# re-exports touch_api.h, which is why `hil` was already here. The bus rule
+# itself is a kernel call (event_bus_subscribe), not a svc_touch one.
+#
+# `svc_backlight`, `svc_audio`, `svc_http`, `esp_app_format` are the same
+# change's other entries, one per consumer in ui_menu.c: the backlight and the
+# adhan-volume/mode setters are the overlay's controls (svc_config was already
+# listed), Test adhan is svc_audio_play_asset(), the Device Info page reads the
+# token through svc_http_get_api_token() and the firmware string through
+# esp_app_get_description() (IDF's app descriptor -- the same source
+# esp_ota_get_partition_description() answers from, so there is no second
+# version constant). All four are app band -> service / platform, the downward
+# direction the layer order allows, and all four are include paths only on V4,
+# where every object here is empty: they reorder the V4 link line at most (`nm`
+# stays empty for the four gate prefixes and for `ui_menu`; the byte band covers
+# the move).
 #
 # The managed dependency is declared in idf_component.yml beside this file
 # (lvgl/lvgl ~8.3, unconditional). It is NOT switched per board: no -D BOARD_*
@@ -88,10 +116,11 @@
 # compile-time gates, not by a CMake define (section 5).
 
 idf_component_register(
-    SRCS "src/lvgl_port.c" "src/ui_prayer_face.c" "src/ui_face_mode.c"
+    SRCS "src/lvgl_port.c" "src/ui_prayer_face.c" "src/ui_face_mode.c" "src/ui_menu.c"
     INCLUDE_DIRS "include"
     REQUIRES
         chronolink_hal
+        esp_app_format
         esp_common
         esp_hw_support
         esp_system
@@ -102,9 +131,13 @@ idf_component_register(
         hil
         log
         nvs_flash
+        svc_audio
+        svc_backlight
         svc_config
+        svc_http
         svc_led
         svc_network
         svc_prayer_engine_service
         svc_time
+        svc_touch
 )

@@ -37,15 +37,28 @@ typedef enum {
     HAL_TOUCH_UP   = 3,   /* finger lifted -- rare, see the note above */
 } hal_touch_event_t;
 
-/* Clamp bounds applied to the decoded point. 480 x 320 is the landscape frame
-   the ST7796S panel is used in; the module reports in that frame on this
-   build. Override with a build flag if a swapped/asymmetric panel is fitted
-   (see docs/hal.md, which records this as unverified on hardware). */
+/* Clamp bounds applied to the decoded point: the PANEL's own frame, 320 x 480
+   portrait. **Measured on the ES3C40P rig, 2026-12-26** (docs/hardware.md 5.1):
+   four taps on the menu's right-hand [+] buttons (row 0 Backlight, row 1 Adhan
+   volume -- hit rect x 308..356) were reported as raw (53,135) (56,150)
+   (99,144) (98,140). Read through a quarter turn (W-1-raw_y, raw_x) they land
+   on (344,53) (329,56) (335,99) (339,98): row 0, row 1, inside the [+] rect.
+   The bonded FT6336U answers in the panel's native portrait frame, not in the
+   480x320 landscape frame the ST7796S is driven in (MADCTL MV, docs/hardware.md
+   section 4).
+
+   This pair is a hardware fact and is not an install setting. Which way those
+   coordinates are turned for the display is `svc_config.touch_rotation`
+   (svc_touch): on the rig the pair with rot 1, no mirror publishes
+   (479 - raw_y, raw_x), 480x320 -- the point under the finger.
+
+   Must stay equal to HIL_TOUCH_MAX_X/Y (touch_api.h), which is what svc_touch
+   derives its PANEL_W/H from. */
 #ifndef HAL_TOUCH_MAX_X
-#define HAL_TOUCH_MAX_X 479u
+#define HAL_TOUCH_MAX_X 319u
 #endif
 #ifndef HAL_TOUCH_MAX_Y
-#define HAL_TOUCH_MAX_Y 319u
+#define HAL_TOUCH_MAX_Y 479u
 #endif
 
 /* 7-bit I2C address of the FT6336U (fixed by the part; A6..A0 strap = 0111000). */

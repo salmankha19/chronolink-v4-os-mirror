@@ -28,11 +28,16 @@
  * transform is the identity -- the published coordinate is the one the FT6336U
  * reported.
  *
- * The published frame is 480 x 320 for rotation 0 / 180 and 320 x 480 for
+ * The published frame is 320 x 480 for rotation 0 / 180 and 480 x 320 for
  * rotation 90 / 270, derived from `HIL_TOUCH_MAX_X` / `HIL_TOUCH_MAX_Y` -- this
  * service never includes `HAL_GFX` or `display_manager`, so the HIL stays the
  * only geometry source. A consumer therefore hit-tests the frame the display
  * shows without knowing the panel's own axes. See `docs/hil.md`.
+ *
+ * The panel's own frame is 320 x 480 portrait (measured, docs/hardware.md 5.1),
+ * so on the ES3C40P rig -- whose display is 480 x 320 -- the installed setting
+ * is **rotation 1, no mirror**, which publishes (479 - raw_y, raw_x): the
+ * native frame turned a quarter turn clockwise.
  */
 #pragma once
 
@@ -53,12 +58,13 @@ extern "C" {
    6 bytes: x (2) + y (2) + event (1) + 1 pad. Fits event_t.data[32].
 
    x / y are published coordinates: 0..published_width-1 and
-   0..published_height-1, where the published frame is the panel frame (480 x
-   320) turned by touch_rotation (so 320 x 480 at 90 / 270 deg) and optionally
-   mirrored. That is the frame the display shows, not the panel's own axes. */
+   0..published_height-1, where the published frame is the panel frame (320 x
+   480 portrait) turned by touch_rotation (so 480 x 320 at 90 / 270 deg) and
+   optionally mirrored. That is the frame the display shows, not the panel's
+   own axes. */
 typedef struct {
-    uint16_t x;     /* 0..479 at rot 0/2, 0..319 at rot 1/3 (published frame) */
-    uint16_t y;     /* 0..319 at rot 0/2, 0..479 at rot 1/3 (published frame) */
+    uint16_t x;     /* 0..319 at rot 0/2, 0..479 at rot 1/3 (published frame) */
+    uint16_t y;     /* 0..479 at rot 0/2, 0..319 at rot 1/3 (published frame) */
     uint8_t  event; /* HIL_TOUCH_EVENT_DOWN / _MOVE / _UP -- never _NONE */
 } touch_event_payload_t;
 

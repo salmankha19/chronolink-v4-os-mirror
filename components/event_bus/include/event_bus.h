@@ -134,7 +134,7 @@ bool event_bus_receive(event_t *evt, TickType_t timeout);
  * eviction, no event_bus_unsubscribe(). Capacity is therefore a compile-time
  * contract, so it lives here next to the list of rules it has to hold.
  *
- * The eleven rules registered during boot, by owner:
+ * The twelve rules registered during boot, by owner:
  *
  *   svc_time                   EVENT_NETWORK_CONNECTED      (2)
  *                              EVENT_NETWORK_DISCONNECTED
@@ -147,28 +147,31 @@ bool event_bus_receive(event_t *evt, TickType_t timeout);
  *   svc_audio                  EVENT_PRAYER_TIME_REACHED     (1)
  *   ui_producer                EVENT_TOUCH_INPUT             (1)
  *   ui_lvgl                    EVENT_PRAYER_TIMES_UPDATED    (1)
+ *                              EVENT_TOUCH_INPUT             (1)
  *
- * The last one is rig-only (`PDL_UI_BACKEND_LVGL`, Phase 2b): lvgl_port_start()
- * registers a queue owned by components/ui_lvgl and event_dispatch_task
- * (core 0) only ever ENQUEUES the signal on it; the LVGL task on core 1 drains
- * it and makes every lv_* call. It is therefore registered on the rig and not
- * on V4 -- the budget below counts it either way, because the budget is the
+ * The last two are rig-only (`PDL_UI_BACKEND_LVGL`): lvgl_port_start() registers
+ * two queues owned by components/ui_lvgl and event_dispatch_task (core 0) only
+ * ever ENQUEUES on them -- the prayer-times signal (Phase 2b) and the touch
+ * events (the touch menu, 2026-12-26); the LVGL task on core 1 drains both and
+ * makes every lv_* call. They are therefore registered on the rig and not on
+ * V4 -- the budget below counts them either way, because the budget is the
  * compile-time capacity of the table, not a per-board tally.
  *
  * Each one is registered once -- from a start() guarded by its own started
  * flag (ui_producer_start() by its task handle, lvgl_port_start() by its
- * display handle) -- and nothing in the tree registers at run time. Five slots
+ * display handle) -- and nothing in the tree registers at run time. Four slots
  * stay spare. Adding a rule means raising EVENT_BUS_BOOT_SUBSCRIPTIONS in the
  * same change, and the equality assert below then forces the capacity up with
- * it (or the headroom down: 10 + 6 became 11 + 5 here, capacity unchanged).
+ * it (or the headroom down: 10 + 6 became 11 + 5, then 12 + 4 with the touch
+ * menu, capacity unchanged).
  *
  * This budget has been wrong before: with 8 slots against 9 rules,
  * svc_scheduler's second rule was rejected at boot with a "table full" E
  * line in a log nobody read, until the table was raised to 16 on 2026-11-29.
  */
 #define EVENT_BUS_MAX_SUBSCRIBERS    16
-#define EVENT_BUS_BOOT_SUBSCRIPTIONS 11
-#define EVENT_BUS_BOOT_HEADROOM      5
+#define EVENT_BUS_BOOT_SUBSCRIPTIONS 12
+#define EVENT_BUS_BOOT_HEADROOM      4
 
 _Static_assert(EVENT_BUS_MAX_SUBSCRIBERS ==
                    EVENT_BUS_BOOT_SUBSCRIPTIONS + EVENT_BUS_BOOT_HEADROOM,
@@ -190,7 +193,7 @@ _Static_assert(EVENT_BUS_MAX_SUBSCRIBERS ==
  *   1. q == NULL. Every call site passes a queue it created a few statements
  *      earlier and bailed out of start() if that create failed, so q is
  *      non-NULL by construction.
- *   2. Table full. See the budget above: all ten rules are boot-time, the
+ *   2. Table full. See the budget above: all twelve rules are boot-time, the
  *      array never grows, and the _Static_assert keeps capacity ahead of a
  *      stale budget.
  *
@@ -209,6 +212,9 @@ _Static_assert(EVENT_BUS_MAX_SUBSCRIBERS ==
  *   features, missed by design:
  *     svc_audio                 no adhan; "do NOT fail start()" (section 4.3)
  *     ui_producer               no tap control; the clock face still runs
+ *     ui_lvgl                   no prayer-snapshot push (30 s safety poll) and
+ *                               no touch menu (the clock face still runs, and
+ *                               the web UI is unaffected)
  *
  * So each site logs the failure WITH its consequence (W for the self-healing
  * ones, E where the feature is simply gone) and carries on. Escalating a code
