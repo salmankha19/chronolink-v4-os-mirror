@@ -10,6 +10,15 @@
 #include "touch_api.h"
 #include "hal_touch_ft6336u.h"
 
+/* The panel's own frame is one fact written twice -- HIL_TOUCH_MAX_X/Y for the
+   consumers that hit-test against it, HAL_TOUCH_MAX_X/Y for the clamp that
+   produces it. Both headers say "must stay equal"; this makes the build say it
+   too, instead of leaving the drift to a one-pixel edge mismatch on glass. */
+_Static_assert(HIL_TOUCH_MAX_X == HAL_TOUCH_MAX_X,
+               "HIL_TOUCH_MAX_X must equal HAL_TOUCH_MAX_X (hal_touch_ft6336u.h)");
+_Static_assert(HIL_TOUCH_MAX_Y == HAL_TOUCH_MAX_Y,
+               "HIL_TOUCH_MAX_Y must equal HAL_TOUCH_MAX_Y (hal_touch_ft6336u.h)");
+
 /* Last event a read reported, for hil_touch_pressed(). Written only by
    hil_touch_read() / init / deinit, so it never claims a press the caller has
    not seen. */

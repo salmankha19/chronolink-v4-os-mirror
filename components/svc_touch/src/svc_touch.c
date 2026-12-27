@@ -73,9 +73,11 @@ static uint32_t s_fail_count = 0;
  * Orientation: raw panel frame -> published display frame
  *
  * Geometry comes from the HIL only. HIL_TOUCH_MAX_X/Y are the panel's own
- * bounds (479 / 319 today), so the panel frame is 480 x 320 and a quarter turn
- * publishes 320 x 480 -- derived here, never read from HAL_GFX or the display
- * manager (this file must stay free of HAL headers).
+ * bounds (319 / 479 -- the FT6336U reports the native 320x480 portrait axes,
+ * measured on the ES3C40P rig 2026-12-26, docs/hardware.md 5.1), so the panel
+ * frame is 320 x 480 and a quarter turn publishes 480 x 320 -- derived here,
+ * never read from HAL_GFX or the display manager (this file must stay free of
+ * HAL headers).
  *
  * Transform order, fixed and documented in docs/hil.md:
  *   1. rotation, clockwise, in the panel frame
@@ -84,9 +86,13 @@ static uint32_t s_fail_count = 0;
  *   3. clamp to the published frame (unreachable while the HAL clamps to the
  *      panel bounds, kept because a consumer must never be handed an
  *      out-of-frame coordinate)
+ *
+ * The rig's installed setting is rot 1, no mirror: (479 - raw_y, raw_x), the
+ * 480x320 the ST7796S is driven in. rot 0 is the identity, which is what a
+ * board whose display is driven in the panel's own portrait axes wants.
  * -------------------------------------------------------------------------- */
-#define PANEL_W  (HIL_TOUCH_MAX_X + 1u)   /* 480 on this build */
-#define PANEL_H  (HIL_TOUCH_MAX_Y + 1u)   /* 320 on this build */
+#define PANEL_W  (HIL_TOUCH_MAX_X + 1u)   /* 320 on this build */
+#define PANEL_H  (HIL_TOUCH_MAX_Y + 1u)   /* 480 on this build */
 
 typedef struct {
     uint8_t rot;         /* 0..3 quarter turns clockwise */
@@ -224,9 +230,17 @@ static void publish_edge(uint16_t x, uint16_t y, uint8_t event)
  *   DOWN  -> publish only when the previous state was NONE (press edge).
  *            The controller repeats DOWN while a finger rests without moving;
  *            none of those repeats is a new press. The DOWN is also the one
- *            place the raw and the published coordinate are logged together
- *            (level debug), because that pair is all an installer needs to pick
- *            the right rotation / mirror for a panel (docs/hil.md).
+ *            place the raw and the published coordinate are logged together,
+ *            because that pair is all an installer needs to pick the right
+ *            rotation / mirror, and all it takes to confirm the panel's own
+ *            frame under a finger -- docs/hil.md.
+ *
+ *            The pair is logged at INFO, not DEBUG: it is ONE line per press
+ *            (never per sample), and the persisted sdkconfig.single_mcu has
+ *            CONFIG_LOG_MAXIMUM_LEVEL=3 (INFO), so an ESP_LOGD here is compiled
+ *            out of the shipped image -- an on-glass session would need a
+ *            sdkconfig edit and a full rebuild just to read four numbers.
+ *            MOVE and the synthetic UP stay silent.
  *   MOVE  -> publish only when x or y actually changed, so a motionless
  *            finger produces no 50 Hz traffic. A MOVE with no press edge in
  *            between (the DOWN sample was missed) is published as DOWN, so a
@@ -255,7 +269,7 @@ static void handle_sample(uint16_t raw_x, uint16_t raw_y, uint8_t event)
     switch (event) {
     case HIL_TOUCH_EVENT_DOWN:
         if (s_last_state == HIL_TOUCH_EVENT_NONE) {
-            ESP_LOGD(TAG, "DOWN raw (%u,%u) -> display (%u,%u)",
+            ESP_LOGI(TAG, "DOWN raw (%u,%u) -> display (%u,%u)",
                      (unsigned)raw_x, (unsigned)raw_y,
                      (unsigned)x, (unsigned)y);
             publish_edge(x, y, HIL_TOUCH_EVENT_DOWN);
@@ -267,7 +281,7 @@ static void handle_sample(uint16_t raw_x, uint16_t raw_y, uint8_t event)
 
     case HIL_TOUCH_EVENT_MOVE:
         if (s_last_state == HIL_TOUCH_EVENT_NONE) {
-            ESP_LOGD(TAG, "DOWN (from MOVE) raw (%u,%u) -> display (%u,%u)",
+            ESP_LOGI(TAG, "DOWN (from MOVE) raw (%u,%u) -> display (%u,%u)",
                      (unsigned)raw_x, (unsigned)raw_y,
                      (unsigned)x, (unsigned)y);
             publish_edge(x, y, HIL_TOUCH_EVENT_DOWN);

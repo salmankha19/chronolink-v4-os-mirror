@@ -423,7 +423,8 @@ in [hardware.md](hardware.md) §2.3, "OPEN, design", decided in the same PR):**
    `s_started`-guarded `start()` functions, 16 slots). So no runtime path was
    invented. What changed: `EVENT_BUS_MAX_SUBSCRIBERS` moved to `event_bus.h`
    beside a new `EVENT_BUS_BOOT_SUBSCRIPTIONS` (10 then; 11 since Phase 2b added
-   `ui_lvgl`'s rule, capacity still 16) and a `_Static_assert`
+   `ui_lvgl`'s rule, 12 since the touch menu added `ui_lvgl`'s second one,
+   capacity still 16) and a `_Static_assert`
    making capacity == budget + headroom, plus the documented failure semantics
    and the essential / non-essential service split. Detail in `docs/STATUS.md`,
    "Event-bus subscribe failure policy".

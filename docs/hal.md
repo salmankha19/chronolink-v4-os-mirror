@@ -366,7 +366,7 @@ two GPIOs of its own.
 | Interrupt | `PDL_PIN_TOUCH_INT` = GPIO5, input, active low, open drain. Internal pull-up enabled after the reset pulse |
 | Report | 0x02 `TD_STATUS` (count, low nibble), 0x03 `TOUCH1_XH` (event [7:6], X[11:8]), 0x04 X[7:0], 0x05 `TOUCH1_YH` (touch ID [7:4], Y[11:8]), 0x06 Y[7:0] |
 | Presence | 0xA8 vendor ID, 0xA3 chip ID; up to 3 probes 50 ms apart. Presence is the I2C **ACK**, never the value |
-| Clamp | X <= `HAL_TOUCH_MAX_X` (479), Y <= `HAL_TOUCH_MAX_Y` (319) |
+| Clamp | X <= `HAL_TOUCH_MAX_X` (**319**), Y <= `HAL_TOUCH_MAX_Y` (**479**) -- the panel's own 320x480 portrait frame, measured 2026-12-26 (`docs/hardware.md` 5.1). A **clipped press** logs one `W` per press: `press (raw_x,raw_y) clamped to (x,y) by the 320x480 panel frame: edge noise, or this panel reports another frame` |
 | Locking | only the I2C bus mutex (200 ms take). No GPIO interrupt is installed |
 
 - Every byte goes through `hal_i2c.h` (`HAL_I2C_Read`). The file includes no
@@ -385,6 +385,25 @@ two GPIOs of its own.
   `HAL_TOUCH_UP`: the controller clears its touch count on the read after the
   finger leaves. A consumer that needs a release edge tracks `DOWN -> NONE`
   itself.
+- **A clipped press is logged, once per press.** The clamp is the only place a
+  reported coordinate is destroyed, and without a line for it a reported Y of
+  470 and a reported Y of 319 arrive upstairs as the same 319 -- which is what
+  the clamp line was added for while the panel frame was still an assumption
+  (`docs/hardware.md` §5.1 (a), answered 2026-12-26: the module reports the
+  panel's native 320x480, so the bounds are 319 / 479). A file-static
+  `s_clip_logged` gate fires the `W` on the first clipped sample of a press only
+  (a MOVE-only press included, since a consumer can miss the `DOWN`), is cleared
+  on every sample inside the frame and on `HAL_TOUCH_NONE` (a lift ends the
+  press), and is reset by `HAL_TOUCH_Deinit()`. Inside the pin guard, so a board
+  without touch pins carries no unused static. It is now a regression guard: a
+  line on a press in the middle of the glass means a different panel or bonding
+  in the build, not a mis-set rotation.
+- **The bounds are one fact in two files, and the build checks it.**
+  `HIL_TOUCH_MAX_X/Y` (touch_api.h) and `HAL_TOUCH_MAX_X/Y`
+  (hal_touch_ft6336u.h) are both 319 / 479, and `touch_api.c` `_Static_assert`s
+  the two pairs equal -- a consumer hit-tests against the HIL pair while the HAL
+  produces the coordinates, so a drift would put every touch target off by one
+  panel edge with nothing to show for it.
 - **`HAL_ERR_BUS` means contention, not absence.** `HAL_I2C_Read` returns it
   when the 200 ms bus-mutex take fails, on a bus shared with the RTC and three
   sensors. Callers must surface it (log it, skip the frame); spin-retrying a
@@ -402,13 +421,14 @@ two GPIOs of its own.
   `docs/STATUS.md`). `svc_touch` applies the orientation from `svc_config`
   (`touch_rotation` 0..3 quarter turns clockwise, then `touch_mirror_x` /
   `touch_mirror_y`, then a clamp), so the coordinates it publishes are already
-  display-space. The clamp bounds above are the 480x320 landscape frame; a module
-  that reports in 320x480 portrait instead needs them swapped -- and then
-  `touch_rotation` must be 0 or 2 if the published frame is to stay 320x480.
-  Unverified on hardware -- see `STATUS.md`. On the ES3C40P rig the panel's
-  display frame is now 480x320 too (board header
-  `PDL_DISPLAY_ORIENTATION_LANDSCAPE`), so published frame and panel agree
-  there; V4 still publishes 480x320 over its 320x480 portrait panel.
+  display-space. The clamp bounds above are the **panel's** frame (320 x 480
+  portrait, measured), which is the input, not the output: with `PANEL_W/H`
+  now 320 x 480 the service publishes 320 x 480 at rotation 0/180 and 480 x 320
+  at 90/270. **On the ES3C40P rig the installed setting is `touch_rotation = 1`,
+  no mirror** -- `(479 - raw_y, raw_x)` for the 480x320 its ST7796S is driven in
+  (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`), see `docs/hardware.md` 5.1 for the
+  measurement. V4 keeps the panel's portrait axes and therefore wants rotation
+  0 (identity).
 
 ### Backlight PWM (GPIO8)
 
@@ -515,7 +535,7 @@ registered.
 | Sensors | `hal_sensors.h` | Registry of up to 4 drivers; legacy aggregate read plus read-by-name and read-all |
 | Audio | `hal_audio.h` (`hal_audio_i2s.h` internal) | MAX98357A over I2S, 44.1 kHz mono 16-bit, blocking play. The I2S channel itself — 1024-sample chunks (`HAL_AUDIO_CHUNK_SAMPLES`), 1000 ms per-chunk write timeout (`HAL_AUDIO_WRITE_TIMEOUT_MS`), the cooperative stop flag and the disable-before-delete teardown — is the board-agnostic `hal_audio_i2s.h` (`src/hal_audio_i2s.c`): it includes no board header and takes the three pins plus the rate from `hal_audio_i2s_cfg_t`, so a new amplifier driver reuses it as-is (see "Audio I2S plumbing" above). The MAX98357A file keeps the SD_MODE gate, the volume ceiling, the legal rate and the bring-up/teardown order. Blocking play; `HAL_Audio_Stop()` requests a cooperative stop from another task (worst-case latency ~23 ms). `HAL_Audio_AmpSetEnabled(bool)` drives SD_MODE (GPIO2): enable waits the 10 ms tON guard, disable returns the amp to 0.6 uA shutdown; `HAL_Audio_Init()`/`Deinit()` keep the amp consistent with the channel. `HAL_Audio_OutputStart()` / `HAL_Audio_OutputStop()` own the per-playback ORDER (amplifier enable, blocking through the tON guard, then I2S; amplifier into shutdown, then the clocks) and are what `svc_audio` calls through `audio_output_start()` / `audio_output_stop()`; which backend answers them is the board header's `PDL_AUDIO_BACKEND_*` (see "Audio backend selection" above): V4 links the MAX98357A driver, the ES3C40P rig links the ES8311 codec driver (`hal_audio_es8311.c`, since 2026-12-24). Software volume, not a gain control: `HAL_Audio_SetVolume(0..100)` stores a Q15 multiplier below a per-board ceiling derived from `PDL_AUDIO_GAIN_DB` (12 dB strap -> 19074 / -4.7 dBFS, 15 dB -> 13503 / -7.7 dBFS; a strap with no row fails the build), `HAL_Audio_ApplyVolume()` scales a mono buffer **in place** as `((int32_t)s * q15 + 16384) >> 15` and is called by `HAL_Audio_Play()` on every buffer it writes (since 2026-12-24; it is not a vtable verb -- an ES8311 with a hardware volume register needs no per-frame step), and 100 % is the ceiling, never digital full scale (`HAL_Audio_Init()` re-arms the multiplier to the ceiling) -- see "Audio software volume (Q15 ceiling)" above |
 | Night lamp | `hal_ws2812b.h` | WS2812B strip on `PDL_PIN_WS2812B_DIN` (GPIO1 via R26 100 R). One RMT TX channel using the ESP-IDF v5+/v6 RMT API (`rmt_new_tx_channel` + `rmt_bytes_encoder` for T0H 400 / T0L 850 / T1H 800 / T1L 450 ns, MSB first, 20 MHz resolution, plus a `rmt_copy_encoder` latch symbol of 300 us low). `HAL_WS2812B_SetPixels()` sends raw GRB bytes (3 per LED) and blocks until the frame is out. Mutex-guarded. **Not** initialised by `HAL_Init()` |
-| Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO5). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319. Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
+| Touch | `hal_touch_ft6336u.h` | FT6336U on the shared I2C0 bus at 0x38, reset on `PDL_PIN_TOUCH_RST` (GPIO3) and interrupt on `PDL_PIN_TOUCH_INT` (GPIO5). Reset = 10 ms low + 300 ms settle; presence = I2C ACK on 0xA8/0xA3 with up to 3 probes 50 ms apart (the IDs are logged, never compared); one 5-byte burst from `TD_STATUS` 0x02 per sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 319x479 (the panel's own 320x480 frame). Every transfer goes through `HAL_I2C_Read`; the file has no `i2c_*` call and installs no GPIO ISR (polled from task context). **Not** initialised by `HAL_Init()` -- the ~310 ms reset belongs to the touch consumer |
 | Backlight | `hal_backlight.h` | LCD backlight PWM on `PDL_PIN_DISPLAY_BL` (GPIO8). LEDC **timer 0 / channel 0**, `LEDC_LOW_SPEED_MODE` (the only mode on the ESP32-S3), 5000 Hz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no output inversion, interrupt left disabled. `HAL_Backlight_SetBrightness(percent)` clamps 0..100 and maps to duty 0..1023 via `ledc_set_duty()` + `ledc_update_duty()`; `HAL_Backlight_Off()` is 0 %. Init is idempotent, leaves duty 0 (off) and takes GPIO8 over from the plain-high output `pdl_board_init()` left it at. **Not** initialised by `HAL_Init()`; no Deinit (single resource held for the uptime) |
 | Driver SDK | `chronolink_driver_sdk.h` | Register one custom display driver at runtime |
 

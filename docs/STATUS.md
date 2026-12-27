@@ -92,10 +92,13 @@ includes no `HAL_GFX` and no `display_manager` header. Transform, integer only:
 
 | Output frame | Size | `x'` | `y'` |
 |---|---|---|---|
-| rotation 0 | 480x320 | `x` | `y` |
-| rotation 1 (90 CW) | 320x480 | `319 - y` | `x` |
-| rotation 2 (180) | 480x320 | `479 - x` | `319 - y` |
-| rotation 3 (270 CW) | 320x480 | `y` | `479 - x` |
+| rotation 0 | 320x480 | `x` | `y` |
+| rotation 1 (90 CW) | 480x320 | `479 - y` | `x` |
+| rotation 2 (180) | 320x480 | `319 - x` | `479 - y` |
+| rotation 3 (270 CW) | 480x320 | `y` | `319 - x` |
+
+(the panel frame is 320x480 since 2026-12-26 -- `HIL_TOUCH_MAX_X/Y` = 319/479,
+measured; the rig's installed setting is **rotation 1, no mirror**)
 
 then `x' = W' - 1 - x'` if `touch_mirror_x`, `y' = H' - 1 - y'` if
 `touch_mirror_y` (where `W' x H'` is the output frame above), then clamp to
@@ -104,11 +107,11 @@ synthetic `UP` and the `MOVE`-changed test both work in the published frame
 rather than mixing raw and display values. The orientation is re-read once a
 second (`TOUCH_ORIENT_REFRESH_FRAMES`, i.e. 50 polls, so the config mutex is taken
 1x/s not 50x/s), which means a web write applies within ~1 s **without a
-reboot**, and every `DOWN` logs `raw (x,y) -> display (x,y)` at **debug** level
-(the persisted `sdkconfig.single_mcu` has `CONFIG_LOG_MAXIMUM_LEVEL=3`, i.e.
-INFO, so `ESP_LOGD` is compiled out today: raise `CONFIG_LOG_MAXIMUM_LEVEL` to
-DEBUG and rebuild for an on-glass session -- `esp_log_level_set()` alone cannot
-turn it back on). Web: `GET /api/config` returns
+reboot**, and every `DOWN` logs `raw (x,y) -> display (x,y)` at **info** level
+(one line per press, never per sample; it was `ESP_LOGD` until 2026-12-26, when
+the persisted `sdkconfig.single_mcu`'s `CONFIG_LOG_MAXIMUM_LEVEL=3` (INFO) was
+found to compile the line out of the shipped image -- reading four numbers on
+glass needed a sdkconfig edit and a full rebuild). Web: `GET /api/config` returns
 `touch_rotation`, `touch_mirror_x`, `touch_mirror_y`; `POST /api/config` accepts
 them through `svc_config_set_touch_rotation/_mirror_x/_mirror_y` (the rotation
 through the existing `APPLY_NUM` range check, the mirrors as JSON bools). No
@@ -120,7 +123,10 @@ filled by `loadConfig()` and posted by the one `saveConfig()` payload. Build:
 `svc_touch` now
 `REQUIRES svc_config` (same layer, downward only — `svc_config` requires neither
 `svc_touch` nor the event bus, so there is no cycle). **Hardware verification
-pending:** which `touch_rotation` / mirror combination the fitted module needs.
+(2026-12-26):** the fitted module needs **rotation 1, no mirror** on the
+ES3C40P rig — the panel's own frame is 320x480 portrait and the display is
+driven 480x320 (`docs/hardware.md` 5.1); the post-swap tap check and the edge
+table are still open on glass.
 
 **LCD backlight AUTO mode (2026-12-01).** `auto_brightness` stopped being a
 stored-only key: it now switches `svc_backlight` into room-light mode, and the
@@ -462,14 +468,15 @@ is hardware verification only — see "Open verification" in that ledger.
   mutex; initialised on first use, not by `HAL_Init()`), FT6336U capacitive
   touch (`hal_touch_ft6336u.c`: I2C0 at 0x38, RST GPIO3 with a 10 ms low /
   300 ms settle reset, INT GPIO5, one 5-byte burst from `TD_STATUS` 0x02 per
-  sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 479x319,
+  sample, event from `TOUCH1_XH`[7:6], coordinates clamped to 319x479 -- the
+  panel's own 320x480 portrait frame, **measured on the rig 2026-12-26** -- with
+  one `W` log per clipped press (the clamp used to destroy the evidence of a
+  wrong frame silently),
   ACK-based presence probe on 0xA8/0xA3 with 3 attempts, every transfer
   through `HAL_I2C_Read`, polled -- no GPIO ISR because the bus mutex cannot
   be taken from an ISR; initialised on first use, not by `HAL_Init()`, whose
   boot path must not absorb the ~310 ms reset; **hardware verification
-  pending:** the coordinate frame -- 480x320 landscape vs 320x480 portrait,
-  which decides whether `HAL_TOUCH_MAX_X/Y` must be swapped -- and whether the
-  module fits its own pull-up on INT), LCD backlight PWM
+  pending:** whether the module fits its own pull-up on INT), LCD backlight PWM
   (`hal_backlight.c`: LEDC channel 0 / timer 0 in `LEDC_LOW_SPEED_MODE` -- the
   only mode the ESP32-S3 has -- 5 kHz, `LEDC_TIMER_10_BIT`, `LEDC_AUTO_CLK`, no
   output inversion, interrupt left at `LEDC_INTR_DISABLE` because IDF 6
@@ -517,18 +524,20 @@ is hardware verification only — see "Open verification" in that ledger.
   forwards matching events non-blocking, up to
   `EVENT_BUS_MAX_SUBSCRIBERS` (**16** since 2026-11-29; it was 8, and the
   tree already registered 9 rules, so one was being rejected with "table
-  full" at boot). The eleven rules registered today: `ui_producer`
+  full" at boot). The twelve rules registered today: `ui_producer`
   (`EVENT_TOUCH_INPUT`), `svc_time` 2, `svc_prayer_engine_service` 2,
-  `svc_led` 2, `svc_audio` 1, `svc_scheduler` 2, `ui_lvgl` 1
-  (`EVENT_PRAYER_TIMES_UPDATED`, rig only, Phase 2b). `svc_time` was the first
+  `svc_led` 2, `svc_audio` 1, `svc_scheduler` 2, `ui_lvgl` 2
+  (`EVENT_PRAYER_TIMES_UPDATED`, rig only, Phase 2b; `EVENT_TOUCH_INPUT`, rig
+  only, the touch menu, 2026-12-26). `svc_time` was the first
   subscriber (PR 5b-2): it registers for `EVENT_NETWORK_CONNECTED`.
   **Failure policy (2026-12-07, B3):** `false` has exactly two causes — NULL
   queue, or table full — and neither is reachable at boot: every call site
   passes a queue it created a few statements earlier (and returned an error if
-  that create failed), and all eleven rules are registered once from a
+  that create failed), and all twelve rules are registered once from a
   `s_started`-guarded `start()` into a table that never grows. `event_bus.h`
-  now holds the rule list as `EVENT_BUS_BOOT_SUBSCRIPTIONS` (**11**, raised
-  from 10 by Phase 2b with `EVENT_BUS_BOOT_HEADROOM` 6 -> 5, capacity unchanged
+  now holds the rule list as `EVENT_BUS_BOOT_SUBSCRIPTIONS` (**12**, raised
+  from 10 by Phase 2b with `EVENT_BUS_BOOT_HEADROOM` 6 -> 5, then to 12 with
+  headroom 4 for the touch menu, capacity unchanged
   at 16) with a `_Static_assert` tying `EVENT_BUS_MAX_SUBSCRIBERS` to budget +
   headroom, so a trimmed capacity — or a budget raised without raising capacity
   — breaks the build instead of deafening one service at boot. No caller
@@ -1652,7 +1661,8 @@ is that none of them escalates.
   runtime registration anywhere in the tree -- all eleven rules are registered once
   each, from `start()` functions that are themselves idempotent, called from
   `app_main()` (UI producer, `svc_time`, prayer engine, LED, audio, scheduler;
-  and `ui_lvgl`, rig only, Phase 2b), into 16 slots. Every one of those call
+  and `ui_lvgl`, rig only, Phase 2b; **12 since the touch menu** added
+  `ui_lvgl`'s `EVENT_TOUCH_INPUT`, 2026-12-26), into 16 slots. Every one of those call
   sites passes a queue it created a few statements earlier and would have
   returned an error for.
 - **Therefore the escape hatch, not a new runtime path:** the honest outcome is
@@ -1663,8 +1673,10 @@ is that none of them escalates.
 - **The guard:** `EVENT_BUS_MAX_SUBSCRIBERS` moved from `event_bus.c` into
   `event_bus.h`, next to a new `EVENT_BUS_BOOT_SUBSCRIPTIONS` (**10** in
   2026-12-07; **11** since Phase 2b, which added `ui_lvgl`'s one rule and took
-  the headroom from 6 to 5) and `EVENT_BUS_BOOT_HEADROOM` (**6** in 2026-12-07;
-  **5** since Phase 2b), with
+  the headroom from 6 to 5; **12** since the touch menu added `ui_lvgl`'s
+  second rule, 2026-12-26, headroom 5 -> 4) and
+  `EVENT_BUS_BOOT_HEADROOM` (**6** in 2026-12-07;
+  **5** since Phase 2b; **4** since the touch menu), with
   `_Static_assert(EVENT_BUS_MAX_SUBSCRIBERS == budget + headroom)`. Trimming the
   table, or raising the budget without the capacity, now fails the build.
 - **Documentation instead of escalation:** `event_bus.h` now carries the rule
@@ -2690,7 +2702,10 @@ re-resolve the frame.
 Touch unchanged: `HIL_TOUCH_MAX_X/Y` 479/319 and `svc_touch`'s `PANEL_W/H`
 480/320 were already 480x320, so on the rig the published touch frame and the
 panel now agree; whether the module needs a `touch_rotation`/mirror is the
-separate rig tap test (coordinates still unverified).
+separate rig tap test (coordinates still unverified). *(Superseded 2026-12-26:
+the bonded FT6336U reports the panel's own 320x480, so the pair is 319/479 and
+the rig needs `touch_rotation` 1 -- see "Touch frame measured + clamp swapped"
+below.)*
 
 Docs in the same change: `bringup.md` (Stage 1 item 5, probe-report fields,
 decision-table rows, new "ES3C40P orientation: landscape display frame" section
@@ -5184,6 +5199,364 @@ two serial-console commands; no new device feature surface.
   in NVS / the web UI's Setup Authentication field; a `POST /api/reboot` with
   that token as `X-Chronolink-Auth: Bearer <token>` answers 200.
 
+### Touch menu overlay + Device Info screen (LVGL) (2026-12-26, branch `feat/touch-menu-device-info`)
+
+**What it is.** The rig's clock face now has an on-device settings sheet: a
+**long-press (>= 500 ms)** anywhere on the face, or a **tap in the top-right
+50 x 50 px corner**, opens a semi-transparent overlay over the face with the
+controls a user needs without a browser or a serial cable -- backlight,
+adhan volume, adhan mode, night lamp, Test adhan, Device info, Close -- and the Device Info
+page shows the IP, the firmware version, the API token as text and a QR that
+encodes `CHRONOLINK_TOKEN:<token>`. The overlay closes on Close, on the Close
+button of either page, or after **10 s with no touch** (auto-dismiss).
+
+- **Files:**
+  - `components/ui_lvgl/include/ui_menu.h` + `src/ui_menu.c` (new, the whole
+    body under the board guard, so V4 compiles an empty TU): the overlay, its
+    two pages, the gesture detector and the actions. Public surface:
+    `ui_menu_init()`, `ui_menu_on_touch()`, `ui_menu_poll()`,
+    `ui_menu_is_open()`, `ui_menu_close()` -- all on the LVGL task, enforced at
+    run time by an owner-task handle (one warning per boot) the way
+    `ui_prayer_face.c` does.
+  - `components/ui_lvgl/src/lvgl_port.c`: the `EVENT_TOUCH_INPUT` subscription
+    (`s_touch_q`, depth 8, in `lvgl_port_start()` after the prayer queue), the
+    drain (`lvgl_feed_touch()`, new "Touch feed" section) called once per
+    10 ms iteration, `ui_menu_init()` in `lvgl_task`, and the setup-screen
+    hand-over (the menu is closed on the tick `lvgl_feed_setup()` returns true
+    and touch is discarded while the setup screen owns the panel).
+  - `components/ui_lvgl/CMakeLists.txt`: `src/ui_menu.c` added to `SRCS`;
+    `svc_touch`, `svc_backlight`, `svc_audio`, `svc_http` and `esp_app_format`
+    added to `REQUIRES` (comment in the file). Root `CMakeLists.txt` mtime
+    bumped -- an `SRCS`/`REQUIRES` change needs the CMake reconfigure
+    (`.clinerules` "Build gotchas").
+  - `components/event_bus/include/event_bus.h`: **the twelfth boot rule**
+    (`ui_lvgl` `EVENT_TOUCH_INPUT`) is listed, and
+    `EVENT_BUS_BOOT_SUBSCRIPTIONS` 11 -> **12** with
+    `EVENT_BUS_BOOT_HEADROOM` 5 -> **4** (capacity 16 unchanged, the equality
+    `_Static_assert` still holds).
+- **Why an overlay on `lv_layer_top()` and not a screen.** `lv_scr_load()`
+  would replace the display's active screen, and the face's screen is what
+  `lvgl_setup_teardown()` loads back; the top layer also needs no cooperation
+  from `ui_prayer_face.c` (the face's screen, widget tree and layout constants
+  are untouched, and its feeds keep running behind the sheet -- the clock ticks
+  through the 94 % navy, 240/255). The top layer sits above every screen, so the
+  port's setup-screen edge closes the menu instead of letting it cover the
+  setup QR.
+- **Touch model: raw events, no LVGL input device** (the shape `ui_producer.c`
+  uses for its control page). `svc_touch` publishes display-space coordinates
+  (rotation/mirroring applied) on `EVENT_TOUCH_INPUT`; the port drains the
+  8-deep queue every 10 ms and hands each 6-byte payload to
+  `ui_menu_on_touch()`. The gesture is decided while the menu is closed and an
+  action runs on **DOWN** while it is open -- which is what makes a long-press
+  that opened the menu unable to click the button under the finger when it
+  lifts. A MOVE of more than 24 px cancels the press; a press that hit a button
+  is marked spent before the action runs, so holding Close cannot re-open the
+  sheet. `ui_menu_poll()` fires the 500 ms long-press while the finger is
+  still down and the 10 s auto-dismiss; any touch event restarts the 10 s.
+- **Geometry: one source of truth per control.** `menu_close_rect()`,
+  `menu_step_rect()`, `menu_wide_rect()`, `menu_hijri_rect()`,
+  `menu_hijri_value_rect()`, `menu_info_back_rect()` and
+  `menu_qr_box_rect()` return the same `ui_menu_rect_t` that positions the
+  widget and that the hit test (`s_rect[]`, half-open edges) reads, the shape
+  `ui_producer.c`'s `control_layout()` uses. The two right-hand corners and the
+  close button derive their x from `lv_disp_get_hor_res()`; the y column is
+  fixed and `_Static_assert`-gated inside the 480 x 320 frame. The sheet is
+  **seven rows at 32 px with 4 px of air** since the Hijri row was added
+  (2026-12-26): `UI_MENU_ROW_COUNT 7`, `UI_MENU_ROW_STEP 36`, last row
+  `UI_MENU_ROW_HIJRI 6`, so `44 + 6 x 36 + 32 = 292` clears the status line,
+  which moved 272 -> `UI_MENU_STATUS_Y` **296** (ends 312, inside the 320 px
+  panel). The air is what bought the row; every touch target kept its 32 px
+  height. `_Static_assert`s gate the last-row index, the Hijri `+` button
+  ending inside the right margin (180 + 48 + 140 + 48 = 416 <= 464), the
+  status line inside the panel and the last row above it. It was six rows at
+  32 px / 6 px of air, and five at 36 / 8 before that. The root's background opacity is pinned as a number,
+  `UI_MENU_ROOT_OPA` = **240** = 94 % of LVGL's 0..255 scale (asserted into
+  `(LV_OPA_90, LV_OPA_COVER]`), and the `menu opened` line prints
+  `bg opa 240/255 (94%)` -- it was 204 (`LV_OPA_80`, 80 %) until the 2026-12-26
+  bench found the clock face still out-reading the rows; 240 leaves the face as
+  a faint background and is still below `LV_OPA_COVER`, so the sheet stays an
+  overlay rather than a screen.
+- **Hit test: strictly inside, nothing runs on the background.** `menu_hit_test()`
+  returns the first `s_rect[]` that *strictly* contains the point (half-open on
+  every edge, so a point on a right/bottom edge and the 4 px of air between two
+  rows belong to no button), never matches a control the current page did not
+  build (zero rect), and refuses any coordinate outside the display frame the
+  sheet was drawn in (`lv_disp_get_hor_res/ver_res`; a zero frame skips the
+  check). `UI_MENU_BTN_NONE` is the background: `menu_run_action()` is only
+  reached when the hit test returns a real button, so a tap on bare sheet, in a
+  gap or off-frame does nothing. Every press logs one line on the LVGL task --
+  `touch DOWN (400,300) -> background (btn -1, settings page)` /
+  `touch DOWN (300,130) -> adhan mode (btn 4, settings page)` -- which is what
+  separates a tap that missed from a coordinate that arrived in another frame
+  (answered 2026-12-26: the panel reports 320x480 portrait, the rig publishes
+  480x320 at `touch_rotation` 1, see "Touch frame measured" below).
+- **Main page, and what each control calls:** Backlight `-`/`+` 10 % per tap
+  (`svc_backlight_get_percent()` / `svc_backlight_set_percent()`; in AUTO mode
+  the setter stores the number without moving the pad, and the status line says
+  so); Adhan volume `-`/`+` 10 % (`svc_config_get()` -> `adhan_volume`,
+  `svc_config_set_adhan_volume()`); Adhan mode cycles **OFF -> FULL -> SHORT**
+  (`svc_config_set_adhan_mode()` -- a 3-state cycle, not a 2-state switch: the
+  enum has three values and hiding SHORT would make it unreachable from the
+  panel); **Night lamp** cycles **OFF -> MANUAL -> AUTO** (`led_mode`, the
+  WS2812B strip of `svc_led` -- *not* `night_lamp_enable`, the LCD night mode):
+  the row reads `svc_config_get()->led_mode` and writes through
+  `svc_led_set_mode()`, which persists via `svc_config_set_led_mode()` and
+  wakes `svc_led`'s task, so the strip follows in under a second rather than on
+  the 30 s tick (the web UI's `POST /api/config` and `ui_producer.c`'s control
+  page call the same setter, one key). The schema has no forced-on override,
+  so **MANUAL is the "on" state and the manual window lights the strip**
+  (`led_manual_on_min`..`led_manual_off_min`, default 20:00-07:00 local); the
+  status line prints that window with the state (`night lamp MANUAL: on
+  20:00-07:00`) and the row prints the enum's own words -- OFF / MANUAL / AUTO,
+  the vocabulary `svc_led.c`, `ui_producer.c`, the web UI and `GET /api/config`
+  already use; **Test adhan** (`svc_audio_play_asset("/storage/adhan.mp3")`, a
+  full manual playback -- `adhan_mode` OFF does not silence it, `svc_audio.h`);
+  **Device info**; **Close**. Every service return is checked and lands on the
+  status line with its code name as well as the log.
+- **Device Info page:** `IP: <addr>` from `svc_network_get_ip_str()` (NULL ->
+  `IP: not connected`, never `0.0.0.0`); `Firmware: <version>` and
+  `Build: <date> <time>` from `esp_app_get_description()` -- the running image's
+  own descriptor, i.e. what OTA and `esp_ota_get_partition_description()`
+  report (no second version constant); the 16-hex token from
+  `svc_http_get_api_token()` (the accessor the previous section added -- this
+  is the "future Device Info screen" it named) and a **QR encoding
+  `CHRONOLINK_TOKEN:<token>`**. A token error (server not up) draws
+  `unavailable (<code>)` and **no QR**: a QR of an empty or stale string would
+  scan as a credential that is not the token. The token lives only in label
+  text and the QR canvas, both children of the overlay, both freed with it.
+- **QR geometry:** payload 33 bytes (`CHRONOLINK_TOKEN:` + 16 hex) fits QR
+  version 3 at ECC M (42 bytes); 29 modules at 6 px = **174 px**, and
+  `lv_qrcode_update()` leaves no inner margin at that size (174 / 29 = 6
+  exactly), so the white card around it (12 px each side, 198 x 198) is the
+  quiet zone a scanner needs. `lv_qrcode_create()` / `lv_qrcode_update()` are
+  the same widget the OOBE setup screen uses; the canvas is an `INDEXED_1BIT`
+  buffer of `((174+7)>>3) * 174 + 8` = **3,836 B** of the 32 KB LVGL pool,
+  created only while the info page is up.
+- **Heap:** the overlay, its body, the page and the QR canvas exist only while
+  the menu is open; switching pages cleans the body first (the two pages never
+  share the heap) and Close/auto-dismiss is one `lv_obj_del()` of the overlay
+  root. Each open and close logs one `lvgl heap: free ...` line so the bench
+  can read the cost and its return against the face's build-time figure
+  (15,484 B free after the face, above).
+- **Not in scope:** no keyboard, no WiFi join, no reboot, no factory reset (the
+  web UI keeps those); the face code, the legacy `ui_producer` control page, the
+  HTTP portal and the audio/prayer/scheduler services are untouched; no new
+  Kconfig symbol (the fonts and `CONFIG_LV_USE_QRCODE` were already on, and
+  `ui_menu.c` `#error`-gates every symbol it names).
+- **Builds (2026-12-26, this tree, after the root `CMakeLists.txt` mtime bump):**
+  `pio run -e single_mcu_rig` **SUCCESS** -- RAM **97,420** / 327,680 B
+  (29.7 %), Flash **1,778,445** / 4,194,304 B (42.4 %); before this change
+  97,276 / 1,769,113, so **+144 B RAM / +9,332 B flash** (the menu code, its
+  page strings, and the archive reorder from five new `REQUIRES` entries).
+  `pio run -e single_mcu` **SUCCESS** -- RAM **61,420** /
+  327,680 B (18.7 %), Flash **1,352,573** / 4,194,304 B (32.2 %); before
+  61,408 / 1,353,509, so **+12 B RAM / -936 B flash** -- inside the V4 gate's
+  +/-2 KB / +/-64 B band (link order only). Rig `nm` carries `ui_menu_init`,
+  `ui_menu_on_touch`, `ui_menu_poll`, `ui_menu_is_open`, `ui_menu_close`,
+  `menu_open`, `menu_build_main`, `menu_build_info`, `menu_build_page`,
+  `menu_run_action`, `esp_app_get_description`, `svc_http_get_api_token`,
+  `svc_audio_play_asset`, `svc_backlight_set_percent`,
+  `svc_network_get_ip_str`. V4 `nm` is **EMPTY** for
+  `\blv_|dm_refuse|ui_prayer_face|ui_face_|ui_menu|svc_http_get_api_token` (the
+  gate holds, and this change adds `ui_menu` to the prefixes checked). No new
+  compiler warnings (only the pre-existing `ESP_IDF_VERSION` Kconfig warning).
+- **Host suite:** `make -C hal_audio_host_tests test` -> **PASSED (295 checks,
+  0 failures)** -- no host-testable code touched.
+- **Docs updated in the same change:** `docs/Architecture.md` (the `ui_lvgl`
+  component row, the dependency mermaid -- `svc_http` added as a service node
+  and `ui_lvgl`'s service edges -- and the "12 rules" paragraph),
+  `docs/bringup.md` (Stage 2, "Rig only -- the LVGL touch menu": the bench
+  steps and the log lines), `docs/DEFERRED_WORK.md` (the budget history),
+  `docs/STATUS.md` (this section, the event-bus rule tally above, the
+  `EVENT_BUS_BOOT_SUBSCRIPTIONS` history).
+- **PENDING (human, on hardware):** on the rig, long-press the face -> the
+  "Settings" sheet appears with `menu opened (long-press)` and the
+  `menu open: lvgl heap free ...` line; `+`/`-` move the backlight and the
+  volume and the status line names the new value; the mode button cycles
+  OFF -> FULL -> SHORT; Test adhan plays; Device info shows the IP, the
+  firmware string and the token, and a phone camera scans the QR as
+  `CHRONOLINK_TOKEN:<16 hex>` identical to the web UI's Setup Authentication
+  field; Close returns to the clock and `menu closed (close button)` prints the
+  same free figure as the face's build-time `lvgl heap:` line; leaving the sheet
+  untouched for 10 s logs `auto-dismiss: no touch for 10 s` + `menu closed
+  (auto-dismiss)`.
+
+**Night-lamp row (same branch, 2026-12-26).** The main page gained a sixth
+row -- **"Night lamp"**, the Adhan-mode row's twin (one wide cycler button,
+same rect function feeding the layout and the hit test): its label reads
+`Lamp: <MODE>` from `svc_config_get()->led_mode` when the page is built and
+after every action, and a tap cycles **OFF -> MANUAL -> AUTO -> OFF** through
+`svc_led_set_mode()` (persists via `svc_config_set_led_mode()`, then wakes
+`svc_led`'s task -- sub-second, not the 30 s tick). The three states are
+`svc_config_led_mode_t`: `OFF`=0, `MANUAL`=1 (the "on" state, lit inside
+`led_manual_on_min`..`led_manual_off_min`, default 20:00-07:00, lux ignored,
+no forced-on override in the schema), `AUTO`=2 (Maghrib -> sunrise AND lux
+hysteresis; on the rig `PDL_HAS_SENSOR_VEML7700` is 0, so AUTO holds the lamp
+dark -- `svc_led` never reads a missing sensor as darkness -- and **MANUAL is
+the state that lights the strip on the bench**). The label keeps the enum's
+words (MANUAL, not ON) because
+`svc_led.c`, `ui_producer.c`, the web UI and `GET /api/config` say the same;
+the status line adds the window for MANUAL. Rows went 36 px / 8 px air ->
+32 px / 6 px air to fit the sixth row (`44 + 5 x 38 + 32 = 266`, 6 px above the
+status line at 272); frame, Close button and the Device Info page unchanged.
+No new `REQUIRES` entry (`svc_led` was already listed for the port's indicator
+poll), no new config field, no new NVS key. Opacity: `UI_MENU_ROOT_OPA` is
+**240/255** since the 2026-12-26 fix below (it was 204); the `menu opened` line
+prints `bg opa 240/255 (94%), 6 rows`. **Builds and the rig bench for this row
+are pending** (human runs `pio run -e single_mcu_rig` / `-e single_mcu`,
+`make -C hal_audio_host_tests -B test` and the V4 `nm` gate; this change adds
+no host-testable code).
+
+**Menu opacity + strict hit test (same branch, 2026-12-26, second round).** Two
+bench findings, both in `ui_menu.c`, no API/config/NVS/`REQUIRES` change:
+
+1. **Overlay too transparent.** `UI_MENU_ROOT_OPA` 204 -> **240** (LVGL 0..255,
+   i.e. 94 %) because the clock face still read through the rows at 80 % and the
+   buttons did not stand out. Still below `LV_OPA_COVER`, so it stays an overlay
+   (the clock keeps ticking visibly behind the sheet). The assertion moved from
+   `== LV_OPA_80` to `> LV_OPA_90 && <= LV_OPA_COVER`, the `menu opened` line now
+   prints `bg opa 240/255 (94%)`, and `ui_menu.h` / the "Geometry" bullet above
+   were corrected with it.
+2. **Ghost touches on the background.** `menu_hit_test()` now states and enforces
+   three rules that were previously implicit: half-open rects (already the case
+   -- so no overlap or oversize rect existed to fix), zero rects for controls the
+   page did not build, and **a coordinate outside the display frame is never a
+   hit**. Only a real button reaches `menu_run_action()`; a miss is the
+   background and runs nothing (no close-on-background: with the touch frame
+   still unverified, a stray sample would dismiss the sheet silently).
+   Every press now logs one line on the LVGL task --
+   `touch DOWN (x,y) -> <name> (btn N, settings page)` where `<name>` is
+   `background`, `backlight -`, `backlight +`, `adhan volume -`,
+   `adhan volume +`, `adhan mode`, `night lamp`, `test adhan`, `device info`,
+   `close` or `back` (and the page word is `device info` on the second page) --
+   so the bench can tell "the tap missed" from "the coordinate
+   arrived in another frame". The log is the diagnostic for the leading
+   hypothesis (control-frame mismatch): the rig's panel is scanned portrait and
+   the display frame is landscape via MADCTL `MV`, while the HIL clamps the
+   FT6336U to 479x319 (`HAL_TOUCH_MAX_X/Y`); an axis-transposed touch frame
+   would map a tap on a left-column label onto a `-` rect, which is exactly the
+   reported symptom. That is a HIL/config question (`HAL_TOUCH_MAX_X/Y` +
+   `touch_rotation`), out of scope for this UI fix and left for the bench data.
+   **Builds and the rig bench pending** (human runs `pio run -e single_mcu_rig`,
+   `pio run -e single_mcu`, `make -C hal_audio_host_tests -B test` and the V4
+   `nm` gate). *(Answered the next session -- see "Touch frame measured + clamp
+   swapped" below.)*
+
+**Menu Hijri row + touch log level (2026-12-26, third round).** Bench finding:
+the menu had no way to correct the Hijri date on the panel, and the touch
+diagnostic was invisible.
+
+1. **Seventh row: Hijri date.** One row `[ - ] [ date ] [ + ]` at
+   `UI_MENU_ROW_HIJRI` (6, asserted last), label `Hijri date` in the left
+   column, value at `UI_MENU_HIJRI_VALUE_W` (= the wide-button 140 px, the row
+   that has to hold `15 Dhul Hijjah 1448`, 19 chars, so M14 with
+   `LV_LABEL_LONG_CLIP` rather than wrap). `UI_MENU_ROW_STEP` 38 -> 36 and
+   `UI_MENU_STATUS_Y` 272 -> 296 bought the row without shrinking any touch
+   target; the 4 px of air between rows is the whole price (it was 6). Buttons
+   `UI_MENU_BTN_HIJRI_DOWN` / `_UP` -> `menu_act_hijri(+-1)`: reads
+   `svc_config_get()`, clamps with `SVC_CONFIG_HIJRI_OFFSET_MIN/MAX` (the two
+   macros the setter and `POST /api/config` share), calls
+   `svc_config_set_hijri_offset()`, refreshes the row and puts the resulting
+   date on the status line (`Hijri 16 Dhul Hijjah 1448 (offset +1)`); a tap at
+   the limit says `Hijri offset is already at its limit` and logs nothing. The
+   row's text (`menu_hijri_text()`) is built exactly as the face's line is --
+   `svc_time_get_snapshot()` `valid && !rtc_untrusted` gate, then
+   `svc_config_get_hijri_date()` on the LOCAL date, no offset arithmetic of its
+   own (the offset is applied once, inside the converter). `--` while the clock
+   is untrusted. The face's own Hijri line follows on `lvgl_port.c`'s 10 s
+   `lvgl_feed_hijri()` poll. `svc_time.h` added to the includes (no new
+   `REQUIRES`: the component was already listed).
+2. **Touch DOWN log is now INFO.** `svc_touch.c` logged its `DOWN raw (x,y) ->
+   display (x,y)` pair at `ESP_LOGD`, and the persisted
+   `sdkconfig.single_mcu`'s `CONFIG_LOG_MAXIMUM_LEVEL=3` compiles that out of
+   the image -- so the one line the bench needed to compare a tap with the
+   `ui_menu` hit-test line could never appear without a sdkconfig edit and a
+   full rebuild (`esp_log_level_set()` cannot restore it). It is `ESP_LOGI` now,
+   still one line per press (never per sample; MOVE and the synthetic UP stay
+   silent), so a stock build prints both halves of the comparison. Docs updated
+   with it: `bringup.md` §0.3 and the Touch stage step 2 (which no longer ask
+   for LOG level 4), and the touch paragraph above.
+3. **Touch misalignment is NOT fixed by this change.** Bench report: only some
+   buttons fire, and the `-`/`+` controls act at the wrong place. The hit-test
+   rects are shared with the widgets (one rect function per control), and the
+   half-open hit test with the 4 px of air cannot turn a tap on the middle of a
+   button into a neighbouring one -- so the fault is upstream of `ui_menu.c`,
+   in the coordinate frame: `touch_rotation` / `touch_mirror_x` /
+   `touch_mirror_y` (`POST /api/config`), or the HIL's `HAL_TOUCH_MAX_X/Y`
+   = 479 x 319 clamp against a panel that is scanned in the other orientation.
+   The instrument is now on by default: read `svc_touch: DOWN raw (x,y) ->
+   display (x,y)` against `ui_menu: touch DOWN (x,y) -> <name>` for the same
+   finger position, then sweep the 16 rotation x mirror combinations in
+   `docs/bringup.md` Stage 2 and record the winner in `hardware.md` §5. **Open
+   — needs the bench.**
+4. **The clamp now reports what it destroys.** `HAL_TOUCH_Read()` clamped to
+   479 x 319 and said nothing, so a reported y of 470 and a reported y of 319
+   arrived upstairs as the same 319 -- the one measurement that settles
+   `hardware.md` §5.1 (a) (does the bonded FT6336U report the panel's native
+   320x480 or the landscape 480x320?) was not obtainable from the log. One `W`
+   line per press now: `press (raw_x,raw_y) clamped to (x,y) by the 480x320
+   frame: edge noise, or the panel reports another frame`, gated by a
+   `s_clip_logged` flag so it fires on the first clipped
+   sample of a press only (a MOVE-only press included, since `svc_touch` handles
+   one whose DOWN was missed) and cleared on `NONE`/deinit. A press inside the
+   frame logs nothing. **A line on a mid-glass tap means the frame is wrong, and
+   the fix is `HAL_TOUCH_MAX_X/Y` *and* `HIL_TOUCH_MAX_X/Y` -> 319/479** (they must stay
+   equal, `touch_api.h`), which turns `svc_touch`'s derived frame into
+   rot 0/2 -> 320x480 and rot 1/3 -> 480x320 -- no new transform code, because
+   `PANEL_W/H` already derive from `HIL_TOUCH_MAX_*`. Not changed here: the swap
+   moves a real value that only the bench can confirm, and the default
+   `touch_rotation` (0) would then have to become 1 or 3 for the landscape rig.
+5. **Builds and the rig bench pending** (human runs `pio run -e single_mcu_rig`,
+   `pio run -e single_mcu`, `make -C hal_audio_host_tests -B test` and the V4
+   `nm` gate; this change adds no host-testable code).
+
+**Touch frame measured + clamp swapped (2026-12-26, fourth round).** One bench
+session settled `docs/hardware.md` §5.1 (a) and (b) and explained the menu taps
+that logged `-> background`.
+
+1. **The FT6336U reports the panel's native 320x480 portrait frame.** With the
+   menu open, four taps on the right-hand `[+]` buttons (row 0 Backlight, row 1
+   Adhan volume; hit rect x 308..356) logged
+   `svc_touch: DOWN raw (53,135)`, `(56,150)`, `(99,144)`, `(98,140)` and
+   `ui_menu: touch DOWN (53,135) -> background (btn -1, settings page)` for all
+   four. Read through a quarter turn -- `(479 - raw_y, raw_x)` -- they land on
+   (344,53) (329,56) (335,99) (339,98): row 0 (y 44..76), row 1 (y 80..112),
+   inside the `[+]` column, in the order the operator tapped them. No other
+   mapping puts four independent taps inside one 48 px-wide button. The old
+   clamp (479/319) **never fired** in the session -- every raw coordinate was
+   inside it -- so the `W` line could not have answered the question; the
+   `DOWN raw -> display` pair (raised to INFO one round earlier) did.
+2. **Clamp swapped to 319/479.** `HAL_TOUCH_MAX_X/Y` and `HIL_TOUCH_MAX_X/Y`
+   are the panel's own frame now, and `touch_api.c` `_Static_assert`s that the
+   two pairs are equal (both headers said "must stay equal"; nothing checked
+   it). `svc_touch`'s `PANEL_W/H` derive from the HIL pair, so its frame table
+   becomes rot 0/2 -> 320x480 and rot 1/3 -> 480x320 with **no transform code
+   touched**: the rig wants **rotation 1, no mirror** -- `(479 - raw_y, raw_x)`
+   -- and V4, whose display keeps the panel's portrait axes, keeps rot 0. The
+   clamp `W` line stays, reworded to `... by the 320x480 panel frame: edge noise,
+   or this panel reports another frame`, and is now a regression guard: a line on
+   a mid-glass press means a different panel or bonding, not a mis-set rotation.
+3. **The factory default stays rotation 0** (identity). Identity is the
+   documented design (`svc_config.c`: nothing is silently rotated before an
+   installer has tuned it on glass), and the frame is a panel fact rather than a
+   rotation, so a fresh rig board needs `touch_rotation` 1 set once -- portal
+   Touch Panel card or `POST /api/config` -- which persists in NVS.
+   **Open question:** if a factory-fresh rig must work out of the box, the
+   default has to become board-derived (`PDL_DISPLAY_ORIENTATION_LANDSCAPE`) or
+   the rig's NVS has to be seeded; that is a config-ownership decision and is not
+   taken here.
+4. **Still open on the bench:** the Hijri row (date vs face, ± steps and the ±3
+   clamp, persistence, status-line and log agreement) and a corner-tap open
+   (`ui_menu` wants x >= 430; the session's one corner tap was raw (0,51) ->
+   (428,0), 2 px short, so it is consistent with the mapping but is not proof).
+5. **Builds pending** (human runs `pio run -e single_mcu_rig`, `pio run -e
+   single_mcu`, `make -C hal_audio_host_tests -B test`, V4 `nm` gate). No
+   `platformio.ini`, `sdkconfig.defaults` or component `CMakeLists.txt` change,
+   so no CMake reconfigure: the HAL touch TU, the HIL adapter and `svc_touch`
+   recompile. Docs in the same change: `hardware.md` §5.1 (the measurement,
+   (a) and (b) closed), `hal.md`, `hil.md`, `bringup.md` Stage 2, and the touch
+   sections of this file.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
@@ -5499,7 +5872,7 @@ escape hatch: `docs/boot.md`.
 
 ---
 
-## `svc_touch` (implemented, hardware verification pending)
+## `svc_touch` (implemented; orientation measured on the rig, edge table pending)
 
 Code: `components/svc_touch` (public header `svc_touch.h`, source
 `svc_touch.c`); event id `EVENT_TOUCH_INPUT = 7` in `event_bus.h`, payload
@@ -5548,7 +5921,7 @@ Known limitations (design decisions, not bugs):
 - **Coordinates are display-space, not raw panel coordinates.** Each sample is
   rotated by `touch_rotation` (0..3 quarter turns clockwise), mirrored by
   `touch_mirror_x` / `touch_mirror_y` in the rotated frame, then clamped to the
-  output frame; the published frame is 480x320 at rotation 0/180 and 320x480 at
+  output frame; the published frame is 320x480 at rotation 0/180 and 480x320 at
   90/270, derived from `HIL_TOUCH_MAX_X/Y` only (no `HAL_GFX`, no
   `display_manager`). Defaults (rotation 0, no mirror) are the identity mapping.
   The values live in `svc_config`, so they persist in NVS, are on `GET`/`POST
@@ -5556,10 +5929,11 @@ Known limitations (design decisions, not bugs):
   front-end only), and are re-read once a second -- a write applies within ~1 s
   with no reboot. Because the rotation decides the frame size, changing it while a
   finger is down can move that press's `UP` into the new frame: harmless for a
-  tap, worth knowing for a drag. Which combination the fitted module needs is
-  **still unverified** -- a one-session on-glass measurement with the `DOWN`
-  debug log, not an inference (and the panel's own frame is likewise unverified
-  on hardware, 480x320 landscape vs 320x480 portrait, see `docs/hal.md`).
+  tap, worth knowing for a drag. **The fitted module is measured** (2026-12-26,
+  `docs/hardware.md` 5.1): the panel's own frame is 320x480 portrait
+  (`HIL_TOUCH_MAX_X/Y` = 319/479) and the ES3C40P rig's installed combination is
+  **rotation 1, no mirror** -- `(479 - raw_y, raw_x)` into the 480x320 display
+  frame. V4, whose display keeps the panel's portrait axes, wants rotation 0.
 - **No gestures.** Tap / click / long-press classification is consumer-side;
   the service publishes edges only.
 - **Publish policy.** `event_bus_publish()` never blocks: on a full 32-slot
@@ -5604,12 +5978,12 @@ this, and is it proven?"
 | 2 | `chronolink_hal` — SHT4x / BME280 / VEML7700 | yes | probe unverified on the final board; lux scale may be ~16x low (known issue 1). `sensor_get_light()` is read by `svc_led` in AUTO (1 Hz, window only) and by `svc_backlight` in AUTO (0.2 Hz) |
 | 2 | `chronolink_hal` — audio MAX98357A | yes | verified — adhan playback, amp shutdown between adhans |
 | 2 | `chronolink_hal` — WS2812B (RMT) | yes | **pending** — `VIH` level shift (`hardware.md` §4) |
-| 2 | `chronolink_hal` — touch FT6336U | yes | **pending** — coordinate frame, real `UP`, `MOVE` rate |
+| 2 | `chronolink_hal` — touch FT6336U | yes | **partly** — coordinate frame measured 2026-12-26 (panel's own 320x480 portrait, clamp 319/479, `docs/hardware.md` 5.1); pending: real `UP`, `MOVE` rate, INT pull-up |
 | 2 | `chronolink_hal` — backlight LEDC | yes | **pending** — PWM path is now driven by `svc_backlight` at boot and from `POST /api/config`; 5 kHz whine and the curve below 10 % unverified (`bringup.md` Stage 1 item 7) |
 | 2 | `chronolink_driver_sdk` | yes | one custom display driver; private HAL headers (known deviation) |
 | 3 | `hil` | yes | thin adapters over the HAL; inherits every row above |
 | 4 | `core_os` | yes | verified — `state_manager` queue, `core0/core1` tasks, event-driven frame pump (blocking receive, 1 s bounded wake). `core_os_init()` / `core_os_start()` return `esp_err_t`: queue failure `ESP_ERR_NO_MEM` (fatal, pre-bus), heartbeat timer create/start degraded to `ESP_LOGW` + `ESP_OK`, task-create failure `ESP_FAIL` with the task named. All four tasks subscribe themselves to the IDF task watchdog from inside their loops and `core_os_start()` ends by reconfiguring it (5 s, `trigger_panic = true`, fed only at each task's work-completion point, both dispatchers bounded at 1 s) — **arming and the trip itself are unverified on hardware** (bench item; see "Task watchdog on the kernel tasks"). Called by `boot_manager` only |
-| 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 11 rules live since Phase 2b, see the event-bus bullet above), evict-oldest on full. `event_bus_subscribe()` fails only on a NULL queue or a full table, both boot-time impossibilities asserted in `event_bus.h` (budget 11 + 5 headroom, `_Static_assert`); no caller escalates a `false` — see "Event-bus subscribe failure policy" |
+| 4 | `event_bus` | yes | verified — dispatch task, **16** subscriber slots (was 8; 12 rules live since the touch menu added `ui_lvgl`'s `EVENT_TOUCH_INPUT` on 2026-12-26, 11 since Phase 2b, see the event-bus bullet above), evict-oldest on full. `event_bus_subscribe()` fails only on a NULL queue or a full table, both boot-time impossibilities asserted in `event_bus.h` (budget 12 + 4 headroom, `_Static_assert`); no caller escalates a `false` — see "Event-bus subscribe failure policy" |
 | 5 | `svc_network` | yes | verified — STA, setup AP, recovery AP, cooldowns. OOBE captive DNS hijack (`captive_dns.c`, AP mode only): built, **pending** on hardware |
 | 5 | `svc_time` | yes | verified — RTC + NTP + POSIX TZ + 1 Hz tick + date-change event |
 | 5 | `svc_config` | yes | verified — NVS schema, city presets, `led_*` night-lamp keys (incl. `led_palette[4]`, `led_cycle_period_s`), `touch_rotation` / `touch_mirror_x` / `touch_mirror_y` |
@@ -5619,14 +5993,14 @@ this, and is it proven?"
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
 | 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth. OOBE captive-portal probe redirects + AP-mode 404 catch-all: built, **pending** on hardware (sheet auto-open, no `httpd_sock_err: error in send : 11` on the ~592 KB setup page) |
 | 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` and the ceiling + in-place scaling live in `chronolink_hal`, and since 2026-12-24 the scale rides on `audio_play_pcm()` (the `apply_volume` verb and `audio_apply_volume()` were deleted — and a backend that cannot attenuate refuses the write instead of playing unattenuated — host-tested, `hal_audio_host_tests`, 138 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
-| 5 | `svc_touch` | yes | **pending** — see the `svc_touch` section below; includes which `touch_rotation` / mirror the fitted module needs |
+| 5 | `svc_touch` | yes | **partly** — `touch_rotation` / mirror measured on the rig 2026-12-26 (rotation 1, no mirror); pending: the post-swap tap check and the edge table on glass |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |
 | 5 | `svc_backlight` | yes | **pending** — applies the persisted level at boot and from `POST /api/config`, and drives the panel from the VEML7700 in AUTO mode; curve / ramp / deadband / handover are host-tested (`svc_backlight_host_tests`, 48 checks), but dimming has not yet been observed on the panel (`bringup.md` Stage 1 item 7) |
 | 5 | `state_manager` | yes | reducer queue only; no device I/O |
 | 5 | `remote_bridge` | yes | **unused** — `protocol_framing.{h,c}` only, no task and no caller |
 | 6 | `display_manager` | yes | verified frame dispatch; frames write into the void while no panel is wired. Panel re-init after 8 consecutive router failures (1 s -> 30 s backoff ladder, generation counter), now gated on `HAL_GFX_EverDrawn()` so a backend that has never drawn is refused with one `W` line instead of an endless re-init cycle; a re-init that succeeds is one shot per successful-draw epoch (the re-init's own clear is backend-internal, so only a subsequent routed draw re-arms recovery). Counters and the has-drawn bit host-tested, the guard itself host-untested (see the 2026-12-07 section), path exercisable on the bench with `-DCHRONOLINK_DEBUG_FORCE_PANEL_FAULT=1` (an absent panel produces **no** router errors, so unplugging it cannot trigger recovery), **hardware result PENDING BENCH** |
 | 6 | `ui_producer` | yes | verified — clock face, `--:--`, setup-AP and warning screens. Slice-1 lamp badge + Slice-2c control page (corner SET button, six hit-tested buttons): **pending** (needs the touch panel and the strip) |
-| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — the V4 gate's hard invariant, `nm` empty for `\blv_|dm_refuse|ui_prayer_face|ui_face_`). **P2a prayer-face skeleton added on branch `feat/lvgl-prayer-ui`** (`ui_prayer_face.c`: navy panel, clock from `svc_time`, status line, five card stubs; `update_prayers()` still stubbed, `ESP_ERR_NOT_SUPPORTED`) — **V4 build verified, gate re-baselined to 1,324,249 B flash / 61,004 B RAM (clean `single_mcu`; historical measurement — since 2026-12-19 the gate is a band centred 1,324,249 / 61,020 plus the hard `nm` invariant), no LVGL symbol and no `dm_refuse` symbol linked**; the face itself is **not yet seen on glass** and no `single_mcu_rig` image size is recorded for it. **P2b (same branch): the face is fed** — `EVENT_PRAYER_TIMES_UPDATED` -> FreeRTOS queue -> core 1 (gives `ui_lvgl` the 11th subscriber rule; budget 11, headroom 5, capacity 16), clock + Gregorian/Hijri dates, the solar state machine (windows, last-30-min countdown, zawal guard, gold active / cyan next card), sensor chips hidden without a valid reading (the rig fits no sensor: `PDL_HAS_SENSOR_*` all 0) — **not yet seen on glass; measured since: 2b V4 1,322,593 / 61,036 (rig 1,566,225 / 95,084), 2c-1 V4 1,324,249 / 61,020 (rig 1,585,233 / 95,244) — see the Phase 2b / 2c-1 blocks and the 2026-12-19 reformed gate**. `CONFIG_LV_FONT_MONTSERRAT_16/20/40=y` sits in `sdkconfig.defaults` (16 added 2026-12-19 for the jamat row) and in the persisted configs (V4 matches defaults — no drift); **2c-1 shipped scope is AdhanView — IqamahView, the NVS/console face selection and the on-glass Qaza rejection are implemented but deferred, not glass-verified (`docs/DEFERRED_WORK.md` C6)** |
+| 6 | `ui_lvgl` | **rig only** (`PDL_UI_BACKEND_LVGL`); an empty translation unit in `single_mcu` | **verified on the rig 2026-12-18** (P1 gate): LVGL 8.3.x path — task at 10 ms / 1 tick on core 1, two 38,400 B internal+DMA draw strips, 1 ms tick, bench label on glass, stack high-water 5528 B free of 8192, 5-minute watch with no reset; rig image 1,467,489 B flash / 94,572 B RAM. V4 links none of it (LVGL is compiled for V4 but no archive member is extracted — the V4 gate's hard invariant, `nm` empty for `\blv_|dm_refuse|ui_prayer_face|ui_face_`). **P2a prayer-face skeleton added on branch `feat/lvgl-prayer-ui`** (`ui_prayer_face.c`: navy panel, clock from `svc_time`, status line, five card stubs; `update_prayers()` still stubbed, `ESP_ERR_NOT_SUPPORTED`) — **V4 build verified, gate re-baselined to 1,324,249 B flash / 61,004 B RAM (clean `single_mcu`; historical measurement — since 2026-12-19 the gate is a band centred 1,324,249 / 61,020 plus the hard `nm` invariant), no LVGL symbol and no `dm_refuse` symbol linked**; the face itself is **not yet seen on glass** and no `single_mcu_rig` image size is recorded for it. **P2b (same branch): the face is fed** — `EVENT_PRAYER_TIMES_UPDATED` -> FreeRTOS queue -> core 1 (gives `ui_lvgl` the 11th subscriber rule; budget 11, headroom 5, capacity 16), clock + Gregorian/Hijri dates, the solar state machine (windows, last-30-min countdown, zawal guard, gold active / cyan next card), sensor chips hidden without a valid reading (the rig fits no sensor: `PDL_HAS_SENSOR_*` all 0) — **not yet seen on glass; measured since: 2b V4 1,322,593 / 61,036 (rig 1,566,225 / 95,084), 2c-1 V4 1,324,249 / 61,020 (rig 1,585,233 / 95,244) — see the Phase 2b / 2c-1 blocks and the 2026-12-19 reformed gate**. `CONFIG_LV_FONT_MONTSERRAT_16/20/40=y` sits in `sdkconfig.defaults` (16 added 2026-12-19 for the jamat row) and in the persisted configs (V4 matches defaults — no drift); **2c-1 shipped scope is AdhanView — IqamahView, the NVS/console face selection and the on-glass Qaza rejection are implemented but deferred, not glass-verified (`docs/DEFERRED_WORK.md` C6)**. **Touch menu (`ui_menu.c`, 2026-12-26): built, not yet on glass** — long-press or a top-right corner tap opens the overlay (backlight, adhan volume, adhan mode, night lamp OFF/MANUAL/AUTO, Test adhan, Device info with IP + firmware + the API-token QR), 10 s auto-dismiss, overlay at 240/255 opacity, hit test strict (a tap on the background runs nothing) and one `touch DOWN (x,y) -> <name>` log per press; it is `ui_lvgl`'s 12th subscriber rule (`EVENT_TOUCH_INPUT`; budget 12, headroom 4, capacity 16) |
 | 6 | `display_faces` | yes | **pending** — face 0 (parchment) host-tested with the full `tools/face1.html` config contract (185 checks, both orientations, gates one at a time, current-interval highlight — Fajr ends at sunrise, Isha at Islamic midnight — `+1d` marker, adaptive readout, four proven negative controls); legibility at brightness extremes, dial arc, pill row / footer / micro captions and SET overlay contrast on glass (bringup stage 1) |
 | 6 | `font_engine`, `font` | yes | 8x8 mono verified; RGB565 scaled path runs with a placeholder face (TTF pending). Geometry and the tint path host-tested (`gfx_font_host_tests`; 97 checks today, 61 when these numbers were taken; the tint table is proven bit-identical to the per-pixel blend it replaced at `dst_w == g->w` *and* at a scaled size, and across two calls with different pairs) |
 | — | `boot_manager` | yes | verified — NVS, FATFS, factory reset, kernel hand-off. Checks `core_os_init()` and `core_os_start()`; on either failing it logs stage + subsystem + `esp_err_to_name()`, publishes `BOOT_STATUS_FAIL` only when the bus is up (i.e. only for a start failure), returns -1, and publishes no `OK` / `HANDOFF` / `READY` for the failed stage. `app_main()` then starts no service, never marks the image valid, and calls `esp_ota_mark_app_invalid_rollback_and_reboot()` (checked; halts only when it returns, i.e. no candidate) |

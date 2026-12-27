@@ -739,8 +739,17 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    report different IDs and a value check would reject a working panel.
 5. `HAL_TOUCH_Read()` does one 5-byte burst starting at 0x02 (`TD_STATUS` plus
    touch point 1), takes the event code from `TOUCH1_XH`[7:6] and clamps
-   X/Y to 479/319. The HIL (`components/hil/include/touch_api.h`,
-   `hil_touch_*`) flattens the event to 0..3 and keeps a cached finger-down flag.
+   X/Y to **319/479** -- the panel's own 320x480 portrait frame, measured
+   2026-12-26 (the measurement is item (a) below). **A press that the clamp cuts
+   still logs one `W` line per press** (`press (raw_x,raw_y) clamped to (x,y) by
+   the 320x480 panel frame`): the clamp is the one place the reported coordinate
+   is destroyed, so without that line a reported y of 470 and a reported y of
+   319 arrive upstairs as the same 319. With the frame measured it is now a
+   regression guard -- it firing in the middle of the glass means a different
+   panel or a different bonding in the build, not an un-tuned rotation. The HIL
+   (`components/hil/include/touch_api.h`, `hil_touch_*`) flattens the event to
+   0..3 and keeps a cached finger-down flag; `touch_api.c` `_Static_assert`s
+   that its `HIL_TOUCH_MAX_X/Y` pair still equals `HAL_TOUCH_MAX_X/Y`.
 6. **No GPIO interrupt is installed.** The I2C bus mutex cannot be taken from
    an ISR, so the consumer polls `HAL_TOUCH_IsInterruptAsserted()` as a level and
    reads the controller from task context, where blocking on the shared bus is
@@ -755,14 +764,16 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    `svc_config.touch_rotation` (0..3 quarter turns clockwise), then mirrored by
    `touch_mirror_x` / `touch_mirror_y` in the rotated frame, then clamped. The
    output frame is derived from `HIL_TOUCH_MAX_X/Y`, not from the display
-   driver: 480x320 at rotation 0/180, 320x480 at 90/270. Defaults (rotation 0,
+   driver: 320x480 at rotation 0/180, 480x320 at 90/270. Defaults (rotation 0,
    no mirror) are the identity mapping, so the published point is the one the
-   panel reported until an installer tunes it. The three settings are read
+   panel reported until an installer tunes it -- **the rig's installed setting
+   is rotation 1, no mirror** (measured, see below). The three settings are read
    through `svc_config` (so they persist in NVS and are on `GET`/`POST
    /api/config`) and re-read once a second by the poll task — a web write takes
    effect within ~1 s, no reboot. A `DOWN` also logs its raw -> published pair at
-   **debug** level, which is the quickest way to pick the right rotation on
-   glass. The first consumer is `ui_producer` (Slice 1 + Slice 2c,
+   **info** level (one line per press; it was `ESP_LOGD`, which
+   `CONFIG_LOG_MAXIMUM_LEVEL=3` compiles out of the shipped image), which is the
+   quickest way to pick the right rotation on glass. The first consumer is `ui_producer` (Slice 1 + Slice 2c,
    `night-lamp-design.md` §3.1): since 2026-12-02 it hit-tests positioned
    buttons against exactly this frame — the clock face's corner SET zone and the
    six rows of the CONTROL page — and the portal's Touch Panel card (Slice 2b)
@@ -770,16 +781,40 @@ new service only decides *when* to call `hil_nightlamp_set_color()`.
    (GPIO5) is unused: the HIL does not expose the level read, so the service is
    polled, not interrupt-driven.
 
-**Unverified on hardware:** (a) the coordinate frame the module reports -- the
-clamp assumes 480x320 landscape, a module that reports 320x480 portrait needs
-`HAL_TOUCH_MAX_X/Y` swapped (and `touch_rotation` 0 or 2 to keep the published
-frame 320x480); (b) which `touch_rotation` / mirror combination actually lands
-the published point under the finger on the fitted module -- that is a
-one-session on-glass measurement with the debug log above, not an inference;
-(c) whether the module fits its own pull-up on INT, since the driver only enables
-the ESP32 internal one (~45 kR), which is fine for a short trace and weak for a
-long one; (d) whether a real `UP` event ever arrives in practice (`svc_touch`
-handles both cases); (e) the `MOVE` rate under load.
+**Measured on hardware, ES3C40P rig, 2026-12-26.** (a) **The module reports the
+panel's native 320 x 480 portrait frame**, not the 480 x 320 the ST7796S is
+driven in: `HAL_TOUCH_MAX_X/Y` and `HIL_TOUCH_MAX_X/Y` are **319 / 479**. The
+evidence is the `svc_touch` DOWN pair, not the clamp line -- the clamp never
+fired, because every raw coordinate the session produced was inside 479/319:
+
+| tap on glass | `svc_touch` DOWN raw | rot 1 -> published | lands on |
+|---|---|---|---|
+| row 0 `Backlight +` | (53,135) | (344,53) | row 0 (y 44..76), `[+]` x 308..356 |
+| row 0 `Backlight +` | (56,150) | (329,56) | row 0, `[+]` |
+| row 1 `Adhan volume +` | (99,144) | (335,99) | row 1 (y 80..112), `[+]` |
+| row 1 `Adhan volume +` | (98,140) | (339,98) | row 1, `[+]` |
+
+Four independent taps on two known 48 px-wide buttons all land inside the `[+]`
+column only under `display_x = 479 - raw_y`; `display_y = raw_x` puts them on
+rows 0 and 1 in the order the operator tapped them (Backlight first, Adhan
+volume last). So (b) is answered too: **`touch_rotation = 1`, no mirror** --
+the panel frame turned a quarter turn clockwise, publishing 480 x 320. Before
+the swap the menu logged all four as `-> background (btn -1, settings page)`:
+the pre-fix mapping sent a tap at display x 344 to published x 135, i.e. the
+empty label column. A tap at raw (0,51) -- display (428,0) under rot 1, the
+top-right corner zone but 2 px left of its x0 = 430 -- did **not** open the menu,
+which is consistent with the same arithmetic and is the one coordinate in the
+session that cannot be checked against the header.
+
+A `touch_rotation` of 0 or 2 on this board publishes 320 x 480 over a 480 x 320
+display, so the mapping is a real board setting, not a preference. V4, whose
+display keeps the panel's portrait axes, stays at rot 0.
+
+**Still unverified on hardware:** (c) whether the module fits its own pull-up on
+INT, since the driver only enables the ESP32 internal one (~45 kR), which is
+fine for a short trace and weak for a long one; (d) whether a real `UP` event
+ever arrives in practice (`svc_touch` handles both cases); (e) the `MOVE` rate
+under load.
 
 ---
 

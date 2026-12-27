@@ -5,7 +5,10 @@
  * (layer 6): owns the LVGL task, the draw strips, the display driver
  * registration and the 1 ms tick, and the two screens that task loads -- the
  * prayer face, and the OOBE WiFi setup screen while svc_network is in AP mode
- * ("OOBE provisioning screen" below). The LVGL flush callback is the ONLY caller of
+ * ("OOBE provisioning screen" below). It also owns the two event subs' queues
+ * that feed that task (prayer snapshots and touch) and hands touch to the menu
+ * overlay (ui_menu.c, the "Touch feed" section below). The LVGL flush callback
+ * is the ONLY caller of
  * HAL_Display_BlitRect() on a board that sets PDL_UI_BACKEND_LVGL
  * (pdl_pins_es3c40p.h).
  *
@@ -62,6 +65,8 @@
 #include "svc_time.h"
 #include "ui_prayer_face.h"
 #include "ui_face_mode.h"             /* ui_face_mode_load(): the boot layout */
+#include "svc_touch.h"                /* touch_event_payload_t: the menu's touch feed */
+#include "ui_menu.h"                  /* the touch menu overlay + Device Info screen */
 
 static const char *TAG = "ui_lvgl";
 
@@ -145,6 +150,20 @@ static esp_timer_handle_t s_tick_timer = NULL;
  * svc_prayer_engine_service_get_times() (a mutex-protected copy). That queue is
  * the whole cross-core hand-off: no lv_* call is ever made from core 0. */
 static QueueHandle_t s_prayer_q = NULL;
+
+/* The touch subscription (touch menu, 2026-12-26). EVENT_TOUCH_INPUT carries a
+ * 6-byte touch_event_payload_t that fits event_t.data[32]; svc_touch publishes
+ * it from its own task on core 0, the bus fan-out (event_dispatch_task, core 0)
+ * copies it here, and lvgl_task drains the queue non-blocking once per
+ * iteration and hands each event to ui_menu_on_touch() (ui_menu.c) -- the same
+ * cross-core hand-off shape as s_prayer_q above. Depth 8 is ~2 s of MOVE
+ * traffic at svc_touch's 50 Hz poll; the 10 ms drain keeps it empty in
+ * practice. ui_producer.c's legacy control page subscribes to the same event on
+ * its own queue, so the payload type is already shared across two UI backends. */
+static QueueHandle_t s_touch_q = NULL;
+
+_Static_assert(sizeof(touch_event_payload_t) <= sizeof(((event_t *)0)->data),
+               "touch_event_payload_t exceeds event_t.data");
 
 /* The face layout for this boot (Phase 2c-1). Read ONCE, in lvgl_port_start(),
  * from NVS "ui_lvgl"/"face" through ui_face_mode_load(), and handed to the face
@@ -1077,6 +1096,58 @@ static bool lvgl_feed_setup(bool *warned_once)
     return true;
 }
 
+/* --- Touch feed (menu overlay) -------------------------------------------- */
+
+/* Queue depth for the EVENT_TOUCH_INPUT subscription (see s_touch_q). 8 slots is
+ * the depth ui_producer.c's touch queue uses: enough for ~2 s of MOVE traffic,
+ * and the 10 ms drain keeps it near empty. A full queue drops the copy
+ * (event_bus_dispatch() never blocks), which for touch means a missed MOVE at
+ * worst -- the DOWN and the synthetic UP are 6 bytes each in a queue that is
+ * drained 100 times a second. */
+#define LVGL_TOUCH_QUEUE_DEPTH  8
+
+/* Drain the touch queue and hand every event to the menu overlay (ui_menu.c),
+ * then let the menu fire a pending long-press or its 10 s auto-dismiss. Called
+ * once per iteration, on lvgl_task (core 1): nothing on core 0 touches LVGL.
+ *
+ * `feed` false means "discard": the provisioning AP's setup screen owns the
+ * panel then, and a tap there must neither open the menu nor queue up for the
+ * clock face when the face comes back. Draining still happens, so the queue
+ * cannot stay full of events from before the setup screen. */
+static void lvgl_feed_touch(bool feed, bool *warned_once)
+{
+    if (s_touch_q == NULL) {
+        return;   /* the subscription failed at start: no touch menu, clock only */
+    }
+
+    event_t evt;
+    while (xQueueReceive(s_touch_q, &evt, 0) == pdTRUE) {
+        if (!feed) {
+            continue;
+        }
+        /* event_init_payload() zeroes the tail of evt.data, so the copy is the
+         * whole payload and nothing of an older event. */
+        touch_event_payload_t touch;
+        memcpy(&touch, evt.data, sizeof touch);
+        const esp_err_t err = ui_menu_on_touch(&touch);
+        if (err != ESP_OK && !*warned_once) {
+            *warned_once = true;
+            ESP_LOGW(TAG, "ui_menu_on_touch() failed: %s (logged once)",
+                     esp_err_to_name(err));
+        }
+    }
+
+    if (!feed) {
+        return;
+    }
+    const esp_err_t err = ui_menu_poll();
+    if (err != ESP_OK && !*warned_once) {
+        *warned_once = true;
+        ESP_LOGW(TAG, "ui_menu_poll() failed: %s (logged once)",
+                 esp_err_to_name(err));
+    }
+}
+
 /* --- Task ----------------------------------------------------------------- */
 
 static void lvgl_task(void *arg)
@@ -1097,6 +1168,15 @@ static void lvgl_task(void *arg)
     lvgl_wdt_subscribe();
     const bool face_ok = lvgl_build_face();
 
+    /* The menu overlay's owner-task record (ui_menu.c). ui_menu_init() creates
+     * nothing; it only names THIS task as the one allowed to build and delete
+     * the sheet, which is the run-time half of "all LVGL calls on lvgl_task". */
+    const esp_err_t menu_err = ui_menu_init();
+    if (menu_err != ESP_OK) {
+        ESP_LOGW(TAG, "ui_menu_init() failed: %s -- the touch menu will refuse "
+                      "its calls", esp_err_to_name(menu_err));
+    }
+
     uint32_t frames = 0;
     bool wdt_warned = false;
     bool clock_warned = false;
@@ -1104,6 +1184,7 @@ static void lvgl_task(void *arg)
     bool sensor_warned = false;
     bool indicator_warned = false;
     bool setup_warned = false;
+    bool touch_warned = false;
 
     for (;;) {
         /* The OOBE setup screen first, and it owns the pass when it is up: a
@@ -1113,6 +1194,19 @@ static void lvgl_task(void *arg)
            deleted on the tick it goes down, before the feeds run, so the face
            resumes in the same iteration the panel is handed back. */
         const bool setup = lvgl_feed_setup(&setup_warned);
+
+        /* The setup screen and the touch menu are exclusive owners of the panel,
+         * and the menu loses: it lives on the top layer, so it would sit ON the
+         * setup QR. Close it on the tick the AP takes the panel; the setup
+         * screen then owns the glass until it goes down again. */
+        if (setup && ui_menu_is_open()) {
+            const esp_err_t cerr = ui_menu_close("provisioning AP up");
+            if (cerr != ESP_OK && !touch_warned) {
+                touch_warned = true;
+                ESP_LOGW(TAG, "ui_menu_close() failed: %s (logged once)",
+                         esp_err_to_name(cerr));
+            }
+        }
 
         if (!setup) {
             /* Prayer times first: lvgl_feed_prayers() drains the signal queue
@@ -1137,6 +1231,14 @@ static void lvgl_task(void *arg)
                live feature. */
             lvgl_feed_indicators(face_ok, &indicator_warned);
         }
+
+        /* Touch, in both modes: drained always (so the 8-deep queue cannot fill
+         * with events from before the setup screen), handed to the menu only
+         * while the face owns the panel. The face's feeds above keep running
+         * while the menu is open on purpose -- the clock keeps ticking behind
+         * the translucent sheet instead of freezing. Before the handler, so a
+         * button's new label is drawn in this iteration. */
+        lvgl_feed_touch(!setup, &touch_warned);
 
         /* The only LVGL entry point called from this task. Returns once the
            timers that are due have run, which includes any pending flush --
@@ -1347,6 +1449,27 @@ esp_err_t lvgl_port_start(void)
     } else {
         ESP_LOGI(TAG, "subscribed to EVENT_PRAYER_TIMES_UPDATED (queue depth 4, "
                       "signal only; snapshot read on core 1)");
+    }
+
+    /* The touch subscription (touch menu), the same queue + rule shape as the
+     * prayer one above and drained on the same task. A failure is NOT fatal and
+     * not silent: without it the panel is a clock with no on-device menu (the
+     * clock, the prayers and the web UI are unaffected), so the port logs the
+     * consequence and carries on -- and the queue is deleted, so
+     * lvgl_feed_touch() short-circuits instead of reading a dead queue. */
+    s_touch_q = xQueueCreate(LVGL_TOUCH_QUEUE_DEPTH, sizeof(event_t));
+    if (s_touch_q == NULL) {
+        ESP_LOGW(TAG, "touch queue not created: the on-device menu is "
+                      "unavailable (the clock face still runs)");
+    } else if (!event_bus_subscribe(s_touch_q, EVENT_TOUCH_INPUT)) {
+        ESP_LOGW(TAG, "EVENT_TOUCH_INPUT not subscribed: the on-device menu is "
+                      "unavailable (event bus table full?)");
+        vQueueDelete(s_touch_q);
+        s_touch_q = NULL;
+    } else {
+        ESP_LOGI(TAG, "subscribed to EVENT_TOUCH_INPUT (queue depth %d) -- "
+                      "long-press or a top-right tap opens the menu",
+                 LVGL_TOUCH_QUEUE_DEPTH);
     }
 
     /* The face layout for this boot (Phase 2c-1): one NVS read of
