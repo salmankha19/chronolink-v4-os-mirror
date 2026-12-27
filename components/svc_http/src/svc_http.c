@@ -27,6 +27,9 @@
 #include "nvs.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_heap_caps.h"  /* heap_caps_get_free_size() / heap_caps_get_largest_free_block():
+                               the two `html start` / `html end` lines in get_html_handler()
+                               (bulk-throughput diagnostic) */
 
 /* Compile-time gate: POST /api/ota must not ship without rollback
  * enabled. CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y (PR 4.6) makes a
@@ -423,7 +426,9 @@ static bool json_get_uint_range(const cJSON *item, double min, double max, doubl
  * both exonerated (the radio already was: ping 6 ms, RSSI -40 dBm), and the A/B
  * was reverted. What bounds a stalled peer now is `config.send_wait_timeout`
  * in svc_http_start(); this handler stays one httpd_resp_send() -- no loop, no
- * lock, no retry. */
+ * lock, no retry. The two `html start` / `html end` heap lines around that send
+ * are a read-only diagnostic (branch fix/http-bulk-throughput-diag): they do
+ * not change the send path, the timeouts or the socket config. */
 static esp_err_t get_html_handler(httpd_req_t *req)
 {
     /* Accept-Encoding: gzip? The page is 94 763 B of HTML; the gzip array is
@@ -457,11 +462,38 @@ static esp_err_t get_html_handler(httpd_req_t *req)
     }
 
     httpd_resp_set_type(req, "text/html");
+    const char *body;
+    size_t len;
     if (!gz) {
-        return httpd_resp_send(req, (const char *)index_html, index_html_len);
+        body = (const char *)index_html;
+        len = index_html_len;
+    } else {
+        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+        body = (const char *)index_html_gz;
+        len = index_html_gz_len;
     }
-    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-    return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
+
+    /* Bulk-throughput diagnostic (branch fix/http-bulk-throughput-diag): one
+       line before and one after the single body send, so a bench capture shows
+       whether the internal / internal-DMA heap collapses while the send is
+       stalled (the "wifi:alloc eb len=752 type=4 fail" class of failure) or
+       stays flat, which leaves 2.4 GHz airtime as the suspect. The two lines
+       are the only change here: still one httpd_resp_send(), no loop, no lock,
+       no retry, and the socket config and timeouts are untouched. The 304
+       branch above keeps its own early return -- it sends no body and answers
+       instantly. */
+    ESP_LOGI(TAG, "html %s: internal=%u dma=%u largest_dma=%u bytes=%u", "start",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned)len);
+    esp_err_t err = httpd_resp_send(req, body, len);
+    ESP_LOGI(TAG, "html %s: internal=%u dma=%u largest_dma=%u bytes=%u", "end",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned)len);
+    return err;
 }
 
 /* GET /api/config */

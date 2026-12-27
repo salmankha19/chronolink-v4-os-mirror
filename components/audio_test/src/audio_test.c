@@ -14,8 +14,10 @@
 #include "hal_i2c.h"     /* HAL_I2C_Read: the `audio_peek` bench command (read-only) */
 #include "es8311_regs.h" /* ES8311_I2C_ADDR (0x18): same header the codec driver uses */
 #include "svc_network.h" /* svc_network_set_credentials(): the `wifi_set` bench command */
-#include "esp_system.h"  /* esp_restart(): `wifi_set` applies the credentials by rebooting */
+#include "esp_system.h"  /* esp_restart(): `wifi_set` reboots; esp_get_minimum_free_heap_size(): `heap` */
 #include "svc_http.h"    /* svc_http_get_api_token(): the `api_token` bench command */
+#include "esp_heap_caps.h" /* heap_caps_get_free_size()/largest_free_block(): the `heap` command */
+#include "esp_wifi.h"    /* esp_wifi_set_bandwidth()/get_bandwidth(): the `wifi_bw` command */
 
 #define TAG "AUDIO_TEST"
 
@@ -316,7 +318,7 @@ bool audio_test_is_playing(void) {
 /* ---------------------------------------------------------------------------
  * Bench console (CONFIG_AUDIO_TEST_ENABLE only)
  *
- * Five commands, registered on the ESP-IDF console (`console` component) and
+ * Seven commands, registered on the ESP-IDF console (`console` component) and
  * served by a REPL over USB-Serial-JTAG -- the board's only populated serial
  * path (main.c #errors when CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is off; that
  * symbol is what defines esp_console_dev_usb_serial_jtag_config_t at all):
@@ -330,6 +332,12 @@ bool audio_test_is_playing(void) {
  *                   no portal) -- see cmd_wifi_set()
  *   api_token    -> svc_http_get_api_token(): print the X-Chronolink-Auth
  *                   token (the web UI's "Bearer" secret) -- see cmd_api_token()
+ *   heap         -> read-only heap snapshot: free + largest free block per
+ *                   capability (INTERNAL / DMA / SPIRAM / 8-bit) plus the
+ *                   all-time low-water mark -- see cmd_heap()
+ *   wifi_bw      -> switch the STA interface between 20 and 40 MHz at runtime
+ *                   and read the value back (the bulk-throughput A/B) --
+ *                   see cmd_wifi_bw()
  *
  * Trust model for the two secret-touching commands: physical access to the
  * USB-Serial-JTAG console IS the credential. `wifi_set` therefore writes the
@@ -512,6 +520,130 @@ static int cmd_api_token(int argc, char **argv) {
     return 0;
 }
 
+/* `heap`: print the current heap state, one line per capability, plus the
+   all-time low-water mark. Read-only and side-effect free: it allocates
+   nothing, so running it next to a stalled `GET /` cannot itself change the
+   number it is measuring.
+
+   Why these four caps (the bulk-throughput diagnostic): the working hypothesis
+   for the `GET /` body trickle is internal / internal-DMA RAM starvation
+   inside the WiFi driver -- the earlier AP crash logged
+   `wifi:alloc eb len=752 type=4 fail`, which is that allocator refusing a
+   driver TX buffer. MALLOC_CAP_DMA is the DMA-capable pool (internal only on
+   this part -- PSRAM is not DMA-capable), so `dma` / `largest_dma` collapsing
+   while `spiram` stays healthy points at the fixed driver buffers, and
+   `internal` covers the rest of the non-PSRAM heap. `8-bit` (MALLOC_CAP_8BIT)
+   is every byte the allocator can hand out in any width, internal + PSRAM.
+   `esp_get_minimum_free_heap_size()` is the lowest free size of that 8-bit
+   heap since boot: it shows a TRANSIENT collapse the instantaneous counters
+   have already recovered from by the time the operator types the command. All
+   four caps are ESP-IDF's own `heap_caps_get_free_size()` /
+   `heap_caps_get_largest_free_block()` (esp_heap_caps.h). */
+static int cmd_heap(int argc, char **argv) {
+    (void)argv;
+    if (argc != 1) {
+        printf("usage: heap   (no arguments)\n");
+        return 1;
+    }
+
+    printf("heap: internal free=%u largest=%u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    printf("heap: dma free=%u largest=%u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    printf("heap: spiram free=%u largest=%u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    printf("heap: 8bit free=%u largest=%u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    printf("heap: min_free=%u (since boot)\n",
+           (unsigned)esp_get_minimum_free_heap_size());
+    return 0;
+}
+
+/* `wifi_bw <20|40>`: switch the STA interface's channel width at runtime and
+   read the value back.
+
+   What it is for: the other half of the bulk-throughput diagnostic. A 40 MHz
+   (HT40) channel on 2.4 GHz occupies two adjacent 20 MHz channels and needs
+   the secondary channel to be clear, so a busy band can leave the radio
+   waiting for airtime -- which looks like a 0.5-2 KB/s body send while a
+   32-byte ping is perfect (small frames fit the primary channel). This command
+   lets the bench A/B 20 MHz against 40 MHz on the same link, with no rebuild
+   and no config change.
+
+   RUNTIME ONLY: it calls the driver and nothing else -- no NVS write, no
+   sdkconfig edit, no Kconfig entry. The setting does not survive a reboot; the
+   next boot comes back on whatever the image/config built.
+
+   The readback is the point, not an echo: esp_wifi_set_bandwidth() may accept
+   the call and leave the width at what the peer / regulatory domain allows, so
+   the value the bench acts on is the one esp_wifi_get_bandwidth() returns.
+
+   Enum names: ESP-IDF 6 renamed the wifi_bandwidth_t enumerators -- the
+   installed framework (components/esp_wifi/include/esp_wifi_types_generic.h)
+   defines WIFI_BW20 = 1 and WIFI_BW40 = 2 (plus BW80 / BW160 / BW80_BW80).
+   There is no WIFI_BW_HT20 / WIFI_BW_HT40 in this framework; those are the
+   names this command was asked for with, and WIFI_BW20 / WIFI_BW40 are the
+   same two widths under the framework's real names. */
+static int cmd_wifi_bw(int argc, char **argv) {
+    if (argc != 2) {
+        printf("usage: wifi_bw <20|40>   (STA channel width in MHz, runtime only)\n");
+        return 1;
+    }
+
+    wifi_bandwidth_t bw;
+    const char *want;
+    if (strcmp(argv[1], "20") == 0) {
+        bw = WIFI_BW20;
+        want = "20 MHz (HT20)";
+    } else if (strcmp(argv[1], "40") == 0) {
+        bw = WIFI_BW40;
+        want = "40 MHz (HT40)";
+    } else {
+        /* Anything else (including "20MHz", "ht20", "80") is refused rather
+           than guessed at: the command's whole value is the two widths it
+           compares. */
+        printf("usage: wifi_bw <20|40>   (STA channel width in MHz, runtime only)\n");
+        return 1;
+    }
+
+    esp_err_t err = esp_wifi_set_bandwidth(WIFI_IF_STA, bw);
+    if (err != ESP_OK) {
+        /* ESP_ERR_WIFI_NOT_INIT: svc_network_start() has not brought the
+           driver up. ESP_ERR_WIFI_NOT_STARTED: esp_wifi_start() has not run,
+           so the STA interface does not exist yet. Both leave the link on its
+           previous width -- an honest failure, never a crash. */
+        printf("wifi_bw: set %s failed (%s) -- is the STA up?\n",
+               want, esp_err_to_name(err));
+        ESP_LOGW(TAG, "wifi_bw: esp_wifi_set_bandwidth(STA, %d) failed: %s",
+                 (int)bw, esp_err_to_name(err));
+        return 1;
+    }
+
+    /* Initialised so nothing is ever named from an unwritten value if the
+       getter fails without touching the out-param. */
+    wifi_bandwidth_t rb = WIFI_BW20;
+    esp_err_t gerr = esp_wifi_get_bandwidth(WIFI_IF_STA, &rb);
+    if (gerr != ESP_OK) {
+        printf("wifi_bw: set %s ok, readback failed (%s)\n",
+               want, esp_err_to_name(gerr));
+        ESP_LOGW(TAG, "wifi_bw: esp_wifi_get_bandwidth(STA) failed: %s",
+                 esp_err_to_name(gerr));
+        return 1;
+    }
+
+    const char *rb_name = (rb == WIFI_BW20) ? "20 MHz (HT20)"
+                        : (rb == WIFI_BW40) ? "40 MHz (HT40)"
+                        : "other";
+    ESP_LOGI(TAG, "wifi_bw: STA bandwidth requested %s, read back %s (%d)",
+             want, rb_name, (int)rb);
+    printf("wifi_bw: STA bandwidth = %s (requested %s)\n", rb_name, want);
+    return 0;
+}
+
 /* The command table. Static + const: esp_console_cmd_register() copies the
    struct but keeps the string pointers, so `command` and `help` must stay
    valid for the life of the REPL -- these do. */
@@ -548,6 +680,20 @@ static const esp_console_cmd_t s_api_token_cmd = {
     .help    = "api_token: print the X-Chronolink-Auth token (read-only, no arguments)",
     .hint    = NULL,
     .func    = &cmd_api_token,
+};
+
+static const esp_console_cmd_t s_heap_cmd = {
+    .command = "heap",
+    .help    = "heap: free + largest block for INTERNAL/DMA/SPIRAM/8-bit, plus min free (read-only, no arguments)",
+    .hint    = NULL,
+    .func    = &cmd_heap,
+};
+
+static const esp_console_cmd_t s_wifi_bw_cmd = {
+    .command = "wifi_bw",
+    .help    = "wifi_bw <20|40>: set the STA channel width at runtime, read it back (no NVS, not persistent)",
+    .hint    = NULL,
+    .func    = &cmd_wifi_bw,
 };
 
 esp_err_t audio_test_console_start(void) {
@@ -607,12 +753,24 @@ esp_err_t audio_test_console_start(void) {
         return err;
     }
 
+    err = esp_console_cmd_register(&s_heap_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "heap not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_console_cmd_register(&s_wifi_bw_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_bw not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
     err = esp_console_start_repl(repl);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "console REPL start failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek / wifi_set / api_token");
+    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek / wifi_set / api_token / heap / wifi_bw");
     return ESP_OK;
 }

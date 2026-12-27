@@ -86,4 +86,11 @@ idf_component_register(
         app_update
         log
         freertos
+        # heap: get_html_handler() reads the internal / internal-DMA heap
+        # before and after the body send (heap_caps_get_free_size() /
+        # heap_caps_get_largest_free_block(), esp_heap_caps.h) -- the two
+        # `html start` / `html end` throughput-diagnostic lines. `heap` is an
+        # IDF common requirement (tools/cmake/build.cmake requires_common), so
+        # this entry documents the dependency like `log` and `freertos` above.
+        heap
 )
