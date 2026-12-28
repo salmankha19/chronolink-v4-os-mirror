@@ -35,4 +35,20 @@ idf_component_register(
         # audio_test and audio_test requires nothing svc_http requires except
         # svc_network, which is already listed above.
         svc_http
+        # heap: the `heap` bench command reads the current heap state through
+        # heap_caps_get_free_size() / heap_caps_get_largest_free_block()
+        # (esp_heap_caps.h) -- free + largest free block per capability, plus
+        # esp_get_minimum_free_heap_size(). `heap` is one of the IDF common
+        # requirements (tools/cmake/build.cmake requires_common), so this
+        # entry documents the dependency rather than changing it; `log` and
+        # `freertos` above are listed for the same reason.
+        heap
+        # esp_wifi: the `wifi_bw <20|40>` bench command switches the STA
+        # channel width at runtime through esp_wifi_set_bandwidth() and reads
+        # it back with esp_wifi_get_bandwidth() (esp_wifi.h). Not a common
+        # requirement -- the include path only exists because a component has
+        # it in REQUIRES. The call is on WIFI_IF_STA only; it touches no NVS,
+        # sdkconfig or Kconfig, and `wifi_bw` is only reachable from the bench
+        # REPL (this component is compiled on the rig only).
+        esp_wifi
 )

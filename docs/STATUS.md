@@ -5557,6 +5557,86 @@ that logged `-> background`.
    (a) and (b) closed), `hal.md`, `hil.md`, `bringup.md` Stage 2, and the touch
    sections of this file.
 
+### Bulk-throughput diagnostics: `heap` / `wifi_bw` bench commands + `html` heap log lines (2026-12-27, branch `fix/http-bulk-throughput-diag`)
+
+**What it is.** Read-only diagnostics for the open `GET /` stall on the rig:
+headers answer in ~11 ms, the body trickles at 0.5-2 KB/s, `/api/config`
+(1 834 B) is instant, ping is perfect at 32 B and 1 400 B DF with 0 % loss, on
+PC (Ethernet) and phone (WiFi) alike. Two suspects remain: 2.4 GHz 40 MHz
+airtime, or WiFi TX-buffer / internal-DMA-RAM starvation (the earlier AP crash
+logged `wifi:alloc eb len=752 type=4 fail`). Diagnostics only: no config
+schema, no NVS, no `sdkconfig.defaults`, no V4 file, no audio/prayer/scheduler
+logic.
+
+- **`heap` -- serial console (`components/audio_test/src/audio_test.c`,
+  `cmd_heap()`).** No arguments (`argc != 1` -> `usage: heap   (no arguments)`).
+  Read-only, allocates nothing. One line per capability through
+  `heap_caps_get_free_size()` / `heap_caps_get_largest_free_block()`
+  (`esp_heap_caps.h`), plus `esp_get_minimum_free_heap_size()`:
+  ```
+  heap: internal free=<n> largest=<n>
+  heap: dma free=<n> largest=<n>
+  heap: spiram free=<n> largest=<n>
+  heap: 8bit free=<n> largest=<n>
+  heap: min_free=<n> (since boot)
+  ```
+  Caps: `MALLOC_CAP_INTERNAL`, `MALLOC_CAP_DMA`, `MALLOC_CAP_SPIRAM`,
+  `MALLOC_CAP_8BIT` (internal + PSRAM). `min_free` is the since-boot low-water
+  mark, so a transient collapse the instantaneous counters have recovered from
+  still shows.
+- **`wifi_bw <20|40>` -- serial console (same file, `cmd_wifi_bw()`).**
+  `esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20 | WIFI_BW40)`, then read back
+  with `esp_wifi_get_bandwidth(WIFI_IF_STA, &bw)` and log the result:
+  `wifi_bw: STA bandwidth requested <want>, read back <20 MHz (HT20) | 40 MHz
+  (HT40) | other> (<enum int>)` at INFO plus `wifi_bw: STA bandwidth = <rb>
+  (requested <want>)` on the console. Any argument other than `20` or `40` (or
+  a wrong argc) is refused with
+  `usage: wifi_bw <20|40>   (STA channel width in MHz, runtime only)`. A set
+  or readback failure prints the driver's `esp_err_to_name()` and returns 1
+  (`-- is the STA up?` covers `ESP_ERR_WIFI_NOT_INIT` /
+  `ESP_ERR_WIFI_NOT_STARTED`). **Runtime only**: no NVS write, no sdkconfig, no
+  Kconfig -- the next boot returns to the image's width.
+  **Enum naming (deviation from the task text, checked against the installed
+  framework):** ESP-IDF 6 has no `WIFI_BW_HT20` / `WIFI_BW_HT40`.
+  `components/esp_wifi/include/esp_wifi_types_generic.h` defines
+  `wifi_bandwidth_t` as `WIFI_BW20 = 1`, `WIFI_BW40 = 2`, `WIFI_BW80`,
+  `WIFI_BW160`, `WIFI_BW80_BW80`; the command uses `WIFI_BW20` / `WIFI_BW40`,
+  the same two widths under the framework's real names.
+- **`html start` / `html end` heap lines (`components/svc_http/src/svc_http.c`,
+  `get_html_handler()` ONLY).** One line before and one after the single body
+  `httpd_resp_send()`, exact format:
+  `html %s: internal=%u dma=%u largest_dma=%u bytes=%u`, with `"start"` /
+  `"end"`, `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)`,
+  `heap_caps_get_free_size(MALLOC_CAP_DMA)`,
+  `heap_caps_get_largest_free_block(MALLOC_CAP_DMA)` and the body length
+  (`index_html_len` raw / `index_html_gz_len` gzip). The two sends collapsed
+  into one `httpd_resp_send(req, body, len)` behind a `body` / `len` pair; the
+  send path, timeouts and socket config are unchanged, and the 304 branch keeps
+  its own early return (no body, no lines).
+- **Files.** `components/audio_test/src/audio_test.c` (two includes, two
+  commands, two `esp_console_cmd_t` entries + registrations, block comment and
+  the `bench console up` line now list seven commands),
+  `components/audio_test/CMakeLists.txt` (`heap` + `esp_wifi` in `REQUIRES`;
+  `heap` is an IDF common requirement and only documents the dependency,
+  `esp_wifi` is new and is why a CMake reconfigure is needed),
+  `components/svc_http/src/svc_http.c` (`esp_heap_caps.h` include, the two
+  lines, handler comment), `components/svc_http/CMakeLists.txt` (`heap` in
+  `REQUIRES`), this section.
+- **Builds pending (human, after a root `CMakeLists.txt` mtime bump -- a
+  component `REQUIRES` change does not trigger CMake reconfigure):**
+  `pio run -e single_mcu_rig` and `-e single_mcu`; host suite
+  `make -C hal_audio_host_tests -B test` (expect 295 checks / 0 failures, no
+  audio code touched). V4 `nm` gate expected unchanged: `audio_test.c` is not
+  compiled there (`CONFIG_AUDIO_TEST_ENABLE` is n), so `cmd_heap`, `cmd_wifi_bw`,
+  `s_heap_cmd` and `s_wifi_bw_cmd` stay absent from the V4 image.
+- **Bench check (once built, on the rig):** `heap` -> five lines; `wifi_bw 40`
+  then `wifi_bw 20` -> readback matches and `GET /` body rate is compared
+  between the widths; during a `GET /`, the serial log shows
+  `html start: ...` before the body and `html end: ...` after it -- a falling
+  `internal` / `dma` / `largest_dma` across the pair points at RAM starvation,
+  a flat pair leaves airtime as the suspect. `wifi_bw 30` prints the usage
+  line.
+
 ### Test Harness (v1)
 
 `test_harness/` provides time-injection testing for the prayer pipeline.
