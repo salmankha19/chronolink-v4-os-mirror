@@ -3921,7 +3921,8 @@ authority; this section is the **record**.
     `s_clock_*_slot` / `_min` / `s_clock_end_x`, `s_hijri_pair_set`,
     `s_hijri_shown`, `s_hijri_offset_set`, `s_hijri_fb_ymd`,
     `s_hijri_civil_turned`, `s_pill_w` / `s_badge_slot_w` / `s_status_slot_w`,
-    `s_iftar_logged` and the Hijri log flags -- keep their initialisers. There
+    `s_meals_logged` (was `s_iftar_logged`; renamed 2026-12-27) and the Hijri
+    log flags -- keep their initialisers. There
     is no second init path (`ui_prayer_face_init()` returns
     `ESP_ERR_INVALID_STATE` once built, and `lvgl_build_face()` runs once; a
     `false` result leaves the face dark for the boot), so resetting only the
@@ -3967,6 +3968,20 @@ authority; this section is the **record**.
     - **Pending observation (not a failure):** the ELAPSED pill's bottom edge,
       the 12:59 -> 1:00 hour transition (the 51 px travel inside the HH:MM
       slot) and the 15:57 sunset roll were not yet seen on the glass.
+  - **Amendment (2026-12-27, branch `feat/ui-prayer-face-refinements`):** the
+    pill is now budget-sized (status slot **169**, pill **244 x 21**, worst row
+    **452 of 458**, pill left edge ~23 px further left), the countdown's last
+    60 s read `"<prayer> Now"`, the footer's Sehri end prints `fajr_sec`
+    (deviation 12, `docs/prayer-times-model.md` §2.2) and the zawal band's
+    opening time is a magenta caption under the arc. `s_iftar_logged` is
+    renamed `s_meals_logged`. See the "Prayer face refinements" section below;
+    the 221 / 146 / 429 figures above are that PR's history. **Follow-up
+    (2026-12-28, same branch):** on the glass items 2/3/4 were correct, but the
+    pill's left 23 px were clipped by its right-hand group (LVGL 8.3
+    `calc_content_width()` cannot grow a `LV_SIZE_CONTENT` flex box pinned to
+    the right edge); the group's width is now computed explicitly
+    (`face_sens_group_size()`) and logged as computed vs measured. Not yet on
+    the glass.
 
 ### Software volume moved into the audio HAL (2026-12-22, branch `feat/audio-output-hal`)
 
@@ -4593,7 +4608,10 @@ same rounding, the same samples written to I2S.
   ON `app_main()` runs `audio_test_init()` -- HARDWARE mode calls
   `audio_output_start()` and leaves it started -- then plays a 440 Hz 1 s tone
   and the 3-beep sequence; the REPL starts after them so the prompt is last.
-  Removing the tones is a separate decision. The left-on output does not break a
+  Removing the tones is a separate decision *(2026-12-28: taken -- the 3-beep
+  sequence and the 500 ms pause are gone, and the tone is now the boot chime at
+  half the configured `adhan_volume`, restored as soon as it ends; see the
+  boot-chime entry below)*. The left-on output does not break a
   following playback: both backends guard a second start, and the playback's own
   `audio_output_stop()` then tears the output down.
 - **Kconfig:** `CONFIG_AUDIO_TEST_ENABLE=y` in `sdkconfig.single_mcu_rig` ONLY
@@ -4661,7 +4679,8 @@ same rounding, the same samples written to I2S.
   included), never writes, 0xFC bits 6:4 decoded as `FLAG_CSM_CHIP -> Sn`,
   registered in the console `help`. `audio_output_start()` and every
   `audio_play_pcm()` call log their return code; `main.c` no longer discards
-  `audio_test_play_beep_sequence()`'s return. `HAL_Audio_Init()` prints one
+  `audio_test_play_beep_sequence()`'s return (that function was removed on
+  2026-12-28 with the beeps -- see the boot-chime entry). `HAL_Audio_Init()` prints one
   bring-up summary line (`es8311_codec_new` / `esp_codec_dev_new` /
   `esp_codec_dev_open` / `set_out_vol(80)` codes + `gpio_get_level()` read-back
   of amp GPIO1).
@@ -4724,8 +4743,9 @@ same rounding, the same samples written to I2S.
   phone that joined it only ever showed **"Connected, no internet"**: nothing
   answered UDP/53 (so the OS probe hostnames did not resolve) and nothing
   answered the probe URLs, so the sign-in sheet never appeared and the
-  installer had to type the IP by hand. The ~592 KB setup page
-  (`index_html.c`) also half-rendered under load with
+  installer had to type the IP by hand. The setup page
+  (`index_html.c`, 94 763 B of HTML — 24 681 B gzipped since 2026-12-26)
+  also half-rendered under load with
   `httpd_sock_err: error in send : 11` (EAGAIN).
 - **DNS hijack -- `components/svc_network/src/captive_dns.c` + `.h`** (private
   header beside the source, not in the public `svc_network.h` API). A UDP/53
@@ -4894,7 +4914,12 @@ same rounding, the same samples written to I2S.
   buffer and the window, so the effective value in the built image is 11 520.
   The `tcp tx win: 5760` line in `logs/cap.txt` is an old capture, not the
   current config. No `sdkconfig.defaults` edit, so **no `sdkconfig.*` delete and
-  no full rebuild is needed for this branch**.
+  no full rebuild is needed for this branch**. **Superseded 2026-12-27 by Phase E**
+  (`CONFIG_LWIP_TCP_SND_BUF_DEFAULT` / `CONFIG_LWIP_TCP_WND_DEFAULT` 23040,
+  `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 18, plus
+  `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` -- the bulk-throughput section at the
+  end of this file; the four lines now sit further down `sdkconfig.defaults`
+  because the dated rationale blocks were added above them).
 - **Scope 3 -- gzip + revalidation.**
   - `tools/gzip_index.py` (new, stdlib only -- `gzip`, `pathlib`, `argparse`;
     `compresslevel=9`, `mtime=0` so the same page always produces the same
@@ -4968,7 +4993,12 @@ same rounding, the same samples written to I2S.
   earlier (b), (c) and (e) questions and are what identified the starvation
   root cause recorded above.
 - **PENDING (human, on hardware) -- what is still open:** (a) the boot log
-  carries `WiFi power save: NONE (mains-powered)` and `tcp tx win: 11520`;
+  carries `WiFi power save: NONE (mains-powered)` (svc_network.c:1184) --
+  **corrected 2026-12-27: the `tcp tx win: <n>` half of this check has no
+  producer in the tree.** A grep of `components/`, `main/` and the IDF `lwip` /
+  `esp_netif` sources finds no such log line; the only copy is the old
+  `logs/cap.txt` capture quoted above. The window size can therefore be read
+  only from the sdkconfig, and since Phase E it is 23040;
   (d) a phone reload of `/` answers **304** and re-renders the page; (f) with a
   browser left open on `/` the setup page still loads within a few seconds (the
   starvation case is gone, not merely masked) and a client that vanishes
@@ -5557,7 +5587,7 @@ that logged `-> background`.
    (a) and (b) closed), `hal.md`, `hil.md`, `bringup.md` Stage 2, and the touch
    sections of this file.
 
-### Bulk-throughput diagnostics: `heap` / `wifi_bw` bench commands + `html` heap log lines (2026-12-27, branch `fix/http-bulk-throughput-diag`)
+### Bulk-throughput diagnostics: `heap` / `wifi_bw` / `heapmon` bench commands, `req` trace lines and `/debug/bw` (2026-12-27, branch `fix/http-bulk-throughput-diag`)
 
 **What it is.** Read-only diagnostics for the open `GET /` stall on the rig:
 headers answer in ~11 ms, the body trickles at 0.5-2 KB/s, `/api/config`
@@ -5566,7 +5596,10 @@ PC (Ethernet) and phone (WiFi) alike. Two suspects remain: 2.4 GHz 40 MHz
 airtime, or WiFi TX-buffer / internal-DMA-RAM starvation (the earlier AP crash
 logged `wifi:alloc eb len=752 type=4 fail`). Diagnostics only: no config
 schema, no NVS, no `sdkconfig.defaults`, no V4 file, no audio/prayer/scheduler
-logic.
+logic. (Phases A-D below are diagnostics only. The **Phase E fix** at the end of
+this section is a behaviour change, does touch `sdkconfig.defaults`, and closed
+the stall: `GET /` 0.195 s / ~498 KB/s against the 506 B/s baseline. Its bench
+instruments were then gated to the test-hook builds.)
 
 - **`heap` -- serial console (`components/audio_test/src/audio_test.c`,
   `cmd_heap()`).** No arguments (`argc != 1` -> `usage: heap   (no arguments)`).
@@ -5612,23 +5645,134 @@ logic.
   (`index_html_len` raw / `index_html_gz_len` gzip). The two sends collapsed
   into one `httpd_resp_send(req, body, len)` behind a `body` / `len` pair; the
   send path, timeouts and socket config are unchanged, and the 304 branch keeps
-  its own early return (no body, no lines).
-- **Files.** `components/audio_test/src/audio_test.c` (two includes, two
-  commands, two `esp_console_cmd_t` entries + registrations, block comment and
-  the `bench console up` line now list seven commands),
+  its own early return (no body, no lines). **Test-hook builds only since the
+  Phase E cleanup (2026-12-27):** both lines sit in `#if HTTP_TRACE_ENABLED`
+  blocks -- the `CHRONOLINK_TEST_HOOKS` condition -- so the production image
+  carries no `largest_dma=` string. See the gate note at the end of the `req`
+  bullet below.
+- **`req` trace line (`components/svc_http/src/svc_http.c`, `req_trace()` at the
+  top of the file).** One INFO line per served request, exact format:
+  `req %.64s: fd=%d cli=%u mode=%s bytes=%u build_us=%lld send_us=%lld us=%lld
+  err=%s` -- the URI, `httpd_req_to_sockfd()` (`fd`),
+  `httpd_get_client_list()`'s open-socket count (`cli`),
+  `svc_network_is_ap_mode()` / `svc_network_is_connected()` (`AP` / `STA` /
+  `-`), the body bytes handed to the socket layer, then the three microsecond
+  phases from `esp_timer_get_time()`: `build_us` = handler entry to the instant
+  before the send (JSON build, NVS read, heap reads), `send_us` = the send call
+  itself (every retry inside `httpd_send_all()` included), `us` = the total.
+  `esp_timer` was added to the component's `REQUIRES` for the clock: it is NOT
+  one of `requires_common` (`freertos esp_hw_support heap log soc hal esp_rom
+  esp_common esp_system cxx esp_libc esp_stdio`), and the 100 Hz tick is 10 ms,
+  far too coarse to split a handler from its socket write.
+  Instrumented handlers: `GET /` (both the body path and the 304 early return,
+  `bytes=0`), `/api/config` (success and the 500 path), `/api/prayers`,
+  `/api/timetable`, the captive 302 (`captive_redirect_handler()`, H2 --
+  `req->uri` is the **actual** redirected URI, which is how a browser's
+  `/favicon.ico` shows up as a second `GET /` in AP mode) and the stock-404
+  branch of `captive_not_found_handler()`. `send_json()` became
+  `send_json_len(req, root, &len)` plus a one-line `send_json()` wrapper, so the
+  JSON handlers report `bytes` without serialising twice; passing the length
+  explicitly is identical to `HTTPD_RESP_USE_STRLEN` (which is `-1`, i.e. the
+  framework did the same `strlen`). Read-only: no allocation, no blocking, no
+  change to the send path, the timeouts or the socket config.
+  **Gate (cleanup after the Phase E win, 2026-12-27):** `req_trace()`, its two
+  helpers (`req_trace_open_clients()`, `req_trace_mode()`), the six call sites,
+  the two `html` lines and every `esp_timer_get_time()` reading in the
+  instrumented handlers now sit inside `#if HTTP_TRACE_ENABLED` blocks --
+  `HTTP_TRACE_ENABLED` is `1` only when
+  `CONFIG_CHRONOLINK_TEST_HOOKS || CHRONOLINK_TEST_HOOKS`, the same condition
+  `/debug/bw` uses, and timestamp variables are declared inside the `#if` too so
+  the production build has no unused-variable warning. The production image
+  (`single_mcu`, `single_mcu_rig`) therefore prints no INFO line per served
+  request at `LOG_DEFAULT_LEVEL=INFO` and carries neither format string. CI
+  proves it: `.github/workflows/firmware-ci.yml`, step "Production image must not
+  carry the throughput trace strings", greps the V4 ELF for `build_us=` and
+  `largest_dma=`. To re-instrument a build, flash `single_mcu_rig_test` or add
+  `-DCHRONOLINK_TEST_HOOKS=1`.
+- **`GET /debug/bw?n=<bytes>[&chunk=<bytes>][&src=gz|raw]`** -- test-hooks only
+  (`#if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)`,
+  the same gate as `/debug/ntp`, `/debug/audio` and `/debug/panel`), so neither
+  the route nor the `"/debug/bw"` string exists in the production image. Streams
+  `n` bytes of the page's own flash arrays in `chunk`-sized
+  `httpd_resp_send_chunk()` calls -- `src=gz` (default) is the 24 681 B
+  `index_html_gz`, `src=raw` the 94 763 B `index_html` -- with **no allocation
+  and no .bss** (the payload is already in flash, so the probe cannot move the
+  heap numbers an adjacent `html`/`bw` pair reads). `n` is required and range
+  checked (`1..len(src)`), `chunk` defaults to 4096 and is bounded `256..16384`;
+  the parser is digits-only with the bound checked per digit
+  (`debug_bw_parse_ul()`), so `" 12"`, `"-1"` and `"12x"` are rejected where
+  `strtoul()` would accept the first two. Logs `bw start: src=… n=… chunk=…
+  cli=… mode=… internal=… dma=… largest_dma=…`, one
+  `bw chunk <i>: <len> B in <us> us (<Bps> B/s) sent=<have>/<n>` per chunk, and
+  `bw end: src=… n=… chunk=… chunks=… us=… Bps=… term_us=… err=…`. A failure
+  mid-body logs `bw chunk <i>: … failed after <us> us (<err>) -- <have> of <n>
+  bytes sent, aborting` and returns the send error **without** the zero-length
+  terminator, so the client sees a truncated response instead of an apparently
+  complete one. `max_uri_handlers` in the test-hook env is 25 -> 26 (13
+  production routes + 7 probe URIs + 4 debug routes = 24, two slots of headroom;
+  the production figure stays 22).
+- **`heapmon <seconds>` -- serial console (same file, `cmd_heapmon()`).**
+  `1..60` seconds, one sample every 250 ms (4 Hz at the 100 Hz tick), the
+  `heap` free/largest pair for INTERNAL and DMA plus the SPIRAM free size and
+  the since-boot minimum (it drops `heap`'s `8bit` row and the SPIRAM largest
+  block):
+  `heapmon: t=<ms> internal=<n> largest=<n> dma=<n> largest_dma=<n> spiram=<n>
+  min_free=<n>`, framed by `heapmon: <s> s, <n> samples every 250 ms (console
+  busy until done)` and `heapmon: done (<n> samples)`. `t` is the offset from
+  the first sample so the lines can be lined up against the timestamped
+  `svc_http` log lines. Wrong argc / a non-numeric or out-of-range argument
+  prints `usage: heapmon <seconds>   (1..60, one sample every 250 ms)` or
+  `heapmon: '<arg>' is not a whole number of seconds in 1..60` and returns 1.
+  Read-only (no allocation, no WiFi call, no NVS); the REPL task is blocked for
+  the duration, which is the one deliberate side effect, and Ctrl-C does not
+  interrupt it (the console has no signal handling).
+- **Files.** `components/audio_test/src/audio_test.c` (two includes, four
+  commands added across the two batches, four `esp_console_cmd_t` entries +
+  registrations, block comment and the `bench console up` line now list eight
+  commands: play_adhan / play_fajr / audio_peek / wifi_set / api_token / heap /
+  wifi_bw / heapmon),
   `components/audio_test/CMakeLists.txt` (`heap` + `esp_wifi` in `REQUIRES`;
   `heap` is an IDF common requirement and only documents the dependency,
-  `esp_wifi` is new and is why a CMake reconfigure is needed),
-  `components/svc_http/src/svc_http.c` (`esp_heap_caps.h` include, the two
-  lines, handler comment), `components/svc_http/CMakeLists.txt` (`heap` in
-  `REQUIRES`), this section.
+  `esp_wifi` is new and is why a CMake reconfigure is needed; `heapmon` adds no
+  dependency -- `<stdlib.h>`/`freertos/task.h` are already included),
+  `components/svc_http/src/svc_http.c` (`esp_heap_caps.h` + `esp_timer.h`
+  includes, the two `html` lines, `req_trace()` and its six call sites,
+  `send_json_len()`, `captive_*` instrumentation, the `/debug/bw` handler and
+  its three helpers, the `/debug/bw` route, `max_uri_handlers` 26, the `592 KB`
+  comment corrected to the real sizes, handler comments),
+  `components/svc_http/CMakeLists.txt` (`heap` + `esp_timer` in `REQUIRES` --
+  `esp_timer` is new and is the second reason a CMake reconfigure is needed),
+  `docs/bringup.md` (the `592 KB` page size and the stale `10 s`
+  `send_wait_timeout` corrected, plus a pointer to the `req` line and
+  `/debug/bw`), `docs/STATUS.md` (this section, and the three other `592 KB`
+  mentions corrected to 94 763 B raw / 24 681 B gzip),
+  `.github/workflows/firmware-ci.yml` (the same "production image must not
+  expose /debug/..." grep the other three debug routes already have).
 - **Builds pending (human, after a root `CMakeLists.txt` mtime bump -- a
   component `REQUIRES` change does not trigger CMake reconfigure):**
-  `pio run -e single_mcu_rig` and `-e single_mcu`; host suite
+  `pio run -e single_mcu`, `pio run -e single_mcu_rig` and
+  `pio run -e single_mcu_rig_test`; host suite
   `make -C hal_audio_host_tests -B test` (expect 295 checks / 0 failures, no
-  audio code touched). V4 `nm` gate expected unchanged: `audio_test.c` is not
+  audio code touched). **The diagnostic image is `single_mcu_rig_test`, and
+  it needs one manual step:** `/debug/bw` needs `CHRONOLINK_TEST_HOOKS` (that
+  env) while `heapmon` needs `CONFIG_AUDIO_TEST_ENABLE` (only the persisted
+  `sdkconfig.single_mcu_rig` has it), and `sdkconfig.single_mcu_rig_test` does
+  not exist in the tree -- a first build of that env would generate it from
+  `sdkconfig.defaults` with `AUDIO_TEST_ENABLE` **n**, i.e. `/debug/bw` but no
+  bench console. Copy the rig's persisted config first
+  (`Copy-Item sdkconfig.single_mcu_rig sdkconfig.single_mcu_rig_test`, both
+  git-ignored). No Kconfig or `sdkconfig.defaults` change was part of Phases
+  A-D: `AUDIO_TEST_ENABLE` stays a per-image choice. **Phase E below is the
+  first `sdkconfig.defaults` change on this branch**; its four lines have their
+  own "Phase E build steps" bullet and had to be mirrored into the persisted
+  configs before the bench run (done, see the "Phase E result" bullet).
+  V4 `nm` gate expected unchanged: `audio_test.c` is not
   compiled there (`CONFIG_AUDIO_TEST_ENABLE` is n), so `cmd_heap`, `cmd_wifi_bw`,
-  `s_heap_cmd` and `s_wifi_bw_cmd` stay absent from the V4 image.
+  `cmd_heapmon`, `s_heap_cmd`, `s_wifi_bw_cmd` and `s_heapmon_cmd` stay absent
+  from the V4 image. The `svc_http` trace additions are behind
+  `HTTP_TRACE_ENABLED`, so they too exist only in the test-hook env: `/debug/bw`,
+  its handler and the `debug/bw` string, and the `build_us=` / `largest_dma=`
+  format strings, must all be absent from the V4 image (CI greps for them).
 - **Bench check (once built, on the rig):** `heap` -> five lines; `wifi_bw 40`
   then `wifi_bw 20` -> readback matches and `GET /` body rate is compared
   between the widths; during a `GET /`, the serial log shows
@@ -5636,6 +5780,374 @@ logic.
   `internal` / `dma` / `largest_dma` across the pair points at RAM starvation,
   a flat pair leaves airtime as the suspect. `wifi_bw 30` prints the usage
   line.
+- **Diagnostic protocol (Phases B + C + D, run before any behaviour change).**
+  Image: `single_mcu_rig_test` with `sdkconfig.single_mcu_rig_test` copied from
+  `sdkconfig.single_mcu_rig` (see "Builds pending"), so both `/debug/bw` and the
+  bench console exist in the one flashed image; the `req` line is in every
+  test-hook build (gated by `HTTP_TRACE_ENABLED`, see the gate note above).
+  Commands are typed into the `chronolink>` REPL on
+  `/dev/ttyACM*` / `COM*` (USB-Serial-JTAG, 115200), the `curl`s run on the PC.
+  (1) `heapmon 30` on the console, then `curl -o NUL -w "%{time_total} %{size_download}"
+  http://<ip>/` (and with `Accept-Encoding: gzip`) from the PC while it samples;
+  (2) the same for `/debug/bw?n=24681`, `/debug/bw?n=24681&chunk=1024`,
+  `/debug/bw?n=94763&src=raw`; (3) `curl` `/api/config`, `/api/prayers` and
+  `/debug/bw?n=0` (expect 400 `bad_n`) plus `/debug/bw?n=1&chunk=99` (expect 400
+  `bad_chunk`); (4) repeat in AP mode (phone/laptop joined to
+  `ChronoLink-<MAC4>`) to see the captive 302 trace lines for `/favicon.ico`.
+  Readings: `send_us` >> `build_us` on `GET /` and a slow `/debug/bw` put the
+  bottleneck below the handler; a fast `/debug/bw` with a slow `GET /` puts it in
+  the page handler or its payload; `cli > 1` during a request is H1 (the single
+  httpd task head-of-line blocked); a falling `internal`/`dma`/`largest_dma` in
+  `heapmon` or across the `html` pair is RAM starvation. No behaviour change
+  (`keep_alive_enable`, buffer sizes, chunking) was made until this baseline
+  was read -- it has now been read (next two bullets), and Phase E is the first
+  behaviour change on the branch. The `GET /` body path is still one
+  `httpd_resp_send()`, and the 4 KB chunking of `/debug/bw` is a probe, not
+  production behaviour.
+- **Baseline measured (2026-12-27, rig, STA `192.168.68.108`, RSSI -32 dBm,
+  Phases A-D complete).** ping 11 ms average (link layer clean); `GET /`
+  (94 763 B raw) **~506 B/s**; `GET /debug/bw?n=24681` (24 681 B in 4 KB
+  chunks) **6.72 s, ~3.6 KB/s**. **The synthetic stream crawling at the same
+  rate as the real page is the finding that matters**: `/debug/bw` does no
+  handler work, builds no JSON, reads no FATFS and no NVS, and allocates
+  nothing while it streams, so **H7 (handler / cJSON / filesystem) and H8 (NVS)
+  are dead**. What remains is the TCP/IP -> WiFi TX path, or internal-RAM
+  starvation blocking the TX buffer pool -- the earlier
+  `wifi:alloc eb len=752 type=4 fail` is the driver failing to allocate a
+  dynamic TX buffer, which is DMA-capable internal RAM, and this image also
+  carries LVGL's two 38 400 B internal+DMA draw strips. Power save is not the
+  cause: `svc_network.c:1182` already calls `esp_wifi_set_ps(WIFI_PS_NONE)`, so
+  the modem is not sleeping between DTIM beacons. `cli > 1` in the `req` lines
+  is still worth reading for H1, but a single-client synthetic body is slow too.
+- **Phase E -- network/stack tuning (2026-12-27, same branch; FIRST behaviour
+  change on the branch).** Four changes, each reversible by one line;
+  `CONFIG_FREERTOS_HZ` is explicitly **not** touched (last resort).
+  - **(a) `svc_http_start()`: `config.keep_alive_enable = true`.** With it,
+    `httpd_accept_conn()` sets `SO_KEEPALIVE` plus `TCP_KEEPIDLE` /
+    `TCP_KEEPINTVL` / `TCP_KEEPCNT` on every accepted socket
+    (`httpd_main.c:98-127`), using the config values when non-zero and httpd's
+    own defaults while they are 0 -- 5 s idle, 5 s interval, 3 probes
+    (`httpd_main.c:30-32`), so a peer that vanished without a FIN is reaped in
+    ~20 s instead of holding one of the 13 session slots on a single-task
+    server. `keep_alive_idle` / `_interval` / `_count` are left 0 on purpose (no
+    second copy of those numbers). `LWIP_TCP_KEEPALIVE` is 1 in the port's
+    `lwipopts.h:1015`, so the three `TCP_KEEP*` options resolve.
+  - **(b) `sdkconfig.defaults` LWIP TCP tuning**:
+    `CONFIG_LWIP_TCP_SND_BUF_DEFAULT` 11520 -> **23040** (16 x MSS),
+    `CONFIG_LWIP_TCP_WND_DEFAULT` 11520 -> **23040**,
+    `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 10 -> **18** (the Kconfig's own formula,
+    WND/MSS + 2 = 23040/1440 + 2, `components/lwip/Kconfig:708-711`).
+    `CONFIG_LWIP_TCP_MSS` reviewed and **left at 1440** (range 536..1460, the
+    IPv6-safe maximum for a 1500 B MTU; it is the Kconfig default, so no line is
+    carried). These are headroom, not the fix: 506 B/s is ~0.3 % of what the old
+    11 520 B window already allowed at an 11 ms RTT.
+  - **(c) `sdkconfig.defaults` `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`** -- the
+    one line aimed at the suspected root cause. It makes the WiFi and LWIP
+    allocations try PSRAM first and fall back to internal RAM
+    (`components/esp_psram/Kconfig.spiram.common:100-106`), which hands internal
+    DMA-capable RAM back to the 32 dynamic WiFi TX buffers
+    (`CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM`). Cost: that memory sits behind the
+    cache, so WiFi/LWIP accesses are slower -- revert this line first if the
+    bench numbers get worse.
+  - **(d) `httpd_sock_nodelay()` -- TCP_NODELAY on the two bulk senders only**
+    (`GET /` body path and `/debug/bw`; the JSON handlers keep Nagle so their
+    header+body pair still coalesces into one segment, which is one WiFi TX
+    buffer instead of two). IDF 6 has **no** `CONFIG_LWIP_TCP_NODELAY` and
+    esp_http_server sets `TCP_NODELAY` only in its error path
+    (`httpd_txrx.c:500`, behind `CONFIG_HTTPD_ERR_RESP_NO_DELAY`, which is `y`),
+    so the chunked writer's three `send()` calls per chunk (`"<hex>\r\n"`, the
+    chunk, `"\r\n"`) were exposed to Nagle holding a partial segment. At the
+    measured 11 ms RTT that is ~1 % of the 6.72 s: the cheap part of the fix,
+    not the cause.
+  - **Config ownership (docs/CONFIGURATION_RULES.md section 7).** Intent source:
+    `sdkconfig.defaults` for (b) and (c), `httpd_config_t` in `svc_http.c` for
+    (a) and (d). Resolution points: `sdkconfig.h` -> lwIP / esp_wifi for (b) and
+    (c); `httpd_accept_conn()` and `httpd_send_all()` for the two socket-level
+    flags. Consumers: `components/lwip` (TCP_SND_BUF, TCP_WND, RECVMBOX_SIZE),
+    `components/esp_psram` + `esp_wifi` (SPIRAM_TRY_ALLOCATE_WIFI_LWIP, read by
+    the WiFi and LWIP allocators), `components/esp_http_server` (the keepalive
+    block). Effective values are the mirrored lines in each persisted
+    `sdkconfig.<env>`, never the default -- see the build step below. Note that
+    `SPIRAM_IGNORE_NOTFOUND=y` keeps `CONFIG_LWIP_WND_SCALE` unreachable **and**
+    `CONFIG_ESP_WIFI_RX_BA_WIN` at its 6 default (both depend on
+    `SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !SPIRAM_IGNORE_NOTFOUND`), so the window
+    stays capped at 65535 and no window-scaling line is carried.
+    `CONFIG_ESP_WIFI_TX_BA_WIN` (6) reviewed and left alone -- the Kconfig help
+    says not to move it outside an iperf/shieldbox test.
+  - **Files.** `components/svc_http/src/svc_http.c` (`errno.h` + `lwip/sockets.h`
+    includes, `httpd_sock_nodelay()` with its two call sites,
+    `config.keep_alive_enable = true`), `components/svc_http/CMakeLists.txt`
+    (`lwip` added to `REQUIRES` -- what `lwip/sockets.h` needs, and a REQUIRES
+    change, so the root `CMakeLists.txt` mtime must be bumped),
+    `sdkconfig.defaults` (the SPIRAM line and the three LWIP lines, each with a
+    dated rationale), `docs/STATUS.md` (this bullet), `docs/bringup.md` (the
+    EAGAIN and throughput paragraphs). **Gate**: the same curl + `heapmon`
+    capture as the baseline, with `heap` on the console for the internal / DMA
+    figures before and after. That run happened -- the next bullet is its
+    result.
+- **Phase E result (2026-12-27, rig, STA `192.168.68.108`) -- stall fixed.**
+  With the four lines mirrored into the persisted configs, both envs rebuilt and
+  `single_mcu_rig_test` flashed: `GET /` (94 763 B raw) **0.195 s, ~498 KB/s**
+  (was ~53 s at 506 B/s) and `GET /debug/bw?n=24681` **0.130 s, ~197 KB/s** (was
+  6.72 s at 3.6 KB/s). The browser load is instant, which is
+  `keep_alive_enable = true` (one connection for the page and its `/api/*`
+  fetches) plus `TCP_NODELAY` on the bulk senders. **Phase E is permanent, not a
+  diagnostic:** `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` and the LWIP buffer
+  tuning (`TCP_SND_BUF_DEFAULT` / `TCP_WND_DEFAULT` 23040, `TCP_RECVMBOX_SIZE`
+  18) stay, and are the proven fix for the ESP32-S3 WiFi TX starvation the
+  baseline showed -- the driver failing to allocate its dynamic TX buffers
+  (`wifi:alloc eb len=752 type=4 fail`) out of internal DMA RAM. The four changes
+  landed together, so the credit is not split: the SPIRAM line is the one the
+  baseline's allocation failure predicts, and it is the first line to revert if
+  throughput ever regresses. No further tuning (TX buffer count,
+  `SPIRAM_MALLOC_RESERVE_INTERNAL`, chunking) was needed or done.
+- **Phase E build steps (human; a `sdkconfig.*` edit is not a Cline edit) --
+  done 2026-12-27.** (1) **Mirror the four lines into every persisted config**, because
+  the persisted file wins over `sdkconfig.defaults`: in `sdkconfig.single_mcu`,
+  `sdkconfig.single_mcu_rig` and `sdkconfig.single_mcu_rig_test` (whichever
+  exist) replace
+  `# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set` ->
+  `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`,
+  `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520` -> `=23040`,
+  `CONFIG_LWIP_TCP_WND_DEFAULT=11520` -> `=23040`,
+  `CONFIG_LWIP_TCP_RECVMBOX_SIZE=10` -> `=18`. **Do not delete the persisted rig
+  configs to force a regeneration**: they are the only place
+  `CONFIG_AUDIO_TEST_ENABLE=y` lives, and deleting them costs the bench console
+  (`heapmon`, `heap`). (2) Bump the root `CMakeLists.txt` mtime -- the `lwip`
+  entry is a component `REQUIRES` change and PlatformIO does not reconfigure on
+  one. (3) `pio run -e single_mcu` and `pio run -e single_mcu_rig_test`; an
+  sdkconfig change recompiles everything that includes `sdkconfig.h`, so expect
+  a full rebuild (4-8 min). (4) Reflash the rig with `single_mcu_rig_test`,
+  repeat the diagnostic protocol, and compare against the baseline above -- the
+  numbers came back as the "Phase E result" bullet records, and no further
+  tuning (TX buffer count, `SPIRAM_MALLOC_RESERVE_INTERNAL`, chunking) was
+  needed. (5) **Cleanup on the same branch (done):** the `req` / `html` bench
+  lines are now behind `HTTP_TRACE_ENABLED` (see the gate note in the `req`
+  bullet), so the production image is quiet again; that is a
+  `components/svc_http` source change only -- no sdkconfig change, no mirroring,
+  and the CI step "Production image must not carry the throughput trace strings"
+  is the proof.
+
+
+### Prayer face refinements: budget-sized pill, "<Prayer> Now", one Fajr minute, zawal time on the arc (2026-12-27, branch `feat/ui-prayer-face-refinements`)
+
+Four refinements to the LVGL prayer face. **One file of code:**
+`components/ui_lvgl/src/ui_prayer_face.c` (plus
+`docs/prayer-times-model.md` §2 / §2.2 and this document). No pin, Kconfig,
+`sdkconfig.defaults`, `REQUIRES` or engine/service change, so no
+`CONFIGURATION_RULES.md` checklist, no CMake reconfigure and no full rebuild.
+**Built and seen on the rig 2026-12-28** for items 2, 3 and 4; item 1's
+geometry was rebuilt after that run and is **not yet on the glass** (see
+"Rig result" and "Item 1 fix" below). The human owns the terminal.
+
+- **1. The status pill is budget-sized and grows leftward.** The pill's right
+  edge is pinned `FACE_SENS_GAP` (6 px) before the speaker glyph by the flex
+  END group, so the only thing a wider pill moves is its LEFT edge. The
+  sentence slot is now sized to the row's BUDGET instead of to the widest
+  sentence:
+  `budget = 458 - chips(85 + 69) - speaker(18) - lamp(12) - 4 gaps(24) - FACE_ROW_RESERVE(6) - pill_fixed(75)`
+  = **169 px**, with
+  `pill_fixed = 2 borders + 2 x 8 pad + 51 badge slot + 6 badge->sentence gap`
+  = 75. Result: status slot **146 -> 169**, pill **221 -> 244 x 21**, worst
+  row **429 -> 452 of 458 px** (row spare 6 px + the 6 px pill gap = 12 px
+  between the chips and the pill in the worst case). The pill's x is
+  **172..415** with the lamp dot shown and **190..433** without it, row-local
+  (absolute, +11: 183..426 / 201..444) -- **~23 px further left** than before,
+  which is also the air the sentence gains on its right. The slot is never
+  SMALLER than the widest sentence (fixed slots are not clipped to make
+  room): if the budget cannot hold it, a new `ESP_LOGW`
+  (`sensor row: sentence slot short by ...`) fires and the slot keeps the
+  sentence's own width. `FACE_ROW_RESERVE 6` is new. The init log is
+  extended: `sensor row slots: badge slot %d, status slot %d (widest sentence
+  %d, headroom %d, budget %d) -> pill %d x %d in a %d px row; worst row %d of
+  %d px (chips %d+%d, pill %d, speaker %d, lamp %d); pill x %d..%d
+  (speaker+lamp shown) / %d..%d (speaker shown, lamp hidden), pill-to-speaker
+  gap %d` (renamed from `sensor row plan:` on 2026-12-28 -- that name now
+  belongs to the computed-vs-measured geometry line, see the follow-up fix
+  below; its pill x figures are predictions for the widest group, the
+  laid-out truth is logged per state).
+- **2. "<Prayer> Now" for the last 60 s before the adhan.** The countdown
+  branch of `face_status_compute()` now triggers at `st->seconds <= 60` (was
+  `< 60`) and prints `"#F5B041 <Prayer># #F8FAFC Now#"` -- capital N (was
+  `now`), badge still `NEXT`, pill still the countdown gold. The new sentence
+  is listed in `face_pill_measure()`'s `statuses[]` (six strings now) so the
+  slot is measured against every sentence the machine can emit. Deviation
+  11's header text is updated. **Display only:** `svc_scheduler.c`'s
+  `adapt_times()` consumes the same snapshot fields the cards print, so the
+  adhan trigger instant does not move.
+- **3. One Fajr minute on the glass (Sehri end = the Fajr card).** The footer
+  printed `sehri_end_sec` (the engine's floor of astronomical Fajr, the
+  safe-side #133 rule) while the Fajr card printed `fajr_sec` (ceil +
+  `adhan_offset_min[Fajr]`, or an uploaded timetable's Fajr), so the glass read
+  e.g. `Sehri end 6:22 AM` beside a `6:23` Fajr card. Option 3A, owner's
+  ruling: `face_apply_times()` now writes the footer's Sehri end from
+  `s_times.fajr_sec`; the footer keeps `hhmm12` (AM/PM) for both meals.
+  **Face-only** -- the engine, `svc_prayer_engine_service`, `/api/prayers` and
+  `/storage/timetable.json` keep the floor, and the floor assertion in
+  `prayer_host_tests/test_wrapper.cpp:24-27` is untouched. Recorded as
+  **deviation 12** in the file header and as `docs/prayer-times-model.md`
+  §2.2 (with the §2 Ramadan row and the "Why Sehri ends at astronomical Fajr"
+  paragraph pointing at it). The one-shot log flag `s_iftar_logged` is renamed
+  `s_meals_logged`; the iftar line is unchanged and a second line is added:
+  `sehri footer: fajr_sec=%lu ("%s", the Fajr card's adhan minute)
+  sehri_end_sec=%lu =fajr| (engine floor, safe side -- not on the glass)`.
+- **4. The zawal band's opening time on the solar arc.** The snapshot carries
+  no bare transit, only `zawal_start_sec` (deviation 5), and that is what the
+  caption prints (`face_format_hhmm12`, e.g. `12:04 PM`) in
+  `FACE_COLOR_MAGENTA` -- the band's own colour -- centred under the band on
+  the tick-caption row (local y 54..64, absolute 76..86: 3 px below the band,
+  2 px above the clock row). `face_arc_zawal_label_plan()` decides once per
+  snapshot inside `face_arc_prepare()` and logs once: `arc zawal label: "<t>"
+  centred x=%d (box %d..%d), band x=%d..%d (w=%d), %d px off the band centre
+  to clear the tick captions`, or `ESP_LOGW ... no free gap fits ... the
+  header caption carries the time instead`.
+  - **Nudge = free-interval clamp, not a pixel search.** The blockers are the
+    four tick captions and the TWILIGHT label; their boxes are the same
+    arithmetic the draw callback paints, now shared as
+    `face_arc_caption_cx()`. The TWILIGHT boxes are derived from the SUNRISE
+    and SUNSET ticks (the sun is only below the horizon at or outside them)
+    rather than from `now`, so the plan is stable for the whole snapshot
+    instead of shifting when twilight begins -- it over-blocks at most 56 px
+    beside a tick, the safe direction. Each blocker is expanded by
+    `FACE_ARC_LABEL_GAP` (4 px), sorted, and the label goes into the free
+    interval nearest the band centre. **Fallback:** if no interval can hold
+    it, the under-arc caption is skipped and the permanent header caption
+    becomes `ZAWAL <time> • NO PRAYER`.
+  - The band's x span is now one helper, `face_arc_band_span()`, used by both
+    the draw callback and the plan, so the caption's centre and the rectangle
+    cannot disagree. Deviations 4 and 5 in the file header are updated.
+- **Rig result (2026-12-28, photo).** Items **2, 3 and 4 are correct on the
+  glass and are not touched again**: `Sehri end 6:24 AM` equals the Fajr card
+  `6:24`, the zawal caption `11:52 AM` renders under the band clear of
+  `SUNRISE` / `SUNSET`, and the countdown's last 60 s read `Maghrib Now` with
+  the badge still `NEXT`. Item **1 failed**: the pill did move ~23 px left,
+  but exactly those 23 px were clipped -- the left border cap was missing and
+  `NEXT` was cut on its left.
+- **Item 1 fix: the right-hand group's width is computed, never
+  content-sized (2026-12-28, same branch, NOT YET BUILT).** Root cause
+  (LVGL 8.3.11): `calc_content_width()` (`lv_obj_pos.c:1065`) sizes a
+  `LV_SIZE_CONTENT` container from its children's **laid-out coords**
+  (`child->coords.x2 - obj->coords.x1 + 1`), not from their style widths.
+  With the group right-aligned and flex END, every visible child's right edge
+  sits on the row's right edge, so that expression returns the group's
+  CURRENT width -- a self-consistent fixpoint. The group therefore stayed at
+  245 px (the 221 px pill plus the gap and speaker slot it was first measured
+  with) while its children needed 244 + 6 + 18 = 268; flex END started them
+  at 245 - 268 = **-23**, and LVGL clips children to the parent, so the pill's
+  left 23 px (1 px border + 8 px pad + the first 14 px of the 51 px badge
+  slot) were drawn outside the group's clip box. The 458 px row was never the
+  constraint; the group's own box was.
+  - `face_sens_group_size()` sets the width explicitly:
+    `s_pill_w + (speaker shown ? 6 + 18 : 0) + (lamp shown ? 6 + 12 : 0)`,
+    re-applies `LV_ALIGN_RIGHT_MID`, adds `LV_OBJ_FLAG_OVERFLOW_VISIBLE` (belt
+    and braces only -- the box itself has to be right for hit-testing and for
+    any future child) and calls `lv_obj_update_layout(s_sens_row)` before the
+    coordinates are read back. `s_sens_right` is created with `s_pill_w` (the
+    both-indicators-hidden width), not `LV_SIZE_CONTENT`.
+  - The speaker label gets **one fixed slot** (`s_spk_w`, the wider of its two
+    glyphs, from `face_pill_measure()`; CLIP, centred), so the group's width
+    is a number this file can compute before the label exists and mute/unmute
+    cannot slide the pill.
+  - Every show/hide of a sensor-row member goes through
+    `face_sens_visibility(obj, show, why)`, which toggles the flag and re-runs
+    the sizing in the same step; `face_update_chip()` (the speaker and both
+    sensor chips) and `face_update_lamp()` use it, so no call site can forget,
+    and the build calls `face_sens_group_size("build")` once after the
+    indicators are created. A poll that changes nothing logs nothing.
+  - **Logs (computed vs measured, so this bug class cannot hide again):** the
+    measure-time line is renamed `sensor row slots: ...` (same numbers), and
+    every sizing emits `sensor row plan (<why>): group computed x=%d w=%d,
+    measured x=%d w=%d; pill computed x=%d w=%d, measured x=%d w=%d; clip %d
+    (must be 0); speaker %d, lamp %d` with an `ESP_LOGW` when any measured
+    value differs from its computed one or when `clip > 0`. `<why>` is
+    `build`, `speaker`, `lamp`, `temp chip`, `hum chip`.
+  - **Expected on the rig** (chips hidden, lamp hidden). At build, both
+    indicators hidden: `group computed x=214 w=244, measured x=214 w=244; pill
+    computed x=214 w=244, measured x=214 w=244; clip 0; speaker 0, lamp 0`.
+    Once `update_indicators()` shows the speaker: `group computed x=190
+    w=268, measured x=190 w=268; pill computed x=190 w=244, measured x=190
+    w=244; clip 0; speaker 1, lamp 0` -- absolute (+11): group 201..468, pill
+    **201..444**, speaker 451..468 (18 px). With the lamp dot too: group w 286
+    x 172 (absolute 183..468), pill 183..426, speaker 433..450, lamp
+    457..468. Worst-case row geometry unchanged: **452 of 458 px**, chips ->
+    pill gap 12 px.
+  - Unchanged: pill **244 x 21**, status slot **169**, `FACE_ROW_RESERVE 6`.
+  - **Still to verify on the glass:** the pill's left border cap and the full
+    `NEXT` glyph, with the sentence unclipped; and no `ESP_LOGW` geometry line
+    in the boot log.
+
+### Boot chime: the 3-beep sequence is gone, the tone plays at half the configured volume (2026-12-28)
+
+> Branch note: implemented in the `feat/ui-prayer-face-refinements` working
+> tree on 2026-12-28. It is a separate scope from the prayer-face work and
+> belongs on its own branch before a PR (`fix/boot-chime-volume`).
+
+- **What a boot sounds like now** (rig only, `CONFIG_AUDIO_TEST_ENABLE`): one
+  440 Hz / 1 s tone at **half the configured `adhan_volume`**, then the volume
+  is put straight back. The three 880 Hz / 200 ms beeps and the 500 ms pause
+  before them are **deleted**: `audio_test_play_beep_sequence()` (body),
+  its declaration in `audio_test.h`, and the `main.c` call plus the
+  `vTaskDelay(pdMS_TO_TICKS(500))` that separated it from the tone.
+- **The bracket is in `app_main()`, not in `audio_test`.** `audio_test` is a
+  bench harness and must not require an application service (the rejected
+  alternative added `svc_config` to its `REQUIRES`); `main.c` is the
+  composition root, already `REQUIRES svc_config` and already has `hil` in
+  `PRIV_REQUIRES`, so the only new line at the top of the file is
+  `#include "audio_api.h"`. **No component `CMakeLists.txt` changed**, so no
+  CMake reconfigure is needed.
+- **Reference level = `svc_config`'s `adhan_volume`** (the number the operator
+  set; the same value `svc_audio` samples at step 6b of every playback). It is
+  deliberately **not** the HAL's bring-up level (80 % on the rig's ES8311,
+  `ES8311_VOL_INIT_PCT`; 100 % on the V4 MAX98357A): that one is per-board and
+  has **no getter** (`HAL_Audio_SetVolume()` is write-only, `hal_audio.h`), so
+  "half of what is playing now" is not a fact the code can read.
+  `chime = level / 2`, integer: 80 -> 40 (the prompted example), 70 (the
+  fresh-install default) -> 35, 1 -> 0, 0 -> 0. At `adhan_volume` 0 the chime
+  is silent (0 % is the codec's mute on the rig) and the restore puts 0 back.
+- **The codec curve is linear in dB** (0 % = -50 dB, 100 % = 0 dB + the
+  `hw_gain` term), so half the percentage sits ~25 dB below the configured
+  level -- much quieter than "half as loud". That is what a percentage halving
+  means on this codec. `AUDIO_TEST_AMPLITUDE` (8000, ~25 % FS) and the 5 ms
+  fade in/out are unchanged, so the tone still starts and stops without a pop.
+- **Restore is unconditional** and every return is checked: it runs after
+  `audio_test_play_tone()` whether the tone returned `ESP_OK` or not (a failed
+  `audio_play_pcm()` must not leave the output at the chime level). A refused
+  down-step is an `ESP_LOGW`; a refused restore is an `ESP_LOGE` naming the
+  level the output was left at. Belt-and-braces for the adhan: `svc_audio`
+  calls `audio_set_volume(cfg.adhan_volume)` at every playback, so an adhan
+  can never inherit the chime level.
+- **Ordering:** the bracket sits inside the `audio_test_init()` success branch
+  because `audio_test_init()` -> `audio_output_start()` -> `HAL_Audio_Init()`
+  is what opens the ES8311 (vendor stack + `esp_codec_dev_open()`) and arms
+  80 %; a `set_volume` before that is refused (`HAL_ERR_DEV`, `hal_audio.h`).
+  On the V4 MAX98357A `audio_set_volume()` is state only and `audio_test.c` is
+  not compiled there (`CONFIG_AUDIO_TEST_ENABLE` is n), so the V4 image has no
+  boot audio at all.
+- **`svc_config_get()` failure** (cannot happen this late -- boot step 3 vs
+  step 15): `ESP_LOGW`, the tone plays at the HAL's bring-up level, nothing is
+  invented and nothing is restored.
+- **Adhan path untouched:** `svc_audio.*`, `svc_scheduler`, `svc_config`,
+  `hil/src/audio_api.c` and `chronolink_hal/src/hal_audio_*.c` carry no edit.
+- **Docs in the same change:** `audio_test.h` (`audio_test_play_tone()`'s doc
+  now names the boot chime, the bracket and the fade; the beep declaration is
+  replaced by a removal note), `docs/boot.md` (the bench-harness bullet),
+  `docs/hal.md` (`audio_set_volume()`'s "`svc_audio` is the only caller" was no
+  longer true -- `main.c` is a second caller on `CONFIG_AUDIO_TEST_ENABLE`
+  builds), `docs/hil.md` (the `audio_api.h` row: "sampled once per playback"
+  now names the chime bracket as its one exception), and the 2026-12-24
+  console bullet in this file (amended).
+- **Expected rig log** (default `adhan_volume` 70): `main: Boot chime: volume
+  70 % -> 35 % (half the configured adhan_volume)` -> `ES8311 volume 35 % ->
+  esp_codec_dev_set_out_vol(35)` -> `AUDIO_TEST: PLAYING TEST TONE` (440 Hz,
+  1000 ms) -> `Tone complete` -> `ES8311 volume 70 % ->
+  esp_codec_dev_set_out_vol(70)` -> `main: Boot chime: volume restored to
+  70 %` -> `main: Chime played successfully`. No `PLAYING BEEP SEQUENCE`, no
+  `Beep n/3`. The REPL prompt arrives ~1.7 s earlier
+  (3 x (200 + 300) ms + 500 ms gone).
+- **Verification:** not built and not on glass at the time of writing (the
+  human owns the terminal). `single_mcu_rig` recompiles `main.c` +
+  `audio_test.c` only; `single_mcu` is unaffected (gate OFF). Glass check: one
+  short quiet tone at boot, then `play_adhan` at the normal level.
 
 ### Test Harness (v1)
 
@@ -6071,7 +6583,7 @@ this, and is it proven?"
 | 5 | `svc_prayer_engine_service` | yes | verified — three-tier snapshot, byte-identical log check |
 | 5 | `svc_timetable` | yes | verified — generate, parse, upload, regenerate |
 | 5 | `svc_scheduler` | yes | verified — host tests + device 1 Hz matching |
-| 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth. OOBE captive-portal probe redirects + AP-mode 404 catch-all: built, **pending** on hardware (sheet auto-open, no `httpd_sock_err: error in send : 11` on the ~592 KB setup page) |
+| 5 | `svc_http` | yes | verified — REST, web UI, OTA upload, factory reset, auth. OOBE captive-portal probe redirects + AP-mode 404 catch-all: built, **pending** on hardware (sheet auto-open, no `httpd_sock_err: error in send : 11` on the 24 681 B gzip / 94 763 B raw setup page) |
 | 5 | `svc_audio` | yes | verified — decode + I2S playback; since 2026-12-22 it calls `audio_set_volume()` and the ceiling + in-place scaling live in `chronolink_hal`, and since 2026-12-24 the scale rides on `audio_play_pcm()` (the `apply_volume` verb and `audio_apply_volume()` were deleted — and a backend that cannot attenuate refuses the write instead of playing unattenuated — host-tested, `hal_audio_host_tests`, 138 checks), and the amplifier-before-clocks order is `audio_output_start()` / `audio_output_stop()` in the same driver (host-tested order); audible level at 100 / 50 / 0 % **pending bench** |
 | 5 | `svc_touch` | yes | **partly** — `touch_rotation` / mirror measured on the rig 2026-12-26 (rotation 1, no mirror); pending: the post-swap tap check and the edge table on glass |
 | 5 | `svc_led` | yes | **pending** — Phase 1 + Phase 2 + Phase 3 (editable palette/period) logic and task built; strip output unverified, see the night-lamp section below |

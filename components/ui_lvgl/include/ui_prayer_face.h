@@ -100,7 +100,11 @@ extern "C" {
  *    the Fajr -> sunrise and sunset -> Isha legs pale and dashed, the zawal
  *    guard band (translucent magenta with a 1 px magenta outline -- the
  *    spec's diagonal hatch is not expressible with an lv_draw_line dsc), the
- *    four ticks with their captions, "ZAWAL \u2022 NO PRAYER" at the top
+ *    band's opening time (`zawal_start_sec`, 12-hour) as a magenta caption
+ *    under the band on the tick-caption row -- nudged clear of the tick and
+ *    TWILIGHT captions, moving into the header caption as "ZAWAL <t> \u2022
+ *    NO PRAYER" when no gap fits -- the four ticks with their captions,
+ *    "ZAWAL \u2022 NO PRAYER" at the top
  *    centre, the sun dot (warm in daylight, white and pale in twilight,
  *    hidden outside [Fajr, Isha]) and "NIGHT \u2022 SUN BELOW HORIZON" /
  *    "TWILIGHT";
@@ -121,8 +125,13 @@ extern "C" {
  *    humidity chip (green), both created HIDDEN and laid out from the left
  *    with `lv_obj_align_to`; on the right a flex group holding the status
  *    pill (a container with the badge label and the coloured status label),
- *    the speaker glyph (Montserrat 16, HIDDEN) and the night-lamp dot (12 px
- *    circle, HIDDEN);
+ *    the speaker glyph (Montserrat 16, one fixed slot = the wider of its two
+ *    glyphs, HIDDEN) and the night-lamp dot (12 px circle, HIDDEN). The group
+ *    is right-aligned and EXACTLY as wide as its visible children -- the pill
+ *    plus a 6 px gap and the slot of each indicator that is shown -- set
+ *    explicitly, never content-sized: LVGL 8.3 cannot grow a content-sized
+ *    flex box pinned to the row's right edge, and the pill's left 23 px were
+ *    clipped off the glass as a result (rig, 2026-12-28);
  *  - the detail line (y=194, 14 px, Montserrat 10 slate);
  *  - the deck (top y=214, 458 px wide, `LV_FLEX_FLOW_ROW`, gap 5): five
  *    equal-width cards, each with a name label (Montserrat 8), a primary
@@ -209,8 +218,8 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode);
  *   iqamah pending       badge IQAMAH,  "<P> in <HH:MM:SS>"
  *   window open, more    badge ELAPSED, "<P> \u2022 <dur>" (under 60 s:
  *   than LEAD left                       "<P> \u2022 just started")
- *   otherwise            badge NEXT,    "<P> in <HH:MM:SS>" ("<P> now"
- *                                        under 60 s)
+ *   otherwise            badge NEXT,    "<P> in <HH:MM:SS>" ("<P> Now"
+ *                                        at 60 s or less, display only)
  *
  * with LEAD = FACE_STATUS_LEAD_SEC (1800 s, the spec's default). The windows
  * are the adhan windows: [fajr, sunrise), [dhuhr, asr), [asr, maghrib),
@@ -239,11 +248,15 @@ esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec);
  *  - the jamat (`jamat_sec[]`) into the iqamah card's primary row where it is
  *    VALID (see `ui_prayer_face_init()`); an unset (`UINT32_MAX`) or invalid
  *    jamat is drawn as "--" and is never an anchor or a countdown target;
- *  - the footer's "Sehri end <sehri_end_sec>" (or "--:--" when
- *    `sehri_end_sec` is unset) and "Iftar <sunset_sec>" -- the ASTRONOMICAL
- *    sunset, which is the religious boundary (maghrib_sec carries the mosque's
- *    adhan offset and is never the iftar reference);
- *  - the arc's span (Fajr -> Isha), apex (zawal) and zawal guard band;
+ *  - the footer's "Sehri end <fajr_sec>" (or "--:--" when `fajr_sec` is
+ *    unset) -- the Fajr card's own minute, NOT the snapshot's `sehri_end_sec`
+ *    floor, so the glass shows one Fajr time (deviation 12 in
+ *    ui_prayer_face.c; docs/prayer-times-model.md §2.2; the API and the
+ *    generated timetable keep the floor) -- and "Iftar <sunset_sec>" -- the
+ *    ASTRONOMICAL sunset, which is the religious boundary (maghrib_sec carries
+ *    the mosque's adhan offset and is never the iftar reference);
+ *  - the arc's span (Fajr -> Isha), apex (zawal), zawal guard band and the
+ *    band's opening time caption (`zawal_start_sec`);
  *  - the deck layout (start-only or iqamah, see `ui_prayer_face_init()`) and
  *    the status / card states via the same derivation as
  *    `ui_prayer_face_update_time()`.
@@ -316,7 +329,11 @@ esp_err_t ui_prayer_face_update_sensors(bool have_temp_c, float temp_c,
  * `svc_led_get_state()` (`mode != SVC_LED_MODE_OFF`, `commanded_on`), guarded
  * by the board header's I2S DOUT / WS2812B DIN pins; nothing here reads a
  * service. A repeated state invalidates nothing (glyph text compare, cached
- * dot state). Must be called from the LVGL task.
+ * dot state). Every show/hide also re-sizes the right-hand group to its new
+ * visible children (face_sens_group_size() in the source), so the pill's left
+ * edge can never fall outside the group's clip box and the speaker and the
+ * lamp dot keep one slot whatever the pill prints. Must be called from the
+ * LVGL task.
  *
  * @param have_audio   True when the board has an I2S output and the adhan mode
  *                     is known (indicator shown).

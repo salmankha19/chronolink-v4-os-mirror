@@ -46,7 +46,7 @@ owner and a single published field.
 | **Adhan** | Astronomical + `adhan_offset_min[]` (safety margin). What the mosque actually calls. | `svc_prayer_engine_service` | `fajr_sec`, `dhuhr_sec`, etc. |
 | **Jamat** | Adhan (or sunrise, or Islamic midnight) + seasonal offset + per-prayer rounding. What the mosque prays together. | `svc_prayer_engine_service` | `jamat_sec[]` |
 | **Auxiliary** | Astronomical events, not prayers: sunrise, sunset, Islamic midnight, zawal start, asr yellowing. **No adhan_offset.** | Engine → passthrough | `sunrise_sec`, `sunset_sec`, `midnight_sec`, `zawal_start_sec`, `asr_yellow_sec` |
-| **Ramadan** | Endpoints of fasting windows: Sehri ends at astronomical Fajr; Iftar at astronomical sunset. **No adhan_offset.** | Engine → aliased | `sehri_end_sec`, `iftar_sec` |
+| **Ramadan** | Endpoints of fasting windows: Sehri ends at astronomical Fajr; Iftar at astronomical sunset. **No adhan_offset.** | Engine → aliased | `sehri_end_sec`, `iftar_sec` (the LVGL prayer face prints `fajr_sec` for its Sehri end — §2.2) |
 
 Why astronomical is separate from adhan: the prayer instants from the
 astronomy and the times the mosque calls the adhan may differ (safety
@@ -60,6 +60,10 @@ Fajr adhan 5 minutes after the astronomical Fajr for safety, Sehri still
 ends at the true Fajr — the fast begins at the astronomy, not at the call
 to prayer. Same for Iftar: it breaks at sunset, not at the Jafaria
 maghrib angle (which is 15+ minutes later in summer).
+
+**On the glass** the LVGL prayer face prints `fajr_sec` (the adhan tier)
+for its Sehri end so the footer and the Fajr card show one minute — a
+display exception only; see §2.2.
 
 ### 2.1 Minute rounding (PR 5.4, refined by #133)
 
@@ -111,6 +115,29 @@ double-fire once state re-armed.
 
 The sub-minute astronomical accuracy described in `STATUS.md` is
 unchanged; only the published resolution is whole minutes.
+
+### 2.2 One Fajr minute on the glass (owner's ruling, 2026-12-27)
+
+The snapshot publishes both fields — `fajr_sec` (adhan tier: ceil of the
+astronomical Fajr plus `adhan_offset_min[Fajr]`, or an uploaded
+timetable's Fajr) and `sehri_end_sec` (floor of the same astronomical
+Fajr) — and the fasting rule above stands for everything that **acts** on
+the data:
+
+- `GET /api/prayers` `ramadan.sehri_end_sec`, the year timetable the
+  device generates (`/storage/timetable.json`), and the scheduler keep
+  the **floor**.
+- The **prayer face** (LVGL, `components/ui_lvgl/src/ui_prayer_face.c`) is
+  the one exception: its footer "Sehri end" prints `s_times.fajr_sec`, the
+  same minute as the Fajr card. Rationale: on the glass the footer read
+  e.g. `Sehri end 6:22 AM` beside a `6:23` Fajr card, which reads as a bug
+  to the person in front of the clock. Deviation 12 in that file's header
+  records the exception, and its `sehri footer:` log line prints both
+  fields so a bench log shows the choice and the gap.
+- This is a **display** ruling only. No engine, service, API or timetable
+  field changed; the floor assertion in `prayer_host_tests/test_wrapper.cpp`
+  is untouched. Reversing it means reverting deviation 12 in
+  `ui_prayer_face.c` and this subsection together.
 
 ---
 
