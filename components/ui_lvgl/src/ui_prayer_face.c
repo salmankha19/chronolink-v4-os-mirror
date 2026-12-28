@@ -53,9 +53,17 @@
  *  3. The moon disc omits the spec's outer glow (a CSS drop-shadow) and its
  *     three faint crater circles.
  *  4. The zawal band is a translucent magenta box + outline, not the SVG
- *     hatch pattern.
+ *     hatch pattern. The band's opening instant (zawal_start_sec) is printed
+ *     as a magenta caption under the band, on the tick-caption row; the spec
+ *     labels the band not at all. Its centre is the band's centre, nudged to
+ *     clear the tick captions (and the TWILIGHT label's two possible boxes);
+ *     when no 4 px-clear gap exists the time moves into the header caption
+ *     ("ZAWAL 12:04 PM • NO PRAYER") and the under-arc caption is skipped.
+ *     Decided once per snapshot in face_arc_prepare(), logged once.
  *  5. The arc apex is placed at zawal_start_sec (the transit minus the
  *     engine's zawal buffer): the snapshot carries no bare transit instant.
+ *     The same field feeds the caption under the band (deviation 4), so the
+ *     label and the rectangle's x can never disagree.
  *  6. The deck is start-only / iqamah by the boot mode (ui_face_mode.h) with
  *     the no-jamat degrade, not by jamat presence alone -- an ADHAN boot must
  *     stay reachable (ui_face_cmd()).
@@ -73,7 +81,13 @@
  *     field runs 54 px for "1:11" up to 105 px for "10:00": 51 px of travel)
  *     and the pill resizes with every state word and countdown. Fixed slots
  *     cost trailing air inside the pill; they buy a clock and a pill that
- *     never move.
+ *     never move. The right-hand group holding the pill, the speaker glyph and
+ *     the lamp dot is sized the same fixed way: its width is computed from
+ *     those slots (face_sens_group_size()), never LV_SIZE_CONTENT, because
+ *     LVGL 8.3's calc_content_width() cannot grow a content-sized flex box
+ *     whose children are pinned to the row's right edge -- it left the group
+ *     at 245 px for 268 px of children and clipped the pill's left 23 px off
+ *     the glass (rig photo, 2026-12-28).
  * 10. The Hijri line is drawn from two precomputed days pushed by lvgl_port.c
  *     (ui_prayer_face_update_hijri()) instead of the prayer snapshot's own
  *     hijri_* fields: the Islamic day turns at sunset, not at the civil
@@ -86,8 +100,18 @@
  *     elapsed" (:904, :1234). Here the four sentences are "Maghrib in
  *     00:00:00" (NEXT and IQAMAH), "Maghrib • 12h 59m" / "Maghrib • just
  *     started" (ELAPSED) and "No prayer for 59m" (ZAWAL, unchanged -- the spec
- *     does not repeat "zawal" there either); the sub-minute countdown is
- *     "<prayer> now", not "<prayer> in now".
+ *     does not repeat "zawal" there either); the countdown in the last 60 s
+ *     before the adhan ([adhan - 60 s, adhan)) is "<prayer> Now", not
+ *     "<prayer> in now". Display only: the scheduler fires on the same adhan
+ *     field the card prints, so the trigger instant does not move.
+ * 12. The footer's "Sehri end" prints s_times.fajr_sec -- the Fajr card's own
+ *     value (the adhan tier: ceil-to-minute astronomical Fajr plus
+ *     adhan_offset_min[Fajr], or an uploaded timetable's Fajr), not the
+ *     snapshot's sehri_end_sec, which the engine floors to the safe side for
+ *     fasting (docs/prayer-times-model.md: sehri_end_sec). The glass shows one
+ *     Fajr minute in two places; the API (/api/prayers) and the generated
+ *     timetable keep the floor. Owner's ruling, recorded in
+ *     docs/prayer-times-model.md.
  *
  * Threading: everything in here runs on lvgl_task, the single owner of the
  * widget tree (plan section 5). LVGL is not thread-safe, so the event-bus
@@ -324,6 +348,11 @@ _Static_assert(FACE_DECK_TOP + FACE_DECK_H_IQ <= FACE_DECK_LIMIT,
 #define FACE_BADGE_RADIUS        4
 #define FACE_SENS_GAP            6
 #define FACE_IND_LAMP_D         12
+/* Row budget: the px the worst-case sensor row keeps free between the chips
+ * and the pill so the two never touch. It is folded into the sentence slot's
+ * budget in face_pill_measure(), so the pill's width already accounts for it
+ * -- the row's spare is this reserve PLUS the 6 px pill gap. */
+#define FACE_ROW_RESERVE         6
 
 /* Header internals (.p-head padding 0 11, gap 7; .p-zawal pill 5/1). */
 #define FACE_HEAD_GAP            7
@@ -547,6 +576,7 @@ static lv_obj_t     *s_ind_lamp = NULL;
 static lv_coord_t    s_badge_slot_w = 0;  /* widest badge + 2 * pad_hor + 2 * border */
 static lv_coord_t    s_status_slot_w = 0; /* widest status sentence, markup off */
 static lv_coord_t    s_pill_w = 0;        /* 2*border + 2*pad_hor + badge + gap + status */
+static lv_coord_t    s_spk_w = 0;         /* widest speaker glyph (VOLUME_MAX / MUTE) */
 
 /* Deck. */
 static lv_obj_t     *s_deck = NULL;
@@ -627,12 +657,21 @@ static uint32_t s_arc_sunset = 0;
 static uint32_t s_arc_zawal = 0;
 static uint32_t s_arc_dhuhr = 0;
 
+/* The zawal caption under the band (deviation 4): its text, its planned
+ * centre x, and which of the two placements the snapshot chose. All three are
+ * decided once per snapshot in face_arc_prepare() (face_arc_zawal_label_plan)
+ * so the draw callback only paints and the plan can be logged. */
+static char       s_arc_zawal_txt[FACE_TIME_MAX] = FACE_TIME_PLACEHOLDER;
+static lv_coord_t s_arc_zawal_x = 0;
+static bool       s_arc_zawal_lbl = false;  /* under-arc caption drawn */
+static bool       s_arc_zawal_hdr = false;  /* time in the header caption */
+
 /* One-shot log flags (one line per boot per condition). */
 static bool s_off_task_logged = false;
 static bool s_iqamah_degraded_logged = false;
 static bool s_hijri_numeric_logged = false;
 static bool s_bad_payload_logged = false;
-static bool s_iftar_logged = false;
+static bool s_meals_logged = false;
 static bool s_hijri_src_logged = false;
 static bool s_hijri_skew_logged = false;
 static bool s_hijri_nosun_logged = false;
@@ -1117,14 +1156,17 @@ static void face_status_compute(face_status_t *st,
 
     /* 4. Otherwise count down: a gap always, a window in its last LEAD
      *    seconds. The badge carries NEXT, so the sentence drops the word
-     *    (deviation 11): "<prayer> in <hh:mm:ss>" and, under a minute,
-     *    "<prayer> now" -- no "in" before "now". */
+     *    (deviation 11): "<prayer> in <hh:mm:ss>" and, in the last 60 s
+     *    before the adhan ([adhan - 60 s, adhan)), "<prayer> Now" -- capital
+     *    N, no "in". At the adhan itself the segment flips, so the window is
+     *    seconds 1..60 inclusive. Display only: the scheduler fires on the
+     *    same adhan field the card prints. */
     st->mode = FACE_ST_COUNTDOWN;
     st->subject = seg->next;
     st->seconds = (seg->next_at > now) ? (seg->next_at - now) : 0u;
     snprintf(badge, badge_sz, "NEXT");
-    if (st->seconds < 60u) {
-        snprintf(text, text_sz, "#%06X %s# #%06X now#",
+    if (st->seconds <= 60u) {
+        snprintf(text, text_sz, "#%06X %s# #%06X Now#",
                  (unsigned)FACE_COLOR_GOLD, s_prayer_name[seg->next],
                  (unsigned)FACE_COLOR_PAPER);
     } else {
@@ -1146,6 +1188,10 @@ static void face_status_compute(face_status_t *st,
 
 /* --- The solar arc strip: geometry, gradient, draw callback --------------- */
 
+/* Defined after the caption helpers (it measures M8 strings and needs
+ * face_arc_point()), called from face_arc_prepare() below. */
+static void face_arc_zawal_label_plan(void);
+
 /* Derive the arc span and anchors from the snapshot. Fajr at t=0, Isha at
  * t=1, apex at zawal_start_sec (deviation 5: the snapshot has no bare
  * transit). */
@@ -1162,6 +1208,8 @@ static void face_arc_prepare(void)
                      s_times.dhuhr_sec > s_times.zawal_start_sec &&
                      s_times.dhuhr_sec < s_times.isha_sec;
     if (!s_arc_ok) {
+        s_arc_zawal_lbl = false;
+        s_arc_zawal_hdr = false;
         return;
     }
     s_arc_fajr = s_times.fajr_sec;
@@ -1175,6 +1223,7 @@ static void face_arc_prepare(void)
                   s_times.zawal_start_sec < s_arc_isha)
                      ? s_times.zawal_start_sec
                      : (uint32_t)(s_arc_fajr + (s_arc_isha - s_arc_fajr) / 2u);
+    face_arc_zawal_label_plan();
 }
 
 /* The spec's arcT(t) (tools/face1.html:947): clamp((t - fajr) / (isha -
@@ -1218,6 +1267,28 @@ static void face_arc_point(float t, lv_coord_t *x_out, lv_coord_t *y_out)
     }
     *x_out = (lv_coord_t)(px + 0.5f);
     *y_out = (lv_coord_t)(py + 0.5f);
+}
+
+/* The zawal band's x span: from arc_x(zawal_start_sec) to arc_x(dhuhr_sec),
+ * clamped to the 4 px minimum the band itself draws. Shared by the draw
+ * callback and the label plan so the caption's centre is always the band's. */
+static void face_arc_band_span(lv_coord_t *xa_out, lv_coord_t *w_out)
+{
+    lv_coord_t xa, ya, xb, yb;
+    face_arc_point(face_arc_t(s_arc_zawal), &xa, &ya);
+    face_arc_point(face_arc_t(s_arc_dhuhr), &xb, &yb);
+    (void)ya;
+    (void)yb;
+    lv_coord_t w = xb - xa;
+    if (w < 4) {
+        w = 4;
+    }
+    if (xa_out != NULL) {
+        *xa_out = xa;
+    }
+    if (w_out != NULL) {
+        *w_out = w;
+    }
 }
 
 /* The arc's linearGradient (#arcG, tools/face1.html:441-445): five stops
@@ -1312,27 +1383,186 @@ static void face_arc_caption(lv_draw_ctx_t *ctx, lv_coord_t x1, lv_coord_t y1,
     lv_draw_label(ctx, &d, &a, txt, NULL);
 }
 
-/* A tick caption centred on its tick, clamped inside the panel (the spec
- * clamps to [26, 454] on a 6 px font; here the clamp is the measured width
- * plus a 4 px margin). The spec's baseline is y=62: the M8 base_line is 2 from
- * the bottom of its 10 px line box, so the box top is 52 + 2 = 54. */
-static void face_arc_tick_label(lv_draw_ctx_t *ctx, lv_coord_t ox,
-                                lv_coord_t oy, lv_coord_t x, const char *txt,
-                                uint32_t color)
+/* A caption's centre on the caption row: centred on `x`, clamped to the panel
+ * with the measured width plus a 4 px margin (the spec clamps to [26, 454] on
+ * a 6 px font), its measured width in *w_out. Panel coordinates -- the strip
+ * spans the panel's width, so ox is 0 for every clamping caller. Both the draw
+ * callback and the zawal label plan use this, so the boxes a plan avoids are
+ * the ones painted. */
+static lv_coord_t face_arc_caption_cx(lv_coord_t x, const char *txt,
+                                      lv_coord_t *w_out)
 {
     lv_point_t sz;
     lv_txt_get_size(&sz, txt, FACE_FONT_TINY, 0, 0, LV_COORD_MAX,
                     LV_TEXT_FLAG_NONE);
-    lv_coord_t cx = x + ox;
+    if (w_out != NULL) {
+        *w_out = sz.x;
+    }
+    lv_coord_t cx = x;
     if (cx < sz.x / 2 + 4) {
         cx = sz.x / 2 + 4;
     }
     if (cx > FACE_PANEL_W - sz.x / 2 - 4) {
         cx = FACE_PANEL_W - sz.x / 2 - 4;
     }
-    face_arc_caption(ctx, cx - sz.x / 2 - 2, oy + FACE_ARC_BASE + 2,
-                     cx + sz.x / 2 + 2, oy + FACE_ARC_BASE + 12, txt,
+    return cx;
+}
+
+/* A tick caption centred on its tick, clamped inside the panel. The spec's
+ * baseline is y=62: the M8 base_line is 2 from the bottom of its 10 px line
+ * box, so the box top is 52 + 2 = 54. */
+static void face_arc_tick_label(lv_draw_ctx_t *ctx, lv_coord_t ox,
+                                lv_coord_t oy, lv_coord_t x, const char *txt,
+                                uint32_t color)
+{
+    lv_coord_t w = 0;
+    const lv_coord_t cx = face_arc_caption_cx(x, txt, &w) + ox;
+    face_arc_caption(ctx, cx - w / 2 - 2, oy + FACE_ARC_BASE + 2,
+                     cx + w / 2 + 2, oy + FACE_ARC_BASE + 12, txt,
                      LV_TEXT_ALIGN_CENTER, color);
+}
+
+/* The gap the under-arc zawal caption keeps from every other caption on its
+ * row, and the margin it keeps from the panel edge. */
+#define FACE_ARC_LABEL_GAP 4
+
+/* Place the zawal caption under the band (deviation 4): its centre is the
+ * band's centre, clamped inside the panel, and it must keep
+ * FACE_ARC_LABEL_GAP px from the four tick captions and from the TWILIGHT
+ * label. The blocker boxes are the same arithmetic the draw callback paints
+ * (face_arc_caption_cx + the tick label's 2 px air), so a plan and a paint
+ * cannot disagree.
+ *
+ * The TWILIGHT label is drawn at the sun's x + 9 (face_arc_draw) and the sun
+ * is only below the horizon at or outside the sunrise / sunset tick, so its
+ * two possible boxes are derived from those two ticks and NOT from `now`: the
+ * plan stays stable for the whole snapshot instead of shifting when twilight
+ * begins. That over-blocks up to 56 px beside a tick -- the safe direction.
+ *
+ * Free intervals are the complement of the expanded blocker boxes on the
+ * caption row; the label goes in the interval nearest the band centre that can
+ * hold it. If none can, the header caption carries the time instead
+ * (s_arc_zawal_hdr) and the under-arc caption is skipped. Runs once per
+ * snapshot from face_arc_prepare(); logged once. */
+static void face_arc_zawal_label_plan(void)
+{
+    s_arc_zawal_lbl = false;
+    s_arc_zawal_hdr = false;
+    if (!s_arc_zawal_ok) {
+        return;
+    }
+    face_format_hhmm12(s_arc_zawal, s_arc_zawal_txt, sizeof s_arc_zawal_txt);
+
+    lv_coord_t xa = 0;
+    lv_coord_t bw = 0;
+    face_arc_band_span(&xa, &bw);
+    const lv_coord_t cx0 = xa + bw / 2;
+    lv_coord_t tw = 0;
+    (void)face_arc_caption_cx(cx0, s_arc_zawal_txt, &tw);
+
+    const struct {
+        uint32_t    at;
+        const char *label;
+    } ticks[4] = {
+        {s_arc_fajr,    "FAJR"},
+        {s_arc_sunrise, "SUNRISE"},
+        {s_arc_sunset,  "SUNSET"},
+        {s_arc_isha,    "ISHA"},
+    };
+    lv_coord_t b1[6];
+    lv_coord_t b2[6];
+    unsigned nb = 0;
+    for (unsigned i = 0; i < 4u; i++) {
+        lv_coord_t x, y, w = 0;
+        face_arc_point(face_arc_t(ticks[i].at), &x, &y);
+        (void)y;
+        const lv_coord_t cx = face_arc_caption_cx(x, ticks[i].label, &w);
+        b1[nb] = cx - w / 2 - 2;
+        b2[nb] = cx + w / 2 + 2;
+        nb++;
+    }
+    /* TWILIGHT: box [tx, tx + 56] at the sun, tx clamped 10..410. */
+    const uint32_t twi_at[2] = {s_arc_sunrise, s_arc_sunset};
+    for (unsigned i = 0; i < 2u; i++) {
+        lv_coord_t x, y;
+        face_arc_point(face_arc_t(twi_at[i]), &x, &y);
+        (void)y;
+        lv_coord_t tx = x + 9;
+        if (tx < 10) {
+            tx = 10;
+        }
+        if (tx > 410) {
+            tx = 410;
+        }
+        b1[nb] = tx;
+        b2[nb] = tx + 56;
+        nb++;
+    }
+
+    /* Expand by the gap and sort by left edge (insertion; nb <= 6). */
+    for (unsigned i = 0; i < nb; i++) {
+        b1[i] -= FACE_ARC_LABEL_GAP;
+        b2[i] += FACE_ARC_LABEL_GAP;
+        unsigned j = i;
+        while (j > 0u && b1[j - 1u] > b1[j]) {
+            const lv_coord_t s1 = b1[j - 1u];
+            const lv_coord_t s2 = b2[j - 1u];
+            b1[j - 1u] = b1[j];
+            b2[j - 1u] = b2[j];
+            b1[j] = s1;
+            b2[j] = s2;
+            j--;
+        }
+    }
+
+    /* The label's own box is [cx - half, cx + half] (2 px of air, as the tick
+     * label); walk the free intervals and take the one nearest the band. */
+    const lv_coord_t half = tw / 2 + 2;
+    lv_coord_t cursor = FACE_ARC_LABEL_GAP;
+    bool fit = false;
+    lv_coord_t best = 0;
+    lv_coord_t best_d = LV_COORD_MAX;
+    for (unsigned i = 0; i <= nb; i++) {
+        const lv_coord_t iv1 = cursor;
+        const lv_coord_t iv2 = (i < nb)
+                                   ? (b1[i] - 1)
+                                   : (FACE_PANEL_W - 1 - FACE_ARC_LABEL_GAP);
+        if (iv2 - iv1 + 1 >= 2 * half) {
+            lv_coord_t cx = cx0;
+            if (cx < iv1 + half) {
+                cx = iv1 + half;
+            }
+            if (cx > iv2 - half) {
+                cx = iv2 - half;
+            }
+            const lv_coord_t d = (cx >= cx0) ? (cx - cx0) : (cx0 - cx);
+            if (d < best_d) {
+                best_d = d;
+                best = cx;
+                fit = true;
+            }
+        }
+        if (i < nb && b2[i] + 1 > cursor) {
+            cursor = b2[i] + 1;
+        }
+    }
+
+    if (fit) {
+        s_arc_zawal_lbl = true;
+        s_arc_zawal_x = best;
+        ESP_LOGI(TAG, "arc zawal label: \"%s\" centred x=%d (box %d..%d), "
+                      "band x=%d..%d (w=%d), %d px off the band centre to "
+                      "clear the tick captions", s_arc_zawal_txt,
+                 (int)s_arc_zawal_x, (int)(s_arc_zawal_x - half),
+                 (int)(s_arc_zawal_x + half), (int)xa, (int)(xa + bw - 1),
+                 (int)bw, (int)best_d);
+    } else {
+        s_arc_zawal_hdr = true;
+        ESP_LOGW(TAG, "arc zawal label: \"%s\" needs %d px on the caption row "
+                      "and no free gap fits (band x=%d..%d): the header "
+                      "caption carries the time instead", s_arc_zawal_txt,
+                 (int)(2 * half), (int)xa, (int)(xa + bw - 1));
+    }
 }
 
 /* A filled circle with an optional border (the sun glow, the sun dot, the
@@ -1396,15 +1626,9 @@ static void face_arc_draw(lv_event_t *e)
      * SVG's diagonal hatch is not expressible here: a translucent tint with a
      * 1 px magenta outline (deviation 4). */
     if (s_arc_zawal_ok) {
-        lv_coord_t xa, ya, xb, yb;
-        face_arc_point(face_arc_t(s_arc_zawal), &xa, &ya);
-        face_arc_point(face_arc_t(s_arc_dhuhr), &xb, &yb);
-        (void)ya;
-        (void)yb;
-        lv_coord_t w = xb - xa;
-        if (w < 4) {
-            w = 4;
-        }
+        lv_coord_t xa = 0;
+        lv_coord_t w = 0;
+        face_arc_band_span(&xa, &w);
         lv_draw_rect_dsc_t d;
         lv_draw_rect_dsc_init(&d);
         d.radius = 2;
@@ -1485,10 +1709,34 @@ static void face_arc_draw(lv_event_t *e)
         }
     }
 
-    /* #zawalLab: the permanent caption at the top centre, #FF8FC0. */
-    face_arc_caption(ctx, ox, oy, ox + FACE_PANEL_W - 1, oy + 11,
-                     "ZAWAL \u2022 NO PRAYER", LV_TEXT_ALIGN_CENTER,
-                     FACE_COLOR_WARN);
+    /* The band's opening time under the band, on the tick-caption row
+     * (deviation 4): magenta, the band's own colour, box and centre decided
+     * per snapshot by face_arc_zawal_label_plan(). The row is local y 54..64
+     * (abs 76..86): 3 px below the band's bottom (local 51) and 2 px above
+     * the clock row (abs 88). Painted only when the plan found a free gap. */
+    if (s_arc_zawal_lbl) {
+        lv_coord_t zw = 0;
+        const lv_coord_t zx = face_arc_caption_cx(s_arc_zawal_x,
+                                                  s_arc_zawal_txt, &zw);
+        face_arc_caption(ctx, ox + zx - zw / 2 - 2, oy + FACE_ARC_BASE + 2,
+                         ox + zx + zw / 2 + 2, oy + FACE_ARC_BASE + 12,
+                         s_arc_zawal_txt, LV_TEXT_ALIGN_CENTER,
+                         FACE_COLOR_MAGENTA);
+    }
+
+    /* #zawalLab: the permanent caption at the top centre, #FF8FC0. When the
+     * band's time could not sit under the arc (deviation 4 fallback) it is
+     * appended here instead. */
+    if (s_arc_zawal_hdr) {
+        char z[40];
+        snprintf(z, sizeof z, "ZAWAL %s \u2022 NO PRAYER", s_arc_zawal_txt);
+        face_arc_caption(ctx, ox, oy, ox + FACE_PANEL_W - 1, oy + 11, z,
+                         LV_TEXT_ALIGN_CENTER, FACE_COLOR_WARN);
+    } else {
+        face_arc_caption(ctx, ox, oy, ox + FACE_PANEL_W - 1, oy + 11,
+                         "ZAWAL \u2022 NO PRAYER", LV_TEXT_ALIGN_CENTER,
+                         FACE_COLOR_WARN);
+    }
 
     if (vis) {
         lv_coord_t sx, sy;
@@ -2321,8 +2569,8 @@ static void face_apply_times(void)
     face_set_text(s_sun_down, s_sun_down_text, sizeof s_sun_down_text, sbuf);
 
     /* Footer: Sehri end (cyan) and Iftar = the ASTRONOMICAL sunset (amber)
-     * (tools/face1.html:197-200, :1275). The source is s_times.sunset_sec and
-     * not the two other candidates in the snapshot:
+     * (tools/face1.html:197-200, :1275). Iftar's source is s_times.sunset_sec
+     * and not the two other candidates in the snapshot:
      *   - maghrib_sec is the ADHAN prayer (the engine's maghrib with the
      *     committee rule / maghrib_angle and the adhan offset, and any
      *     uploaded timetable's maghrib). maghrib_adjust_min and maghrib_angle
@@ -2335,11 +2583,21 @@ static void face_apply_times(void)
      *     header and the footer can never disagree about when the sun sets.
      * docs/prayer-times-model.md: Iftar is the astronomical sunset, no
      * adhan_offset. Logged once per snapshot with all three, so a bench log
-     * shows which field the footer used and where the prayer differs. */
+     * shows which field the footer used and where the prayer differs.
+     *
+     * Sehri end prints s_times.fajr_sec -- the Fajr card's own value
+     * (deviation 12): the adhan tier (ceil-to-minute astronomical Fajr plus
+     * adhan_offset_min[Fajr], or an uploaded timetable's Fajr). The snapshot's
+     * sehri_end_sec is the engine's FLOOR of the same instant, kept for
+     * fasting on the safe side (docs/prayer-times-model.md: sehri_end_sec) and
+     * one minute earlier than the card on almost every day -- the "-1 min" the
+     * owner saw on the glass. The owner's ruling: one Fajr minute on the
+     * glass; the API and the generated timetable keep the floor. Both fields
+     * are logged, so a bench log shows the choice and the gap. */
     char sehri[16];
     char iftar[16];
-    if (s_times_ok && face_time_set(s_times.sehri_end_sec)) {
-        face_format_hhmm12(s_times.sehri_end_sec, sehri, sizeof sehri);
+    if (s_times_ok && face_time_set(s_times.fajr_sec)) {
+        face_format_hhmm12(s_times.fajr_sec, sehri, sizeof sehri);
     } else {
         snprintf(sehri, sizeof sehri, FACE_TIME_PLACEHOLDER);
     }
@@ -2348,8 +2606,8 @@ static void face_apply_times(void)
     } else {
         snprintf(iftar, sizeof iftar, FACE_TIME_PLACEHOLDER);
     }
-    if (!s_iftar_logged && s_times_ok) {
-        s_iftar_logged = true;
+    if (!s_meals_logged && s_times_ok) {
+        s_meals_logged = true;
         ESP_LOGI(TAG, "iftar footer: sunset_sec=%lu (\"%s\", astronomical) "
                       "iftar_sec=%lu%s maghrib_sec=%lu%s",
                  (unsigned long)s_times.sunset_sec, iftar,
@@ -2359,6 +2617,13 @@ static void face_apply_times(void)
                  (unsigned long)s_times.maghrib_sec,
                  (s_times.maghrib_sec == s_times.sunset_sec) ? " =sunset"
                                                              : " (adhan)");
+        ESP_LOGI(TAG, "sehri footer: fajr_sec=%lu (\"%s\", the Fajr card's "
+                      "adhan minute) sehri_end_sec=%lu%s",
+                 (unsigned long)s_times.fajr_sec, sehri,
+                 (unsigned long)s_times.sehri_end_sec,
+                 (s_times.sehri_end_sec == s_times.fajr_sec)
+                     ? " =fajr"
+                     : " (engine floor, safe side -- not on the glass)");
     }
     char mbuf[FACE_MEALS_MAX];
     snprintf(mbuf, sizeof mbuf,
@@ -2496,18 +2761,28 @@ static void face_header_measure(void)
  * badge (the widest state word, "ELAPSED", plus its 2 x 6 px pad and its 0 px
  * border: badge_w = text_w + 2 * pad_h + 2 * border) and the status sentence
  * (the widest sentence the rules in face_status_compute() can produce -- the
- * four wording forms, ELAPSED having two, plus the placeholder -- at
- * Montserrat 12, recolor markup parsed exactly as the draw does --
- * LV_TEXT_FLAG_RECOLOR). Since the sentence no longer repeats the badge word
- * (deviation 11) the widest string is the idle placeholder rather than a
- * state sentence, but the slot is still one fixed width. With both fixed, the
- * pill has one width and one height for the whole boot: the state changing
- * from "ELAPSED • 00:00:41" to "IQAMAH in 00:00:07" no longer resizes it and
- * slides the speaker and the lamp dot sideways (deviation 9). Then the pill's
- * own size is arithmetic on those two, the pill is checked against the room
- * it has beside the speaker, and the WORST CASE row is checked against
- * FACE_CONTENT_W, so a wider font or a longer prayer name is a warning at
- * boot rather than a collision on the glass. */
+ * wording forms, ELAPSED having two and the countdown two ("<prayer> in
+ * hh:mm:ss" and "<prayer> Now"), plus the placeholder -- at Montserrat 12,
+ * recolor markup parsed exactly as the draw does -- LV_TEXT_FLAG_RECOLOR).
+ * Since the sentence no longer repeats the badge word (deviation 11) the
+ * widest string is the idle placeholder rather than a state sentence. With
+ * the badge fixed and the sentence slot fixed, the pill has one width and one
+ * height for the whole boot: the state changing from "ELAPSED • 00:00:41" to
+ * "IQAMAH in 00:00:07" no longer resizes it and slides the speaker and the
+ * lamp dot sideways (deviation 9).
+ *
+ * The sentence slot is BUDGET-sized, not sentence-sized: the pill's right edge
+ * is pinned 6 px before the speaker, so the slot takes everything the row can
+ * spare (see the budget below) and the pill grows leftward into the row's
+ * empty space. That keeps the widest sentence clear of the slot's right edge
+ * with room to spare instead of ending in trailing air. The pill is checked
+ * against the room it has beside the speaker and the WORST CASE row against
+ * FACE_CONTENT_W, so a wider font or a longer prayer name is a warning at boot
+ * rather than a collision on the glass. The log line prints the slots, the
+ * headroom, the worst row and the pill's predicted x with and without the lamp
+ * dot. What the widget tree actually does with those numbers is set and
+ * checked by face_sens_group_size(), which logs the group's and the pill's
+ * computed vs measured geometry at build and on every indicator toggle. */
 static void face_pill_measure(void)
 {
     static const char *const badges[] = {
@@ -2519,12 +2794,14 @@ static void face_pill_measure(void)
      * the widest dur(); the zawal sentence's duration is under an hour
      * (svc_config_set_zawal_buffer() caps zawal_buffer_min at 30, so "59m"
      * covers it). NEXT and IQAMAH draw the same sentence now that the badge
-     * carries the state word, so they share one entry; the countdown's
-     * "<prayer> now" (79 px) is shorter than "<prayer> in 00:00:00" (121 px)
-     * and needs none. */
+     * carries the state word, so they share one entry; the countdown's last
+     * 60 s draw "<prayer> Now" (capital N, deviation 11), shorter than
+     * "<prayer> in 00:00:00" and listed anyway so the slot is measured against
+     * every sentence the machine can emit. */
     static const char *const statuses[] = {
         FACE_STATUS_PLACEHOLDER,
         "#F5B041 Maghrib# #93A6C4 in# #F8FAFC 00:00:00#",
+        "#F5B041 Maghrib# #F8FAFC Now#",
         "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC just started#",
         "#F5B041 Maghrib# #93A6C4 \u2022# #F8FAFC 12h 59m#",
         "#FF8FC0 No prayer# #93A6C4 for# #F8FAFC 59m#",
@@ -2548,16 +2825,9 @@ static void face_pill_measure(void)
             status_max = p.x;
         }
     }
-    s_status_slot_w = status_max;
-    /* pill_w = pad + badge_w + gap + sentence_w + pad, with the pill's own
-     * border at both ends. The pill's 8 px left pad is what keeps the badge's
-     * box edge (its fill, no border) clear of the pill's 1 px border -- both
-     * draw whole. */
-    s_pill_w = 2 * FACE_PILL_BORDER_W + 2 * FACE_PILL_PAD_H + s_badge_slot_w +
-               FACE_SENS_GAP + s_status_slot_w;
-
-    /* The row's worst case: both chips at their widest reading, the pill on
-     * its widest sentence, the speaker on its wider glyph, the lamp dot. */
+    /* The row's worst case: both chips at their widest reading, the speaker on
+     * its wider glyph, the lamp dot. These three, the badge slot and the row's
+     * own width set the sentence slot's budget below. */
     lv_txt_get_size(&p, "#93A6C4 TEMP# -40.0\u00B0C", FACE_FONT_SMALL, 0, 0,
                     LV_COORD_MAX, LV_TEXT_FLAG_RECOLOR);
     const lv_coord_t chip_t = p.x + 2 * FACE_CHIP_PAD_H;
@@ -2572,14 +2842,46 @@ static void face_pill_measure(void)
     if (p.x > spk_w) {
         spk_w = p.x;
     }
+    /* Kept for the build: the speaker label gets this one fixed slot whatever
+     * glyph it holds, so the right-hand group's width is a number this file
+     * can compute before the label exists (face_sens_group_size()). */
+    s_spk_w = spk_w;
 
     /* The pill's right edge is pinned FACE_SENS_GAP (6 px) before the speaker
      * glyph by the flex END group, so -- with the group right-aligned -- the
-     * pill's right edge can never pass speaker x - 6. What the pill's width
-     * bounds is its LEFT edge: it must fit in the row beside the speaker
-     * (pill_w <= FACE_CONTENT_W - gap - speaker). The badge and the sentence
-     * are fixed slots and are never clipped to make room: if the sum ever
-     * exceeds the limit it is a boot warning, not a silent trim. */
+     * pill's right edge can never pass speaker x - 6, and the speaker and the
+     * lamp dot hold one x for the whole boot whatever the pill does. What a
+     * wider pill moves is its LEFT edge, so everything the row can spare goes
+     * into the pill: the sentence slot is sized to the row's BUDGET, not to
+     * the widest sentence, and the pill grows leftward into the row's empty
+     * space (146 -> 169 px on this build). The budget keeps FACE_ROW_RESERVE
+     * px free between the chips and the pill in the worst case, so the two
+     * never touch while both are shown:
+     *
+     *   budget = row - chips - speaker - lamp - 4 gaps - reserve - pill_fixed
+     *
+     * with pill_fixed = both borders + both pads + badge slot + the
+     * badge->sentence gap (the pill's 8 px left pad is what keeps the badge's
+     * box edge, its fill with no border, clear of the pill's 1 px border --
+     * both draw whole). The slot is never SMALLER than the widest sentence:
+     * fixed slots are not clipped to make room. If the budget cannot hold that
+     * sentence it is a boot warning (the worst-row warning below fires too)
+     * and the slot keeps the sentence's own width. */
+    const lv_coord_t pill_fixed = 2 * FACE_PILL_BORDER_W + 2 * FACE_PILL_PAD_H +
+                                  s_badge_slot_w + FACE_SENS_GAP;
+    const lv_coord_t slot_budget = FACE_CONTENT_W - chip_t - chip_h - spk_w -
+                                   FACE_IND_LAMP_D - 4 * FACE_SENS_GAP -
+                                   FACE_ROW_RESERVE - pill_fixed;
+    s_status_slot_w = (slot_budget > status_max) ? slot_budget : status_max;
+    s_pill_w = pill_fixed + s_status_slot_w;
+    if (slot_budget < status_max) {
+        ESP_LOGW(TAG, "sensor row: sentence slot short by %d px -- the widest "
+                      "sentence (%d px) cannot fit the %d px budget; the slot "
+                      "keeps %d px and the worst row overflows",
+                 (int)(status_max - slot_budget), (int)status_max,
+                 (int)slot_budget, (int)s_status_slot_w);
+    }
+
     const lv_coord_t pill_limit = FACE_CONTENT_W - FACE_SENS_GAP - spk_w;
     if (s_pill_w > pill_limit) {
         ESP_LOGW(TAG, "sensor row: pill %d px over its %d px limit (right edge "
@@ -2594,12 +2896,28 @@ static void face_pill_measure(void)
                       (int)spk_w + FACE_SENS_GAP + FACE_IND_LAMP_D;
     const int pill_h = (int)FACE_FONT_MED->line_height + 2 * FACE_PILL_PAD_V +
                        2 * FACE_PILL_BORDER_W;
-    ESP_LOGI(TAG, "sensor row plan: badge slot %d, status slot %d -> pill "
-                  "%d x %d in a %d px row; worst row %d of %d px "
-                  "(chips %d+%d, pill %d, speaker %d, lamp %d)",
-             (int)s_badge_slot_w, (int)s_status_slot_w, (int)s_pill_w, pill_h,
-             (int)FACE_SENS_H, worst, (int)FACE_CONTENT_W, (int)chip_t,
-             (int)chip_h, (int)s_pill_w, (int)spk_w, (int)FACE_IND_LAMP_D);
+    /* The pill's left edge in the row (row-local, absolute x = +11), speaker
+     * shown: the group is right-aligned and the chips sit on the far left, so
+     * only the lamp dot moves the pill -- the chips' state never does. These
+     * are PREDICTIONS for the widest realistic group; the laid-out truth is
+     * logged per state by face_sens_group_size(). */
+    const int pill_x_lamp = (int)FACE_CONTENT_W - (int)s_pill_w -
+                            FACE_SENS_GAP - (int)spk_w - FACE_SENS_GAP -
+                            FACE_IND_LAMP_D;
+    const int pill_x_nolamp = (int)FACE_CONTENT_W - (int)s_pill_w -
+                              FACE_SENS_GAP - (int)spk_w;
+    ESP_LOGI(TAG, "sensor row slots: badge slot %d, status slot %d (widest "
+                  "sentence %d, headroom %d, budget %d) -> pill %d x %d in a "
+                  "%d px row; worst row %d of %d px (chips %d+%d, pill %d, "
+                  "speaker %d, lamp %d); pill x %d..%d (speaker+lamp shown) / "
+                  "%d..%d (speaker shown, lamp hidden), pill-to-speaker gap %d",
+             (int)s_badge_slot_w, (int)s_status_slot_w, (int)status_max,
+             (int)(s_status_slot_w - status_max), (int)slot_budget,
+             (int)s_pill_w, pill_h, (int)FACE_SENS_H, worst,
+             (int)FACE_CONTENT_W, (int)chip_t, (int)chip_h, (int)s_pill_w,
+             (int)spk_w, (int)FACE_IND_LAMP_D, pill_x_lamp,
+             pill_x_lamp + (int)s_pill_w - 1, pill_x_nolamp,
+             pill_x_nolamp + (int)s_pill_w - 1, (int)FACE_SENS_GAP);
     if (worst > (int)FACE_CONTENT_W) {
         ESP_LOGW(TAG, "sensor row: the worst case is %d px in a %d px row "
                       "(%d px over): the pill meets the chips while both are "
@@ -2609,6 +2927,88 @@ static void face_pill_measure(void)
     if (pill_h > (int)FACE_SENS_H) {
         ESP_LOGW(TAG, "status pill: %d px tall in a %d px row", pill_h,
                  (int)FACE_SENS_H);
+    }
+}
+
+/* The right-hand group's width, set EXPLICITLY -- never LV_SIZE_CONTENT -- and
+ * then checked against a layout pass.
+ *
+ * Why not content-sized: LVGL 8.3 sizes a LV_SIZE_CONTENT flex container from
+ * its children's LAID-OUT coords, not from their style widths
+ * (calc_content_width(), lv_obj_pos.c:1065: child->coords.x2 - obj->coords.x1
+ * + 1). With this group right-aligned and flex END, every visible child's
+ * right edge sits on the row's right edge, so that expression returns the
+ * group's CURRENT width -- a self-consistent fixpoint. The group therefore
+ * stays at the width the first layout pass gave it (245 px: the 221 px pill
+ * plus the gap and the speaker slot it was measured with) while the children
+ * need 244 + 6 + 18 = 268. Flex END then starts them at 245 - 268 = -23, so
+ * the pill's left 23 px (1 px border + 8 px pad + the first 14 px of the
+ * 51 px badge slot) lie LEFT of the group's own box, and LVGL clips children
+ * to the parent: the left cap and the left of "NEXT" disappeared on the glass
+ * even though the pill's absolute x was right (rig photo, 2026-12-28).
+ *
+ * So the width is arithmetic here: the pill (fixed for the whole boot) plus,
+ * for each indicator that is shown, FACE_SENS_GAP and its own fixed slot (the
+ * speaker glyph s_spk_w, the lamp dot FACE_IND_LAMP_D).
+ * LV_OBJ_FLAG_OVERFLOW_VISIBLE is added as belt and braces ONLY -- the box
+ * itself has to be right for hit-testing and for any future child.
+ * lv_obj_update_layout() makes the coordinates real before they are read back,
+ * and they are compared with the arithmetic: ESP_LOGW when they disagree or
+ * when any part of the pill starts left of the group (clip > 0), so this bug
+ * class can never hide again.
+ *
+ * Every change of the group's children goes through face_sens_visibility(), so
+ * no show/hide call site can forget to re-size it. */
+static void face_sens_group_size(const char *why)
+{
+    if (s_sens_right == NULL) {
+        return;
+    }
+    const char *const call = (why != NULL) ? why : "?";
+
+    /* Which indicators are on the glass -- the same test the flex layout makes:
+     * a HIDDEN child takes no space. */
+    const bool spk_on = (s_ind_audio != NULL) &&
+                        !lv_obj_has_flag(s_ind_audio, LV_OBJ_FLAG_HIDDEN);
+    const bool lamp_on = (s_ind_lamp != NULL) &&
+                         !lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
+
+    /* Computed: the pill, then each shown indicator with its gap before it.
+     * The pill is the group's first child, so the group's left edge IS the
+     * pill's left edge. */
+    const lv_coord_t w = s_pill_w + (spk_on ? FACE_SENS_GAP + s_spk_w : 0) +
+                         (lamp_on ? FACE_SENS_GAP + FACE_IND_LAMP_D : 0);
+    const lv_coord_t exp_gx = FACE_CONTENT_W - w;  /* right-aligned in the row */
+    const lv_coord_t exp_px = exp_gx;              /* first child, flex END */
+
+    lv_obj_set_width(s_sens_right, w);
+    lv_obj_align(s_sens_right, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_flag(s_sens_right, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    /* The box and its children hold their coordinates only after a pass. */
+    lv_obj_update_layout(s_sens_row);
+
+    /* Measured, row-local. Neither s_sens_row nor s_sens_right has a pad or a
+     * border, so lv_obj_get_x() is the x in the 458 px row for the group and
+     * the group-relative x for the pill. */
+    const lv_coord_t gx = lv_obj_get_x(s_sens_right);
+    const lv_coord_t gw = lv_obj_get_width(s_sens_right);
+    const lv_coord_t px = gx + lv_obj_get_x(s_pill);
+    const lv_coord_t pw = lv_obj_get_width(s_pill);
+    const int clip = ((int)gx > (int)px) ? ((int)gx - (int)px) : 0;
+
+    ESP_LOGI(TAG, "sensor row plan (%s): group computed x=%d w=%d, measured "
+                  "x=%d w=%d; pill computed x=%d w=%d, measured x=%d w=%d; "
+                  "clip %d (must be 0); speaker %d, lamp %d",
+             call, (int)exp_gx, (int)w, (int)gx, (int)gw, (int)exp_px,
+             (int)s_pill_w, (int)px, (int)pw, clip, (int)spk_on, (int)lamp_on);
+    if (gw != w || gx != exp_gx || pw != s_pill_w || px != exp_px ||
+        clip > 0) {
+        ESP_LOGW(TAG, "sensor row plan (%s): the laid-out row disagrees with "
+                      "the arithmetic -- group is %d px at x=%d (expected %d "
+                      "at x=%d), pill is %d px at x=%d (expected %d at x=%d), "
+                      "%d px of the pill left of the group's clip box",
+                 call, (int)gw, (int)gx, (int)w, (int)exp_gx, (int)pw,
+                 (int)px, (int)s_pill_w, (int)exp_px, clip);
     }
 }
 
@@ -3053,11 +3453,16 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     s_temp_shown = false;
     s_hum_shown = false;
 
-    /* Right-hand group, content-sized and right-aligned: the status pill,
-     * then the speaker glyph and the lamp dot (both HIDDEN until their source
-     * reports). Flex END so the group hugs the right edge; hidden children
-     * take no space. */
-    s_sens_right = face_make_box(s_sens_row, LV_SIZE_CONTENT, FACE_SENS_H);
+    /* Right-hand group, EXACTLY as wide as its visible children and
+     * right-aligned: the status pill, then the speaker glyph and the lamp dot
+     * (both HIDDEN until their source reports). The width is never
+     * LV_SIZE_CONTENT: LVGL 8.3 cannot grow a content-sized flex box whose
+     * children are pinned to the row's right edge, and the pill's left 23 px
+     * were clipped away as a result (the full story is in
+     * face_sens_group_size(), which owns the width from here on -- and which
+     * face_sens_visibility() re-runs after every indicator show/hide). It is
+     * created with the pill's own width, the both-indicators-hidden state. */
+    s_sens_right = face_make_box(s_sens_row, s_pill_w, FACE_SENS_H);
     if (s_sens_right == NULL) {
         return face_abort(scr, "status group");
     }
@@ -3069,9 +3474,10 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
 
     /* The pill: a flex box with the badge and the status sentence
      * (.p-status). Its colours move with the state (face_apply_pill); its SIZE
-     * does not: the pill is exactly as wide as its two fixed slots
-     * (face_pill_measure()), so the group's right-hand neighbours -- the
-     * speaker glyph and the lamp dot -- hold one x for the whole boot. */
+     * does not: the pill is exactly as wide as its fixed badge slot plus the
+     * budget-sized sentence slot (face_pill_measure()), so the group's
+     * right-hand neighbours -- the speaker glyph and the lamp dot -- hold one
+     * x for the whole boot. */
     s_pill = face_make_box(s_sens_right, s_pill_w, LV_SIZE_CONTENT);
     if (s_pill == NULL) {
         return face_abort(scr, "status pill");
@@ -3124,10 +3530,11 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     lv_label_set_recolor(s_status, true);
     /* Fixed slot, text left-aligned in it: the sentence is drawn from the
      * badge's right edge and the air a short sentence leaves collects at the
-     * pill's right end, never between the two labels. The width is the widest
-     * of the five strings face_pill_measure() builds, the height one line:
-     * this label is rewritten once a second (the countdown), so it must not
-     * re-lay-out the pill per tick. */
+     * pill's right end, never between the two labels. The width is the row's
+     * budget from face_pill_measure() (never narrower than the widest of the
+     * six strings it measures), the height one line: this label is rewritten
+     * once a second (the countdown), so it must not re-lay-out the pill per
+     * tick. */
     lv_obj_set_size(s_status, s_status_slot_w, FACE_FONT_MED->line_height);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(s_status, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
@@ -3142,6 +3549,14 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
         return face_abort(scr, "speaker indicator");
     }
     lv_obj_add_flag(s_ind_audio, LV_OBJ_FLAG_HIDDEN);
+    /* One fixed slot, the wider of the two glyphs (s_spk_w, from
+     * face_pill_measure()): a content-sized label would make the group's width
+     * depend on which symbol is showing, and the pill would slide by the
+     * difference on every mute toggle. Centred in the slot; CLIP and not WRAP
+     * for the same reason as the badge and the sentence. */
+    lv_obj_set_width(s_ind_audio, s_spk_w);
+    lv_label_set_long_mode(s_ind_audio, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(s_ind_audio, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     s_ind_audio_text[0] = '\0';
 
     s_ind_lamp = face_make_box(s_sens_right, FACE_IND_LAMP_D, FACE_IND_LAMP_D);
@@ -3159,6 +3574,12 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
     lv_obj_add_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
     s_lamp_have = false;
     s_lamp_on = false;
+
+    /* Both indicators are created HIDDEN, so this is the group at its
+     * narrowest -- the pill alone. First geometry check of the boot (its
+     * "sensor row plan (build)" line), after the indicator visibility above is
+     * set, as the layout it verifies requires. */
+    face_sens_group_size("build");
 
     /* --- Detail line: y=194, 14 px (.p-sub) ------------------------------- */
     s_sub = face_make_label(scr, FACE_FONT_SMALL, FACE_COLOR_SLATE, "");
@@ -3335,27 +3756,48 @@ esp_err_t ui_prayer_face_init(lv_disp_t *disp, ui_face_mode_t mode)
 
 /* --- Updates (called from the LVGL task only) ----------------------------- */
 
+/* Show or hide ONE member of the sensor row -- a sensor chip, the speaker
+ * glyph, the lamp dot -- and re-size the right-hand group in the same step.
+ * The group's width is the sum of its visible children, so every toggle has to
+ * re-run face_sens_group_size(); routing every show/hide through here is what
+ * makes that impossible to forget at a call site. Returns true when the flag
+ * actually changed (a no-op poll costs nothing and logs nothing); `why` names
+ * the caller in the geometry line. */
+static bool face_sens_visibility(lv_obj_t *obj, bool show, const char *why)
+{
+    if (obj == NULL) {
+        return false;
+    }
+    const bool hidden = lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    if (hidden == !show) {
+        return false;   /* already in the requested state: nothing moves */
+    }
+    if (show) {
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
+    face_sens_group_size(why);
+    return true;
+}
+
 /* Show or hide one label chip (a sensor chip or the speaker glyph). Hidden is
  * the resting state for "no reading": created hidden, un-hidden only by a
  * value that passed the range test. The cache is cleared on every transition
- * so the first reading after a hidden period is always drawn. */
+ * so the first reading after a hidden period is always drawn. The flag itself
+ * is toggled by face_sens_visibility(), which also re-sizes the group. */
 static void face_update_chip(lv_obj_t *chip, char *cache, size_t cache_sz,
-                             bool show, const char *text)
+                             bool show, const char *text, const char *why)
 {
     if (chip == NULL) {
         return;
     }
-    const bool hidden = lv_obj_has_flag(chip, LV_OBJ_FLAG_HIDDEN);
-
     if (!show) {
-        if (!hidden) {
-            lv_obj_add_flag(chip, LV_OBJ_FLAG_HIDDEN);
-        }
+        face_sens_visibility(chip, false, why);
         cache[0] = '\0';
         return;
     }
-    if (hidden) {
-        lv_obj_clear_flag(chip, LV_OBJ_FLAG_HIDDEN);
+    if (face_sens_visibility(chip, true, why)) {
         cache[0] = '\0';
     }
     face_set_text(chip, cache, cache_sz, text);
@@ -3374,9 +3816,7 @@ static void face_update_lamp(bool have_lamp, bool lamp_on)
         return;
     }
     if (!have_lamp) {
-        if (!lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN)) {
-            lv_obj_add_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
-        }
+        face_sens_visibility(s_ind_lamp, false, "lamp");
         s_lamp_have = false;
         s_lamp_on = false;
         return;
@@ -3398,9 +3838,9 @@ static void face_update_lamp(bool have_lamp, bool lamp_on)
         s_lamp_have = true;
         s_lamp_on = lamp_on;
     }
-    if (lv_obj_has_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_clear_flag(s_ind_lamp, LV_OBJ_FLAG_HIDDEN);
-    }
+    /* Un-hide through the wrapper: the group grows by the gap and the dot, and
+     * face_sens_group_size() re-sizes it before the next layout pass paints. */
+    face_sens_visibility(s_ind_lamp, true, "lamp");
 }
 
 esp_err_t ui_prayer_face_update_time(uint32_t epoch_sec)
@@ -3658,10 +4098,10 @@ esp_err_t ui_prayer_face_update_sensors(bool have_temp_c, float temp_c,
         snprintf(text, sizeof text, "#%06X TEMP# %s",
                  (unsigned)FACE_COLOR_SLATE, buf);
         face_update_chip(s_chip_temp, s_temp_text, sizeof s_temp_text, true,
-                         text);
+                         text, "temp chip");
     } else {
         face_update_chip(s_chip_temp, s_temp_text, sizeof s_temp_text, false,
-                         "");
+                         "", "temp chip");
     }
 
     if (have_humidity) {
@@ -3669,9 +4109,10 @@ esp_err_t ui_prayer_face_update_sensors(bool have_temp_c, float temp_c,
         snprintf(text, sizeof text, "#%06X HUM# %s",
                  (unsigned)FACE_COLOR_SLATE, buf);
         face_update_chip(s_chip_hum, s_hum_text, sizeof s_hum_text, true,
-                         text);
+                         text, "hum chip");
     } else {
-        face_update_chip(s_chip_hum, s_hum_text, sizeof s_hum_text, false, "");
+        face_update_chip(s_chip_hum, s_hum_text, sizeof s_hum_text, false, "",
+                         "hum chip");
     }
 
     /* Reflow on a visibility change: the temperature chip at the left edge,
@@ -3711,7 +4152,8 @@ esp_err_t ui_prayer_face_update_indicators(bool have_audio, bool audio_muted,
      * speaker for audio the board does not have. */
     face_update_chip(s_ind_audio, s_ind_audio_text, sizeof s_ind_audio_text,
                      have_audio,
-                     audio_muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX);
+                     audio_muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX,
+                     "speaker");
 
     /* The night lamp: a drawn dot, hidden when the lamp is not configured or
      * svc_led has not started (see face_update_lamp). */
