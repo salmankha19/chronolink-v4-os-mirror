@@ -1581,17 +1581,53 @@ W (...) svc_http: OTA rejected: shared token still set to default
 - **Channel 1 congestion** — the AP is fixed to channel 1; several boards flapping
   on one bench can look like an auth failure.
 - **`httpd_sock_err: error in send : 11` (EAGAIN) during the page load** — the
-  setup page is ~592 KB and the httpd streams it through one blocking `send()`
+  setup page is 94 763 B of HTML and 24 681 B of it gzipped (the form a browser
+  is served; `GET /` picks the gzip array on `Accept-Encoding: gzip` and falls
+  back to the raw one), and the httpd streams it through one blocking `send()`
   loop, so a send that cannot make progress inside the socket's send timeout
   aborts the response and the page half-renders. Since 2026-12-26 the session
-  table is 13 (was 7), `send_wait_timeout` is 10 s (was 5), and
+  table is 13 (was 7), `send_wait_timeout` is 3 s (it was 5 s by default and
+  10 s for a while — 10 s on a single-task server is how long one stalled
+  client blocked every other one), and
   `sdkconfig.defaults` raises `CONFIG_LWIP_MAX_SOCKETS` 10 -> 16,
   `CONFIG_LWIP_TCP_SND_BUF_DEFAULT` / `CONFIG_LWIP_TCP_WND_DEFAULT`
-  5760 -> 11520 and `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 6 -> 10. A persisted
-  `sdkconfig.<env>` wins over the defaults: the shipped
-  `sdkconfig.single_mcu*` files carry the same four values, and a fresh clone
-  regenerates them. If the error still appears, capture the log line and the
-  phone model before touching the numbers again.
+  5760 -> 11520 (then 11520 -> 23040 on 2026-12-27, see the throughput bullet
+  below) and `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 6 -> 10 (then 10 -> 18, the
+  Kconfig's own WND/MSS + 2 formula for the new window). A persisted
+  `sdkconfig.<env>` wins over the defaults: the shipped `sdkconfig.single_mcu*`
+  files must carry the same values, and a fresh clone regenerates them. If the
+  error still appears, capture the log line and the phone model before touching
+  the numbers again.
+- **`GET /` headers answer in ~11 ms but the body trickles** -- fixed by Phase E
+  (2026-12-27). What it was: one 24 681 B gzip body, and
+  `req /: fd=… cli=… mode=… bytes=… build_us=… send_us=…` in the log splits the
+  handler's own work from the socket write (see `docs/STATUS.md`,
+  bulk-throughput diagnostics). A large `send_us` with a small `build_us` means
+  the transport, not the handler; `GET /debug/bw` sends the same flash bytes with
+  no handler logic at all and names the slow chunk. Both the `req` line and
+  `/debug/bw` exist only in the test-hook builds (CI greps the production ELF for
+  `debug/bw`, `build_us=` and `largest_dma=`), so the production image prints
+  nothing per request at INFO.
+  **Measured baseline (2026-12-27, rig, STA `192.168.68.108`, RSSI -32 dBm):**
+  ping 11 ms average, `GET /` (94 763 B raw) ~506 B/s, `GET /debug/bw?n=24681`
+  (4 KB chunks) 6.72 s ~3.6 KB/s. The synthetic stream was as slow as the real
+  page, which exonerated the handler, cJSON, FATFS and NVS -- the bottleneck was
+  the TCP/IP -> WiFi TX path or internal-RAM starvation of the WiFi TX buffer
+  pool, and the console showed the driver failing to allocate a dynamic TX buffer
+  (`wifi:alloc eb len=752 type=4 fail`).
+  **The fix (Phase E, permanent in every build):** `keep_alive_enable = true` in
+  `svc_http_start()`, `CONFIG_LWIP_TCP_SND_BUF_DEFAULT` /
+  `CONFIG_LWIP_TCP_WND_DEFAULT` 23040 and `CONFIG_LWIP_TCP_RECVMBOX_SIZE` 18,
+  `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y` (WiFi and LWIP allocations prefer
+  PSRAM, freeing internal DMA RAM for the TX buffers) and `TCP_NODELAY` on the
+  two bulk senders only (`httpd_sock_nodelay()`). `CONFIG_FREERTOS_HZ` was
+  deliberately left alone. A persisted `sdkconfig.<env>` wins over
+  `sdkconfig.defaults`, so the four lines must be mirrored into it on any clone
+  that already carries one -- see `docs/STATUS.md`, "Phase E build steps".
+  **Measured after (same rig, same tools):** `GET /` 0.195 s (~498 KB/s, ~1 000x
+  the baseline), `GET /debug/bw?n=24681` 0.130 s (~197 KB/s), and the browser
+  load is instant (keep-alive + no Nagle on the body). If throughput ever
+  regresses, revert `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP` first.
 - **Captive portal needs BOTH halves.** A phone only raises the sign-in sheet
   if the DNS answer resolves the probe hostname **and** the HTTP probe is
   redirected; if the sheet does not appear, check for
