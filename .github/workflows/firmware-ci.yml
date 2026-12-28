@@ -81,3 +81,27 @@ jobs:
           if strings .pio/build/single_mcu/firmware.elf | grep -q "debug/panel"; then
             echo "::error::debug/panel present in production image"; exit 1;
           fi
+
+      # Same invariant for the bulk-throughput probe (docs/STATUS.md,
+      # "Bulk-throughput diagnostics"): the route, its handler and the
+      # "/debug/bw" string are behind the same CHRONOLINK_TEST_HOOKS guard, so
+      # a production image must not carry them.
+      - name: Production image must not expose /debug/bw
+        run: |
+          if strings .pio/build/single_mcu/firmware.elf | grep -q "debug/bw"; then
+            echo "::error::debug/bw present in production image"; exit 1;
+          fi
+
+      # Same invariant for the bulk-throughput bench instruments: req_trace()'s
+      # `req <uri>: ... build_us=` line and the two `html start` / `html end`
+      # heap lines are behind HTTP_TRACE_ENABLED, which is the same
+      # CHRONOLINK_TEST_HOOKS gate (phase E closed the stall, 2026-12-27), so
+      # the production image must carry neither format string.
+      - name: Production image must not carry the throughput trace strings
+        run: |
+          if strings .pio/build/single_mcu/firmware.elf | grep -q "build_us="; then
+            echo "::error::req_trace format string present in production image"; exit 1;
+          fi
+          if strings .pio/build/single_mcu/firmware.elf | grep -q "largest_dma="; then
+            echo "::error::html start/end heap line present in production image"; exit 1;
+          fi

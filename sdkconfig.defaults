@@ -68,12 +68,11 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # IDF_EXPERIMENTAL_FEATURES (SPIRAM_SPEED_120M depends on SPIRAM_MODE_QUAD).
 # IGNORE_NOTFOUND is what makes "PSRAM absent" a warning instead of a boot
 # abort, and it also pins the Wi-Fi/LWIP buffer defaults to their no-PSRAM
-# values (Kconfig help, components/esp_psram/Kconfig.spiram.common), which is
-# part of why Wi-Fi is expected to be unchanged in this phase.
+# values (Kconfig help, components/esp_psram/Kconfig.spiram.common).
 # SPIRAM_MALLOC_ALWAYSINTERNAL and SPIRAM_MALLOC_RESERVE_INTERNAL are
 # deliberately NOT set: they keep the IDF defaults (16384 / 32768), so a
 # generic malloc() cannot starve the internal SRAM the display DMA scratch and
-# Wi-Fi need. Only these six lines; derived symbols (SPIRAM_SPEED,
+# Wi-Fi need. Only these seven lines; derived symbols (SPIRAM_SPEED,
 # SPIRAM_MEMTEST, SPIRAM_USE, ...) come from the Kconfig defaults.
 # Mirrored into every persisted sdkconfig.<env> -- the persisted file wins over
 # this one (.clinerules "Build gotchas"), so the two must not disagree.
@@ -83,6 +82,37 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_BOOT_INIT=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+#
+# --- 2026-12-27, bulk-throughput baseline (fix/http-bulk-throughput-diag) ----
+# Why: on the rig, `GET /` (94 763 B raw /24 681 B gzip) delivered at ~506 B/s
+# and the synthetic `GET /debug/bw?n=24681&chunk=4096` stream -- the page's own
+# flash arrays, no handler work, no allocation -- at ~3.6 KB/s (6.72 s), while
+# the link was healthy (ping 11 ms, RSSI -32 dBm, WiFi power save already off
+# via esp_wifi_set_ps(WIFI_PS_NONE), svc_network.c:1182). A synthetic body
+# crawling at the same rate rules out the handler, cJSON, FATFS and NVS (H7,
+# H8 dead); what is left is the TCP/IP -> WiFi TX path or internal-RAM
+# starvation -- and the log's earlier `wifi:alloc eb len=752 type=4 fail` is the
+# WiFi driver failing to allocate a dynamic TX buffer, which is DMA-capable
+# internal RAM. This image also carries LVGL's two 38 400 B internal+DMA draw
+# strips.
+# SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y makes the WiFi and LWIP allocations try PSRAM
+# first and fall back to internal RAM otherwise (Kconfig help,
+# components/esp_psram/Kconfig.spiram.common:100-106), which hands the internal
+# RAM back to the 32 dynamic TX buffers (CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM).
+# Cost: that memory now sits behind the cache, so WiFi/LWIP accesses are
+# slower; this is one line and is the first thing to revert if throughput
+# ever regresses.
+# It does NOT unlock window scaling: CONFIG_LWIP_WND_SCALE and the 16-value
+# default of CONFIG_ESP_WIFI_RX_BA_WIN both depend on
+# (SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !SPIRAM_IGNORE_NOTFOUND), and
+# SPIRAM_IGNORE_NOTFOUND=y above keeps that expression false. The TCP window
+# therefore stays capped at 65535 (no scaling) and RX_BA_WIN stays at 6.
+# Measured 2026-12-27 on the rig, together with the LWIP buffer lines below and
+# the two in-code changes (keep_alive_enable, TCP_NODELAY): `GET /` 0.195 s
+# (~498 KB/s) against a 506 B/s baseline and `/debug/bw?n=24681` 0.130 s. The
+# line is PERMANENT -- it is the proven fix for the ESP32-S3 WiFi TX starvation
+# the baseline showed, not a diagnostic. See docs/STATUS.md, "Phase E result".
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # LVGL v8 -- migration Phase 1. Canonical plan:
 # docs/LVGL_MIGRATION_PLAN.md; the port is components/ui_lvgl (started only on
@@ -180,9 +210,9 @@ CONFIG_LV_FONT_MONTSERRAT_24=y
 # OOBE captive portal + the EAGAIN send fix (2026-12-26,
 # branch feat/oobe-captive-portal).
 #
-# Why: the setup page (components/svc_http/src/index_html.c, ~592 KB) is
-# streamed by esp_http_server through one blocking send() loop, and the stock
-# LWIP / httpd limits aborted it mid-page -- log:
+# Why: the setup page (components/svc_http/src/index_html.c, 94 763 B raw /
+# 24 681 B gzipped) was streamed by esp_http_server through one blocking send()
+# loop, and the stock LWIP / httpd limits aborted it mid-page -- log:
 # `httpd_sock_err: error in send : 11`, i.e. EAGAIN, a send() that could not
 # make progress inside the socket's SO_SNDTIMEO (httpd `send_wait_timeout`).
 # The page then half-renders in the phone browser.
@@ -193,13 +223,15 @@ CONFIG_LV_FONT_MONTSERRAT_24=y
 #     connections at once (OS captive probes + page + favicon), and
 #     LRU-purging them mid-transfer is what truncates the page.
 #   CONFIG_LWIP_TCP_SND_BUF_DEFAULT 5760 -> 11520 (8 x MSS)
-#     Send buffer per connection. 592 KB in 5760-byte pieces is ~100
+#     Send buffer per connection. 94 763 B in 5760-byte pieces is ~16
 #     window-limited round trips; doubling the buffer halves the stalls.
 #   CONFIG_LWIP_TCP_WND_DEFAULT 5760 -> 11520
 #     Receive window, symmetric: governs the browser->device uploads
 #     (POST /api/timetable, POST /api/ota).
 #   CONFIG_LWIP_TCP_RECVMBOX_SIZE 6 -> 10
 #     The Kconfig help's own formula, WND/MSS + 2 = 11520/1436 + 2 ~= 10.
+#   SUPERSEDED 2026-12-27: the three TCP numbers below were raised again, to
+#   23040 / 23040 / 18, for throughput -- see the note under the values.
 #
 # Reviewed and left alone: CONFIG_HTTPD_MAX_REQ_HDR_LEN (1024) and
 # CONFIG_HTTPD_MAX_URI_LEN (512) -- the probe requests are ~30 bytes; the
@@ -215,6 +247,45 @@ CONFIG_LV_FONT_MONTSERRAT_24=y
 # regenerated from these lines.
 # ---------------------------------------------------------------------------
 CONFIG_LWIP_MAX_SOCKETS=16
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
-CONFIG_LWIP_TCP_WND_DEFAULT=11520
-CONFIG_LWIP_TCP_RECVMBOX_SIZE=10
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23040
+CONFIG_LWIP_TCP_WND_DEFAULT=23040
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=18
+
+# --- 2026-12-27, bulk-throughput baseline (fix/http-bulk-throughput-diag) ----
+# The 11520 / 11520 / 10 above were sized (2026-12-26) to stop the EAGAIN on
+# the setup page, not for throughput. Measured baseline: `GET /` ~506 B/s and
+# `/debug/bw?n=24681` 6.72 s (~3.6 KB/s) at an 11 ms RTT, i.e. ~0.3 % of what
+# the 11 520 B window already permits -- so the buffer size is NOT the root
+# cause of the stall; these are headroom, not the fix, and the fix to judge is
+# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP in the SPIRAM block.
+# Outcome of the bench run (2026-12-27): the stall is gone -- `GET /` 0.195 s
+# (~498 KB/s), `/debug/bw?n=24681` 0.130 s -- so the three lines below stay.
+# They are the permanent window/send-buffer sizing, matched to the 18-entry
+# receive mailbox; do not shrink them back without a fresh EAGAIN capture.
+#   CONFIG_LWIP_TCP_SND_BUF_DEFAULT  11520 -> 23040  (16 x MSS, per connection,
+#     allocated on demand)
+#   CONFIG_LWIP_TCP_WND_DEFAULT      11520 -> 23040  (receive side: the upload
+#     paths, POST /api/timetable and POST /api/ota)
+#   CONFIG_LWIP_TCP_RECVMBOX_SIZE       10 -> 18     the Kconfig help's own
+#     formula for the new window, WND/MSS + 2 = 23040/1440 + 2 = 18
+#     (components/lwip/Kconfig:708-711); 10 would drop packets inside a
+#     16-segment burst before the handler reads them.
+# Reviewed and deliberately left alone:
+#   CONFIG_LWIP_TCP_MSS = 1440 -- range 536..1460, the IPv6-safe maximum and
+#     what a 1500 B WiFi MTU leaves after 40 B of TCP/IP header. It is the
+#     Kconfig default, so no line is carried in this file; every persisted
+#     sdkconfig.<env> already reads 1440.
+#   CONFIG_LWIP_WND_SCALE = n -- unreachable while SPIRAM_IGNORE_NOTFOUND=y
+#     (see the SPIRAM block), so both buffers stay under the 65535 ceiling that
+#     applies without scaling. 23040 is 35 % of it.
+#   CONFIG_LWIP_TCP_RTO_TIME = 1500, CONFIG_LWIP_TCP_TMR_INTERVAL = 250 --
+#     the values LWIP_TCP_HIGH_SPEED_RETRANSMISSION already selects; untouched.
+#   CONFIG_FREERTOS_HZ = 100 -- explicitly out of scope for this change.
+#   CONFIG_ESP_WIFI_TX_BA_WIN = 6 -- the Kconfig help (:181-191) says not to
+#     move it outside an iperf/shieldbox test; reviewed, unchanged.
+#   CONFIG_ESP_WIFI_RX_BA_WIN = 6 -- the 16 default needs
+#     (SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !SPIRAM_IGNORE_NOTFOUND), false here,
+#     and the RX direction is not the bottleneck.
+# Cost: ~23 KB of extra pbuf memory per connection at full window, which the
+# SPIRAM_TRY_ALLOCATE_WIFI_LWIP line above puts in PSRAM rather than internal.
+
