@@ -89,8 +89,29 @@ idf_component_register(
         # heap: get_html_handler() reads the internal / internal-DMA heap
         # before and after the body send (heap_caps_get_free_size() /
         # heap_caps_get_largest_free_block(), esp_heap_caps.h) -- the two
-        # `html start` / `html end` throughput-diagnostic lines. `heap` is an
-        # IDF common requirement (tools/cmake/build.cmake requires_common), so
-        # this entry documents the dependency like `log` and `freertos` above.
+        # `html start` / `html end` throughput-diagnostic lines. They are
+        # compiled only when HTTP_TRACE_ENABLED is 1 (CHRONOLINK_TEST_HOOKS),
+        # but the entry stays unconditional for the same reason as event_bus
+        # above: the linkage must not depend on a build flag. `heap` is an IDF
+        # common requirement (tools/cmake/build.cmake requires_common), so this
+        # entry documents the dependency like `log` and `freertos` above.
         heap
+        # esp_timer: esp_timer_get_time() gives the `req ... build_us/send_us`
+        # trace lines (branch fix/http-bulk-throughput-diag) a microsecond
+        # clock; like the two heap lines they exist only in the test-hook builds
+        # (HTTP_TRACE_ENABLED), and the entry is unconditional for the same
+        # reason. NOT a common requirement -- requires_common is freertos,
+        # esp_hw_support, heap, log, soc, hal, esp_rom, esp_common, esp_system,
+        # cxx, esp_libc, esp_stdio -- so this entry is load-bearing whenever the
+        # trace is compiled in: without it the header does not resolve. (The
+        # RTOS tick is 100 Hz, i.e. 10 ms, which is far too coarse to split a
+        # send from a handler's own work.)
+        esp_timer
+        # lwip: httpd_sock_nodelay() (Phase E) calls setsockopt(fd, IPPROTO_TCP,
+        # TCP_NODELAY, ...) from lwip/sockets.h. esp_http_server requires lwip
+        # privately, so its include path is not propagated here; the entry is
+        # explicit on purpose and is the third reason this change needs a CMake
+        # reconfigure. No new component is pulled in -- lwip is already linked
+        # for svc_network and esp_http_server.
+        lwip
 )

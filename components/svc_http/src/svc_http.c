@@ -29,7 +29,13 @@
 #include "esp_partition.h"
 #include "esp_heap_caps.h"  /* heap_caps_get_free_size() / heap_caps_get_largest_free_block():
                                the two `html start` / `html end` lines in get_html_handler()
-                               (bulk-throughput diagnostic) */
+                               and the /debug/bw start line -- test-hook builds only
+                               (HTTP_TRACE_ENABLED, below) */
+#include "esp_timer.h"     /* esp_timer_get_time(): the microsecond clock behind the
+                              `req ... build_us/send_us` trace lines -- test-hook builds
+                              only (HTTP_TRACE_ENABLED, below). The RTOS tick is 100 Hz
+                              (10 ms), far too coarse to split a handler's own work from
+                              the socket write it hands the body to. */
 
 /* Compile-time gate: POST /api/ota must not ship without rollback
  * enabled. CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y (PR 4.6) makes a
@@ -70,9 +76,123 @@ extern const char index_html_gz_etag[];
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>   /* fsync(), fileno() for the timetable upload */
+#include <errno.h>        /* errno in the TCP_NODELAY warning (httpd_sock_nodelay) */
+#include "lwip/sockets.h" /* setsockopt()/TCP_NODELAY: httpd_sock_nodelay(), Phase E */
 
 static const char *TAG = "svc_http";
 static httpd_handle_t s_server = NULL;
+
+/* -------------------------------------------------------------------------
+ * Bulk-throughput diagnostics gate (branch fix/http-bulk-throughput-diag)
+ *
+ * The `req <uri>: ...` trace line, the two `html start` / `html end` heap
+ * lines and the /debug/bw probe are bench instruments, not production
+ * behaviour: Phase E (2026-12-27) closed the stall they were built to find
+ * (see docs/STATUS.md, "Baseline measured" / "Phase E result"). They are compiled
+ * only into the test-hook builds -- the same gate the /debug/ routes use,
+ * i.e. CONFIG_CHRONOLINK_TEST_HOOKS (the single_mcu_rig_test env) or a
+ * -DCHRONOLINK_TEST_HOOKS=1 build flag -- so the production image
+ * (single_mcu, single_mcu_rig) prints no INFO line per served request at
+ * LOG_DEFAULT_LEVEL=INFO and carries neither format string. CI greps the V4
+ * ELF for `build_us=` and `largest_dma=` to prove it.
+ *
+ * Every esp_timer_get_time() / heap_caps_* / req_trace() call below sits in an
+ * `#if HTTP_TRACE_ENABLED` block, timestamp variables included, so the
+ * production build has no unused-variable warning and no dead read.
+ * ------------------------------------------------------------------------- */
+#if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)
+#define HTTP_TRACE_ENABLED 1
+#else
+#define HTTP_TRACE_ENABLED 0
+#endif
+
+/* -------------------------------------------------------------------------
+ * Bulk-throughput request trace (branch fix/http-bulk-throughput-diag)
+ *
+ * One INFO line per served request, naming the socket, how many client
+ * sockets the single httpd task has open, the live WiFi mode, and the three
+ * microsecond phases of the request:
+ *
+ *   req <uri>: fd=<n> cli=<n> mode=<AP|STA|-> bytes=<n> \
+ *              build_us=<n> send_us=<n> us=<n> err=<name>
+ *
+ *   fd        httpd_req_to_sockfd(req) -- which session the task is on
+ *   cli       open client sockets (httpd_get_client_list). More than one
+ *             while a request is in flight means the single httpd task is
+ *             head-of-line blocked behind another connection, which is
+ *             hypothesis H1 of the stall report
+ *   mode      svc_network_is_ap_mode() / svc_network_is_connected(): AP, STA,
+ *             or `-` when neither (the request arrived before the link
+ *             settled). Both are cached flags, so reading them is free
+ *   bytes     body bytes handed to the socket layer (0: headers-only)
+ *   build_us  handler entry -> the instant before the send: the JSON build,
+ *             the NVS read, the heap reads -- everything that is NOT transport
+ *   send_us   the httpd_resp_send() / send_json() call itself: the whole
+ *             socket write, including every retry inside httpd_send_all()
+ *   us        handler entry -> after the send (build + send)
+ *   err       the send's esp_err_t, esp_err_to_name()
+ *
+ * The split is what makes the line worth reading: a large build_us with a
+ * small send_us is server CPU, a small build_us with a large send_us is the
+ * transport, and cli > 1 says whether the task even had the wire to itself.
+ *
+ * Read-only: nothing here allocates, blocks or alters a response, and the
+ * send path, timeouts and socket config are untouched.
+ *
+ * GATED: everything from here to the `#endif` after req_trace() is compiled
+ * only when HTTP_TRACE_ENABLED is 1 (CHRONOLINK_TEST_HOOKS, above). The
+ * production image therefore prints no per-request INFO line at
+ * LOG_DEFAULT_LEVEL=INFO. To re-instrument a build, use the
+ * single_mcu_rig_test env or add -DCHRONOLINK_TEST_HOOKS=1.
+ * ------------------------------------------------------------------------- */
+
+#if HTTP_TRACE_ENABLED
+
+/* httpd_get_client_list() requires an array at least as large as
+   config.max_open_sockets (13, set in svc_http_start()); 16 leaves room. */
+#define REQ_TRACE_CLIENT_MAX 16
+
+/* Client sockets the httpd task currently holds, or 0 when the list cannot be
+   read (server not up). Does not block: the framework just walks its own
+   session table, and this runs on the httpd task that owns it. */
+static unsigned req_trace_open_clients(void)
+{
+    if (!s_server) return 0;
+    int fds[REQ_TRACE_CLIENT_MAX];
+    size_t n = sizeof(fds) / sizeof(fds[0]);
+    if (httpd_get_client_list(s_server, &n, fds) != ESP_OK) return 0;
+    return (unsigned)n;
+}
+
+static const char *req_trace_mode(void)
+{
+    if (svc_network_is_ap_mode()) return "AP";
+    if (svc_network_is_connected()) return "STA";
+    return "-";
+}
+
+/* t_entry_us / t_send_us are esp_timer_get_time() readings: the handler's
+   first statement, and the instant just before its send. `bytes` is the body
+   length handed to the socket layer. */
+static void req_trace(const char *uri, httpd_req_t *req,
+                      int64_t t_entry_us, int64_t t_send_us,
+                      size_t bytes, esp_err_t err)
+{
+    int64_t now_us = esp_timer_get_time();
+    ESP_LOGI(TAG,
+             "req %.64s: fd=%d cli=%u mode=%s bytes=%u build_us=%lld send_us=%lld us=%lld err=%s",
+             uri,
+             req ? httpd_req_to_sockfd(req) : -1,
+             req_trace_open_clients(),
+             req_trace_mode(),
+             (unsigned)bytes,
+             (long long)(t_send_us - t_entry_us),
+             (long long)(now_us - t_send_us),
+             (long long)(now_us - t_entry_us),
+             esp_err_to_name(err));
+}
+
+#endif /* HTTP_TRACE_ENABLED */
 
 /* -------------------------------------------------------------------------
  * CSRF defence for state-changing endpoints.
@@ -237,8 +357,9 @@ static bool uri_path_equals(const char *req_uri, const char *want)
  *
  * Auth model as it actually stands: reads are open, writes require auth. No GET
  * handler calls require_auth() at all -- "/", "/api/config", "/api/timetable",
- * "/api/prayers" and "/debug/ntp" are readable without the token in every mode,
- * not only in AP mode. This predicate therefore only ever decides write traffic
+ * "/api/prayers", "/debug/ntp" and (test-hook builds) "/debug/bw" are readable
+ * without the token in every mode, not only in AP mode. This predicate
+ * therefore only ever decides write traffic
  * today, and the GET guard above is defensive: it stops a future GET handler on
  * one of these paths from silently inheriting a content-type requirement that
  * would lock a browser out of reading.
@@ -350,7 +471,12 @@ deny:
 #define NVS_KEY_BOOT_REQUEST            "flag"
 #define NVS_BOOT_REQUEST_FACTORY_RESET  0x02u  /* == BOOT_FLAG_FACTORY_RESET */
 
-static esp_err_t send_json(httpd_req_t *req, cJSON *root)
+/* Serialise `root`, send it, and -- when `out_len` is non-NULL -- report the
+   body length. The length is what the `req ... bytes=` trace field prints for
+   a JSON handler; the JSON is serialised once either way (the length is the
+   strlen() of the very buffer that is sent, not a second serialisation).
+   Buffers of 0 bytes cannot occur: a cJSON object prints at least "{}". */
+static esp_err_t send_json_len(httpd_req_t *req, cJSON *root, size_t *out_len)
 {
     char *json_str = cJSON_PrintUnformatted(root);
     if (!json_str) {
@@ -358,9 +484,17 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *root)
         return ESP_FAIL;
     }
     httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+    size_t body_len = strlen(json_str);
+    if (out_len) *out_len = body_len;
+    esp_err_t err = httpd_resp_send(req, json_str, (ssize_t)body_len);
     cJSON_free(json_str);
     return err;
+}
+
+/* The plain form every other handler uses: same call, length not reported. */
+static esp_err_t send_json(httpd_req_t *req, cJSON *root)
+{
+    return send_json_len(req, root, NULL);
 }
 
 /* Read up to `max_len` bytes from the request body into a NUL-terminated heap buffer. */
@@ -413,6 +547,51 @@ static bool json_get_uint_range(const cJSON *item, double min, double max, doubl
     return true;
 }
 
+/* -------------------------------------------------------------------------
+ * TCP_NODELAY for the two bulk senders (Phase E, fix/http-bulk-throughput-diag)
+ *
+ * esp_http_server leaves Nagle's algorithm ON for response bodies. The only
+ * TCP_NODELAY in the framework is the error path (httpd_txrx.c:500,
+ * httpd_resp_send_err() / httpd_resp_send_custom_err(), behind
+ * CONFIG_HTTPD_ERR_RESP_NO_DELAY, which is `y`); every other write goes
+ * through httpd_send_all() -> send() on a socket whose Nagle flag is lwIP's
+ * default, i.e. enabled. IDF 6 has no CONFIG_LWIP_TCP_NODELAY (lwIP opt.h
+ * carries TCP_NODELAY = 0), so the flag can only be changed per socket with
+ * setsockopt() -- hence this helper rather than a Kconfig line.
+ *
+ * Why it matters here: /debug/bw writes each chunk as THREE send() calls --
+ * "<hex>\r\n", the chunk, "\r\n" -- and httpd_resp_send() writes the headers
+ * and the body as two. A write that ends up as a partial segment is held by
+ * Nagle until the previous data is ACKed, so a 4096 B chunk (2 x 1440 + a
+ * 1216 B tail) can cost one extra round trip. At the measured 11 ms RTT that
+ * is ~1 % of the 6.72 s a 24 681 B /debug/bw body took, so this is NOT the
+ * 3.6 KB/s root cause -- it is the cheap part of the fix and it is what stops
+ * the 4 KB chunking from adding a Nagle stall of its own. Phase E was measured
+ * on the rig 2026-12-27 (`GET /` 0.195 s, ~498 KB/s, against a 506 B/s
+ * baseline), so this helper stays in every build.
+ *
+ * Scope: the two bulk handlers only (GET / and /debug/bw). The JSON handlers
+ * keep Nagle on purpose: their header+body pair coalesces into one segment,
+ * which is one WiFi TX buffer instead of two for a response that is not
+ * throughput-limited. The flag stays set for the life of the session --
+ * the socket belongs to httpd, which never re-enables Nagle.
+ * ------------------------------------------------------------------------- */
+static void httpd_sock_nodelay(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) {
+        /* Invalid / already-closed request: nothing to set, do not touch
+           req->uri here -- httpd_req_to_sockfd() has already rejected it. */
+        ESP_LOGW(TAG, "TCP_NODELAY: no socket for this request");
+        return;
+    }
+    int one = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) < 0) {
+        /* Not fatal: the response still goes out, just with Nagle on. */
+        ESP_LOGW(TAG, "TCP_NODELAY on fd %d failed: errno %d", fd, errno);
+    }
+}
+
 /* GET / (Serve HTML)
  *
  * Stall, resolved 2026-12-26: on the rig `GET /` returned its headers in
@@ -426,11 +605,21 @@ static bool json_get_uint_range(const cJSON *item, double min, double max, doubl
  * both exonerated (the radio already was: ping 6 ms, RSSI -40 dBm), and the A/B
  * was reverted. What bounds a stalled peer now is `config.send_wait_timeout`
  * in svc_http_start(); this handler stays one httpd_resp_send() -- no loop, no
- * lock, no retry. The two `html start` / `html end` heap lines around that send
- * are a read-only diagnostic (branch fix/http-bulk-throughput-diag): they do
- * not change the send path, the timeouts or the socket config. */
+ * lock, no retry. `httpd_sock_nodelay()` before the send is the permanent part
+ * of Phase E (one setsockopt() on an already-open socket, every build); the two
+ * `html start` / `html end` heap lines around that send and the
+ * `req /: ... build_us send_us` line (req_trace(), top of this file) are
+ * diagnostics compiled only into the test-hook builds -- HTTP_TRACE_ENABLED,
+ * above -- and are read-only: they do not change the send path, the timeouts or
+ * the socket config. */
 static esp_err_t get_html_handler(httpd_req_t *req)
 {
+#if HTTP_TRACE_ENABLED
+    /* Trace clock (req_trace(), top of this file): handler entry, so build_us
+       covers the header scan, the ETag compare and the two heap reads. */
+    int64_t t0_us = esp_timer_get_time();
+#endif
+
     /* Accept-Encoding: gzip? The page is 94 763 B of HTML; the gzip array is
      * 24 681 B (26.0 %). A plain substring test is enough -- every browser
      * sends the token "gzip" -- and a header longer than the buffer
@@ -458,7 +647,18 @@ static esp_err_t get_html_handler(httpd_req_t *req)
          * header and has no API to suppress it, so this sends
          * "Content-Length: 0"; every client ignores the body of a 304. */
         httpd_resp_set_status(req, "304 Not Modified");
-        return httpd_resp_send(req, NULL, 0);
+#if HTTP_TRACE_ENABLED
+        /* Headers-only answer, traced like the body path: bytes=0 and a
+           send_us of a few dozen microseconds is a cache hit, which is how a
+           bench capture tells "the browser already had it" from "the body
+           never arrived". */
+        int64_t t_send304_us = esp_timer_get_time();
+#endif
+        esp_err_t err304 = httpd_resp_send(req, NULL, 0);
+#if HTTP_TRACE_ENABLED
+        req_trace("/", req, t0_us, t_send304_us, 0, err304);
+#endif
+        return err304;
     }
 
     httpd_resp_set_type(req, "text/html");
@@ -473,35 +673,58 @@ static esp_err_t get_html_handler(httpd_req_t *req)
         len = index_html_gz_len;
     }
 
-    /* Bulk-throughput diagnostic (branch fix/http-bulk-throughput-diag): one
-       line before and one after the single body send, so a bench capture shows
-       whether the internal / internal-DMA heap collapses while the send is
-       stalled (the "wifi:alloc eb len=752 type=4 fail" class of failure) or
-       stays flat, which leaves 2.4 GHz airtime as the suspect. The two lines
-       are the only change here: still one httpd_resp_send(), no loop, no lock,
-       no retry, and the socket config and timeouts are untouched. The 304
-       branch above keeps its own early return -- it sends no body and answers
-       instantly. */
+#if HTTP_TRACE_ENABLED
+    /* Bulk-throughput diagnostic (branch fix/http-bulk-throughput-diag,
+       HTTP_TRACE_ENABLED = CHRONOLINK_TEST_HOOKS builds only): one line before
+       and one after the single body send, so a bench capture shows whether the
+       internal / internal-DMA heap collapses while the send is stalled (the
+       "wifi:alloc eb len=752 type=4 fail" class of failure) or stays flat,
+       which leaves 2.4 GHz airtime as the suspect. Still one
+       httpd_resp_send(), no loop, no lock, no retry; the socket config and
+       timeouts are untouched. The 304 branch above keeps its own early return
+       -- it sends no body and answers instantly. */
     ESP_LOGI(TAG, "html %s: internal=%u dma=%u largest_dma=%u bytes=%u", "start",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
              (unsigned)len);
+#endif
+    /* Nagle off for the bulk body only (Phase E, httpd_sock_nodelay() above);
+       lands in the trace's build_us -- one setsockopt() on an open socket. */
+    httpd_sock_nodelay(req);
+#if HTTP_TRACE_ENABLED
+    /* send_us starts here: everything before this point is build_us, the whole
+       httpd_resp_send() is send_us, and the `html start`/`html end` pair brackets
+       the same call for the heap reading. */
+    int64_t t_send_us = esp_timer_get_time();
+#endif
     esp_err_t err = httpd_resp_send(req, body, len);
+#if HTTP_TRACE_ENABLED
     ESP_LOGI(TAG, "html %s: internal=%u dma=%u largest_dma=%u bytes=%u", "end",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
              (unsigned)len);
+    req_trace("/", req, t0_us, t_send_us, len, err);
+#endif
     return err;
 }
 
 /* GET /api/config */
 static esp_err_t get_config_handler(httpd_req_t *req)
 {
+#if HTTP_TRACE_ENABLED
+    int64_t t0_us = esp_timer_get_time();   /* req_trace(), top of this file */
+#endif
+
     svc_config_t cfg;
     if (svc_config_get(&cfg) != ESP_OK) {
         httpd_resp_send_500(req);
+#if HTTP_TRACE_ENABLED
+        /* Traced on the failure path too: a config read that fails is exactly
+           the kind of thing that would make the page's own fetches slow. */
+        req_trace("/api/config", req, t0_us, esp_timer_get_time(), 0, ESP_FAIL);
+#endif
         return ESP_FAIL;
     }
 
@@ -653,8 +876,15 @@ static esp_err_t get_config_handler(httpd_req_t *req)
         cJSON_AddStringToObject(root, "timezone", tz_buf);
     }
 
-    esp_err_t err = send_json(req, root);
+    size_t body_len = 0;
+#if HTTP_TRACE_ENABLED
+    int64_t t_send_us = esp_timer_get_time();
+#endif
+    esp_err_t err = send_json_len(req, root, &body_len);
     cJSON_Delete(root);
+#if HTTP_TRACE_ENABLED
+    req_trace("/api/config", req, t0_us, t_send_us, body_len, err);
+#endif
     return err;
 }
 
@@ -1594,6 +1824,10 @@ static esp_err_t post_ota_handler(httpd_req_t *req)
 /* GET /api/prayers */
 static esp_err_t get_prayers_handler(httpd_req_t *req)
 {
+#if HTTP_TRACE_ENABLED
+    int64_t t0_us = esp_timer_get_time();   /* req_trace(), top of this file */
+#endif
+
     svc_prayer_engine_times_t times = {0};
     esp_err_t err = svc_prayer_engine_service_get_times(&times);
     
@@ -1679,8 +1913,15 @@ static esp_err_t get_prayers_handler(httpd_req_t *req)
         cJSON_AddBoolToObject(root, "valid", false);
     }
 
-    esp_err_t ret = send_json(req, root);
+    size_t body_len = 0;
+#if HTTP_TRACE_ENABLED
+    int64_t t_send_us = esp_timer_get_time();
+#endif
+    esp_err_t ret = send_json_len(req, root, &body_len);
     cJSON_Delete(root);
+#if HTTP_TRACE_ENABLED
+    req_trace("/api/prayers", req, t0_us, t_send_us, body_len, ret);
+#endif
     return ret;
 }
 
@@ -1742,6 +1983,10 @@ static esp_err_t post_preset_handler(httpd_req_t *req)
 /* GET /api/timetable -- metadata only */
 static esp_err_t get_timetable_handler(httpd_req_t *req)
 {
+#if HTTP_TRACE_ENABLED
+    int64_t t0_us = esp_timer_get_time();   /* req_trace(), top of this file */
+#endif
+
     svc_timetable_metadata_t meta = {0};
     svc_timetable_get_metadata(&meta);
 
@@ -1755,8 +2000,15 @@ static esp_err_t get_timetable_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "partial", meta.partial);
     cJSON_AddBoolToObject(root, "regenerating", svc_prayer_engine_service_is_regenerating());
 
-    esp_err_t err = send_json(req, root);
+    size_t body_len = 0;
+#if HTTP_TRACE_ENABLED
+    int64_t t_send_us = esp_timer_get_time();
+#endif
+    esp_err_t err = send_json_len(req, root, &body_len);
     cJSON_Delete(root);
+#if HTTP_TRACE_ENABLED
+    req_trace("/api/timetable", req, t0_us, t_send_us, body_len, err);
+#endif
     return err;
 }
 
@@ -2589,6 +2841,183 @@ static esp_err_t post_debug_panel_handler(httpd_req_t *req)
     cJSON_Delete(root);
     return err;
 }
+
+/* -------------------------------------------------------------------------
+ * GET /debug/bw?n=<bytes>[&chunk=<bytes>][&src=gz|raw]
+ *
+ * Synthetic bulk-send probe (branch fix/http-bulk-throughput-diag). It is kept
+ * after the fix -- Phase E, 2026-12-27: the same probe that read 6.72 s
+ * (~3.6 KB/s) at the baseline now reads 0.130 s, which is how the fix is
+ * verified -- and it stays behind the test-hook gate like every /debug route.
+ * It sends
+ * `n` bytes of the setup page's OWN flash arrays in a `chunk`-sized loop of
+ * httpd_resp_send_chunk() and logs one line per chunk, so the transport can be
+ * measured with no JSON build, no NVS read and no cJSON in the picture:
+ *
+ *   - if /debug/bw streams at megabytes/s while `GET /` trickles, the send
+ *     path is fine and the time is in the page handler or its payload;
+ *   - if /debug/bw trickles too, the bottleneck is below the handler (socket,
+ *     LWIP, WiFi TX buffers, airtime) and no handler change can fix it;
+ *   - the per-chunk `us` shows WHERE inside the body a stall starts, which a
+ *     single httpd_resp_send() can only report as one number.
+ *
+ * The payload is the page array itself (index_html_gz, 24 681 B; index_html,
+ * 94 763 B with src=raw): the bytes are already in flash, so this handler
+ * allocates NOTHING and adds no .bss -- it cannot itself move the heap numbers
+ * an `html start` / `html end` pair reads beside it.
+ *
+ *   n      1..len(src); required. Missing/garbage -> 400 {"reason":"bad_n"}
+ *   chunk  256..16384, default 4096. Out of range -> 400 bad_chunk
+ *   src    gz (default) | raw. Anything else -> 400 bad_src
+ *
+ * Chunked on purpose: no Content-Length plus a zero-length terminator is what
+ * lets the bench see the first chunk arrive while the rest is still going out.
+ * A failure mid-body returns the send error WITHOUT the terminator, so the
+ * client sees a truncated response instead of an apparently complete one.
+ *
+ * Test-hooks only, like /debug/ntp, /debug/audio and /debug/panel: the route,
+ * this handler and the "/debug/bw" string do not exist in the production image
+ * (`.github/workflows/firmware-ci.yml` greps the ELF).
+ * ------------------------------------------------------------------------- */
+
+#define DEBUG_BW_QUERY_MAX  96
+#define DEBUG_BW_CHUNK_MIN  256
+#define DEBUG_BW_CHUNK_MAX  16384
+#define DEBUG_BW_CHUNK_DEF  4096
+
+/* Strict decimal: digits only, no sign, no whitespace, and the value may never
+   exceed `max` (the running total is bounded on every digit, so a long digit
+   string cannot wrap before the check applies). strtoul() would accept " 12"
+   and "-1" -- the first two silently -- which is why it is not used here. */
+static bool debug_bw_parse_ul(const char *s, unsigned long max, unsigned long *out)
+{
+    if (s == NULL || *s == '\0') return false;
+    unsigned long v = 0;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10UL + (unsigned long)(*p - '0');
+        if (v > max) return false;
+    }
+    *out = v;
+    return true;
+}
+
+/* Bytes per second from a byte count and a microsecond duration; 0 when the
+   clock did not advance (us <= 0), never a division by zero. */
+static unsigned debug_bw_rate(size_t bytes, int64_t us)
+{
+    if (us <= 0) return 0;
+    int64_t bps = ((int64_t)bytes * 1000000LL) / us;
+    if (bps > (int64_t)UINT32_MAX) bps = (int64_t)UINT32_MAX;
+    return (unsigned)bps;
+}
+
+static esp_err_t debug_bw_error_400(httpd_req_t *req, const char *reason)
+{
+    char body[96];
+    snprintf(body, sizeof(body), "{\"status\":\"error\",\"reason\":\"%s\"}", reason);
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, body);
+    return ESP_OK;
+}
+
+static esp_err_t get_debug_bw_handler(httpd_req_t *req)
+{
+    char query[DEBUG_BW_QUERY_MAX];
+    char val[24];
+    const char *src_name = "gz";
+    const char *src = (const char *)index_html_gz;
+    size_t src_len = index_html_gz_len;
+    unsigned long n = 0;
+    unsigned long chunk = DEBUG_BW_CHUNK_DEF;
+
+    esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "debug/bw: no query string: %s", esp_err_to_name(err));
+        return debug_bw_error_400(req, "missing_query");
+    }
+
+    /* Which flash array to stream. Default gz: the 24 681 B form the browser
+       is actually served, so the numbers compare like with like. */
+    if (httpd_query_key_value(query, "src", val, sizeof(val)) == ESP_OK) {
+        if (strcmp(val, "raw") == 0) {
+            src_name = "raw";
+            src = (const char *)index_html;
+            src_len = index_html_len;
+        } else if (strcmp(val, "gz") != 0) {
+            return debug_bw_error_400(req, "bad_src");
+        }
+    }
+
+    if (httpd_query_key_value(query, "n", val, sizeof(val)) != ESP_OK ||
+        !debug_bw_parse_ul(val, (unsigned long)src_len, &n) || n == 0) {
+        ESP_LOGW(TAG, "debug/bw: bad or missing n (src=%s holds %u B)",
+                 src_name, (unsigned)src_len);
+        return debug_bw_error_400(req, "bad_n");
+    }
+
+    if (httpd_query_key_value(query, "chunk", val, sizeof(val)) == ESP_OK) {
+        if (!debug_bw_parse_ul(val, (unsigned long)DEBUG_BW_CHUNK_MAX, &chunk) ||
+            chunk < (unsigned long)DEBUG_BW_CHUNK_MIN) {
+            return debug_bw_error_400(req, "bad_chunk");
+        }
+    }
+
+    /* Nagle off before the first chunk (Phase E, httpd_sock_nodelay()): this
+       handler writes three send() calls per chunk ("<hex>\r\n", the chunk,
+       "\r\n"), and a partial segment held by Nagle would cost a round trip
+       per chunk. */
+    httpd_sock_nodelay(req);
+
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    int64_t t_all = esp_timer_get_time();
+    ESP_LOGI(TAG, "bw start: src=%s n=%lu chunk=%lu cli=%u mode=%s "
+                  "internal=%u dma=%u largest_dma=%u",
+             src_name, n, chunk, req_trace_open_clients(), req_trace_mode(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+
+    size_t sent = 0;
+    unsigned chunk_no = 0;
+    while (sent < (size_t)n) {
+        size_t len = (size_t)n - sent;
+        if (len > (size_t)chunk) len = (size_t)chunk;
+
+        int64_t t_c = esp_timer_get_time();
+        err = httpd_resp_send_chunk(req, src + sent, (ssize_t)len);
+        int64_t now = esp_timer_get_time();
+
+        if (err != ESP_OK) {
+            /* No terminating chunk: the body stays visibly truncated and the
+               server closes the socket instead of pretending success. */
+            ESP_LOGE(TAG, "bw chunk %u: %u B failed after %lld us (%s) -- "
+                          "%u of %lu bytes sent, aborting",
+                     chunk_no, (unsigned)len, (long long)(now - t_c),
+                     esp_err_to_name(err), (unsigned)sent, n);
+            return err;
+        }
+        ESP_LOGI(TAG, "bw chunk %u: %u B in %lld us (%u B/s) sent=%u/%lu",
+                 chunk_no, (unsigned)len, (long long)(now - t_c),
+                 debug_bw_rate(len, now - t_c), (unsigned)(sent + len), n);
+        sent += len;
+        chunk_no++;
+    }
+
+    /* The zero-length chunk ends the chunked body. */
+    int64_t t_term = esp_timer_get_time();
+    err = httpd_resp_send_chunk(req, NULL, 0);
+    int64_t t_end = esp_timer_get_time();
+    ESP_LOGI(TAG, "bw end: src=%s n=%lu chunk=%lu chunks=%u us=%lld Bps=%u "
+                  "term_us=%lld err=%s",
+             src_name, n, chunk, chunk_no,
+             (long long)(t_end - t_all), debug_bw_rate(sent, t_end - t_all),
+             (long long)(t_end - t_term), esp_err_to_name(err));
+    return err;
+}
 #endif /* CONFIG_CHRONOLINK_TEST_HOOKS || CHRONOLINK_TEST_HOOKS */
 
 /* -------------------------------------------------------------------------
@@ -2621,14 +3050,30 @@ static esp_err_t post_debug_panel_handler(httpd_req_t *req)
     CAPTIVE_PORTAL_URL "</a></body></html>"
 
 /* 302 to the setup page, AP mode only; otherwise the stock 404. One handler
- * body serves all seven probe URIs. */
+ * body serves all seven probe URIs.
+ *
+ * Traced (req_trace(), top of this file; test-hook builds only, see
+ * HTTP_TRACE_ENABLED) because of what the 404 catch-all below does in AP mode:
+ * every unmatched GET -- a browser's /favicon.ico, a stale preconnect, a
+ * hand-typed name -- is answered 302 to the portal, so the
+ * browser then fetches `GET /` a SECOND time. In STA mode the same request is
+ * a plain 404 and costs nothing. The trace line names the URI that was
+ * redirected and the mode it happened in, which is the only cheap way to tell
+ * a genuine second page load from a phantom one. */
 static esp_err_t captive_redirect_handler(httpd_req_t *req)
 {
+#if HTTP_TRACE_ENABLED
+    int64_t t0_us = esp_timer_get_time();
+#endif
+
     if (!svc_network_is_ap_mode()) {
         /* Not provisioning: behave exactly like an unregistered URI. The
          * default 404 path sends the error page and returns ESP_FAIL so the
          * socket is closed; do both here. */
         (void)httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, NULL);
+#if HTTP_TRACE_ENABLED
+        req_trace(req->uri, req, t0_us, esp_timer_get_time(), 0, ESP_FAIL);
+#endif
         return ESP_FAIL;
     }
     /* 302, not 303: the OS probes are GETs and 302 is what both the Android
@@ -2637,7 +3082,15 @@ static esp_err_t captive_redirect_handler(httpd_req_t *req)
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", CAPTIVE_PORTAL_URL);
     httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, CAPTIVE_PORTAL_BODY, HTTPD_RESP_USE_STRLEN);
+#if HTTP_TRACE_ENABLED
+    int64_t t_send_us = esp_timer_get_time();
+#endif
+    esp_err_t err = httpd_resp_send(req, CAPTIVE_PORTAL_BODY, HTTPD_RESP_USE_STRLEN);
+#if HTTP_TRACE_ENABLED
+    req_trace(req->uri, req, t0_us, t_send_us,
+              sizeof(CAPTIVE_PORTAL_BODY) - 1, err);
+#endif
+    return err;
 }
 
 /* Catch-all: any unmatched GET while the AP is up goes to the setup page.
@@ -2647,11 +3100,22 @@ static esp_err_t captive_redirect_handler(httpd_req_t *req)
  * every STA-mode request get the stock 404 response. */
 static esp_err_t captive_not_found_handler(httpd_req_t *req, httpd_err_code_t err)
 {
+#if HTTP_TRACE_ENABLED
+    int64_t t0_us = esp_timer_get_time();
+#endif
+
     if (err == HTTPD_404_NOT_FOUND && svc_network_is_ap_mode() &&
         req->method == HTTP_GET) {
+        /* Traced inside captive_redirect_handler(). */
         return captive_redirect_handler(req);
     }
     (void)httpd_resp_send_err(req, err, NULL);
+#if HTTP_TRACE_ENABLED
+    /* The stock-404 branch is traced here (the redirect branch returned
+       above): an unmatched GET in STA mode -- /favicon.ico, most likely --
+       shows up as mode=STA bytes=0 with the URI that missed. */
+    req_trace(req->uri, req, t0_us, esp_timer_get_time(), 0, ESP_FAIL);
+#endif
     return ESP_FAIL;   /* stock 404 path: response sent, socket closed */
 }
 
@@ -2679,12 +3143,25 @@ esp_err_t svc_http_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
+    /* TCP keepalive on every accepted socket (Phase E). With this true,
+     * httpd_accept_conn() sets SO_KEEPALIVE plus TCP_KEEPIDLE / TCP_KEEPINTVL /
+     * TCP_KEEPCNT (httpd_main.c:98-127) using the config values, falling back
+     * to its own defaults while they are 0 -- 5 s idle, 5 s interval, 3 probes
+     * (httpd_main.c:30-32), i.e. ~20 s to reap a peer that vanished without a
+     * FIN. That matters more on this server than on a normal one: it is a
+     * single task with 13 session slots, so a half-open browser socket holds a
+     * slot and, because the task serves one connection at a time, holds every
+     * other request behind it until send_wait_timeout expires. lwIP's
+     * LWIP_TCP_KEEPALIVE is 1 in the port's lwipopts.h:1015, so the three
+     * TCP_KEEP* options resolve. keep_alive_idle / _interval / _count stay 0
+     * on purpose: no second copy of these numbers to keep in sync. */
+    config.keep_alive_enable = true;
     /* 13 production routes + the 7 captive-portal probe URIs = 20, and the
-     * test-hook env adds /debug/ntp, /debug/audio and /debug/panel = 23, each
-     * with two slots of headroom. The captive catch-all is the 404 error
-     * handler below, not a route, so it costs no slot. */
+     * test-hook env adds /debug/ntp, /debug/audio, /debug/panel and /debug/bw
+     * = 24, each with two slots of headroom. The captive catch-all is the 404
+     * error handler below, not a route, so it costs no slot. */
 #if defined(CONFIG_CHRONOLINK_TEST_HOOKS) || defined(CHRONOLINK_TEST_HOOKS)
-    config.max_uri_handlers = 25;
+    config.max_uri_handlers = 26;
 #else
     config.max_uri_handlers = 22;
 #endif
@@ -2693,7 +3170,8 @@ esp_err_t svc_http_start(void)
      * streaming upload with abort paths. */
     config.stack_size = 8192;
     /* EAGAIN fix (httpd_sock_err: error in send : 11). A phone opens several
-     * connections at once (OS probes, the 592 KB setup page, favicon, a
+     * connections at once (OS probes, the 94 763 B setup page -- 24 681 B
+     * gzipped, the form a browser is served -- favicon, a
      * re-request) and the stock 7-session table starts LRU-purging them
      * mid-transfer, which is the half-rendered page. 13 leaves room for two
      * phones plus the probes; httpd_start() requires
@@ -2740,6 +3218,7 @@ esp_err_t svc_http_start(void)
         { .uri = "/debug/ntp",   .method = HTTP_GET,  .handler = get_debug_ntp_handler },
         { .uri = "/debug/audio", .method = HTTP_GET,  .handler = get_debug_audio_handler },
         { .uri = "/debug/panel", .method = HTTP_POST, .handler = post_debug_panel_handler },
+        { .uri = "/debug/bw",    .method = HTTP_GET,  .handler = get_debug_bw_handler    },
 #endif
     };
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
