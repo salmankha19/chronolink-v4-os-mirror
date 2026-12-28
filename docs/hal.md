@@ -268,7 +268,7 @@ driver, not with `svc_audio`.
 | Item | Value |
 |---|---|
 | API | `hal_audio.h`: `HAL_Audio_SetVolume(uint8_t)` (state only), `HAL_Audio_ApplyVolume(int16_t *, size_t)` (in place, **not a vtable verb** since 2026-12-24 -- `HAL_Audio_Play()` calls it before the I2S write) |
-| HIL | `audio_api.h`: `audio_set_volume()`, `audio_play_pcm(int16_t *, size_t)`; `svc_audio` is the only caller. `audio_apply_volume()` was deleted on 2026-12-24: with the scale folded into `play()` a service has no reason to reach for it, and leaving it exported would invite a second, silent attenuation. `audio_play_pcm()` returns `false` when the volume step fails, and the backend has written nothing |
+| HIL | `audio_api.h`: `audio_set_volume()`, `audio_play_pcm(int16_t *, size_t)`; `svc_audio` is the only caller in a shipping build -- on `CONFIG_AUDIO_TEST_ENABLE` (rig) builds `main.c` is a second one, the boot chime's half-volume bracket (2026-12-28). `audio_apply_volume()` was deleted on 2026-12-24: with the scale folded into `play()` a service has no reason to reach for it, and leaving it exported would invite a second, silent attenuation. `audio_play_pcm()` returns `false` when the volume step fails, and the backend has written nothing |
 | Ceiling | `AUDIO_VOLUME_MAX_Q15` in `hal_audio_max98357a.c`, from `PDL_AUDIO_GAIN_DB` (12 dB -> **19074** / -4.7 dBFS; 15 dB -> **13503** / -7.7 dBFS). A strap with no row is `#error` |
 | Mapping | `q15 = (min(percent, 100) * AUDIO_VOLUME_MAX_Q15) / 100`; 0 % is exactly zero, 100 % is the ceiling, never digital full scale |
 | Multiply | `((int32_t)sample * q15 + 16384) >> 15`; the `+16384` keeps `s` and `-s` within one count, and `q15 < 32768` means no clamp and no branch per sample |

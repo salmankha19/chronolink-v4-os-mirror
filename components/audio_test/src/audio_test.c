@@ -238,31 +238,12 @@ esp_err_t audio_test_play_tone(uint32_t freq, uint32_t duration_ms) {
 #endif
 }
 
-esp_err_t audio_test_play_beep_sequence(void) {
-    ESP_LOGI(TAG, "");
-    ESP_LOGI(TAG, "PLAYING BEEP SEQUENCE");
-
-    int beep_durations[] = {200, 200, 200};
-    int pause_durations[] = {300, 300, 0};
-
-    s_stop_requested = false;
-    for (int i = 0; i < 3; i++) {
-        if (s_stop_requested) {
-            ESP_LOGI(TAG, "   [STOP] Beep sequence cut short");
-            break;
-        }
-        ESP_LOGI(TAG, "   Beep %d/3 (880Hz, %dms)", i + 1, beep_durations[i]);
-        esp_err_t err = audio_test_play_tone(880, beep_durations[i]);
-        if (err != ESP_OK) return err;
-
-        if (pause_durations[i] > 0 && !s_stop_requested) {
-            vTaskDelay(pdMS_TO_TICKS(pause_durations[i]));
-        }
-    }
-
-    ESP_LOGI(TAG, "   Beep sequence complete");
-    return ESP_OK;
-}
+/* The three-beep sequence that used to follow the boot tone (3 x 880 Hz /
+   200 ms with 300 ms gaps) was removed on 2026-12-28: bring-up scaffolding,
+   not a boot sound. The single tone audio_test_play_tone() plays is now the
+   whole of the boot chime; the volume bracket around it (half the configured
+   adhan_volume, restored afterwards) lives in app_main() -- this component
+   plays the tone it is handed, at whatever level the output is at. */
 
 esp_err_t audio_test_play_sweep(void) {
     ESP_LOGI(TAG, "");
@@ -318,7 +299,7 @@ bool audio_test_is_playing(void) {
 /* ---------------------------------------------------------------------------
  * Bench console (CONFIG_AUDIO_TEST_ENABLE only)
  *
- * Seven commands, registered on the ESP-IDF console (`console` component) and
+ * Eight commands, registered on the ESP-IDF console (`console` component) and
  * served by a REPL over USB-Serial-JTAG -- the board's only populated serial
  * path (main.c #errors when CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG is off; that
  * symbol is what defines esp_console_dev_usb_serial_jtag_config_t at all):
@@ -338,6 +319,9 @@ bool audio_test_is_playing(void) {
  *   wifi_bw      -> switch the STA interface between 20 and 40 MHz at runtime
  *                   and read the value back (the bulk-throughput A/B) --
  *                   see cmd_wifi_bw()
+ *   heapmon      -> the INTERNAL/DMA free+largest pairs, SPIRAM free and the
+ *                   since-boot minimum, sampled every 250 ms for 1..60 s, to
+ *                   catch a collapse between two requests -- see cmd_heapmon()
  *
  * Trust model for the two secret-touching commands: physical access to the
  * USB-Serial-JTAG console IS the credential. `wifi_set` therefore writes the
@@ -644,6 +628,67 @@ static int cmd_wifi_bw(int argc, char **argv) {
     return 0;
 }
 
+/* `heapmon <seconds>`: print the heap snapshot of `heap` every 250 ms for
+   <seconds> seconds (1..60), so a collapse that lasts less than a second is
+   still caught.
+
+   Why it exists: `heap` is a single instant and the `html start` / `html end`
+   pair in get_html_handler() is two instants, one per request -- neither sees
+   a transient between two requests or inside one body send. This command
+   samples the same numbers -- the INTERNAL and DMA free+largest pairs, the
+   SPIRAM free size and the since-boot minimum (it drops `heap`'s `8bit` row
+   and the SPIRAM largest block) -- on a fixed 250 ms grid (4 Hz, the same
+   rate as the UI producer's poll -- see docs/STATUS.md) for long enough to
+   cover a page load from the PC while the operator reads both outputs.
+
+   Read-only: heap_caps_get_free_size() / heap_caps_get_largest_free_block() /
+   esp_get_minimum_free_heap_size() only, no allocation, no WiFi call, no NVS.
+   The REPL task is the one blocked for the duration (vTaskDelay per sample),
+   so no other console command is accepted until it prints `heapmon: done` --
+   the one deliberate side effect, and the reason the sample count is stated
+   up front. Nothing here is stoppable by Ctrl-C: the console has no signal
+   handling, so keep the argument short. */
+#define HEAPMON_STEP_MS   250u   /* 4 samples/s at the 100 Hz tick (25 ticks) */
+#define HEAPMON_MAX_SEC   60u
+
+static int cmd_heapmon(int argc, char **argv) {
+    if (argc != 2) {
+        printf("usage: heapmon <seconds>   (1..%u, one sample every %u ms)\n",
+               HEAPMON_MAX_SEC, HEAPMON_STEP_MS);
+        return 1;
+    }
+
+    /* strtoul(): accepts a leading '-', so the range test below is what
+       rejects it (the wrapped value is far above HEAPMON_MAX_SEC). "3x"
+       leaves *end at 'x' and is rejected by the terminator check. */
+    char *end = NULL;
+    unsigned long sec = strtoul(argv[1], &end, 10);
+    if (end == argv[1] || *end != '\0' || sec < 1u || sec > HEAPMON_MAX_SEC) {
+        printf("heapmon: '%s' is not a whole number of seconds in 1..%u\n",
+               argv[1], HEAPMON_MAX_SEC);
+        return 1;
+    }
+
+    const unsigned samples = (unsigned)(sec * (1000u / HEAPMON_STEP_MS));
+    printf("heapmon: %lu s, %u samples every %u ms (console busy until done)\n",
+           sec, samples, HEAPMON_STEP_MS);
+    for (unsigned i = 0; i < samples; i++) {
+        /* `t` is the offset from the first sample, so a line can be lined up
+           with the timestamped svc_http log lines it was printed beside. */
+        printf("heapmon: t=%u ms internal=%u largest=%u dma=%u largest_dma=%u spiram=%u min_free=%u\n",
+               i * HEAPMON_STEP_MS,
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+               (unsigned)esp_get_minimum_free_heap_size());
+        vTaskDelay(pdMS_TO_TICKS(HEAPMON_STEP_MS));
+    }
+    printf("heapmon: done (%u samples)\n", samples);
+    return 0;
+}
+
 /* The command table. Static + const: esp_console_cmd_register() copies the
    struct but keeps the string pointers, so `command` and `help` must stay
    valid for the life of the REPL -- these do. */
@@ -694,6 +739,13 @@ static const esp_console_cmd_t s_wifi_bw_cmd = {
     .help    = "wifi_bw <20|40>: set the STA channel width at runtime, read it back (no NVS, not persistent)",
     .hint    = NULL,
     .func    = &cmd_wifi_bw,
+};
+
+static const esp_console_cmd_t s_heapmon_cmd = {
+    .command = "heapmon",
+    .help    = "heapmon <seconds>: heap snapshot every 250 ms for 1..60 s (read-only; console busy until done)",
+    .hint    = NULL,
+    .func    = &cmd_heapmon,
 };
 
 esp_err_t audio_test_console_start(void) {
@@ -765,12 +817,18 @@ esp_err_t audio_test_console_start(void) {
         return err;
     }
 
+    err = esp_console_cmd_register(&s_heapmon_cmd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "heapmon not registered: %s", esp_err_to_name(err));
+        return err;
+    }
+
     err = esp_console_start_repl(repl);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "console REPL start failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek / wifi_set / api_token / heap / wifi_bw");
+    ESP_LOGI(TAG, "bench console up -- 'help' lists play_adhan / play_fajr / audio_peek / wifi_set / api_token / heap / wifi_bw / heapmon");
     return ESP_OK;
 }

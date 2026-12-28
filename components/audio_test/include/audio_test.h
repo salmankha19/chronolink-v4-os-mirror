@@ -46,6 +46,14 @@ esp_err_t audio_test_init(void);
 
 /**
  * @brief Play a test tone
+ *
+ * The rig's boot chime is this call (440 Hz, 1000 ms) from app_main(), inside
+ * a volume bracket: half the configured adhan_volume while the tone sounds,
+ * restored as soon as it ends. The tone itself never touches the volume -- it
+ * plays at whatever level the output is at (the HAL's bring-up level for a
+ * bare call), so a caller that wants a specific level calls
+ * audio_set_volume() first. A 5 ms linear fade in and out is built in, so a
+ * tone never starts or stops on a step (no speaker pop).
  * 
  * @param freq       Frequency in Hz (e.g., 440 for A4)
  * @param duration_ms Duration in milliseconds
@@ -53,12 +61,11 @@ esp_err_t audio_test_init(void);
  */
 esp_err_t audio_test_play_tone(uint32_t freq, uint32_t duration_ms);
 
-/**
- * @brief Play a beep sequence (3 beeps)
- * 
- * @return esp_err_t ESP_OK on success
- */
-esp_err_t audio_test_play_beep_sequence(void);
+/* audio_test_play_beep_sequence() was removed on 2026-12-28 with the 3-beep
+   sequence it played: the boot makes ONE sound, the tone above, at half the
+   configured adhan_volume. The volume bracket lives in app_main(), which
+   already owns svc_config -- this component deliberately requires no service
+   but svc_audio, so the harness does not depend on application services. */
 
 /**
  * @brief Play a frequency sweep (200Hz → 2000Hz)
@@ -95,8 +102,10 @@ bool audio_test_is_playing(void);
  * ES8311's register state, so a bench write would be a second owner.
  *
  * COMMANDS ONLY: this adds no boot-time playback and changes nothing about
- * audio_test_init() or the self-test tones app_main() plays when
- * CONFIG_AUDIO_TEST_ENABLE is set.
+ * audio_test_init() or the boot chime app_main() plays when
+ * CONFIG_AUDIO_TEST_ENABLE is set (one 440 Hz / 1 s tone at half the configured
+ * adhan_volume -- the volume bracket is in app_main(), not in this component;
+ * the 3-beep sequence is gone as of 2026-12-28).
  *
  * The trigger goes through svc_audio, not the HAL: the service owns the one
  * audio task and the whole output lifecycle (docs/audio-adhan-design.md
