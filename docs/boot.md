@@ -410,8 +410,13 @@ to begin a 3 s hold. A factory reset is now requested only through
      audio. Even if `AUDIO_SD_MODE`'s `gpio_config()` fails,
      `pdl_board_init()` logs an ERROR and continues — the clock must keep
      time, and the failure resurfaces as class 3a' at the first adhan.
-   - `CONFIG_AUDIO_TEST_ENABLE` (off by default) still drives the HAL
-     directly; it is a bench harness, not a boot step.
+   - `CONFIG_AUDIO_TEST_ENABLE` (off by default) still drives the HIL
+     directly; it is a bench harness, not a boot step. On that build the boot
+     makes one sound: the 440 Hz / 1 s chime, played with
+     `audio_set_volume(adhan_volume / 2)` and restored to the configured level
+     as soon as the tone ends (the 3-beep sequence was removed 2026-12-28).
+     Nothing else in the boot path touches the volume, and the adhan path is
+     unchanged.
 9. **The WS2812B night lamp is NOT initialised here either.**
    `HAL_WS2812B_Init()` claims one RMT TX channel on GPIO1 via the ESP-IDF
    v5+/v6 RMT API, and it is called by `hil_nightlamp_init()` only when a

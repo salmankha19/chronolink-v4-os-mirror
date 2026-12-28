@@ -29,7 +29,9 @@
  *  13. svc_scheduler_init/start() — 1 Hz prayer poll, EVENT_PRAYER_TIME_REACHED
  *  14. svc_touch_init/start()   — FT6336U poll, EVENT_TOUCH_INPUT (id 7),
  *      consumed by `ui_producer`'s tap handler (registered at step 5)
- *  15. audio_test_init()    — Initialize audio (if enabled)
+ *  15. audio_test_init()    — Initialize audio (if enabled), then the boot
+ *      chime: one 440 Hz / 1 s tone at half the configured adhan_volume,
+ *      restored as soon as the tone ends (rig only, CONFIG_AUDIO_TEST_ENABLE)
  *  16. esp_ota_mark_app_valid_cancel_rollback() — mark new OTA image valid
  *      only after all services above are running (#129 R2: was previously
  *      called inside boot_manager_init(), before any service started).
@@ -55,6 +57,9 @@
 #include "svc_http.h"
 #include "svc_audio.h"
 #include "led_api.h"           /* A4: HIL fault indication, fatal path only */
+#include "audio_api.h"         /* HIL: audio_set_volume() — the boot chime's
+                                  half-volume bracket (CONFIG_AUDIO_TEST_ENABLE
+                                  builds only; see the chime at step 15)       */
 #include "pdl_pins.h"          /* PDL_BOARD_NAME — board identity for the boot banner */
 
 /* LVGL port (components/ui_lvgl). The board header above decides: the rig sets
@@ -361,30 +366,90 @@ void app_main(void)
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "Audio test initialized successfully ✅");
         
-        /* Play test tone (440Hz for 1 second) */
-        err = audio_test_play_tone(440, 1000);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Test tone played successfully ✅");
+        /* The boot chime: ONE 440 Hz / 1 s tone at half the configured adhan
+           volume, restored as soon as the tone ends. The three 880 Hz beeps
+           that used to follow it were bring-up scaffolding and are gone
+           (2026-12-28); this is the only sound a boot makes.
+
+           The bracket lives here, not in audio_test.c: the reference level is
+           an application fact (svc_config's adhan_volume -- the number the
+           operator set, and the same one svc_audio samples at step 6b of every
+           playback), and this file is what already holds svc_config. audio_test
+           stays a bench harness: it plays the tone it is handed, at whatever
+           volume the output is at.
+
+           It is NOT the HAL's bring-up level (80 % on the rig's ES8311,
+           100 % on the V4 MAX98357A): that one is per-board and has NO getter
+           (HAL_Audio_SetVolume() is write-only -- hal_audio.h), so "half of
+           what is playing now" is not a fact this file can read. Halving the
+           percentage is what was asked for; the codec's curve is linear in dB
+           (0 % = -50 dB, 100 % = 0 dB + the hw_gain term), so half the number
+           sits ~25 dB below the configured level -- much quieter than "half as
+           loud". At adhan_volume 0 the chime is silent (0 % is the codec's mute
+           on the rig) and the restore puts 0 back: an operator who muted the
+           device is not surprised by a boot tone.
+
+           audio_set_volume() is the HIL verb (audio_api.h): on the rig it is
+           HAL_Audio_SetVolume() -> esp_codec_dev_set_out_vol() on the output
+           audio_test_init() has just opened, which is the order that codec
+           needs; on the V4 MAX98357A it is state only. That is why this sits
+           inside the audio_test_init() success branch: a set before
+           audio_output_start() is refused by the HAL, and both return codes are
+           checked rather than assumed.
+
+           The restore runs whatever the tone did: a failed audio_play_pcm()
+           must not leave the output at the chime level. It is belt-and-braces
+           for the adhan (svc_audio sets the volume at every playback), but "the
+           boot path leaves the volume where it found it" is an invariant worth
+           keeping here instead of relying on another file's habits. */
+        svc_config_t boot_cfg;
+        esp_err_t cfg_err = svc_config_get(&boot_cfg);
+        if (cfg_err == ESP_OK) {
+            const uint8_t level = (boot_cfg.adhan_volume > 100) ? 100 : boot_cfg.adhan_volume;
+            const uint8_t chime = (uint8_t)(level / 2u);
+
+            ESP_LOGI(TAG, "Boot chime: volume %u %% -> %u %% (half the configured adhan_volume)",
+                     (unsigned)level, (unsigned)chime);
+            if (!audio_set_volume(chime)) {
+                ESP_LOGW(TAG, "Boot chime: audio_set_volume(%u) refused -- this board has no "
+                              "volume path; the HAL refuses the write too",
+                         (unsigned)chime);
+            }
+
+            err = audio_test_play_tone(440, 1000);
+
+            if (audio_set_volume(level)) {
+                ESP_LOGI(TAG, "Boot chime: volume restored to %u %%", (unsigned)level);
+            } else {
+                ESP_LOGE(TAG, "Boot chime: restore audio_set_volume(%u) refused -- the output "
+                              "is left at %u %% (svc_audio re-sets it at every playback)",
+                         (unsigned)level, (unsigned)chime);
+            }
         } else {
-            ESP_LOGE(TAG, "Failed to play test tone: %s", esp_err_to_name(err));
+            /* Cannot happen this late: svc_config_start() is boot step 3 and
+               this runs after step 15. No level is invented and nothing is
+               restored -- the tone plays at the HAL's bring-up level. */
+            ESP_LOGW(TAG, "Boot chime: svc_config_get() failed (%s) -- playing at the HAL's "
+                          "bring-up level, volume untouched",
+                     esp_err_to_name(cfg_err));
+            err = audio_test_play_tone(440, 1000);
         }
-        
-        /* Play beep sequence */
-        vTaskDelay(pdMS_TO_TICKS(500));
-        err = audio_test_play_beep_sequence();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to play beep sequence: %s", esp_err_to_name(err));
+
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Chime played successfully ✅");
+        } else {
+            ESP_LOGE(TAG, "Failed to play chime: %s", esp_err_to_name(err));
         }
         
     } else {
         ESP_LOGE(TAG, "Audio test initialization failed: %s", esp_err_to_name(err));
     }
 
-    /* Bench console, AFTER the self-test tones so the REPL prompt is the last
-       thing on the console instead of being buried under them. Commands only:
-       play_adhan / play_fajr call svc_audio_play_asset(); the boot-time
-       self-test above is unchanged by this PR. Non-fatal -- a missing REPL
-       leaves every service running (it is a bench tool, not a service). */
+    /* Bench console, AFTER the boot chime so the REPL prompt is the last thing
+       on the console instead of being buried under it. Commands only:
+       play_adhan / play_fajr call svc_audio_play_asset(); they change nothing
+       about the chime above. Non-fatal -- a missing REPL leaves every service
+       running (it is a bench tool, not a service). */
     esp_err_t console_err = audio_test_console_start();
     if (console_err != ESP_OK) {
         ESP_LOGE(TAG, "Bench console unavailable: %s", esp_err_to_name(console_err));
